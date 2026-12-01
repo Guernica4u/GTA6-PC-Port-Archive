@@ -2179,6 +2179,41 @@ impl Panel {
             .collect();
         let overlay_us = self.cost.as_secs_f64() * 1e6 / frames;
 
+        // `VICTORY_PANEL_LOG=1`: the panel's numbers as a log line at each
+        // refresh (every 250 ms while the panel is shown), so a run can be
+        // read back afterwards. Times are per frame.
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG.get_or_init(|| std::env::var("VICTORY_PANEL_LOG").is_ok_and(|v| v.trim() == "1")) {
+            let r1 = |x: f64| (x * 10.0).round() / 10.0;
+            let mb = |b: u64| b >> 20;
+            tracing::info!(
+                fps = r1(fps),
+                ms = r1(ms),
+                low_1pct_fps = r1(low_1pct_fps),
+                worst_ms = r1(self.worst.max(ms)),
+                hitches_10s = self.hitches.len(),
+                cpu_pct = r1(self.cpu.proc_pct),
+                sys_cpu_pct = r1(self.cpu.sys_pct),
+                submit_ms = r1(c[0] / 1e3),
+                gpu_idle_ms = r1(c[1] / 1e3),
+                cpu_wait_gpu_ms = r1(c[3] / 1e3),
+                copy_prep_ms = r1(c[4] / 1e3),
+                tex_upload_ms = r1(c[6] / 1e3),
+                upload_mb = r1((c[7] + c[8]) / 1048576.0),
+                draws = c[9] as u64,
+                dropped_draws = crate::draw::dropped_now(),
+                vram_used_mb = mb(vram_used),
+                vram_budget_mb = mb(vram_budget),
+                shared_mb = mb(shared_used),
+                title_card_mb = mb(um_vram),
+                title_ram_mb = mb(um_ram),
+                tex_waiting = tex_q_wait,
+                working_mb = mb(working_bytes),
+                sys_avail_mb = mb(sys_avail),
+                "panel"
+            );
+        }
+
         self.snapshot = Some(Snapshot {
             fps,
             ms,

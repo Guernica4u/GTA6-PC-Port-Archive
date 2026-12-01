@@ -16,6 +16,7 @@ PROFILE=diag ./build.sh
 | `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native pipeline variants |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | Frame-generation overlay bits, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (proxy only) |
+| `VICTORY_PANEL_LOG=1` | The performance panel's numbers as a `panel` log line at each refresh (every 250 ms while it is shown): frame rate, 1% low, hitches, submit and copy times, draws, VRAM and RAM. Release builds too |
 
 ### Performance analysis
 
