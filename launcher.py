@@ -331,18 +331,22 @@ def resolve(hw, conf):
     """What Auto is for this PC, given what was set by hand (`conf`, anything with get). Where nothing is known to be better
     than what run.sh and the game pick by themselves, Auto gives nothing."""
     auto, notes = {}, []
+    # What the profile and the size go by, where only bash can tell it: Auto then picks neither. A wrong guess pairs Series S
+    # with a size it stops at.
+    fixed = getattr(conf, "fixed", {})
+    unsure = [k for k in ("CONSOLE", "VICTORY_OUTPUT", "VICTORY_FSR_4K") if k in fixed]
     output = conf.get("VICTORY_OUTPUT")
-    fsr = conf.get("VICTORY_FSR_4K", "0").strip().lower() not in ("", "0")
+    fsr = "VICTORY_FSR_4K" not in unsure and conf.get("VICTORY_FSR_4K", "0").strip().lower() not in ("", "0")
     big = (hw.gen in ("RDNA3", "RDNA4") and hw.vram_gb >= 16 and hw.ram_gb >= 30 and (hw.screen or (0, 0))[1] >= 2160)
     host = not fsr and conf.get("VICTORY_FSR_HOST", "").strip() == "1"
     console = conf.get("CONSOLE")
-    if console is None:
+    if console is None and not unsure:
         console = auto["CONSOLE"] = ("series-x" if fsr or height(output) > 1080 or (output is None and big) else "series-s")
     small = console == "series-s"
     if output is None and not fsr:
         if small:
             output = auto["VICTORY_OUTPUT"] = "1920x1080"
-        elif big:
+        elif big and not unsure:
             output = auto["VICTORY_OUTPUT"] = "3840x2160"
     upscaler = conf.get("VICTORY_UPSCALER")
     if upscaler is None and small and not fsr and not host:
@@ -356,17 +360,22 @@ def resolve(hw, conf):
         notes.append("On Series S the game will not start with FSR 4 on Series X: use FSR 4 on Series S.")
     elif small and height(output) > 1080:
         notes.append("Series S stops at the start above 1080p.")
-    elif small and not own and not host:
+    elif small and not own and not host and "VICTORY_UPSCALER" not in fixed:
         notes.append("On Series S the world was black without the game's own upscaler.")
-    if host and (own or not small):
+    if host and (own or not small) and "CONSOLE" not in unsure:
         notes.append("FSR 4 on Series S does nothing " + ("on Series X (PR #51)." if not small else "with the game's own upscaler."))
-    if not small and height(size) and not interface_fits(size, conf):
+    if small and "VICTORY_OUTPUT" in unsure:
+        notes.append("Series S stops at the start above 1080p, and only bash can tell VICTORY_OUTPUT here.")
+    elif unsure and not small:
+        notes.append(f"Only bash can tell {' and '.join(unsure)} here, so Auto picks no profile and no size: "
+                     "what run.conf does not set is run.sh's own (Series X).")
+    if not small and not unsure and height(size) and not interface_fits(size, conf):
         notes.append(f"Series X draws the interface too big at {size} (issue #24): VICTORY_UI_PLANE=3840x2160 gives it its size.")
     if (fsr or host) and hw.gen == "RDNA2":
         notes.append("On RX 6000 FSR 4 may not be offered, and then the game will not start (issue #89).")
     if (fsr or host) and not (ROOT / "deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists():
         notes.append("FSR 4 is not fetched yet, and without it the game will not start: ./setup.sh fsr4")
-    profile = {"series-s": "Series S", "series-x": "Series X"}.get(console, console)
+    profile = {"series-s": "Series S", "series-x": "Series X", None: "Series X"}.get(console, console)
     rays = "no ray tracing" if conf.get("VICTORY_BVH_BUILDER", "1").strip() == "0" else "ray tracing"
     return Profile(auto, f"{profile}, {size}{' (FSR)' if fsr or (host and small and not own) else ''}, {rays}", notes)
 
@@ -422,7 +431,7 @@ def check_ready(conf):
         raise Problem("Set the game folder first, the one of your own dump: launcher.py set GAME=/path/to/your/dump")
     if "GAME" in conf.values and not (Path(game) / TITLE).is_file():
         raise Problem(f"There is no {TITLE} in {game}: set the game folder to that of your own dump")
-    if not exe(conf).is_file() or not DRIVER.exists():
+    if ("EXE" not in conf.fixed and not exe(conf).is_file()) or not DRIVER.exists():
         raise Problem("Not built yet: launcher.py setup (or ./setup.sh)")
     if running():
         raise Problem("The game is running already (or its shaders are being prepared). Stop it first.")
@@ -531,7 +540,7 @@ def cmd_doctor(a):
         print(f"  {key}={value} ({whose})")
     game = conf.get("GAME")
     say(hw.gen != "Unknown", "AMD RX 6000 or newer", "not tested", needed=False)
-    say(exe(conf).is_file(), f"victory.exe: {exe(conf)}", "launcher.py setup")
+    say(exe(conf).is_file(), f"victory.exe: {exe(conf)}", "launcher.py setup", needed="EXE" not in conf.fixed)
     say(DRIVER.exists(), "the patched Mesa", "launcher.py setup mesa")
     say((STATE / "prefix/system.reg").exists(), "the Wine prefix", "launcher.py setup prefix", needed=False)
     say(bool(game) and (Path(game) / TITLE).is_file(), f"game folder: {game or '(not set)'}",

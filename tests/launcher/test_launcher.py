@@ -275,6 +275,32 @@ class Auto(unittest.TestCase):
                 self.assertNotRegex(notes(**switch), "setup.sh fsr4")
         self.assertRegex(notes(CONSOLE="series-s", VICTORY_FSR_4K="quality"), "Series S.*FSR 4 on Series S")
 
+    def test_picks_no_profile_or_size_where_only_bash_can_tell_what_they_depend_on(self):
+        """Series S stops at the start above 1080p: it is not for Auto to pair it with a size it cannot read."""
+        big = hw(vram=16, gen="RDNA4", screen=(3840, 2160))
+        for text in ("VICTORY_OUTPUT=$(printf 3840x2160)", "CONSOLE=$(echo series-s)", "VICTORY_FSR_4K=$(echo 0)",
+                     "VICTORY_OUTPUT=`cat size`", "if true; then\nVICTORY_OUTPUT=3840x2160\nfi"):
+            for card in (big, hw()):
+                with self.subTest(text, card=card.gen):
+                    p = v.resolve(card, v.Conf(text + "\n"))
+                    self.assertEqual(p.auto, {})
+                    self.assertIn("only bash can tell", " ".join(p.notes).lower())
+                    self.assertNotRegex(" ".join(p.notes), "interface|RX 6000|setup.sh")
+        self.assertIn("Series X", v.resolve(hw(), v.Conf("VICTORY_OUTPUT=$(printf 3840x2160)\n")).summary)  # (run.sh's own.)
+
+    def test_series_s_by_hand_with_a_size_only_bash_can_tell(self):
+        p = v.resolve(hw(), v.Conf("CONSOLE=series-s\nVICTORY_OUTPUT=$(printf 3840x2160)\n"))
+        self.assertEqual(p.auto, {"VICTORY_UPSCALER": "6"})
+        self.assertRegex(" ".join(p.notes), "above 1080p.*only bash can tell")
+        # Series S needs the size, whatever the FSR switch comes out as.
+        self.assertEqual(v.resolve(hw(), v.Conf("CONSOLE=series-s\nVICTORY_FSR_4K=$(echo 0)\n")).auto,
+                         {"VICTORY_OUTPUT": "1920x1080", "VICTORY_UPSCALER": "6"})
+
+    def test_says_nothing_of_an_upscaler_only_bash_can_tell(self):
+        p = v.resolve(hw(), v.Conf("VICTORY_UPSCALER=$(echo 6)\n"))
+        self.assertEqual(p.auto, {"CONSOLE": "series-s", "VICTORY_OUTPUT": "1920x1080"})
+        self.assertEqual(p.notes, [])
+
     def test_warns_of_what_is_known_not_to_work(self):
         for conf, word in (({"CONSOLE": "series-x"}, "interface"),
                            ({"CONSOLE": "series-s", "VICTORY_OUTPUT": "2560x1440"}, "stops at the start"),
@@ -546,6 +572,12 @@ class Launch(App):
     def test_before_setup_it_says_so(self):
         shutil.rmtree(self.app / "target")
         self.refuses("play", saying="setup")
+
+    def test_an_exe_only_bash_can_tell_is_left_to_run_sh(self):
+        shutil.rmtree(self.app / "target")
+        self.conf(f"GAME='{self.game}'\nEXE=$(echo /somewhere/victory.exe)\n")
+        self.assertEqual(self.run_it("play").returncode, 0)
+        self.assertNotRegex(self.run_it("doctor").stdout, r"\[FAIL\] victory.exe")
 
     def test_an_exe_named_in_run_conf_is_enough(self):
         shutil.rmtree(self.app / "target")
