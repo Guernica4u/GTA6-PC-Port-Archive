@@ -56,6 +56,12 @@ single-step rebuild commands.
 | `./run.sh warm` | Prepares pipelines |
 | `./run.sh play` | Runs the game, preparing pipelines first unless `VICTORY_WARM=0` |
 
+Or with a window (GTK 4.10 and its Python bindings): `./launcher.py`. Its boxes
+are on Auto: it looks at the PC and picks what `run.sh` is given, below the
+preset and `run.conf`. What `run.conf` sets is shown as it is and wins.
+`./launcher.py doctor` says what is missing and what a run would be given;
+`./launcher.py --help` has the rest.
+
 The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
 `KEEP_FREE` leaves 8192 MiB of RAM to the system by default, or 2048 MiB on
 hosts with 18 GiB or less. Below 12288 MiB available for the game, it may swap
