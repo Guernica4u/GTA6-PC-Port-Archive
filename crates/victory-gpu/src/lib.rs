@@ -21,6 +21,7 @@ mod ambient;
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+mod brlock;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
