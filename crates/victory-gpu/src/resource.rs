@@ -2196,6 +2196,145 @@ struct Idle {
     piece: Option<crate::pool::Piece>,
 }
 
+/// A texture's host side for the sweep, unless another thread holds it:
+/// one making, growing or handing out the copy is using it now, so it is
+/// not idle, and the sweep does not wait for a copy being made.
+#[cfg(windows)]
+fn made_if_free(r: &Resource) -> Option<std::sync::MutexGuard<'_, Option<Made>>> {
+    match r.host.made.try_lock() {
+        Ok(made) => Some(made),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The idle host copies (`let_go_idle` under pressure) among at most `take`
+/// members of the sweep from address `from` on, unsorted, and the address
+/// to go on from (`None`: none left). The caller holds the table of
+/// textures (`textures`), which keeps them alive.
+#[cfg(windows)]
+fn idle_from(from: usize, take: usize, idle_ms: u64, age: u64) -> (Vec<Idle>, Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (found, next) = {
+        let members = sweep_members();
+        let (mut seen, mut last) = (0usize, 0usize);
+        let found: Vec<usize> = members
+            .range(from..)
+            .take(take)
+            .copied()
+            .inspect(|&at| {
+                seen += 1;
+                last = at;
+            })
+            .filter(|&at| {
+                // SAFETY: as in `take_idle`.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            })
+            .collect();
+        (found, (seen == take).then(|| last + 1))
+    };
+    let idle = found
+        .into_iter()
+        .filter_map(|at| {
+            // SAFETY: as in `take_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            if crate::texture::host_wrote(at) {
+                return None;
+            }
+            let made = made_if_free(r)?;
+            if !sole_idle(r, &made, idle_ms) {
+                return None;
+            }
+            let host = &made.as_ref()?.0;
+            let second = r.host.protect_to.load(Relaxed) > age;
+            let used = r.host.used.load(Relaxed);
+            Some(Idle {
+                order: (u64::from(second) << 32) | (used & 0xffff_ffff),
+                at,
+                bytes: host.bytes,
+                piece: host.piece,
+            })
+        })
+        .collect();
+    (idle, next)
+}
+
+/// The sweep's look under pressure, coldest first (`Idle::order`): every
+/// host copy of a texture the title fills idle for `idle_ms`. Over 70,000
+/// copies in a play, walked at each look: 8.9 ms a look and up to 175 ms on
+/// the thread that submits (the play of 2026-12-02), with the table of
+/// textures held all along, so that making and dropping textures waited as
+/// well. A thread of its own makes it ([`ask_plan`]), a slice of the table
+/// at a time; the look before a submission takes the last one made and lets
+/// go only what `take_idle` finds idle again then.
+#[cfg(windows)]
+fn plan_idle(idle_ms: u64) -> Vec<Idle> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Members looked at with the table held: making or dropping a texture
+    // waits for one slice at most.
+    const SLICE: usize = 4096;
+    let age = KINDS[3].load(Relaxed);
+    let mut idle = Vec::new();
+    let mut from = Some(0);
+    while let Some(at) = from {
+        let table = textures();
+        let (some, next) = idle_from(at, SLICE, idle_ms, age);
+        drop(table);
+        idle.extend(some);
+        from = next;
+    }
+    idle.sort_unstable_by_key(|i| i.order);
+    idle
+}
+
+/// The last look [`plan_idle`] made, for the next look of the sweep.
+#[cfg(windows)]
+static PLAN: std::sync::Mutex<Option<Vec<Idle>>> = std::sync::Mutex::new(None);
+
+/// Looks made by the planner since the start, their microseconds, and the
+/// longest one's.
+#[cfg(windows)]
+pub(crate) static PLANNED_US: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Asks the planner's thread for a look at `idle_ms` ([`PLAN`]), unless it
+/// is still making the last one asked for. False if there is no such
+/// thread: the sweep looks itself.
+#[cfg(windows)]
+fn ask_plan(idle_ms: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static PLANNER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<u64>>> =
+        std::sync::OnceLock::new();
+    let planner = PLANNER.get_or_init(|| {
+        let (ask, asked) = std::sync::mpsc::sync_channel::<u64>(1);
+        std::thread::Builder::new()
+            .name("victory-texture-sweep".into())
+            .spawn(move || {
+                while let Ok(idle_ms) = asked.recv() {
+                    let began = crate::clock::Instant::now();
+                    let idle = plan_idle(idle_ms);
+                    let us = began.elapsed().as_micros() as u64;
+                    PLANNED_US[0].fetch_add(1, Relaxed);
+                    PLANNED_US[1].fetch_add(us, Relaxed);
+                    PLANNED_US[2].fetch_max(us, Relaxed);
+                    *PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(idle);
+                }
+            })
+            .ok()
+            .map(|_| ask)
+    });
+    match planner {
+        Some(ask) => {
+            // Full: the last one asked for is still being made.
+            let _ = ask.try_send(idle_ms);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fate {
@@ -2371,7 +2510,7 @@ fn take_idle(
         return None;
     }
     let (host, _) = {
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = made_if_free(r)?;
         if r.host.copy_destination.load(Relaxed) || !sole_idle(r, &made, idle_ms) {
             return None;
         }
@@ -2516,42 +2655,22 @@ pub(crate) fn let_go_idle() {
             }
         }
     } else if !quiet(open && keep.room == 0) {
-        let found: Vec<usize> = {
-            let members = sweep_members();
-            members
-                .iter()
-                .copied()
-                .filter(|&at| {
-                    // SAFETY: as in `take_idle`.
-                    let r = unsafe { &*(at as *const Resource) };
-                    let used = r.host.used.load(Relaxed);
-                    used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                })
-                .collect()
+        // The planner's last look (`plan_idle`), and the next one asked
+        // for. Each texture in it is looked at again before it goes
+        // (`take_idle`); one dropped since is no longer in the table.
+        let planned = PLAN.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let idle: Option<Vec<Idle>> = if ask_plan(idle_ms) {
+            planned.map(|idle| idle.into_iter().filter(|i| all.contains(&i.at)).collect())
+        } else {
+            // No thread for it: the look here, as before.
+            let (mut idle, _) = idle_from(0, usize::MAX, idle_ms, age);
+            idle.sort_unstable_by_key(|i| i.order);
+            Some(idle)
         };
-        let mut idle: Vec<Idle> = found
-            .into_iter()
-            .filter_map(|at| {
-                let r = unsafe { &*(at as *const Resource) };
-                if crate::texture::host_wrote(at) {
-                    return None;
-                }
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                if !sole_idle(r, &made, idle_ms) {
-                    return None;
-                }
-                let host = &made.as_ref()?.0;
-                let second = r.host.protect_to.load(Relaxed) > age;
-                let used = r.host.used.load(Relaxed);
-                Some(Idle {
-                    order: (u64::from(second) << 32) | (used & 0xffff_ffff),
-                    at,
-                    bytes: host.bytes,
-                    piece: host.piece,
-                })
-            })
-            .collect();
-        idle.sort_unstable_by_key(|i| i.order);
+        // None yet (the first look under pressure): the next look has one,
+        // and this one is not taken for a quiet one.
+        let planned_look = idle.is_some();
+        let idle = idle.unwrap_or_default();
         looked = idle.len();
         sorted = idle.len();
         waiting = idle.iter().map(|i| i.bytes).sum();
@@ -2620,7 +2739,9 @@ pub(crate) fn let_go_idle() {
                 move_out(&waited, &all);
             }
         }
-        QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
+        if planned_look {
+            QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
+        }
     }
     drop(all);
     if let Some(start) = measured {
