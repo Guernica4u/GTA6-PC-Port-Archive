@@ -301,6 +301,22 @@ class Auto(unittest.TestCase):
         self.assertEqual(p.auto, {"CONSOLE": "series-s", "VICTORY_OUTPUT": "1920x1080"})
         self.assertEqual(p.notes, [])
 
+    def test_the_light_in_the_shade_is_left_to_the_game_on_auto(self):
+        row = next(r for r in v.ROWS if r.key == "VICTORY_AMBIENT_MOST")
+        self.assertEqual([x for x, _ in row.choices], ["4", "8", "20"])
+        self.assertNotIn("VICTORY_AMBIENT_MOST", v.resolve(hw(), {}).auto)
+        names, at = v.shown(row, {"VICTORY_AMBIENT_MOST": "20"}, {})
+        self.assertEqual(names[at], dict(row.choices)["20"])
+
+    def test_says_the_light_in_the_shade_does_nothing_with_ray_tracing(self):
+        def notes(**conf):
+            return " ".join(v.resolve(hw(), conf).notes)
+
+        self.assertRegex(notes(VICTORY_AMBIENT_MOST="20"), "does nothing with ray tracing")
+        self.assertRegex(notes(VICTORY_AMBIENT_MOST="20", VICTORY_BVH_BUILDER="1"), "does nothing with ray tracing")
+        self.assertNotRegex(notes(VICTORY_AMBIENT_MOST="20", VICTORY_BVH_BUILDER="0"), "ray tracing")
+        self.assertNotRegex(notes(VICTORY_BVH_BUILDER="1"), "shade")
+
     def test_warns_of_what_is_known_not_to_work(self):
         for conf, word in (({"CONSOLE": "series-x"}, "interface"),
                            ({"CONSOLE": "series-s", "VICTORY_OUTPUT": "2560x1440"}, "stops at the start"),

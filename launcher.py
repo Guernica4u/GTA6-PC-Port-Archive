@@ -207,6 +207,10 @@ ROWS = (
     Row("VICTORY_BVH_BUILDER", "Ray tracing", ON_OFF, "Auto: on, as run.sh has it."),
     Row("VICTORY_BVH_HARDWARE", "Ray tracing on the card", ON_OFF,
         "Auto: the card's own node test where it works. Off: try it if things are black with ray tracing."),
+    Row("VICTORY_AMBIENT_MOST", "Light in the shade", (("4", "More (4x)"), ("8", "Much more (8x)"), ("20", "All the sky's (20x)")),
+        "Without ray tracing: how much of the game's own sky light the shade keeps, as a multiple of what is estimated\n"
+        "from the screen. Auto: the game's 2.2x, with which shade by day can be nearly black (issue #141).\n"
+        "Higher is brighter; indoors 8 and 20 looked like 2.2. With ray tracing it does nothing."),
     Row("VICTORY_PAGES", "Move memory to the card", ON_OFF, "Auto: on. Off: the game's memory stays where it starts."),
     Row("VICTORY_FULLSCREEN", "Window", (("0", "Windowed"), ("1", "Full screen (borderless)")),
         "Auto: windowed. Full screen scales the picture to the screen."),
@@ -371,6 +375,8 @@ def resolve(hw, conf):
                      "what run.conf does not set is run.sh's own (Series X).")
     if not small and not unsure and height(size) and not interface_fits(size, conf):
         notes.append(f"Series X draws the interface too big at {size} (issue #24): VICTORY_UI_PLANE=3840x2160 gives it its size.")
+    if conf.get("VICTORY_AMBIENT_MOST") is not None and conf.get("VICTORY_BVH_BUILDER", "1").strip() != "0":
+        notes.append("Light in the shade does nothing with ray tracing on.")
     if (fsr or host) and hw.gen == "RDNA2":
         notes.append("On RX 6000 FSR 4 may not be offered, and then the game will not start (issue #89).")
     if (fsr or host) and not (ROOT / "deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists():
