@@ -5,6 +5,7 @@ Without a command it opens its window (GTK 4). What is on Auto is not in run.con
 to run.sh behind the mode. What run.conf sets is never replaced by what is worked out here.
 """
 import argparse
+import functools
 import os
 import re
 import shlex
@@ -196,7 +197,8 @@ ROWS = (
     Row("VICTORY_RENDER_SCALE", "Render scale", (("0.67", "67%"), ("0.75", "75%"), ("0.8", "80%"), ("1.0", "100%")),
         "Of the output size, before the game's own upscaler. Auto: the game's 67%. Higher is sharper and slower."),
     Row("VICTORY_FSR_HOST", "FSR 4 on Series S", ON_OFF,
-        "The card's FSR 4 in place of the game's own FidelityFX, 720p to 1080p, after ./setup.sh fsr4. Auto: off.\n"
+        "The card's FSR 4 in place of the game's own FidelityFX, 720p to 1080p, after ./setup.sh fsr4: as fast, sharper.\n"
+        "Auto: on once a run here has made FSR 4 (the driver offers it to this card), and on RX 9000.\n"
         "The upscaler above has to be on Auto or FidelityFX."),
     Row("VICTORY_FSR_4K", "FSR 4 on Series X", (("0", "Off"), ("performance", "Performance"), ("balanced", "Balanced"),
                                           ("quality", "Quality")),
@@ -321,6 +323,39 @@ def height(size):
     return int(m[1]) if m else 0
 
 
+FSR4_DLL = "deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
+# What a run logs when it made an FSR 4 context; the log keeps its colours between a field's name and its value.
+FSR4_MADE = re.compile(rb'upscaler context on the host (?:\x1b\[[0-9;]*m)*provider(?:\x1b\[[0-9;]*m)*=(?:\x1b\[[0-9;]*m)*"4\.')
+LOGS_LOOKED_AT = 30
+
+
+def fsr4_ran():
+    """Whether one of the latest runs here made an FSR 4 context: proof the driver offers it to this card, which the card's
+    name does not tell (an RX 6750 XT is offered it; an RX 6800 XT was offered FSR 3.1 only, issue #89)."""
+    logs = []
+    for path in (ROOT / "local/run").glob("play-*.log"):
+        try:
+            logs.append((path.stat().st_mtime_ns, str(path)))
+        except OSError:
+            pass
+    return _made_fsr4(tuple(sorted(logs, reverse=True)[:LOGS_LOOKED_AT]))
+
+
+@functools.lru_cache(maxsize=8)
+def _made_fsr4(logs):
+    for _, path in logs:
+        try:
+            with open(path, "rb") as f:
+                tail = b""
+                while chunk := f.read(1 << 20):
+                    if FSR4_MADE.search(tail + chunk):
+                        return True
+                    tail = chunk[-256:]
+        except OSError:
+            continue
+    return False
+
+
 def interface_fits(size, conf):
     """Whether Series X draws the interface, which is laid out for 4K, in its right size (as resolution.rs decides it)."""
     plane, planes = conf.get("VICTORY_UI_PLANE", "").strip(), conf.get("VICTORY_PLANES", "").strip() != "0"
@@ -353,6 +388,12 @@ def resolve(hw, conf):
         elif big and not unsure:
             output = auto["VICTORY_OUTPUT"] = "3840x2160"
     upscaler = conf.get("VICTORY_UPSCALER")
+    fetched = (ROOT / FSR4_DLL).exists()
+    # FSR 4 serves the FidelityFX Series S picks by itself: as fast here as the game's own upscaler, and sharper (RX 6750 XT,
+    # 2026-12-02; issue #140). Only where it is fetched and the card is known to be offered it.
+    if (small and not fsr and conf.get("VICTORY_FSR_HOST") is None and "VICTORY_UPSCALER" not in fixed
+            and (upscaler or "").strip() != "6" and fetched and (hw.gen == "RDNA4" or fsr4_ran())):
+        host, auto["VICTORY_FSR_HOST"] = True, "1"
     if upscaler is None and small and not fsr and not host:
         upscaler = auto["VICTORY_UPSCALER"] = "6"
     own = (upscaler or "").strip() == "6"
@@ -377,9 +418,9 @@ def resolve(hw, conf):
         notes.append(f"Series X draws the interface too big at {size} (issue #24): VICTORY_UI_PLANE=3840x2160 gives it its size.")
     if conf.get("VICTORY_AMBIENT_MOST") is not None and conf.get("VICTORY_BVH_BUILDER", "1").strip() != "0":
         notes.append("Light in the shade does nothing with ray tracing on.")
-    if (fsr or host) and hw.gen == "RDNA2":
+    if (fsr or host) and hw.gen == "RDNA2" and not fsr4_ran():
         notes.append("On RX 6000 FSR 4 may not be offered, and then the game will not start (issue #89).")
-    if (fsr or host) and not (ROOT / "deps/fsr4/amd_fidelityfx_upscaler_dx12.dll").exists():
+    if (fsr or host) and not fetched:
         notes.append("FSR 4 is not fetched yet, and without it the game will not start: ./setup.sh fsr4")
     profile = {"series-s": "Series S", "series-x": "Series X", None: "Series X"}.get(console, console)
     rays = "no ray tracing" if conf.get("VICTORY_BVH_BUILDER", "1").strip() == "0" else "ray tracing"

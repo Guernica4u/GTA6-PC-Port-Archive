@@ -216,6 +216,31 @@ class Auto(unittest.TestCase):
     """What Auto gives a PC. What the person set is theirs and is never given again."""
 
     SERIES_S = {"CONSOLE": "series-s", "VICTORY_OUTPUT": "1920x1080", "VICTORY_UPSCALER": "6"}
+    SERIES_S_FSR = {"CONSOLE": "series-s", "VICTORY_OUTPUT": "1920x1080", "VICTORY_FSR_HOST": "1"}
+    # The line a run writes when it made an FSR 4 context, as the log has it (with its colours).
+    FSR4_LINE = ('\x1b[2m2026-12-02T12:40:28.261347Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mvictory_hle::modules::fidelityfx\x1b[0m'
+                 '\x1b[2m:\x1b[0m FidelityFX: upscaler context on the host \x1b[3mprovider\x1b[0m\x1b[2m=\x1b[0m"{}" '
+                 '\x1b[3mid\x1b[0m\x1b[2m=\x1b[0m0xf5a5ca1e01001002\n')
+
+    def setUp(self):
+        # Auto also goes by what this checkout holds (FSR 4 fetched, the runs' logs): here nothing, unless a test puts it.
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+        patch = mock.patch.object(v, "ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fsr4(self, fetched=True, ran="4.1.2", name="play-20261202-094008.log", before=0):
+        """FSR 4 fetched by setup.sh, and a run's log that made a context with `ran` (None: no such run)."""
+        if fetched:
+            dll = self.root / "deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
+            dll.parent.mkdir(parents=True, exist_ok=True)
+            dll.touch()
+        if ran:
+            log = self.root / "local/run" / name
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("x" * before + self.FSR4_LINE.format(ran) + "stats: frame fps=19.0\n")
 
     def test_most_cards_get_the_lighter_profile(self):
         for card in (hw(), hw(vram=8, gen="RDNA3"), hw(vram=16, gen="RDNA4"), hw(gen="Unknown", vram=0, screen=None),
@@ -255,6 +280,61 @@ class Auto(unittest.TestCase):
         self.assertRegex(v.resolve(hw(gen="RDNA3"), on).summary, r"Series S, 1920x1080 \(FSR\)")
         for off in ("0", "", "yes"):  # (The game takes 1 and nothing else.)
             self.assertEqual(v.resolve(hw(gen="RDNA3"), {"VICTORY_FSR_HOST": off}).auto, self.SERIES_S, off)
+
+    def test_series_s_gets_fsr_4_where_a_run_here_made_it(self):
+        """FSR 4 in place of the game's own upscaler, 720p to 1080p: as fast and sharper (RX 6750 XT, 2026-12-02; #140). It is
+        given where it is fetched and a run on this PC made an FSR 4 context, the proof the driver offers it to this card."""
+        self.fsr4()
+        for card in (hw(), hw(vram=8, gen="RDNA3"), hw(vram=16, gen="RDNA4")):
+            p = v.resolve(card, {})
+            self.assertEqual(p.auto, self.SERIES_S_FSR, card)
+            self.assertRegex(p.summary, r"Series S, 1920x1080 \(FSR\)")
+            self.assertNotRegex(" ".join(p.notes), "RX 6000|black|does nothing|setup.sh")
+
+    def test_the_proof_may_be_anywhere_in_a_log_among_others(self):
+        self.fsr4(ran="3.1.6", name="play-20261202-090000.log")
+        self.fsr4(fetched=False, name="play-20261201-210000.log", before=3 << 20)  # past the first read
+        self.assertEqual(v.resolve(hw(), {}).auto, self.SERIES_S_FSR)
+
+    def test_rdna4_is_offered_fsr_4_without_a_run_to_show_it(self):
+        self.fsr4(ran=None)
+        self.assertEqual(v.resolve(hw(vram=16, gen="RDNA4"), {}).auto, self.SERIES_S_FSR)
+        for card in (hw(), hw(vram=8, gen="RDNA3"), hw(gen="Unknown", vram=0, screen=None)):
+            self.assertEqual(v.resolve(card, {}).auto, self.SERIES_S, card)
+
+    def test_no_fsr_4_without_its_files_or_a_run_that_made_it(self):
+        """An RX 6800 XT was offered FSR 3.1 only, and the game did not start with FSR 4 asked for (issue #89)."""
+        self.fsr4(fetched=False)
+        self.assertEqual(v.resolve(hw(), {}).auto, self.SERIES_S)
+        self.assertEqual(v.resolve(hw(vram=16, gen="RDNA4"), {}).auto, self.SERIES_S)
+        for ran in ("3.1.6", "2.3.4"):
+            with self.subTest(ran):
+                shutil.rmtree(self.root / "local", ignore_errors=True)
+                self.fsr4(ran=ran)
+                self.assertEqual(v.resolve(hw(), {}).auto, self.SERIES_S)
+
+    def test_fsr_4_on_series_s_is_not_given_against_what_was_set_by_hand(self):
+        self.fsr4()
+        auto = lambda **conf: v.resolve(hw(), conf).auto
+        self.assertEqual(auto(VICTORY_FSR_HOST="0"), self.SERIES_S)
+        self.assertEqual(auto(VICTORY_UPSCALER="6"), {"CONSOLE": "series-s", "VICTORY_OUTPUT": "1920x1080"})
+        self.assertEqual(auto(VICTORY_UPSCALER="7"), self.SERIES_S_FSR)  # (what FidelityFX needs to draw the world here)
+        self.assertEqual(auto(CONSOLE="series-x"), {})
+        self.assertEqual(auto(VICTORY_FSR_4K="quality"), {"CONSOLE": "series-x"})
+        self.assertEqual(auto(VICTORY_OUTPUT="2560x1440"), {"CONSOLE": "series-x"})
+        for text in ("VICTORY_UPSCALER=$(echo 6)", "VICTORY_FSR_HOST=$(echo 0)", "CONSOLE=$(echo series-s)"):
+            with self.subTest(text):
+                self.assertNotIn("VICTORY_FSR_HOST", v.resolve(hw(), v.Conf(text + "\n")).auto)
+
+    def test_a_run_that_made_fsr_4_settles_the_rx_6000_doubt(self):
+        def notes(**conf):
+            return " ".join(v.resolve(hw(), conf).notes)
+
+        self.fsr4(ran=None)
+        self.assertRegex(notes(VICTORY_FSR_HOST="1"), "RX 6000.*not be offered")
+        self.fsr4()
+        self.assertNotRegex(notes(VICTORY_FSR_HOST="1"), "RX 6000")
+        self.assertNotRegex(notes(VICTORY_FSR_4K="quality"), "RX 6000")
 
     def test_warns_of_fsr_where_it_does_nothing_or_stops_the_game(self):
         def notes(gen="RDNA3", **conf):
@@ -361,7 +441,8 @@ class Auto(unittest.TestCase):
 
     def test_every_switch_with_a_box_is_one_the_game_reads(self):
         conf = v.Conf("".join(f"{row.key}=x\n" for row in v.ROWS))
-        self.assertEqual(v.unread(conf), [])
+        with mock.patch.object(v, "ROOT", REPO), mock.patch.object(v, "_read", None):  # (this checkout's sources)
+            self.assertEqual(v.unread(conf), [])
 
     def test_has_nothing_to_warn_of_on_auto(self):
         for card in (hw(), hw(vram=16, gen="RDNA4", screen=(3840, 2160))):
