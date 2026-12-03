@@ -11,6 +11,7 @@ use crate::inplace::Placed;
 
 mod cpu_reservation;
 pub mod lazy;
+mod pressure_budget;
 pub(crate) mod residency;
 pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
