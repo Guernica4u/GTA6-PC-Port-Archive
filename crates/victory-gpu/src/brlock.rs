@@ -4,6 +4,10 @@
 //! the way they do over `std::sync::RwLock`'s. A writer raises its flag,
 //! waits for every slot to empty, and works alone; readers that find the
 //! flag up step back and wait for it to fall.
+//!
+//! Not reentrant: calling `read()` again on a thread that already holds a
+//! read guard deadlocks if a writer starts waiting in between, the same as
+//! `std::sync::RwLock`. Nothing under a guard may take the same lock again.
 
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
