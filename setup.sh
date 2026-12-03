@@ -8,7 +8,7 @@ source "$(dirname "$(readlink -f "$0")")/env.sh"
 deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
 
-MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
+MESA=(https://archive.mesa3d.org/mesa-26.3.1.tar.xz mesa-26.3.1.tar.xz 4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -146,10 +146,50 @@ step_dlls() {
 }
 
 step_mesa() {
-  source_of mesa "${MESA[@]}"
-  local b=$deps/mesa/build
+  local tarball_url=${MESA[0]}
+  local tarball_name=${MESA[1]}
+  local tarball_sum=${MESA[2]}
+  local tarball="$deps/$tarball_name"
+  local src_dir="$deps/mesa"
+  local b=$src_dir/build
+  local subs=() sub
+  for sub in "$root/patches/mesa".*.patch; do
+    if [ -f "$sub" ]; then subs+=("$sub"); fi
+  done
+  # The tarball and the patches together are what was built, so a changed
+  # patch (say, after a merge) is applied again on the next run.
+  local stamp="$tarball_sum $(cat "$root/patches/mesa.patch" ${subs[@]+"${subs[@]}"} | sha256sum)"
+
+  if [ ! -d "$src_dir/meson.build" ]; then
+    echo "fetching mesa $tarball_name"
+    fetch "$tarball_url" "$tarball_sum" "$tarball"
+    echo "extracting mesa"
+    rm -rf "$src_dir"
+    mkdir -p "$src_dir"
+    tar -xf "$tarball" -C "$src_dir" --strip-components=1
+  fi
+
+  if [ ! -d "$src_dir/.git" ]; then
+    git -C "$src_dir" init -q
+    git -C "$src_dir" add -A
+    git -C "$src_dir" commit -q -m "upstream"
+  elif ! git -C "$src_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "$src_dir" add -A
+    git -C "$src_dir" commit -q -m "upstream"
+  fi
+
+  if [ "$(cat "$src_dir/.git/um-stamp" 2>/dev/null)" != "$stamp" ]; then
+    # Back to the source as extracted, then the patches of this checkout.
+    git -C "$src_dir" reset -q --hard
+    git -C "$src_dir" apply --index "$root/patches/mesa.patch"
+    for sub in ${subs[@]+"${subs[@]}"}; do
+      git -C "$src_dir" apply --index "$sub"
+    done
+    echo "$stamp" > "$src_dir/.git/um-stamp"
+  fi
+
   if [ ! -f "$b/build.ninja" ]; then
-    logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
+    logged mesa meson setup "$b" "$src_dir" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
