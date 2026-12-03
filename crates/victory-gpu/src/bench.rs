@@ -19,6 +19,7 @@ struct Run {
     frames: Recorder,
     vram_peak: u64,
     ram_peak: u64,
+    residency: Vec<(f64, [u64; 8])>,
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -53,6 +54,12 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
             .is_none_or(|s| now.duration_since(s) >= Duration::from_secs(1))
         {
             r.sampled = Some(now);
+            if crate::switch::on("VICTORY_BENCH_TITLE_512") {
+                r.residency.push((
+                    now.duration_since(*r.started.as_ref().unwrap()).as_secs_f64(),
+                    crate::um::residency::benchmark_counts(),
+                ));
+            }
             let (vram, ram) = memory();
             r.vram_peak = r.vram_peak.max(vram);
             r.ram_peak = r.ram_peak.max(ram);
@@ -147,10 +154,27 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
         }
     }
     with(|r| {
+        if !r.residency.is_empty() {
+            use std::fmt::Write as _;
+            let exchange = u8::from(crate::switch::on("VICTORY_PAGE_CAP_EXCHANGE"));
+            let room = crate::um::residency::benchmark_room_mib().unwrap_or(0);
+            writeln!(text, "cap_exchange={exchange}\ntitle_room_mib={room}").unwrap();
+            let mut rows = String::from("seconds,live_bytes,device_free_mib,waiting,up,exchange_down,cold_down,quick_returns,driver_refused\n");
+            for &(t, [live, free, wait, up, ex, cold, quick, refused]) in &r.residency {
+                writeln!(rows, "{t:.3},{live},{free},{wait},{up},{ex},{cold},{quick},{refused}").unwrap();
+            }
+            if let Err(e) = std::fs::write(folder.join("residency.csv"), rows) {
+                tracing::warn!(error = %e, "benchmark: residency samples not written");
+            }
+        }
         if let Some(s) = r.frames.summary() {
             text.push_str(&format!(
                 "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n",
                 s.seconds, s.frames, s.average, s.low_1pct, s.lowest, s.highest
+            ));
+            text.push_str(&format!(
+                "p99_ms={:.3}\nframes_over_200_ms={}\nover_200_ms_per_min={:.3}\n",
+                s.p99_ms, s.over_200_ms, 60.0 * s.over_200_ms as f64 / s.seconds
             ));
         }
         let gb = |b: u64| b as f64 / f64::from(1u32 << 30);

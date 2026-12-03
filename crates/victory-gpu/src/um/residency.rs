@@ -85,6 +85,8 @@ const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const QUICK_RETURN: usize = 13;
 const PASS_MICROS: usize = 14;
+const DOWN_EXCHANGE: usize = 15;
+const UNPROMOTED: usize = 16;
 const QUICK_MS: u64 = 2_000;
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +149,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -478,6 +480,49 @@ fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
     runs
 }
 
+// Probe the title-cap plateau with one bounded batch. A demotion creates
+// room for a later pass only after the driver has accepted it.
+fn title_cap_stalled(live: u64, room: u64, free: u64) -> bool {
+    live <= room && room - live < K64 as u64 && free >= RESERVE + K64 as u64
+}
+
+fn exchange_candidate(age: u8) -> bool {
+    // Busy ticks only. Exclude both recently sampled pages and the never-seen
+    // sentinel: the ordinary policy has a separate settling period for it.
+    (16..COLD).contains(&age)
+}
+
+fn exchange_limit(stalled: bool, demand: usize, cold: usize, touched_bytes: u64) -> usize {
+    if stalled && cold == 0 && touched_bytes == 0 {
+        demand.min(RUN)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests;
+
+struct HotSlots {
+    available: usize,
+    evictions: Vec<(usize, usize, usize)>,
+    reason: usize,
+}
+
+// Cold-page replacements may be planned in this pass. The experiment
+// deliberately waits for the next observed budget before spending a freed slot.
+fn plan_hot_slots(space: u64, budget: usize, demand: usize, exchange_limit: usize,
+                  cold: Vec<Move>, exchange: Vec<Move>) -> HotSlots {
+    let available = (space / K64 as u64) as usize;
+    if exchange_limit > 0 {
+        return HotSlots { available, evictions: runs(exchange, exchange_limit.min(budget)), reason: DOWN_EXCHANGE };
+    }
+    let lacking = demand.min(budget).saturating_sub(available);
+    let evictions = runs(cold, lacking);
+    let reclaimed: usize = evictions.iter().map(|run| run.2).sum();
+    HotSlots { available: available + reclaimed, evictions, reason: DOWN_COLD }
+}
+
 fn govern() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -572,6 +617,12 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
     let pass = ticks.is_multiple_of(wave());
+    static EXCHANGE: OnceLock<bool> = OnceLock::new();
+    let probe = pass && moves()
+        && *EXCHANGE.get_or_init(|| crate::switch::on("VICTORY_PAGE_CAP_EXCHANGE"));
+    let stalled = probe && title_cap_stalled(live, room, free);
+    let mut exchange = Vec::new();
+    let mut never_seen = 0usize;
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in active() {
@@ -599,6 +650,12 @@ fn tick(ticks: u64, budget: &mut usize) {
                     cold.push(m);
                 } else if pressed {
                     on_card.push(m);
+                } else if stalled {
+                    if age == u8::MAX {
+                        never_seen += 1;
+                    } else if exchange.len() < RUN && exchange_candidate(age) {
+                        exchange.push(m);
+                    }
                 }
                 continue;
             }
@@ -679,8 +736,8 @@ fn tick(ticks: u64, budget: &mut usize) {
     }
     let mut remaining = *budget;
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
-    let mut planned =
-        |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
+    let planned =
+        |plan: &mut Vec<_>, moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
             let runs = runs(moves, most.min(*budget));
             let pages: usize = runs.iter().map(|run| run.2).sum();
             *budget = budget.saturating_sub(pages);
@@ -690,13 +747,14 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut freed = 0;
     if !reached.is_empty() {
         let mut all = usize::MAX;
-        freed += planned(reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+        freed += planned(&mut plan, reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
     }
     if pressed && moves() {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
         let most = (need.div_ceil(K64 as u64) as usize).max(RUN);
         cold.append(&mut on_card);
         freed += planned(
+            &mut plan,
             std::mem::take(&mut cold),
             most,
             false,
@@ -704,28 +762,30 @@ fn tick(ticks: u64, budget: &mut usize) {
             &mut remaining,
         ) * K64 as u64;
     }
-    count(WAITING, up.len() as u64);
+    let eligible = up.len() as u64;
+    count(WAITING, eligible);
     if !pressed && moves() {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
         let space = room
             .saturating_sub(live)
             .min((free + freed).saturating_sub(RESERVE));
-        let mut most = (space / K64 as u64) as usize;
-        let lacking = up.len().min(remaining).saturating_sub(most);
-        if lacking != 0 {
-            most += planned(
-                std::mem::take(&mut cold),
-                lacking,
-                false,
-                DOWN_COLD,
-                &mut remaining,
-            ) as usize;
+        if probe && !up.is_empty() && space < K64 as u64 {
+            tracing::debug!(live, room, free, waiting = up.len(), cold = cold.len(),
+                never_seen, candidates = exchange.len(), touched_bytes_planned = freed,
+                "page cap exchange probe");
+        }
+        let swap = exchange_limit(stalled && title_cap_stalled(live, room, free), up.len(), cold.len(), freed);
+        let slots = plan_hot_slots(space, remaining, up.len(), swap, cold, exchange);
+        let most = slots.available;
+        if !slots.evictions.is_empty() {
+            remaining -= slots.evictions.iter().map(|run| run.2).sum::<usize>();
+            plan.push((slots.evictions, false, slots.reason));
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
-        let warm = planned(up, most, true, UP, &mut remaining) as usize;
+        let warm = planned(&mut plan, up, most, true, UP, &mut remaining) as usize;
         let left = most.saturating_sub(warm);
         if !seen.is_empty() && left != 0 && remaining != 0 {
-            planned(seen, left, true, UP_SEEN, &mut remaining);
+            planned(&mut plan, seen, left, true, UP_SEEN, &mut remaining);
         }
     }
     let started = Instant::now();
@@ -755,6 +815,7 @@ fn tick(ticks: u64, budget: &mut usize) {
         }
     }
     let mut moved = 0u64;
+    let mut promoted_hot = 0u64;
     let pass_ms = crate::host::now_ms() + 1;
     let moving = lazy::moving();
     for (runs, card, what) in plan {
@@ -767,6 +828,12 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
             moved += n as u64;
             count(what, n as u64);
+            if what == UP {
+                promoted_hot += n as u64;
+            }
+            if what == DOWN_EXCHANGE {
+                count(DOWN_ROOM, n as u64);
+            }
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
@@ -796,6 +863,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     // (`lazy::materialize`), any page, waited for the whole move. Now only
     // a thread that touches a page being moved waits, in the kernel.
     drop(moving);
+    COUNTS[UNPROMOTED].store(eligible - promoted_hot, Ordering::Relaxed);
     if moved != 0 {
         kick();
     }
@@ -858,6 +926,28 @@ mod tests {
         assert!(runs(moves(), 0).is_empty());
         assert_eq!(runs(moves(), 3), [(0, 1, 2), (2, 4, 1)]);
         assert_eq!(runs(moves(), 4), [(0, 0, 3), (2, 4, 1)]);
+    }
+
+    #[test]
+    fn title_cap_probe_exchanges_only_idle_known_pages_at_a_full_title_cap() {
+        let room = 512 << 20;
+        let free = RESERVE + K64 as u64;
+        assert!(title_cap_stalled(room, room, free));
+        assert!(!title_cap_stalled(room - K64 as u64, room, free));
+        assert!(!title_cap_stalled(room + 1, room, free));
+        assert!(!title_cap_stalled(room, room, RESERVE));
+        assert!(!exchange_candidate(0));
+        assert!(!exchange_candidate(15));
+        assert!(exchange_candidate(16));
+        assert!(exchange_candidate(COLD - 1));
+        assert!(!exchange_candidate(COLD));
+        assert!(!exchange_candidate(u8::MAX));
+        assert_eq!(exchange_limit(true, 5000, 0, 0), 16);
+        assert_eq!(exchange_limit(true, 3, 0, 0), 3);
+        assert_eq!(exchange_limit(true, 0, 0, 0), 0);
+        assert_eq!(exchange_limit(true, 5000, 1, 0), 0);
+        assert_eq!(exchange_limit(true, 5000, 0, K64 as u64), 0);
+        assert_eq!(exchange_limit(false, 5000, 0, 0), 0);
     }
 
     #[test]
@@ -953,7 +1043,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; last pass {} us; {} pages wait for room; {} down by cap exchange; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -970,5 +1060,20 @@ pub(super) fn line() -> Option<String> {
         n[MOVE_MICROS] as f64 / 1e6,
         n[PASS_MICROS],
         n[HELD_BACK],
+        n[DOWN_EXCHANGE],
     ))
+}
+
+/// Read-only, approximately simultaneous counters for the 512 MiB benchmark.
+pub(crate) fn benchmark_counts() -> [u64; 8] {
+    let read = |i: usize| COUNTS[i].load(Ordering::Relaxed);
+    [LIVE_VRAM.load(Ordering::Relaxed), read(FREE_MB), read(UNPROMOTED), read(UP) + read(UP_SEEN),
+     read(DOWN_EXCHANGE), read(DOWN_COLD), read(QUICK_RETURN), read(NOT_PLACED)]
+}
+
+pub(crate) fn benchmark_room_mib() -> Option<u64> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    get()?.vram.map(|(_, room)| room >> 20)
 }

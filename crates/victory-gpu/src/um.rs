@@ -512,12 +512,9 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    let room = reached.saturating_sub(CARD_KEPT_FOR_HOST).max(CARD_FOR_TITLE_AT_LEAST);
+    let experiment = victory_core::bench::running() && crate::switch::on("VICTORY_BENCH_TITLE_512");
+    Some((kind as u32, if experiment { room.min(512 << 20) } else { room }))
 }
 
 fn load() -> Option<Um> {

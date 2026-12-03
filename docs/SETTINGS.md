@@ -55,6 +55,8 @@ choices or the accepted range.
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
+| `VICTORY_PAGE_CAP_EXCHANGE` | unset | 0, 1 | At a full title budget with spare device memory, release up to 16 previously used pages idle for at least 16 busy ticks when hot pages are waiting and no ordinary demotion is available. The next pass rechecks available space. |
+| `VICTORY_BENCH_TITLE_512` | unset | 0, 1 | Cap title VRAM at 512 MiB in benchmark runs, including both arms of a page-exchange comparison. |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |

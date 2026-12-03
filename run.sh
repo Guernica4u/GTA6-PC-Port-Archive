@@ -302,6 +302,7 @@ else
 fi
 if [ -n "$bench" ] && [ -z "$again" ]; then
   "$root/tools/bench-results.sh" "$benchdir" "$bench" "$code" "$root"
+  if [ "${BENCH_ONCE:-0}" = 1 ]; then exit "$code"; fi
   # Back to the user's own settings, unless the run was closed by hand.
   if [ -f "$benchdir/bench_stats.txt" ] || (( code != 0 )); then again=1; fi
 fi
