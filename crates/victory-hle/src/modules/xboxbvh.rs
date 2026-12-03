@@ -7,9 +7,10 @@
 //! and validation stay the builder's. Its build, rehydrate and copy calls are
 //! then handed, with the same arguments, to `victory_gpu::hwrt`, which builds
 //! a host DXR structure for each in the title's list right after the
-//! builder's own work. The other exports (constructor, destructor, Morton
-//! codes, prebuild info, the two validations) record nothing and bind to the
-//! DLL unchanged.
+//! builder's own work. The size it answers before a build is handed on too
+//! (the bytes the title gives that build: `hwrt` drops the host structures
+//! kept inside them). The other exports (constructor, destructor, Morton
+//! codes, the two validations) record nothing and bind to the DLL unchanged.
 //!
 //! Imports bound by the loader are tapped ([`TapBuilder`]), at startup and
 //! for DLLs the title loads later, as `bink::SkipMovies` does; an export
@@ -21,7 +22,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use victory_gpu::hwrt::{XboxBatchedBuildDesc2, XboxBuildDesc, XboxPostbuildDesc};
+use victory_gpu::hwrt::{XboxBatchedBuildDesc2, XboxBuildDesc, XboxBuildInputs, XboxPostbuildDesc};
 use victory_gpu::object::{HRESULT, Object};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -34,7 +35,7 @@ const EXPORTS: [&str; 12] = [
     "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
     "??1XboxBvhBuilder@@QEAA@XZ",
     "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z",
-    "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
+    PREBUILD_INFO,
     BUILD,
     BUILD_BATCHED2,
     COPY,
@@ -52,19 +53,22 @@ const REHYDRATE_BATCHED2: &str = "?RehydrateRaytracingAccelerationStructureBatch
 const REHYDRATE_BATCHED: &str = "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z";
 const REHYDRATE_CPU: &str = "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z";
 
+const PREBUILD_INFO: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
+
 /// The tapped exports, in [`ORIGINALS`]' order.
-const TAPPED: [&str; 6] = [
+const TAPPED: [&str; 7] = [
     BUILD,
     BUILD_BATCHED2,
     COPY,
     REHYDRATE_BATCHED2,
     REHYDRATE_BATCHED,
     REHYDRATE_CPU,
+    PREBUILD_INFO,
 ];
 
 /// The title's own export for each of [`TAPPED`], stored before its wrapper
 /// is bound.
-static ORIGINALS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+static ORIGINALS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
 
 /// The title's export `i` of [`TAPPED`] as `F`.
 ///
@@ -160,8 +164,26 @@ extern "system" fn rehydrate_cpu(
     hr
 }
 
+type PrebuildInfoFn =
+    extern "system" fn(Builder, *const XboxBuildInputs, *const std::ffi::c_void, *mut u64);
+
+/// The size the title asks before a build: the builder's own answer, then
+/// kept by `hwrt`, which takes the bytes of a build as the title's to give
+/// (the host structures kept inside them go with the build).
+extern "system" fn prebuild_info(
+    this: Builder,
+    inputs: *const XboxBuildInputs,
+    stream: *const std::ffi::c_void,
+    info: *mut u64,
+) {
+    // SAFETY: as above, export 6.
+    let title = unsafe { original::<PrebuildInfoFn>(6) };
+    title(this, inputs, stream, info);
+    victory_gpu::hwrt::title_prebuild(inputs, info);
+}
+
 /// The wrappers, in [`TAPPED`]' order.
-fn wrappers() -> [usize; 6] {
+fn wrappers() -> [usize; 7] {
     [
         build as *const () as usize,
         build_batched2 as *const () as usize,
@@ -169,6 +191,7 @@ fn wrappers() -> [usize; 6] {
         rehydrate_batched2 as *const () as usize,
         rehydrate_batched as *const () as usize,
         rehydrate_cpu as *const () as usize,
+        prebuild_info as *const () as usize,
     ]
 }
 
@@ -227,7 +250,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_table_names_every_export_once_and_taps_six() {
+    fn the_table_names_every_export_once_and_taps_seven_of_them() {
         let mut names = EXPORTS.to_vec();
         names.sort_unstable();
         names.dedup();
@@ -238,6 +261,47 @@ mod tests {
             || n.starts_with("??0XboxBvhBuilder@@")
             || n.starts_with("??1XboxBvhBuilder@@")));
         assert!(TAPPED.iter().all(|t| EXPORTS.contains(t)));
+        let mut tapped = TAPPED.to_vec();
+        tapped.sort_unstable();
+        tapped.dedup();
+        assert_eq!(tapped.len(), 7);
+        // Each wrapper is its own, in the exports' order.
+        let mut wrapped = wrappers().to_vec();
+        wrapped.sort_unstable();
+        wrapped.dedup();
+        assert_eq!(wrapped.len(), 7);
+        assert_eq!(wrappers()[6], prebuild_info as *const () as usize);
+        assert_eq!(TAPPED[6], PREBUILD_INFO);
+    }
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn title_prebuild_info(
+        _: Builder,
+        _: *const XboxBuildInputs,
+        _: *const std::ffi::c_void,
+        info: *mut u64,
+    ) {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the test's three words.
+        unsafe { info.write(0x4_0000) };
+    }
+
+    /// The size wrapper gives the title the builder's own answer (`hwrt` is
+    /// off in tests, so only that part shows).
+    #[test]
+    fn the_size_asked_is_the_builders_own_answer() {
+        let w = wrap_with(
+            true,
+            "XboxBvhBuilder.dll",
+            PREBUILD_INFO,
+            title_prebuild_info as *const () as usize,
+        );
+        assert_eq!(w, prebuild_info as *const () as usize);
+        let mut info = [0u64; 3];
+        prebuild_info(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), info.as_mut_ptr());
+        assert_eq!(info[0], 0x4_0000);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     }
 
     #[test]

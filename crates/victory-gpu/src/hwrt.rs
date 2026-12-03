@@ -77,7 +77,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -342,6 +342,28 @@ fn owned_geometry(g: &XboxGeometryDesc) -> OwnedGeometry {
 const FLAG_ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
 const FLAG_ALLOW_COMPACT: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
 const FLAG_PERFORM_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+
+/// The flags a BLAS request with PC `flags` is built in full with on the
+/// host (no `PERFORM_UPDATE`): `ALLOW_UPDATE` only for an `updatable` one,
+/// which is an update of a structure the title updates again and again
+/// ([`promotes`]), whatever the title allowed at its first build. (The
+/// title allows updates of many it never updates, and updates many once
+/// and leaves them; the host's driver keeps an updatable structure at
+/// about four times a compacted one's bytes a triangle. An update of a
+/// source that is not updatable is built in full, the same triangles:
+/// [`HwRtManager::plan`].) `ALLOW_COMPACTION`
+/// for every one built without `ALLOW_UPDATE`, which the host compacts
+/// once built ([`self_compacts`]), whether the title asked it or not: the
+/// title compacts by a copy only some of its own, and none of the
+/// rehydrates, which are ready-made on the console.
+fn blas_base_flags(flags: i32, updatable: bool) -> i32 {
+    let base_flags = flags & !(FLAG_PERFORM_UPDATE | FLAG_ALLOW_UPDATE);
+    if updatable {
+        base_flags | FLAG_ALLOW_UPDATE
+    } else {
+        base_flags | FLAG_ALLOW_COMPACT
+    }
+}
 
 /// Console build flags as PC `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
 fn pc_build_flags(flags: u32) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
@@ -1096,6 +1118,81 @@ enum RefitRefused {
 /// Updates built in full, by [`RefitRefused`].
 static REBUILT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// ---------------------------------------------------------------------------
+// Structures the title built over
+// ---------------------------------------------------------------------------
+//
+// On the console a structure is bytes in the title's own memory, which the
+// title hands out again with no call: a structure it builds over another is
+// the end of that other. Here each has a host structure of its own, kept by
+// its console address, which nothing writes over: it went only when its
+// memory was freed or a build came at the very same address, and in play
+// they piled up (16,974 alive, 5.2 GB, after 2.5 minutes of driving; the
+// card full). The title asks its builder for the bytes a build needs
+// ([`title_prebuild`]) and gives it that range: a host structure kept at
+// another address inside the range of a build is one the title has given
+// away, and goes ([`HwRtManager::drop_built_over`]).
+
+/// 0 host structures dropped because the title built over them, 1 their
+/// host bytes, 2 builds whose range was known, 3 builds whose range was not
+/// (the title never asked their size as built), 4 builds whose range held an
+/// address the same call names (a range not to trust: nothing dropped),
+/// 5 rehydrates (their size is not asked: not looked at).
+static BUILT_OVER: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The title builder's answers to "how many bytes does this build need at
+/// most", by what the answer depends on ([`size_key`]).
+static TITLE_SIZES: Mutex<Option<HashMap<Box<[u64]>, u64>>> = Mutex::new(None);
+
+/// What the size of a build depends on: its kind, its flags (but for
+/// `PERFORM_UPDATE`, which the size asked before a build does not carry),
+/// and each geometry's kind, formats and counts; no address.
+fn size_key(kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry]) -> Box<[u64]> {
+    const PERFORM_UPDATE: u32 = 0x20;
+    let mut key = vec![u64::from(kind) << 32 | u64::from(flags & !PERFORM_UPDATE), u64::from(num_descs)];
+    for g in geometries {
+        match *g {
+            OwnedGeometry::Triangles {
+                flags, index_format, vertex_format, index_count, vertex_count, vertex_stride, ..
+            } => key.extend([
+                1 << 32 | u64::from(flags),
+                u64::from(index_format) << 32 | u64::from(vertex_format),
+                u64::from(index_count) << 32 | u64::from(vertex_count),
+                vertex_stride,
+            ]),
+            OwnedGeometry::Aabbs { flags, count, stride, .. } => key.extend([2 << 32 | u64::from(flags), count, stride]),
+            OwnedGeometry::Null => key.push(3 << 32),
+        }
+    }
+    key.into_boxed_slice()
+}
+
+/// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`, after
+/// the title's builder answered: `info`'s first word is the most bytes the
+/// structure of `inputs` takes, kept for the builds of the same shape.
+pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
+    if !requested() || inputs.is_null() || info.is_null() {
+        return;
+    }
+    // SAFETY: the title's inputs and the builder's answer to them.
+    let (inputs, size) = unsafe { (inputs.read_unaligned(), info.read_unaligned()) };
+    if size == 0 {
+        return;
+    }
+    // SAFETY: inputs the title's builder just read.
+    let geometries = unsafe { read_geometries(&inputs) };
+    let key = size_key(inputs.kind, inputs.flags, inputs.num_descs, &geometries);
+    TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(key, size);
+}
+
+/// The addresses of `live` inside the `size` bytes a build at `dest` was
+/// given, but for `dest` itself (its own structure, kept or made anew by
+/// the build).
+fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
+    let end = dest.saturating_add(size);
+    live.filter(|&va| dest < va && va < end).collect()
+}
+
 /// Whether an update with `flags` and `keys` can refit a source built with
 /// `built_flags` and `built_keys` (DXR 1.1 wants the same flags and layout),
 /// and if not, the first reason of [`RefitRefused`]'s that holds.
@@ -1200,6 +1297,9 @@ struct PreparedBlas {
 struct ReadyBlas {
     was_update_req: bool,
     is_refit: bool,
+    /// Its compacted size is asked for right after its wave, for a ticket
+    /// of its own ([`self_compacts`], [`Ticket`]).
+    self_compact: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     dest_as: Arc<HostAs>,
@@ -1217,6 +1317,18 @@ struct ReadyBlas {
     source_va: u64,
     base_flags: i32,
     keys: Vec<GeomKey>,
+}
+
+/// What the BLAS builds of one call leave for their list's step
+/// ([`HwRtManager::apply_events`]), in their order.
+struct BatchOut {
+    /// The call's place ([`next_seq`]).
+    seq: u64,
+    /// What the ledger learns of the builds.
+    events: Vec<Event<Arc<HostAs>>>,
+    /// The tickets of its rehydrates, by console address: of each
+    /// address, the last build's only ([`ticket_of_build`]).
+    tickets: Vec<(u64, Arc<Ticket>)>,
 }
 
 /// A host structure's buffer: made once, when its TLAS identity is fixed at
@@ -1287,12 +1399,127 @@ fn as_bytes(need: u64) -> u64 {
 /// been), in bytes.
 static MADE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// What a host structure holds, as the tap's last call writing it says: its
+/// buffer's bytes are counted alive by it ([`ALIVE`]; info only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum Origin {
+    /// A BLAS the title built, not updatable.
+    Built = 0,
+    /// A BLAS built or refit with `ALLOW_UPDATE`.
+    Updatable = 1,
+    /// A BLAS the title rehydrated.
+    Rehydrated = 2,
+    /// A BLAS a structure copy was made into (its clone).
+    Copied = 3,
+    /// A BLAS made by a compaction ([`compacted_blas`]).
+    Compacted = 4,
+    /// A TLAS (the manager's empty one too).
+    Tlas = 5,
+}
+
+/// How many [`Origin`]s there are.
+const ORIGINS: usize = 6;
+
+impl Origin {
+    const ALL: [Origin; ORIGINS] =
+        [Origin::Built, Origin::Updatable, Origin::Rehydrated, Origin::Copied, Origin::Compacted, Origin::Tlas];
+
+    /// The origin a tag holds ([`HostAs::origin`]).
+    fn of(tag: &AtomicU8) -> Origin {
+        Self::ALL[usize::from(tag.load(Ordering::Relaxed)) % ORIGINS]
+    }
+}
+
+/// The origin of a BLAS full build: a rehydrate, else by whether its flags
+/// (no `PERFORM_UPDATE`) allow an update.
+fn build_origin(is_rehydrate: bool, base_flags: i32) -> Origin {
+    if is_rehydrate {
+        Origin::Rehydrated
+    } else if base_flags & FLAG_ALLOW_UPDATE != 0 {
+        Origin::Updatable
+    } else {
+        Origin::Built
+    }
+}
+
+/// Structure buffers alive and their bytes, by [`Origin`]: a buffer is
+/// added when made and taken off when its structure goes, under the origin
+/// its structure has then; a structure given another origin while its
+/// buffer is alive moves it. Their bytes sum to `STATS[14]`.
+struct Tally {
+    bytes: [AtomicU64; ORIGINS],
+    count: [AtomicU64; ORIGINS],
+}
+
+impl Tally {
+    const fn new() -> Self {
+        Self { bytes: [const { AtomicU64::new(0) }; ORIGINS], count: [const { AtomicU64::new(0) }; ORIGINS] }
+    }
+
+    /// A buffer of `size` bytes was made for a structure of `origin`.
+    fn add(&self, origin: Origin, size: u64) {
+        self.bytes[origin as usize].fetch_add(size, Ordering::Relaxed);
+        self.count[origin as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The buffer of `size` bytes of a structure of `origin` went.
+    fn sub(&self, origin: Origin, size: u64) {
+        self.bytes[origin as usize].fetch_sub(size, Ordering::Relaxed);
+        self.count[origin as usize].fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The structure whose origin is in `tag` is `to` from now on; its
+    /// buffer of `size` bytes, if made, is counted there. (The caller keeps
+    /// the buffer from being made meanwhile: [`HostAs::set_origin`].)
+    fn retag(&self, tag: &AtomicU8, to: Origin, size: Option<u64>) {
+        let from = Origin::of(tag);
+        tag.store(to as u8, Ordering::Relaxed);
+        if let Some(size) = size.filter(|_| from != to) {
+            self.sub(from, size);
+            self.add(to, size);
+        }
+    }
+
+    /// The buffers alive and their bytes, by origin.
+    fn read(&self) -> [(u64, u64); ORIGINS] {
+        std::array::from_fn(|i| (self.count[i].load(Ordering::Relaxed), self.bytes[i].load(Ordering::Relaxed)))
+    }
+}
+
+/// The host structure buffers alive, by origin ([`Tally`]).
+static ALIVE: Tally = Tally::new();
+
+/// The structures of the tap's map by kind (0 BLAS, 1 TLAS): how many, how
+/// many of them with a buffer, and those buffers' bytes. `hosts`: of each
+/// entry, its host structure's address (one keyed twice is counted once),
+/// kind and buffer size if made.
+fn map_tally(hosts: impl Iterator<Item = (usize, AsKind, Option<u64>)>) -> [[u64; 3]; 2] {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = [[0u64; 3]; 2];
+    for (at, kind, size) in hosts {
+        if !seen.insert(at) {
+            continue;
+        }
+        let row = &mut out[usize::from(kind == AsKind::Tlas)];
+        row[0] += 1;
+        if let Some(size) = size {
+            row[1] += 1;
+            row[2] += size;
+        }
+    }
+    out
+}
+
 /// A host structure: the identity of a console address's structure, fixed
 /// when the title's call was tapped (or a lifted dispatch first asked for
 /// it) and used again by later requests there that it holds
 /// ([`tap_take`]).
 struct HostAs {
     kind: AsKind,
+    /// Its [`Origin`], as the tap's last call writing it left it (changed
+    /// under `writes`, [`HostAs::set_origin`]).
+    origin: AtomicU8,
     /// Its place in the order host structures were made ([`Ledger`]).
     serial: u64,
     /// The bytes what is written into it needs, as the tap knows it: for a
@@ -1317,6 +1544,99 @@ struct HostAs {
     /// right); one that matches here is checked in the card's order
     /// ([`Event::Reads`]).
     built: Mutex<Option<(i32, Vec<GeomKey>)>>,
+    /// A BLAS: when the title last asked an update into it ([`now_ms`]; 0:
+    /// never). For the report only.
+    updated: AtomicU64,
+    /// A BLAS: how many updates the title asked into what it holds, through
+    /// the structures it was updated or copied from ([`HostAs::carry`]).
+    updates: AtomicU64,
+}
+
+impl HostAs {
+    /// Takes over `from`'s history of updates: its copy, or its compacted
+    /// self.
+    fn carry(&self, from: &HostAs) {
+        self.updated.store(from.updated.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.updates.store(from.updates.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// The title asked an update into it at `now`, after the `before` its
+    /// source had seen.
+    fn note_update(&self, before: u64, now: u64) {
+        self.updates.store(before + 1, Ordering::Relaxed);
+        self.updated.store(now, Ordering::Relaxed);
+    }
+}
+
+/// An update whose source is not updatable on the host is built in full
+/// with `ALLOW_UPDATE` when the title last asked an update of that source
+/// less than this ago: updated again and again, so refit from here on.
+/// One updated once, or now and then, stays as small as any other
+/// ([`blas_base_flags`]). Which of the two changes the host's bytes and
+/// build time only: the triangles are the same.
+const PROMOTE_MS: u64 = 1_000;
+
+/// Whether an update at `now` of a source last updated at `src_updated`
+/// (0: never) makes its structure updatable on the host ([`PROMOTE_MS`]).
+fn promotes(src_updated: u64, now: u64) -> bool {
+    src_updated != 0 && now.saturating_sub(src_updated) < PROMOTE_MS
+}
+
+/// The report's classes of update counts: 1, 2 to 9, 10 to 99, more.
+fn by_updates(hosts: impl Iterator<Item = (u64, u64)>) -> [(u64, u64); 4] {
+    let mut out = [(0u64, 0u64); 4];
+    for (updates, size) in hosts {
+        let i = match updates {
+            0..=1 => 0,
+            2..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        };
+        out[i].0 += 1;
+        out[i].1 += size;
+    }
+    out
+}
+
+/// Diagnostics of the host's own cost: buffers made for structures (0
+/// count, 1 microseconds, 2 the longest), compaction points
+/// ([`interlude`]: 3 count, 4 microseconds, 5 the longest), updates built in
+/// full that made their structure updatable (6) and that left it
+/// compactable (7), and title builds whose console size is known (8), their
+/// console bytes (9) and the host's at the tap bound (10).
+static COST: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Adds a duration to `COST[i]` (count), `[i + 1]` (sum) and `[i + 2]`
+/// (longest).
+fn cost(i: usize, started: std::time::Instant) {
+    let us = started.elapsed().as_micros() as u64;
+    COST[i].fetch_add(1, Ordering::Relaxed);
+    COST[i + 1].fetch_add(us, Ordering::Relaxed);
+    COST[i + 2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// Milliseconds since the first call of this, never 0.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The report's ages of updatable structures: last asked an update less
+/// than 1 s, 10 s and 60 s ago, and longer ago than that.
+const AGES_MS: [u64; 3] = [1_000, 10_000, 60_000];
+
+/// Structures and their bytes by the age of their last update
+/// ([`AGES_MS`]; the last place: older than all): `(updated, size)` of
+/// each at `now`.
+fn by_age(now: u64, hosts: impl Iterator<Item = (u64, u64)>) -> [(u64, u64); 4] {
+    let mut out = [(0u64, 0u64); 4];
+    for (updated, size) in hosts {
+        let age = now.saturating_sub(updated);
+        let i = AGES_MS.iter().position(|&limit| age < limit).unwrap_or(AGES_MS.len());
+        out[i].0 += 1;
+        out[i].1 += size;
+    }
+    out
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1346,11 +1666,25 @@ impl HostAs {
             writes.most = writes.most.max(as_bytes(need));
         }
     }
+
+    /// Its origin now.
+    fn origin(&self) -> Origin {
+        Origin::of(&self.origin)
+    }
+
+    /// The tap planned a write of `origin` into it: its buffer, made or
+    /// not yet, is counted there from now on ([`ALIVE`]). Under `writes`,
+    /// the lock its buffer is made under, so the buffer is counted once.
+    fn set_origin(&self, origin: Origin) {
+        let _writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        ALIVE.retag(&self.origin, origin, self.mem.get().map(|m| m.size));
+    }
 }
 
 impl Drop for HostAs {
     fn drop(&mut self) {
         if let Some(mem) = self.mem.take() {
+            ALIVE.sub(Origin::of(&self.origin), mem.size);
             STATS[14].fetch_sub(mem.size, Ordering::Relaxed);
             STATS[19].fetch_sub(placement_waste(mem.size), Ordering::Relaxed);
             // Past the submissions in flight that may use it.
@@ -1374,33 +1708,40 @@ fn placement_waste(size: u64) -> u64 {
     size.next_multiple_of(64 << 10) - size
 }
 
-/// The compacted BLAS of a `COMPACT` copy: `size` bytes made now, its
-/// content its buffer (a later write at its address takes it only for that
-/// tap bound, which then fits).
+/// The compacted BLAS of a `COMPACT` copy or of a rehydrate: `size` bytes
+/// made now, its content its buffer (a later write at its address takes it
+/// only for that tap bound, which then fits).
 fn compacted_blas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<HostAs>> {
     let size = as_bytes(size);
-    let mem = host_mem(device, size)?;
+    let mem = host_mem(device, size, Origin::Compacted)?;
     Ok(Arc::new(HostAs {
         kind: AsKind::Blas,
+        origin: AtomicU8::new(Origin::Compacted as u8),
         serial: next_serial(),
         content: size,
         writes: Mutex::new(Writes::default()),
         mem: OnceLock::from(mem),
         refs: Mutex::new(None),
         built: Mutex::new(None),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
     }))
 }
 
-/// A BLAS identity for writes of `content` bytes, its buffer not made yet.
+/// A BLAS identity for writes of `content` bytes, its buffer not made yet
+/// (its origin: the tap's call sets it, [`HostAs::set_origin`]).
 fn blas_identity(content: u64) -> Arc<HostAs> {
     Arc::new(HostAs {
         kind: AsKind::Blas,
+        origin: AtomicU8::new(Origin::Built as u8),
         serial: next_serial(),
         content: as_bytes(content),
         writes: Mutex::new(Writes::default()),
         mem: OnceLock::new(),
         refs: Mutex::new(None),
         built: Mutex::new(None),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
     })
 }
 
@@ -1483,7 +1824,8 @@ struct TapEntry {
     made: Option<TapMade>,
     /// The place ([`next_seq`]) of the last tapped call writing there
     /// (build, refit, rehydrate or copy), submitted or not: a compaction
-    /// waits while one after its copy may still come ([`verdict`]).
+    /// waits while one after its copy or rehydrate may still come
+    /// ([`verdict`]).
     last_seq: u64,
 }
 
@@ -1528,8 +1870,9 @@ impl<T> Placed<T> {
 }
 
 /// Whether a structure written with `flags` (no `PERFORM_UPDATE`) is
-/// compacted when the title compacts it: it allows compaction and is never
-/// updated (so never a refit source, [`Event::Reads`]).
+/// compacted when the title compacts it or rehydrated it: it allows
+/// compaction and is never updated (so never a refit source,
+/// [`Event::Reads`]).
 fn compactable(flags: i32) -> bool {
     flags & FLAG_ALLOW_COMPACT != 0 && flags & FLAG_ALLOW_UPDATE == 0
 }
@@ -1547,8 +1890,8 @@ enum Event<T> {
     /// A copy into `va`'s host structure `host` (`serial`) of `src`'s
     /// structure `src_serial`.
     Copied { va: u64, serial: u64, host: T, blas: bool, src: u64, src_serial: u64 },
-    /// `va`'s structure `from` (a clone) compacted into `placed` at a card
-    /// point between submissions ([`interlude`]).
+    /// `va`'s structure `from` (a clone, or a rehydrate as built) compacted
+    /// into `placed` at a card point between submissions ([`interlude`]).
     Compacted { va: u64, from: u64, placed: Placed<T> },
 }
 
@@ -1622,10 +1965,20 @@ impl<T: Clone> Ledger<T> {
     }
 
     /// The events of call `seq`, in their order.
+    #[cfg(test)]
     fn apply(&mut self, seq: u64, events: &[Event<T>]) {
+        self.apply_with(seq, events, |_, _| {});
+    }
+
+    /// The events of call `seq`, in their order; `wrong` is told each one
+    /// whose source is not the one assumed (counted), with the ledger as
+    /// it stands after it.
+    fn apply_with(&mut self, seq: u64, events: &[Event<T>], mut wrong: impl FnMut(&Self, &Event<T>)) {
         self.catch_up(seq);
         for e in events {
-            self.event(e);
+            if !self.event(e) {
+                wrong(self, e);
+            }
         }
     }
 
@@ -1713,9 +2066,68 @@ impl<T: Clone> Ledger<T> {
     }
 }
 
+/// What the ledger holds at a source's address, for the line of a source
+/// not the one assumed ([`say_wrong_source`]).
+fn held<T>(placed: Option<&Placed<T>>) -> String {
+    placed.map_or_else(
+        || "nothing".to_owned(),
+        |p| {
+            format!(
+                "serial {} (alias {:?}), flags {:#x}, {}, {} geometries, written by call {}, generation {}",
+                p.serial,
+                p.alias,
+                p.flags,
+                if p.blas { "a BLAS" } else { "a TLAS" },
+                p.keys.len(),
+                p.seq,
+                p.generation
+            )
+        },
+    )
+}
+
+/// A refit, copy or compaction whose source in the card's order is not the
+/// one assumed (counted by the ledger, [`Ledger::wrong_source`]): the first
+/// 8 are said, with what was assumed and what `ledger` holds at the source's
+/// address (as it stands after the event: a copy's destination is another
+/// address, and the others write nothing when refused).
+fn say_wrong_source(ledger: &Ledger<Arc<HostAs>>, e: &Event<Arc<HostAs>>) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let (what, dest, src, serial, assumed) = match e {
+        Event::Set { .. } => return,
+        Event::Reads { va, serial, flags, keys } => {
+            let same_layout = ledger.map.get(va).is_some_and(|p| p.keys == *keys);
+            let assumed = format!(
+                "a BLAS with ALLOW_UPDATE, flags {flags:#x} (but ALLOW_COMPACTION), {} geometries (the layout there \
+                 is {})",
+                keys.len(),
+                if same_layout { "the same" } else { "another" }
+            );
+            ("a refit", 0, *va, *serial, assumed)
+        }
+        Event::Copied { va, blas, src, src_serial, .. } => {
+            ("a copy", *va, *src, *src_serial, (if *blas { "a BLAS" } else { "a TLAS" }).to_owned())
+        }
+        Event::Compacted { va, from, .. } => ("a compaction", *va, *va, *from, "a BLAS".to_owned()),
+    };
+    tracing::error!(
+        what,
+        at_call = ledger.at,
+        dest = format_args!("{dest:#x}"),
+        source = format_args!("{src:#x}"),
+        assumed_serial = serial,
+        assumed = %assumed,
+        there = %held(ledger.map.get(&src)),
+        "hwrt: in the card's order a source is not the one assumed (a bug; counted)"
+    );
+}
+
 // ---------------------------------------------------------------------------
-// Compaction of the title's COMPACT copies, at a card point between
-// submissions ([`interlude`])
+// Compaction of the title's COMPACT copies and of its rehydrates, at a card
+// point between submissions ([`interlude`])
 // ---------------------------------------------------------------------------
 
 /// Compacted-size slots of a page ([`SizePage`]): 8 bytes each.
@@ -1780,20 +2192,26 @@ impl Drop for Slot {
     }
 }
 
-/// A `COMPACT` copy into a BLAS: its clone `clone` at `va`, made by call
-/// `seq`, and the compacted size the card wrote into `slot` (queried on the
-/// copy's source right before the clone).
+/// A structure to compact: the clone `clone` at `va` of a `COMPACT` copy
+/// into a BLAS, or a rehydrated BLAS as built (`rehydrate`; the title asks
+/// no compaction of those, which stay at their build's most otherwise), made
+/// by call `seq`, and the compacted size the card wrote into `slot` (queried
+/// on the copy's source right before the clone; on the rehydrate itself
+/// right after its wave of builds).
 struct Ticket {
     va: u64,
     clone: Arc<HostAs>,
     seq: u64,
     slot: Slot,
-    /// The ledger's generation of the clone at `va` after the copy's step
-    /// last ran ([`HwRtManager::copied_step`]); 0 before.
+    /// A rehydrate's (counted apart, [`COMPACT`]).
+    rehydrate: bool,
+    /// The ledger's generation of the clone at `va` after its call's step
+    /// last ran ([`HwRtManager::copied_step`],
+    /// [`HwRtManager::apply_events`]); 0 before.
     armed: AtomicU64,
-    /// Its copy's step has run once.
+    /// Its call's step has run once.
     ran: AtomicBool,
-    /// The copy's list was reset after its last execution ([`TicketHold`]):
+    /// Its list was reset after its last execution ([`TicketHold`]):
     /// `size` and `compacted` are final.
     list_done: AtomicBool,
     size: AtomicU64,
@@ -1816,7 +2234,7 @@ impl Ticket {
     }
 }
 
-/// A ticket its copy's list holds ([`HostList::hold`]): dropped when the
+/// A ticket its call's list holds ([`HostList::hold`]): dropped when the
 /// list is reset after its last execution, off the submitting thread. The
 /// size is read then and the compacted structure made, for an armed one.
 struct TicketHold(Arc<Ticket>);
@@ -1870,17 +2288,18 @@ enum Why {
 enum Verdict {
     /// Its list may still run again.
     Wait,
-    /// A write of the address was tapped after the copy and is not in the
-    /// card's order yet.
+    /// A write of the address was tapped after the ticket's call (its copy
+    /// or rehydrate) and is not in the card's order yet.
     Postpone,
     /// The clone stays.
     Cancel(Why),
     Compact,
 }
 
-/// Whether ticket `t` is compacted at this card point: `reg`, the tap's
-/// entry at its address (its host structure is the clone, and the place of
-/// the last write tapped there); `placed`, the ledger's.
+/// Whether ticket `t` (a `COMPACT` copy's or a rehydrate's) is compacted at
+/// this card point: `reg`, the tap's entry at its address (its host
+/// structure is the clone, and the place of the last write tapped there);
+/// `placed`, the ledger's.
 fn verdict<T>(reg: Option<(bool, u64)>, placed: Option<&Placed<T>>, t: &TicketView) -> Verdict {
     if !t.done {
         return Verdict::Wait;
@@ -1904,22 +2323,52 @@ fn verdict<T>(reg: Option<(bool, u64)>, placed: Option<&Placed<T>>, t: &TicketVi
     Verdict::Compact
 }
 
-/// `t` is the ticket of its address now (its copy's step ran): whether it
-/// replaced another one there (that copy was copied over in the card's
-/// order).
+/// `t` is the ticket of its address now (its call's step ran): whether it
+/// replaced another one there (that structure was written over in the
+/// card's order).
 fn arm_into<T>(tickets: &mut HashMap<u64, Arc<T>>, va: u64, t: &Arc<T>) -> bool {
     tickets.insert(va, t.clone()).is_some_and(|old| !Arc::ptr_eq(&old, t))
+}
+
+/// Whether a ticket for the structure `serial` is armed against `placed`,
+/// what the ledger holds at its address right after its call's step: the
+/// generation it is armed at, if that structure stands there as a BLAS
+/// that allows compaction and no update ([`compactable`]).
+fn arm_generation<T>(placed: Option<&Placed<T>>, serial: u64) -> Option<u64> {
+    placed.filter(|p| p.blas && p.serial == serial && compactable(p.flags)).map(|p| p.generation)
+}
+
+/// Whether a BLAS build asks for its own compacted size, for a ticket of
+/// its own ([`Ticket`]): one built in full with flags (no
+/// `PERFORM_UPDATE`) that allow compaction and no update. (The size of a
+/// structure built without `ALLOW_COMPACTION` is never asked for.)
+fn self_compacts(is_refit: bool, base_flags: i32) -> bool {
+    !is_refit && compactable(base_flags)
+}
+
+/// The tickets of a batch's builds that its step arms: `made` joins
+/// `tickets`, and every earlier one at `va`, written over by this build of
+/// the same batch, leaves (its size is not this build's). How many left.
+fn ticket_of_build<T>(tickets: &mut Vec<(u64, T)>, va: u64, made: Option<T>) -> usize {
+    let before = tickets.len();
+    tickets.retain(|(at, _)| *at != va);
+    let left = before - tickets.len();
+    tickets.extend(made.map(|t| (va, t)));
+    left
 }
 
 /// Compaction, since the start: 0 copies of mode CLONE, 1 of mode COMPACT,
 /// 2 armed, 3 compacted, 4 their clones' bytes, 5 their bytes, 6 cancelled
 /// (rewritten in the card's order), 7 cancelled (title memory freed), 8
-/// superseded by a newer copy there, 9 waiting for a write tapped after
-/// them (a gauge), 10 skipped (a TLAS), 11 skipped (the source updatable),
-/// 12 skipped (the source without `ALLOW_COMPACTION`), 13 not armed (in the
-/// card's order the source is not as the tap saw it), 14 sizes out of range
-/// (a bug), 15 no memory (a bug), 16 no size slot (a bug).
-static COMPACT: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// superseded by a newer copy or build there, 9 waiting for a write tapped
+/// after them (a gauge), 10 skipped (a TLAS), 11 skipped (the source
+/// updatable), 12 skipped (the source without `ALLOW_COMPACTION`), 13 not
+/// armed (in the card's order the source is not as the tap saw it), 14
+/// sizes out of range (a bug), 15 no memory (a bug), 16 no size slot (a
+/// bug). 2 to 9 and 13 to 16 count the title's copies and its rehydrates
+/// alike; of them, the rehydrates': 17 tickets made, 18 compacted, 19 their
+/// bytes as built, 20 their bytes.
+static COMPACT: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 struct ScratchPool {
     /// The card's counters (256 bytes, since the start): the remap's in its
@@ -2162,9 +2611,10 @@ struct HwRtManager {
     /// as a loss).
     validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
-    /// The armed compaction of each console address ([`Ticket`]), decided
-    /// at the next card point after its list is done ([`interlude`]). Lock
-    /// order: this, then `registry`, then `ledger`.
+    /// The armed compaction of each console address ([`Ticket`]: a
+    /// `COMPACT` copy's or a rehydrate's), decided at the next card point
+    /// after its list is done ([`interlude`]). Lock order: this, then
+    /// `registry`, then `ledger`.
     compactions: Mutex<HashMap<u64, Arc<Ticket>>>,
     /// Compacted-size slots ([`SizeSlots`]).
     sizes: Mutex<SizeSlots>,
@@ -2404,6 +2854,126 @@ pub(crate) fn report_line(frames: f64) {
         c(12),
         s(19) >> 20,
     );
+    tracing::info!(
+        "hardware RT compaction of builds by the host itself, rehydrates and the title's (counted in the line above \
+         too): tickets made {}, compacted {} ({} MB as built -> {} MB)",
+        c(17),
+        c(18),
+        c(19) >> 20,
+        c(20) >> 20,
+    );
+    // Every byte of `memory`: by what its structure holds, and by whether
+    // the tap's map still names the structure. (Read one after another
+    // while the title runs: they need not sum exactly at one instant.)
+    let alive = ALIVE.read();
+    let [in_blas, in_tlas] = {
+        let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+        map_tally(map.values().map(|e| (Arc::as_ptr(&e.host) as usize, e.host.kind, e.host.mem().map(|m| m.size))))
+    };
+    let o = |origin: Origin| alive[origin as usize];
+    // The updatable ones in the map, by when the title last asked an update
+    // into them.
+    let now = now_ms();
+    // (updatable, last update, updates, bytes) of every BLAS in the map
+    // with a buffer.
+    let hosts: Vec<(bool, u64, u64, u64)> = {
+        let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        map.values()
+            .filter(|e| e.host.kind == AsKind::Blas && seen.insert(Arc::as_ptr(&e.host) as usize))
+            .filter_map(|e| {
+                Some((
+                    Origin::of(&e.host.origin) == Origin::Updatable,
+                    e.host.updated.load(Ordering::Relaxed),
+                    e.host.updates.load(Ordering::Relaxed),
+                    e.host.mem()?.size,
+                ))
+            })
+            .collect()
+    };
+    let ages = by_age(now, hosts.iter().filter(|h| h.0).map(|h| (h.1, h.3)));
+    let idle = |h: &&(bool, u64, u64, u64)| now.saturating_sub(h.1) >= AGES_MS[1];
+    let classes = [
+        by_updates(hosts.iter().filter(|h| h.0).filter(|h| !idle(h)).map(|h| (h.2, h.3))),
+        by_updates(hosts.iter().filter(|h| h.0).filter(idle).map(|h| (h.2, h.3))),
+        by_updates(hosts.iter().filter(|h| !h.0 && h.2 > 0).map(|h| (h.2, h.3))),
+    ];
+    let class = |c: &[(u64, u64); 4]| {
+        format!(
+            "1: {} ({} MB), 2 to 9: {} ({} MB), 10 to 99: {} ({} MB), more: {} ({} MB)",
+            c[0].0,
+            c[0].1 >> 20,
+            c[1].0,
+            c[1].1 >> 20,
+            c[2].0,
+            c[2].1 >> 20,
+            c[3].0,
+            c[3].1 >> 20
+        )
+    };
+    tracing::info!(
+        "hardware RT structures in the tap's map by the updates the title asked of them: updatable, updated in the \
+         last 10 s [{}]; updatable, not updated for 10 s [{}]; not updatable but updated before [{}]",
+        class(&classes[0]),
+        class(&classes[1]),
+        class(&classes[2]),
+    );
+    let k = |i: usize| COST[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT host cost (since the start): structure buffers made {} in {} ms (longest {} us); compaction \
+         points {} in {} ms (longest {} us); updates built in full that made their structure updatable {}, that \
+         left it compactable {}; title builds whose console size is known {}: {} MB on the console, {} MB at the \
+         host's bound",
+        k(0),
+        k(1) / 1000,
+        k(2),
+        k(3),
+        k(4) / 1000,
+        k(5),
+        k(6),
+        k(7),
+        k(8),
+        k(9) >> 20,
+        k(10) >> 20,
+    );
+    tracing::info!(
+        "hardware RT updatable structures in the tap's map by their last update asked: under 1 s ago {} ({} MB), 1 \
+         to 10 s {} ({} MB), 10 to 60 s {} ({} MB), longer {} ({} MB)",
+        ages[0].0,
+        ages[0].1 >> 20,
+        ages[1].0,
+        ages[1].1 >> 20,
+        ages[2].0,
+        ages[2].1 >> 20,
+        ages[3].0,
+        ages[3].1 >> 20,
+    );
+    tracing::info!(
+        "hardware RT structure memory {} MB, buffers alive by what they hold: built not updatable {} ({} MB), \
+         updatable {} ({} MB), rehydrated {} ({} MB), copy targets {} ({} MB), compacted {} ({} MB), TLAS {} ({} MB; \
+         the manager's empty one among them); in the tap's map: BLAS {} ({} with a buffer, {} MB), TLAS {} ({} with \
+         a buffer, {} MB); alive outside the map (held by lists, tables or the ledger; the empty TLAS) {} MB",
+        s(14) >> 20,
+        o(Origin::Built).0,
+        o(Origin::Built).1 >> 20,
+        o(Origin::Updatable).0,
+        o(Origin::Updatable).1 >> 20,
+        o(Origin::Rehydrated).0,
+        o(Origin::Rehydrated).1 >> 20,
+        o(Origin::Copied).0,
+        o(Origin::Copied).1 >> 20,
+        o(Origin::Compacted).0,
+        o(Origin::Compacted).1 >> 20,
+        o(Origin::Tlas).0,
+        o(Origin::Tlas).1 >> 20,
+        in_blas[0],
+        in_blas[1],
+        in_blas[2] >> 20,
+        in_tlas[0],
+        in_tlas[1],
+        in_tlas[2] >> 20,
+        s(14).saturating_sub(in_blas[2] + in_tlas[2]) >> 20,
+    );
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
     // The card's counts as of their last copy back (every TLAS build): of
@@ -2431,6 +3001,18 @@ pub(crate) fn report_line(frames: f64) {
         r(RefitRefused::Geometries),
         r(RefitRefused::VertexCount),
         r(RefitRefused::Layout),
+    );
+    let o = |i: usize| BUILT_OVER[i].load(Ordering::Relaxed);
+    tracing::info!(
+        "hardware RT structures the title built over, dropped as their bytes are on the console: {} ({} MB); builds \
+         whose range was known {}, not known {}, not trusted (it held an address of the same call; nothing dropped) \
+         {}; rehydrates (not looked at) {}",
+        o(0),
+        o(1) >> 20,
+        o(2),
+        o(3),
+        o(4),
+        o(5),
     );
     // Values, not dispatches: each position of a class and each triangle,
     // every time a build is given it (decoded meshlet indices kept for the
@@ -2547,33 +3129,40 @@ fn create_default_buffer(
     res.ok_or_else(windows::core::Error::empty)
 }
 
-/// A host structure's buffer of `size` bytes (counted alive, `STATS[14]`).
-fn host_mem(device: &ID3D12Device, size: u64) -> windows::core::Result<HostMem> {
+/// A host structure's buffer of `size` bytes (counted alive, `STATS[14]`,
+/// and by its structure's `origin`, [`ALIVE`]).
+fn host_mem(device: &ID3D12Device, size: u64, origin: Origin) -> windows::core::Result<HostMem> {
+    let started = std::time::Instant::now();
     let buffer = create_default_buffer(
         device,
         size,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
     )?;
+    cost(0, started);
     // SAFETY: a live resource.
     let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
     STATS[14].fetch_add(size, Ordering::Relaxed);
     STATS[19].fetch_add(placement_waste(size), Ordering::Relaxed);
+    ALIVE.add(origin, size);
     Ok(HostMem { buffer, gpu_va, size })
 }
 
 /// A host TLAS with its buffer of `size` bytes, and the next serial
 /// ([`HostAs::serial`]).
 fn host_tlas(device: &ID3D12Device, size: u64) -> windows::core::Result<Arc<HostAs>> {
-    let mem = host_mem(device, size)?;
+    let mem = host_mem(device, size, Origin::Tlas)?;
     Ok(Arc::new(HostAs {
         kind: AsKind::Tlas,
+        origin: AtomicU8::new(Origin::Tlas as u8),
         serial: next_serial(),
         content: size,
         writes: Mutex::new(Writes::default()),
         mem: OnceLock::from(mem),
         refs: Mutex::new(None),
         built: Mutex::new(None),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
     }))
 }
 
@@ -2822,7 +3411,7 @@ impl HwRtManager {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid inputs and out pointer.
         unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&empty_tlas_inputs(), &mut info) };
-        let mem = host_mem(device, as_bytes(info.ResultDataMaxSizeInBytes))?;
+        let mem = host_mem(device, as_bytes(info.ResultDataMaxSizeInBytes), Origin::Tlas)?;
         one_off.empty_tlas(mem.gpu_va)?;
         Ok(mem)
     }
@@ -2896,7 +3485,8 @@ impl HwRtManager {
             return Some(mem);
         }
         let (size, how) = buffer_size(host.content, *writes, want);
-        let mem = host_mem(&self.device, size)
+        // (Under `writes`: its origin does not change meanwhile.)
+        let mem = host_mem(&self.device, size, host.origin())
             .inspect_err(|e| tracing::error!(error = %e, size, "hwrt: no memory for a host BLAS (a bug)"))
             .ok()?;
         let i = match how {
@@ -3144,6 +3734,51 @@ impl HwRtManager {
         }
     }
 
+    /// Before the builds of one tapped call are planned: the host structures
+    /// kept at other addresses inside the bytes the title gave each build go
+    /// (see [`BUILT_OVER`]), from the tap's map at once and from the ledger
+    /// at their own place before the call's ([`Ledger::free`]), as with
+    /// freed title memory. A range holding an address this call names is not
+    /// trusted and drops nothing (counted).
+    fn drop_built_over(&self, builds: &[OwnedBuild]) {
+        let count = |i: usize, n: u64| BUILT_OVER[i].fetch_add(n, Ordering::Relaxed);
+        let named: Vec<u64> = builds.iter().flat_map(|b| [b.dest_va, b.source_va]).filter(|&va| va != 0).collect();
+        for b in builds {
+            if b.is_rehydrate {
+                count(5, 1);
+                continue;
+            }
+            let key = size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries);
+            let size = TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+            let Some(size) = size else {
+                count(3, 1);
+                continue;
+            };
+            count(2, 1);
+            let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
+            let inside = inside_build(map.keys().copied(), b.dest_va, size);
+            if inside.is_empty() {
+                continue;
+            }
+            if inside.iter().any(|va| named.contains(va)) {
+                count(4, 1);
+                continue;
+            }
+            // (Its place among the tapped calls, taken under the lock that
+            // orders it with their host structures.)
+            let seq = next_seq();
+            let mut bytes = 0;
+            for va in &inside {
+                if let Some(e) = map.remove(va) {
+                    bytes += e.host.mem().map_or(0, |m| m.size);
+                }
+            }
+            self.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, b.dest_va + 1, b.dest_va.saturating_add(size));
+            count(0, inside.len() as u64);
+            count(1, bytes);
+        }
+    }
+
     /// The bytes a full build of BLAS request `b` with `base_flags` needs at
     /// most ([`HwRtManager::tap_geometry`]).
     fn tap_size(&self, b: &OwnedBuild, base_flags: i32) -> u64 {
@@ -3177,7 +3812,7 @@ impl HwRtManager {
             .map(|req| {
                 let flags = pc_build_flags(req.flags).0;
                 let was_update_req = flags & FLAG_PERFORM_UPDATE != 0;
-                let mut base_flags = flags & !FLAG_PERFORM_UPDATE;
+                let base_flags = flags & !FLAG_PERFORM_UPDATE;
                 if req.is_tlas {
                     let mut dest = None;
                     if req.dest_va != 0 {
@@ -3202,27 +3837,35 @@ impl HwRtManager {
                     }
                     return Planned { req, dest, refit: None, base_flags };
                 }
-                // An update asked for: refittable from its first build on.
-                if was_update_req {
-                    base_flags |= FLAG_ALLOW_UPDATE;
-                }
+                // (A refit's flags: the update's, as its source was built
+                // if it is updatable here.)
+                let refit_flags = blas_base_flags(flags, true);
                 if req.dest_va == 0 || req.geometries.is_empty() {
+                    let base_flags = blas_base_flags(flags, false);
                     return Planned { req, dest: None, refit: None, base_flags };
                 }
                 let layout = title_layout(&req.geometries);
-                let source = if was_update_req && refit_on && req.source_va != 0 {
+                let now = now_ms();
+                // The update's source, if it can be refit, and the history
+                // of updates of whatever BLAS stands there.
+                let (source, history) = if was_update_req && req.source_va != 0 {
                     let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
-                    registry.get(&req.source_va).and_then(|e| {
+                    let e = registry.get(&req.source_va).filter(|e| e.host.kind == AsKind::Blas);
+                    let history = e.map_or((0, 0), |e| {
+                        (e.host.updates.load(Ordering::Relaxed), e.host.updated.load(Ordering::Relaxed))
+                    });
+                    let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        (e.host.kind == AsKind::Blas
-                            && made.base_flags & FLAG_ALLOW_UPDATE != 0
-                            && (base_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
+                        (made.base_flags & FLAG_ALLOW_UPDATE != 0
+                            && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
                             && made.layout == layout)
                             .then(|| (e.host.clone(), made.clone()))
-                    })
+                    });
+                    (source, history)
                 } else {
-                    None
+                    (None, (0, 0))
                 };
+                let (updates, src_updated) = history;
                 if let Some((src, made)) = source {
                     // (Into another address: the source's content, the same
                     // layout and flags. In place: the source's own, which
@@ -3238,14 +3881,46 @@ impl HwRtManager {
                         self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), Some(made.clone()), Some(seq))
                     };
                     if let Some(dest) = dest {
-                        return Planned { req, dest: Some(dest), refit: Some((src, made.base_flags)), base_flags };
+                        dest.set_origin(Origin::Updatable);
+                        dest.note_update(updates, now);
+                        return Planned {
+                            req,
+                            dest: Some(dest),
+                            refit: Some((src, made.base_flags)),
+                            base_flags: refit_flags,
+                        };
                     }
                 }
+                // Built in full: updatable only for an update of what the
+                // title keeps updating.
+                let updatable = was_update_req && refit_on && promotes(src_updated, now);
+                if was_update_req {
+                    COST[if updatable { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                }
+                let base_flags = blas_base_flags(flags, updatable);
                 let need = self.tap_size(&req, base_flags);
+                if !req.is_rehydrate {
+                    let key = size_key(1, req.flags, req.num_descs, &req.geometries);
+                    let known =
+                        TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+                    if let Some(console) = known {
+                        COST[8].fetch_add(1, Ordering::Relaxed);
+                        COST[9].fetch_add(console, Ordering::Relaxed);
+                        COST[10].fetch_add(need, Ordering::Relaxed);
+                    }
+                }
                 let dest =
                     self.take(req.dest_va, AsKind::Blas, need, None, Some(TapMade { base_flags, layout }), Some(seq));
-                if dest.is_none() {
-                    NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                match &dest {
+                    Some(dest) => {
+                        dest.set_origin(build_origin(req.is_rehydrate, base_flags));
+                        if was_update_req {
+                            dest.note_update(updates, now);
+                        }
+                    }
+                    None => {
+                        NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Planned { req, dest, refit: None, base_flags }
             })
@@ -3277,13 +3952,54 @@ impl HwRtManager {
             NOT_DONE.fetch_add(1, Ordering::Relaxed);
             return None;
         };
+        if dest.kind == AsKind::Blas {
+            dest.set_origin(Origin::Copied);
+            dest.carry(&src);
+        }
         Some((dest, src, flags))
     }
 
-    /// A list's step: the ledger events of call `seq`, at their place in the
-    /// card's order.
-    fn apply_events(&self, seq: u64, events: &[Event<Arc<HostAs>>]) {
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).apply(seq, events);
+    /// A list's step: the ledger events of call `seq` (a batch of BLAS
+    /// builds), at their place in the card's order. Then its rehydrates'
+    /// `tickets` are armed, each when its structure stands at its address
+    /// here, allowing compaction and no update: at the ledger's generation
+    /// of it now ([`arm_generation`]).
+    fn apply_events(&self, seq: u64, events: &[Event<Arc<HostAs>>], tickets: &[(u64, Arc<Ticket>)]) {
+        let armed: Vec<Option<u64>> = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.apply_with(seq, events, say_wrong_source);
+            tickets.iter().map(|(va, t)| arm_generation(ledger.map.get(va), t.clone.serial)).collect()
+        };
+        for ((_, t), armed) in tickets.iter().zip(armed) {
+            self.arm(t, armed);
+        }
+    }
+
+    /// A ticket's call's step ran (again, when its list is executed again):
+    /// armed at `armed`, the ledger's generation of its structure
+    /// ([`arm_generation`]), it is the ticket of its address from now on
+    /// (counted the first time; a ticket it replaces there is counted
+    /// superseded). `None`: not armed (counted the first time).
+    fn arm(&self, t: &Arc<Ticket>, armed: Option<u64>) {
+        let first = !t.ran.swap(true, Ordering::Relaxed);
+        match armed {
+            Some(generation) => {
+                t.armed.store(generation, Ordering::Relaxed);
+                let mut tickets = self.compactions.lock().unwrap_or_else(|e| e.into_inner());
+                if arm_into(&mut tickets, t.va, t) {
+                    COMPACT[8].fetch_add(1, Ordering::Relaxed);
+                }
+                if first {
+                    COMPACT[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // (An earlier run's arming is undone by the ledger's
+            // generation at the card point.)
+            None if first => {
+                COMPACT[13].fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
     }
 
     /// A copy's step: the destination holds what the source held here; a
@@ -3302,36 +4018,16 @@ impl HwRtManager {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
             let ok = ledger.event(event);
+            if !ok {
+                say_wrong_source(&ledger, event);
+            }
             // (The copy put the source's flags at the destination.)
-            let armed = ticket.filter(|_| ok).and_then(|t| {
-                ledger
-                    .map
-                    .get(&t.va)
-                    .filter(|p| p.blas && p.serial == t.clone.serial && compactable(p.flags))
-                    .map(|p| p.generation)
-            });
+            let armed =
+                ticket.filter(|_| ok).and_then(|t| arm_generation(ledger.map.get(&t.va), t.clone.serial));
             (ok, armed)
         };
         if let Some(t) = ticket {
-            let first = !t.ran.swap(true, Ordering::Relaxed);
-            match armed {
-                Some(generation) => {
-                    t.armed.store(generation, Ordering::Relaxed);
-                    let mut tickets = self.compactions.lock().unwrap_or_else(|e| e.into_inner());
-                    if arm_into(&mut tickets, t.va, t) {
-                        COMPACT[8].fetch_add(1, Ordering::Relaxed);
-                    }
-                    if first {
-                        COMPACT[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                // (An earlier run's arming is undone by the ledger's
-                // generation at the card point.)
-                None if first => {
-                    COMPACT[13].fetch_add(1, Ordering::Relaxed);
-                }
-                None => {}
-            }
+            self.arm(t, armed);
         }
         if dest.kind == AsKind::Tlas {
             let refs = if ok { src.refs.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
@@ -3499,14 +4195,13 @@ impl HwRtManager {
     }
 
     /// Records the builds of `wave`, and what the ledger learns of them, in
-    /// their order, into `events`.
-    fn emit_blas_wave(
-        &self,
-        list: &HostList,
-        wave: &mut Vec<ReadyBlas>,
-        wave_scratch: u64,
-        events: &mut Vec<Event<Arc<HostAs>>>,
-    ) {
+    /// their order, into `out`. A rehydrate built in full
+    /// ([`ReadyBlas::self_compact`]) gets a ticket: once the wave's builds
+    /// are done, the card writes its compacted size into a slot copied back
+    /// ([`Ticket`]); the step arms it, and it is compacted at a card point
+    /// after the list is done ([`interlude`]). With no slot (counted) it
+    /// stays as built.
+    fn emit_blas_wave(&self, list: &HostList, wave: &mut Vec<ReadyBlas>, wave_scratch: u64, out: &mut BatchOut) {
         if wave.is_empty() {
             return;
         }
@@ -3553,6 +4248,8 @@ impl HwRtManager {
         // SAFETY: an open list.
         unsafe { l.ResourceBarrier(&[uav_barrier()]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
+        // The size slots written for this wave: page, readback, offset.
+        let mut sized: Vec<(ID3D12Resource, ID3D12Resource, u64)> = Vec::new();
         for r in wave.drain(..) {
             let i = if r.is_refit {
                 1
@@ -3563,11 +4260,87 @@ impl HwRtManager {
             };
             STATS[i].fetch_add(1, Ordering::Relaxed);
             if let Some(src) = r.src_as.as_ref().filter(|_| r.is_refit) {
-                events.push(Event::Reads { va: r.source_va, serial: src.serial, flags: r.base_flags, keys: r.keys.clone() });
+                out.events.push(Event::Reads {
+                    va: r.source_va,
+                    serial: src.serial,
+                    flags: r.base_flags,
+                    keys: r.keys.clone(),
+                });
             }
+            // A rehydrate's ticket: its compacted size, asked for after
+            // the barrier that ends its build (none: it stays as built,
+            // counted).
+            let ticket = if r.self_compact {
+                let slot = self.size_slot();
+                if slot.is_none() {
+                    COMPACT[16].fetch_add(1, Ordering::Relaxed);
+                }
+                slot.map(|(slot, buffer, readback, at, off)| {
+                    list.keep(&buffer);
+                    list.keep(&readback);
+                    // SAFETY: an open list; the structure built above, its
+                    // build ended by the barrier, with `ALLOW_COMPACTION`,
+                    // live and kept on the list; the slot's page in
+                    // unordered access, kept on it.
+                    unsafe {
+                        l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                            &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                                DestBuffer: at,
+                                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                            },
+                            &[r.dest_gpu_va],
+                        );
+                    }
+                    sized.push((buffer, readback, off));
+                    let ticket = Arc::new(Ticket {
+                        va: r.dest_va,
+                        clone: r.dest_as.clone(),
+                        seq: out.seq,
+                        slot,
+                        rehydrate: true,
+                        armed: AtomicU64::new(0),
+                        ran: AtomicBool::new(false),
+                        list_done: AtomicBool::new(false),
+                        size: AtomicU64::new(0),
+                        compacted: Mutex::new(None),
+                    });
+                    list.hold(Box::new(TicketHold(ticket.clone())));
+                    COMPACT[17].fetch_add(1, Ordering::Relaxed);
+                    ticket
+                })
+            } else {
+                None
+            };
+            // (A ticket of an earlier build there in this call: that
+            // structure, or its content, is written over by this one.)
+            let left = ticket_of_build(&mut out.tickets, r.dest_va, ticket);
+            COMPACT[8].fetch_add(left as u64, Ordering::Relaxed);
             *r.dest_as.built.lock().unwrap_or_else(|e| e.into_inner()) = Some((r.base_flags, r.keys.clone()));
             let placed = Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys);
-            events.push(Event::Set { va: r.dest_va, placed });
+            out.events.push(Event::Set { va: r.dest_va, placed });
+        }
+        if sized.is_empty() {
+            return;
+        }
+        // The sizes copied back (the transitions wait for their writes):
+        // each page once, whatever number of its slots was written.
+        let mut pages: Vec<&ID3D12Resource> = Vec::new();
+        for (buffer, ..) in &sized {
+            if !pages.contains(&buffer) {
+                pages.push(buffer);
+            }
+        }
+        let barriers = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
+            pages.iter().map(|b| crate::host::transition(b, before, after)).collect()
+        };
+        // SAFETY: an open list; the pages and their readbacks live and
+        // kept on it, each slot 8 bytes inside both.
+        unsafe {
+            l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            for (buffer, readback, off) in &sized {
+                l.CopyBufferRegion(readback, *off, buffer, *off, 8);
+            }
+            l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
     }
 
@@ -3577,7 +4350,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas>,
         work: &mut Work,
-        events: &mut Vec<Event<Arc<HostAs>>>,
+        out: &mut BatchOut,
     ) {
         if prepared.is_empty() {
             stage.clear();
@@ -3597,7 +4370,7 @@ impl HwRtManager {
             // SAFETY: an open list, pieces it holds.
             unsafe { l.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, stage, prepared, events);
+        self.flush_blas_waves(list, stage, prepared, out);
         let to_uav = barriers(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if !to_uav.is_empty()
             && let Some(l) = list4(list)
@@ -3612,7 +4385,7 @@ impl HwRtManager {
         list: &HostList,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas>,
-        events: &mut Vec<Event<Arc<HostAs>>>,
+        out: &mut BatchOut,
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
@@ -3767,7 +4540,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, &mut wave, wave_scratch, events);
+                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -3775,6 +4548,7 @@ impl HwRtManager {
             wave.push(ReadyBlas {
                 was_update_req: pb.was_update_req,
                 is_refit,
+                self_compact: self_compacts(is_refit, base_flags),
                 flags: ready_flags,
                 geoms: host_geoms,
                 dest_as,
@@ -3790,7 +4564,7 @@ impl HwRtManager {
                 keys: geom_keys,
             });
         }
-        self.emit_blas_wave(list, &mut wave, wave_scratch, events);
+        self.emit_blas_wave(list, &mut wave, wave_scratch, out);
     }
 
     /// The title's BLAS requests of call `seq`, all of them now, in its
@@ -3803,7 +4577,7 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas> = Vec::with_capacity(builds.len().min(64));
-        let mut events: Vec<Event<Arc<HostAs>>> = Vec::new();
+        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new() };
 
         for p in builds {
             let b = &p.req;
@@ -3872,15 +4646,17 @@ impl HwRtManager {
                 // Decoded geometry in pieces of at most 16 MiB of upload
                 // memory.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut events);
+                    self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut out);
                 }
             }
         }
-        self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut events);
+        self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut out);
+        // (A ticket is of a build, which left its event.)
+        let BatchOut { events, tickets, .. } = out;
         if !events.is_empty() {
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
-                    mgr.apply_events(seq, &events);
+                    mgr.apply_events(seq, &events, &tickets);
                 }
             });
         }
@@ -4527,6 +5303,7 @@ impl HwRtManager {
                 clone: dest.clone(),
                 seq,
                 slot,
+                rehydrate: false,
                 armed: AtomicU64::new(0),
                 ran: AtomicBool::new(false),
                 list_done: AtomicBool::new(false),
@@ -4609,6 +5386,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
 /// of its list.
 fn record_builds(list: This, builds: Vec<OwnedBuild>) {
     let Some(mgr) = manager() else { return };
+    mgr.drop_built_over(&builds);
     let seq = next_seq();
     let planned = mgr.plan(seq, builds);
     crate::list::record_hwrt(list, HwRtOp { seq, what: Op::Build(planned) });
@@ -4946,8 +5724,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
 }
 
-/// Whether a compaction waits for its card point ([`interlude`]): its
-/// copy's list is done.
+/// Whether a compaction waits for its card point ([`interlude`]): the list
+/// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
         mgr.compactions
@@ -4961,14 +5739,16 @@ pub(crate) fn interlude_due() -> bool {
 /// The compactions decided at a card point: `crate::host`'s submission,
 /// under its lock, before the steps of its first list (so after every list
 /// submitted before and before any of this one). `list`, open, goes to the
-/// queue first. For each ticket whose list is done ([`verdict`]): the
-/// clone's `COMPACT` copy recorded into `list`, then the compacted structure
-/// put at its address in the ledger (its clone named as its alias) and the
-/// tap's map; the clone retired past this submission. How many were
+/// queue first. For each ticket whose list is done ([`verdict`]; a
+/// `COMPACT` copy's clone, or a rehydrate as built): its `COMPACT` copy
+/// recorded into `list`, then the compacted structure put at its address in
+/// the ledger (the clone or rehydrate named as its alias) and the tap's
+/// map; the clone or rehydrate retired past this submission. How many were
 /// recorded.
 pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let Some(mgr) = manager() else { return 0 };
     let Ok(l) = list.cast::<ID3D12GraphicsCommandList4>() else { return 0 };
+    let started = std::time::Instant::now();
     let mut tickets = mgr.compactions.lock().unwrap_or_else(|e| e.into_inner());
     let mut registry = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
     let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -5007,15 +5787,24 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
                 }
                 let Some(old) = ledger.map.get(&va).cloned() else { return false };
                 let placed = Placed { serial: c.serial, host: c.clone(), alias: Some(old.serial), ..old };
-                ledger.event(&Event::Compacted { va, from: t.clone.serial, placed });
+                let event = Event::Compacted { va, from: t.clone.serial, placed };
+                if !ledger.event(&event) {
+                    say_wrong_source(&ledger, &event);
+                }
                 *c.built.lock().unwrap_or_else(|e| e.into_inner()) =
                     t.clone.built.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                c.carry(&t.clone);
                 if let Some(e) = registry.get_mut(&va) {
                     e.host = c.clone();
                 }
                 COMPACT[3].fetch_add(1, Ordering::Relaxed);
                 COMPACT[4].fetch_add(from.size, Ordering::Relaxed);
                 COMPACT[5].fetch_add(to.size, Ordering::Relaxed);
+                if t.rehydrate {
+                    COMPACT[18].fetch_add(1, Ordering::Relaxed);
+                    COMPACT[19].fetch_add(from.size, Ordering::Relaxed);
+                    COMPACT[20].fetch_add(to.size, Ordering::Relaxed);
+                }
                 retire(t.clone.clone());
                 recorded += 1;
                 return false;
@@ -5042,6 +5831,7 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
         false
     });
     COMPACT[9].store(waiting, Ordering::Relaxed);
+    cost(3, started);
     recorded
 }
 
@@ -5554,6 +6344,45 @@ mod tests {
 
     /// Any count of threads is covered by the groups given, in rows the card
     /// takes (before, past 4,194,240 a geometry was left out).
+    /// A build's range takes the structures kept at other addresses inside
+    /// it, not its own address, nor what starts at its end or before it.
+    #[test]
+    fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
+        let live = [0x0f00u64, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000];
+        let mut inside = inside_build(live.iter().copied(), 0x1000, 0x1000);
+        inside.sort_unstable();
+        assert_eq!(inside, [0x1100, 0x1fff]);
+        assert!(inside_build(live.iter().copied(), 0x1000, 0x100).is_empty());
+        // A size past the end of the address space takes what is above.
+        assert_eq!(inside_build(live.iter().copied(), 0x2000, u64::MAX), [0x3000]);
+    }
+
+    /// The size the title asked is found again for a build of the same
+    /// shape at other addresses, and as an update; not for another shape.
+    #[test]
+    fn a_builds_size_is_keyed_by_its_shape_not_its_addresses() {
+        let tri = |index_count: u32, vertex_count: u32, at: u64| OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: at,
+            index_format: 57,
+            vertex_format: 6,
+            index_count,
+            vertex_count,
+            index_buffer: at + 0x100,
+            vertex_buffer: at + 0x200,
+            vertex_stride: 12,
+        };
+        let asked = size_key(1, 0x4, 2, &[tri(300, 120, 0x1000), OwnedGeometry::Null]);
+        assert_eq!(asked, size_key(1, 0x4, 2, &[tri(300, 120, 0x9000), OwnedGeometry::Null]));
+        assert_eq!(asked, size_key(1, 0x4 | 0x20, 2, &[tri(300, 120, 0x9000), OwnedGeometry::Null]));
+        assert_ne!(asked, size_key(1, 0x4, 2, &[tri(303, 120, 0x1000), OwnedGeometry::Null]));
+        assert_ne!(asked, size_key(1, 0x4, 2, &[tri(300, 121, 0x1000), OwnedGeometry::Null]));
+        assert_ne!(asked, size_key(1, 0x1, 2, &[tri(300, 120, 0x1000), OwnedGeometry::Null]));
+        assert_ne!(asked, size_key(0, 0x4, 2, &[]));
+        let boxes = |count: u64| OwnedGeometry::Aabbs { flags: 0, count, start_address: 0x5000, stride: 24 };
+        assert_ne!(size_key(1, 0, 1, &[boxes(4)]), size_key(1, 0, 1, &[boxes(5)]));
+    }
+
     #[test]
     fn an_update_is_refit_only_onto_the_same_flags_and_layout_and_the_reason_is_named() {
         let tri = |vertex_count: u32, index_count: u32| GeomKey::Triangles {
@@ -5937,6 +6766,229 @@ mod tests {
         ledger.catch_up(3);
         assert!(ledger.event(&Event::Copied { va: VA, serial: 5, host: 500, blas: true, src: SRC, src_serial: 1 }));
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
+    }
+
+    // --- Compaction of the title's rehydrates ---
+
+    /// A rehydrate's flags as the tap takes them (`owned_build`).
+    const REHYDRATE_FLAGS: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
+
+    /// A rehydrate is built on the host allowing compaction and no update,
+    /// and asks for its compacted size when built in full; the title's own
+    /// builds keep their flags, and nothing refits from a rehydrate.
+    #[test]
+    fn a_rehydrate_is_built_compactable_and_is_never_a_refit_source() {
+        let base = blas_base_flags(REHYDRATE_FLAGS, false);
+        assert_eq!(base, REHYDRATE_FLAGS | FLAG_ALLOW_COMPACT);
+        assert!(compactable(base));
+        assert!(self_compacts(false, base));
+        assert!(!self_compacts(true, base), "a refit");
+        assert!(!self_compacts(false, REHYDRATE_FLAGS), "no size asked of one built without the flag");
+        assert!(!self_compacts(false, base | FLAG_ALLOW_UPDATE), "updatable");
+
+        // The title's builds: compactable too, asked or not; an update's
+        // as asked, with `ALLOW_UPDATE`.
+        assert_eq!(blas_base_flags(0x8, false), 0x8 | FLAG_ALLOW_COMPACT);
+        assert_eq!(blas_base_flags(FLAG_ALLOW_COMPACT, false), FLAG_ALLOW_COMPACT);
+        let update = blas_base_flags(FLAG_PERFORM_UPDATE | REHYDRATE_FLAGS, true);
+        assert_eq!(update, FLAG_ALLOW_UPDATE | REHYDRATE_FLAGS);
+        assert!(!compactable(update));
+        assert!(!self_compacts(false, update));
+        // An update of what is not updated again and again: as any build.
+        let once = blas_base_flags(FLAG_PERFORM_UPDATE | FLAG_ALLOW_UPDATE | 0x8, false);
+        assert_eq!(once, FLAG_ALLOW_COMPACT | 0x8);
+        assert!(self_compacts(false, once));
+
+        // Updatable only when the source's last update was under a second
+        // ago; never for a source never updated.
+        assert!(!promotes(0, 500), "its first update");
+        assert!(promotes(1, 500));
+        assert!(promotes(4_001, 5_000));
+        assert!(!promotes(4_000, 5_000), "a second ago");
+        assert!(!promotes(9_000, 5_000 + 9_000));
+
+        // The history of updates goes with a structure's copy and counts on.
+        let (a, b) = (blas_identity(1), blas_identity(1));
+        a.note_update(0, 70);
+        a.note_update(a.updates.load(Ordering::Relaxed), 90);
+        b.carry(&a);
+        assert_eq!((b.updates.load(Ordering::Relaxed), b.updated.load(Ordering::Relaxed)), (2, 90));
+        assert_eq!(
+            by_updates([(1, 5), (0, 1), (2, 10), (9, 10), (10, 100), (99, 100), (100, 7)].into_iter()),
+            [(2, 6), (2, 20), (2, 200), (1, 7)]
+        );
+
+        // Updatable structures by the age of their last update.
+        let ages = by_age(100_000, [(99_500, 10), (95_000, 20), (50_000, 30), (0, 40), (99_999, 1)].into_iter());
+        assert_eq!(ages, [(2, 11), (1, 20), (1, 30), (1, 40)]);
+
+        // One the title allows updates of is built without the flag until
+        // its first update: compactable by the title's copy meanwhile, and
+        // that update's build then matches every later update's flags.
+        let allowed = FLAG_ALLOW_UPDATE | FLAG_ALLOW_COMPACT | 0x8;
+        let first = blas_base_flags(allowed, false);
+        assert_eq!(first, FLAG_ALLOW_COMPACT | 0x8);
+        assert!(compactable(first));
+        let updated = blas_base_flags(allowed | FLAG_PERFORM_UPDATE, true);
+        assert_eq!(updated, allowed);
+        assert_eq!(refit_refused(updated, &layout(), updated, &layout()), None);
+        assert_eq!(refit_refused(first, &layout(), updated, &layout()), Some(RefitRefused::Flags));
+
+        // In the card's order a refit reading a rehydrate is refused.
+        let mut ledger: Ledger<u64> = Ledger::new();
+        ledger.apply(1, &[built(VA, 5, 500, base)]);
+        assert!(!ledger.event(&Event::Reads { va: VA, serial: 5, flags: base, keys: layout() }));
+        assert_eq!(ledger.wrong_source, 1);
+
+        assert_eq!(build_origin(true, base), Origin::Rehydrated);
+        assert_eq!(build_origin(false, update), Origin::Updatable);
+        assert_eq!(build_origin(false, REHYDRATE_FLAGS), Origin::Built);
+    }
+
+    /// A rehydrate's ticket is armed by its build's step at the generation
+    /// of its structure there, only while that structure stands there
+    /// compactable; it is compacted at the card point as a copy's is, and
+    /// its list run again arms it anew.
+    #[test]
+    fn a_rehydrates_ticket_is_armed_by_its_builds_step_and_compacted() {
+        let base = blas_base_flags(REHYDRATE_FLAGS, false);
+        let mut ledger: Ledger<u64> = Ledger::new();
+        ledger.apply(1, &[built(VA, 5, 500, base), built(SRC, 6, 600, base | FLAG_ALLOW_UPDATE)]);
+        let placed = Placed::new(7, 0, false, base, Vec::new());
+        ledger.event(&Event::Set { va: 0x9000, placed });
+
+        let generation = ledger.map[&VA].generation;
+        assert!(generation > 0);
+        assert_eq!(arm_generation(ledger.map.get(&VA), 5), Some(generation));
+        assert_eq!(arm_generation(ledger.map.get(&VA), 4), None, "another structure stands there");
+        assert_eq!(arm_generation(ledger.map.get(&SRC), 6), None, "updatable");
+        assert_eq!(arm_generation(ledger.map.get(&0x9000), 7), None, "a TLAS");
+        assert_eq!(arm_generation(ledger.map.get(&0x7000), 5), None, "nothing there");
+
+        // (Its seq is its build's call's, which the tap noted as the last
+        // write there.)
+        let t = TicketView {
+            serial: 5,
+            seq: 1,
+            armed: generation,
+            clone_size: 64 << 10,
+            size: 20 << 10,
+            has_compacted: true,
+            done: true,
+        };
+        assert_eq!(verdict(Some((true, 1)), ledger.map.get(&VA), &t), Verdict::Compact);
+
+        // The list run again: the build's events again, the ticket armed
+        // at the new generation (the old one no longer stands).
+        ledger.apply(1, &[built(VA, 5, 500, base)]);
+        assert_eq!(verdict(Some((true, 1)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
+        let again = arm_generation(ledger.map.get(&VA), 5).expect("armed again");
+        assert!(again > generation);
+        let t = TicketView { armed: again, ..t };
+        assert_eq!(verdict(Some((true, 1)), ledger.map.get(&VA), &t), Verdict::Compact);
+
+        // The card point: the compacted structure named, the rehydrate as
+        // built its alias for copies tapped before.
+        assert!(compact(&mut ledger));
+        assert_eq!(named(&ledger, VA), Some(900));
+        assert!(ledger.event(&Event::Copied { va: 0x6000, serial: 20, host: 2000, blas: true, src: VA, src_serial: 5 }));
+        assert_eq!((ledger.out_of_order, ledger.wrong_source), (0, 0));
+    }
+
+    /// Of several builds at one address in a call, only the last one's
+    /// ticket is left for the step: the earlier sizes are of content
+    /// written over.
+    #[test]
+    fn a_later_build_of_the_same_call_leaves_only_its_own_ticket() {
+        let mut tickets: Vec<(u64, u32)> = Vec::new();
+        assert_eq!(ticket_of_build(&mut tickets, VA, Some(1)), 0);
+        assert_eq!(ticket_of_build(&mut tickets, SRC, Some(2)), 0);
+        assert_eq!(ticket_of_build(&mut tickets, 0x7000, None), 0, "a build with no ticket elsewhere");
+        assert_eq!(tickets, [(VA, 1), (SRC, 2)]);
+        assert_eq!(ticket_of_build(&mut tickets, VA, Some(3)), 1, "built again with a ticket");
+        assert_eq!(tickets, [(SRC, 2), (VA, 3)]);
+        assert_eq!(ticket_of_build(&mut tickets, SRC, None), 1, "built again with none (no slot, or a refit)");
+        assert_eq!(tickets, [(VA, 3)]);
+    }
+
+    // --- Diagnostics: bytes by origin, the tap's map, wrong sources ---
+
+    /// A buffer's bytes are counted under its structure's origin, move
+    /// with it when the tap writes something else into it, and leave under
+    /// the origin it has last; a structure with no buffer yet moves nothing.
+    #[test]
+    fn bytes_alive_follow_their_structures_origin() {
+        let tally = Tally::new();
+        let total = |t: &Tally| t.read().iter().fold((0, 0), |(n, b), &(count, bytes)| (n + count, b + bytes));
+        let at = |t: &Tally, o: Origin| t.read()[o as usize];
+
+        let (a, b) = (AtomicU8::new(Origin::Built as u8), AtomicU8::new(Origin::Built as u8));
+        // No buffer yet: only the tag.
+        tally.retag(&a, Origin::Rehydrated, None);
+        assert_eq!((Origin::of(&a), total(&tally)), (Origin::Rehydrated, (0, 0)));
+        tally.add(Origin::of(&a), 4096);
+        tally.add(Origin::of(&b), 512);
+        tally.add(Origin::Tlas, 1 << 20);
+        assert_eq!(at(&tally, Origin::Rehydrated), (1, 4096));
+        assert_eq!(at(&tally, Origin::Built), (1, 512));
+
+        // Written again by the tap as something else: its bytes move.
+        tally.retag(&a, Origin::Updatable, Some(4096));
+        assert_eq!(Origin::of(&a), Origin::Updatable);
+        assert_eq!(at(&tally, Origin::Rehydrated), (0, 0));
+        assert_eq!(at(&tally, Origin::Updatable), (1, 4096));
+        tally.retag(&b, Origin::Copied, Some(512));
+        assert_eq!((at(&tally, Origin::Built), at(&tally, Origin::Copied)), ((0, 0), (1, 512)));
+        // The same origin again: nothing moves.
+        tally.retag(&b, Origin::Copied, Some(512));
+        assert_eq!(at(&tally, Origin::Copied), (1, 512));
+        assert_eq!(total(&tally), (3, 4096 + 512 + (1 << 20)));
+
+        // Gone, under the origin it has last.
+        tally.sub(Origin::of(&a), 4096);
+        assert_eq!(at(&tally, Origin::Updatable), (0, 0));
+        assert_eq!(total(&tally), (2, 512 + (1 << 20)));
+    }
+
+    /// The tap's map by kind: a structure keyed twice is counted once, one
+    /// with no buffer yet has no bytes.
+    #[test]
+    fn the_taps_map_is_summed_once_per_structure() {
+        let hosts = [
+            (0x10, AsKind::Blas, Some(4096)),
+            (0x20, AsKind::Blas, None),
+            (0x10, AsKind::Blas, Some(4096)),
+            (0x30, AsKind::Tlas, Some(1 << 20)),
+            (0x40, AsKind::Blas, Some(256)),
+        ];
+        assert_eq!(map_tally(hosts.into_iter()), [[3, 2, 4096 + 256], [1, 1, 1 << 20]]);
+    }
+
+    /// The events of a call whose source is not the one assumed are told,
+    /// each once, with the ledger as it stands; the others are not.
+    #[test]
+    fn events_of_a_wrong_source_are_told_with_the_ledger() {
+        let mut ledger: Ledger<u64> = Ledger::new();
+        let events = [
+            built(SRC, 1, 101, FLAG_ALLOW_UPDATE),
+            Event::Reads { va: SRC, serial: 1, flags: FLAG_ALLOW_UPDATE, keys: layout() },
+            Event::Reads { va: SRC, serial: 2, flags: FLAG_ALLOW_UPDATE, keys: layout() },
+            Event::Copied { va: VA, serial: 5, host: 500, blas: true, src: 0x4000, src_serial: 3 },
+            Event::Copied { va: 0x6000, serial: 6, host: 600, blas: true, src: SRC, src_serial: 1 },
+        ];
+        let mut told = Vec::new();
+        ledger.apply_with(7, &events, |ledger, e| {
+            let (src, assumed) = match e {
+                Event::Reads { va, serial, .. } => (*va, *serial),
+                Event::Copied { src, src_serial, .. } => (*src, *src_serial),
+                _ => panic!("a write told as a wrong source"),
+            };
+            told.push((ledger.at, src, assumed, ledger.map.get(&src).map(|p| p.serial)));
+        });
+        assert_eq!(told, [(7, SRC, 2, Some(1)), (7, 0x4000, 3, None)]);
+        assert_eq!(ledger.wrong_source, 2);
+        assert_eq!(held(ledger.map.get(&0x4000)), "nothing");
+        assert!(held(ledger.map.get(&SRC)).starts_with("serial 1 (alias None), flags 0x1, a BLAS"));
     }
 
     /// A slot is never handed out while taken; pages are added as needed and
