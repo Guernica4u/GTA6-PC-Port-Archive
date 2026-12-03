@@ -128,6 +128,16 @@ pub(crate) fn diff_run_counts(
     (only_ranked, only_original)
 }
 
+/// Whether sorted, disjoint `runs` contain `(page_id, page_index)` in `O(log R)`.
+#[inline]
+pub(crate) fn runs_contain_page(runs: &[(usize, usize, usize)], page: (usize, usize)) -> bool {
+    let idx = runs.partition_point(|&(id, first, _)| (id, first) <= page);
+    idx.checked_sub(1).is_some_and(|i| {
+        let (id, first, n) = runs[i];
+        id == page.0 && page.1 < first + n
+    })
+}
+
 #[inline]
 fn cutoff_from_histogram(counts: &[usize; 256], most: usize) -> (u8, usize) {
     let mut remaining = most;
@@ -422,6 +432,14 @@ mod tests {
                 set_a.difference(&set_b).count(),
             );
             assert_eq!(diff_run_counts(&runs_a, &runs_b), expected);
+            for id in 0..5usize {
+                for idx in 0..64usize {
+                    assert_eq!(
+                        runs_contain_page(&runs_b, (id, idx)),
+                        set_b.contains(&(id, idx))
+                    );
+                }
+            }
         }
     }
 }

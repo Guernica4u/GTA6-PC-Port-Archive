@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use super::QUICK_MS;
+use super::super::residency_ranking::runs_contain_page;
 
 type Page = (usize, usize);
 
@@ -41,7 +42,12 @@ impl Events {
 }
 
 impl Study {
-    pub(super) fn observe(&mut self, at_ms: u64, ranked: Option<BTreeSet<Page>>, events: Events) {
+    pub(super) fn observe(
+        &mut self,
+        at_ms: u64,
+        ranked: Option<Vec<(usize, usize, usize)>>,
+        events: Events,
+    ) {
         if let Some(ranked) = ranked.filter(|_| !events.warm_runs.is_empty()) {
             let mut wave = Wave {
                 at_ms,
@@ -51,7 +57,7 @@ impl Study {
             for (id, first, n) in events.warm_runs {
                 for index in first..first + n {
                     let page = (id, index);
-                    let cohort = usize::from(!ranked.contains(&page));
+                    let cohort = usize::from(!runs_contain_page(&ranked, page));
                     wave.pages.insert(page, cohort);
                     wave.totals[cohort].promoted += 1;
                 }
@@ -98,7 +104,7 @@ mod tests {
     #[test]
     fn classifies_successful_moves_and_counts_immediate_and_delayed_returns_once() {
         let mut study = Study::default();
-        let alternate = BTreeSet::from([(1, 0), (1, 2), (1, 3)]);
+        let alternate = vec![(1, 0, 1), (1, 2, 2)];
         study.observe(
             100,
             Some(alternate),
@@ -138,8 +144,8 @@ mod tests {
     fn separates_reused_page_numbers_across_passes_and_ignores_uncontested_moves() {
         let mut study = Study::default();
         for (ms, ranked) in [
-            (100, Some(BTreeSet::new())),
-            (500, Some(BTreeSet::from([(3, 5)]))),
+            (100, Some(Vec::new())),
+            (500, Some(vec![(3, 5, 1)])),
             (900, None),
         ] {
             study.observe(
