@@ -2338,6 +2338,9 @@ struct Deferred {
         (usize, usize, usize),
         std::hash::BuildHasherDefault<AddressHash>,
     >,
+    /// The prefix of the append-only by-address copies already refreshed
+    /// with their directory since the last write to title memory.
+    address_copies: Option<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2403,10 +2406,25 @@ impl Deferred {
             .or_insert(shadow);
     }
 
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if !self.refreshed.insert(key) {
+            return;
+        }
+        if shadow.in_place() {
+            crate::um::lazy::want(address, len);
+            crate::um::heat_from(address, len);
+            self.hold_placed(shadow.clone());
+            return;
+        }
+        self.copies.push(Step::Refresh(shadow.clone(), address, len));
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.address_copies = None;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -5908,20 +5926,28 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.deferred().refresh(shadow, address, len);
+    }
+
+    /// Schedules the directory and any new by-address copies in the same
+    /// order as individual refreshes. The directory and existing entries
+    /// stay the same as the by-address table grows.
+    pub(crate) fn refresh_address_copies(
+        &self,
+        directory: &std::sync::Arc<crate::shadow::Shadow>,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>],
+    ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if !deferred.refreshed.insert(key) {
-            return;
+        let first = deferred.address_copies.unwrap_or(0);
+        if deferred.address_copies.is_none() {
+            let (start, len) = directory.span();
+            deferred.refresh(directory, start as usize, len as usize);
         }
-        if shadow.in_place() {
-            crate::um::lazy::want(address, len);
-            crate::um::heat_from(address, len);
-            deferred.hold_placed(shadow.clone());
-            return;
+        for shadow in &copies[first..] {
+            let (start, len) = shadow.span();
+            deferred.refresh(shadow, start as usize, len as usize);
         }
-        deferred
-            .copies
-            .push(Step::Refresh(shadow.clone(), address, len));
+        deferred.address_copies = Some(copies.len());
     }
 
     pub(crate) fn write_page_target(&self) -> u64 {

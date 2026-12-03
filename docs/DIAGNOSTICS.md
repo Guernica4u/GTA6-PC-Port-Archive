@@ -80,6 +80,11 @@ Shader cache keys include `VICTORY_SHADER_OPT`. When comparing `63` with `191`,
 use the same capture with warm pipelines and check both the image and the GPU
 frame time.
 
+### Compare BVH arena update batching
+
+The arena update prelude batches independent page updates by default.
+Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
+
 ### Compare an Xbox frame with a VIctory recording
 
 Compare a completed `VICTORY_RECORD` capture with Xbox frame PNGs:

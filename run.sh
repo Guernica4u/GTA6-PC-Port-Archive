@@ -145,7 +145,12 @@ if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # (lsfg-vk 2.x: LSFGVK_PROFILE=<profile name>) or the entry (lsfg-vk 1.0: LSFG_PROCESS=<exe name>) in the
 # environment, run.conf or as an argument. victory.exe keeps it off in its pipeline workers (run.rs).
 if [ -n "${LSFGVK_PROFILE:-}" ]; then unset DISABLE_LSFGVK; else export DISABLE_LSFGVK=1; fi
-if [ -n "${LSFG_PROCESS:-}" ]; then unset DISABLE_LSFG; else export DISABLE_LSFG=1; fi
+if [ -n "${LSFG_PROCESS:-}" ]; then
+  unset DISABLE_LSFG
+  export VICTORY_LSFG_V1_BRIDGE="${VICTORY_LSFG_V1_BRIDGE:-1}"
+else
+  export DISABLE_LSFG=1
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
