@@ -711,7 +711,8 @@ fn batch_clamp() -> Option<&'static Clamp> {
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    recent: &[(u64, ID3D12Resource, u64)],
+    wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -731,7 +732,7 @@ pub(crate) fn open_batch(
         .iter()
         .filter(|r| r.0 != source.0)
         .take(batch::SOURCES - 1);
-    for (i, (id, buffer)) in others.enumerate() {
+    for (i, (id, buffer, _writes)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
@@ -745,7 +746,7 @@ pub(crate) fn open_batch(
         c,
         &list.list,
         &dst,
-        around(list, || before, false),
+        around(list, || before, wait),
         budget,
         sources,
         jobs,
@@ -3698,7 +3699,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let (mut table, scratch) = open_batch(
                     &list,
                     (1, &sources[0]),
-                    &[(1, sources[0].clone()), (2, sources[1].clone())],
+                    &[
+                        (1, sources[0].clone(), 0),
+                        (2, sources[1].clone(), 0),
+                    ],
+                    false,
                 )
                 .unwrap();
                 // SAFETY: an open list; the worker's root signature and

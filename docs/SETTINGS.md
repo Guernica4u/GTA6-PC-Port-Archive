@@ -50,7 +50,7 @@ choices or the accepted range.
 |---|---|---|---|
 | `VICTORY_BVH_BUILDER` | `1` | 0, 1 | Ray tracing; `0` turns it off |
 | `VICTORY_BVH_HARDWARE` | unset | 0, 1 | Ray tracing with the card's own node test; `0` runs without it |
-| `VICTORY_IN_PLACE_ALONE` | `dispatch` | `dispatch`, `all`, `0` | Clamp in-place indirect executions alone, right before they run, instead of in a batch opened earlier. `dispatch`: the sun-shadow and culling dispatches whose triple-buffered records a later pass writes (the tree-shadow flicker every 3–4 frames, [#287](https://github.com/lobomfz/VIctory-xmem/issues/287)); `all`: every kind too (draws and mesh dispatches); `0`: batch every kind again |
+| `VICTORY_IN_PLACE_ALONE` | `changed` | `changed`, `dispatch`, `all`, `0` | How in-place indirect executions avoid a clamp recorded before a later pass writes their records. `changed`: reopen the clamp only for an argument copy a shader wrote (the tree-shadow flicker every 3–4 frames, [#287](https://github.com/lobomfz/VIctory-xmem/issues/287)); `dispatch`: clamp every dispatch alone, right before it runs; `all`: every kind alone; `0`: batch every kind again |
 | `VICTORY_BVH_LOOKAHEAD` | `0` | 0, 1 | After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against `0` |
 | `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |

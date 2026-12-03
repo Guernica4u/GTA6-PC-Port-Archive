@@ -51,6 +51,10 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// How many times shaders were declared to write this copy, at any range
+    /// (`Shadow::gpu_writes`). An argument clamp taken before one of them
+    /// cannot be reused for a record a later execution reads.
+    writes: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -975,6 +979,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Shader writes declared on this copy so far, at any range.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn source(&self) -> u64 {
         use windows::core::Interface;
         if self.place.is_some() {
@@ -1067,6 +1076,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             used: AtomicU64::new(crate::host::moment()),
+            writes: AtomicU64::new(0),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             id: {
@@ -1093,6 +1103,9 @@ impl Shadow {
     /// What they store in an arena of memory by address ([`by_address`])
     /// stays on the card.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // A batch clamp that read this copy before the write is stale: the
+        // caller compares this count (`crate::draw`'s `Batch`).
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if self.place.is_some() {
             let len = len.min(self.left(address));
             list.defer_placed_write(self, address as usize, len as usize);

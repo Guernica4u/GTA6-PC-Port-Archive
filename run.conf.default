@@ -163,13 +163,13 @@ VICTORY_TESS_LOW=
 # label: Low iteration counts
 VICTORY_ITER_TIER=
 
-# Clamp in-place indirect executions alone, right before they run, instead of
-# in a batch opened earlier: the shadow or culling pass that writes their
-# triple-buffered records can come after that batch (tree shadows flickering
-# every 3 or 4 frames). dispatch: shadow dispatches alone; all: every kind;
-# 0: batch every kind again.
-# choices: dispatch|all|0
-VICTORY_IN_PLACE_ALONE=dispatch
+# What to do when the shadow or culling pass that writes an in-place indirect
+# execution's triple-buffered records comes after the batch clamp (tree
+# shadows flickering every 3 or 4 frames): changed reopens the clamp only for
+# an argument copy a shader wrote; dispatch clamps every dispatch alone (more
+# costly); all: every kind alone; 0: batch every kind again.
+# choices: changed|dispatch|all|0
+VICTORY_IN_PLACE_ALONE=changed
 
 # Dust and particles indoors: their light volume is held to this multiple of
 # the light around, so they are not lit by the open sky through the walls

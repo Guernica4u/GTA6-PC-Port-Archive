@@ -382,8 +382,9 @@ struct Window {
 const WINDOW_MOST: u64 = 64;
 
 /// Which in-place indirect executions are clamped alone, outside any batch
-/// (`VICTORY_IN_PLACE_ALONE`): `dispatch` by default, `all` for every kind,
-/// `0`/`none` to batch them again.
+/// (`VICTORY_IN_PLACE_ALONE`): `changed` by default, which keeps batching but
+/// reopens a batch whose argument copy shaders wrote; `dispatch` for every
+/// dispatch alone, `all` for every kind, `0`/`none` to batch them again.
 ///
 /// A batch's clamp is recorded where the batch opens, before the commands
 /// between it and the execution that reads the record. That is fine for a
@@ -393,28 +394,31 @@ const WINDOW_MOST: u64 = 64;
 /// the execution gets an earlier frame's record or none. With triple-buffered
 /// argument buffers this repeats every third or fourth frame, which is the
 /// shadow flicker of #287. Alone, the execution gets a clamp of its own right
-/// before it, after a wait for every earlier shader write.
-fn in_place_alone(kind: u32) -> bool {
+/// before it, after a wait for every earlier shader write; `changed` keeps
+/// the batch until a shader writes its argument copy, then does the same.
+fn in_place_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| {
+    *MODE.get_or_init(|| {
         let set = std::env::var("VICTORY_IN_PLACE_ALONE").ok();
         let mode = alone_mode(set.as_deref());
         tracing::info!(
-            kinds = ["none", "dispatches", "all"][usize::from(mode)],
+            kinds = ["none", "dispatches", "all", "changed"][usize::from(mode)],
             "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
         );
         mode
-    });
-    alone_for(mode, kind)
+    })
 }
 
-/// [`in_place_alone`]'s setting: 0 none, 1 dispatches, 2 every kind.
+/// [`in_place_mode`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 only
+/// after a shader writes the argument copy (the default).
 fn alone_mode(value: Option<&str>) -> u8 {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("all") => 2,
+        Some("dispatch") => 1,
         Some("0" | "off" | "none") => 0,
-        // Unset, `dispatch`, or anything else: the shadow dispatches alone.
-        _ => 1,
+        // Unset, `changed`, or anything else: reopen only a batch whose
+        // argument copy shaders wrote.
+        _ => 3,
     }
 }
 
@@ -426,9 +430,10 @@ fn alone_for(mode: u8, kind: u32) -> bool {
 #[cfg(test)]
 #[test]
 fn in_place_dispatches_are_clamped_alone_unless_asked_otherwise() {
-    assert_eq!(alone_mode(None), 1);
+    assert_eq!(alone_mode(None), 3);
     assert_eq!(alone_mode(Some("dispatch")), 1);
     assert_eq!(alone_mode(Some(" all ")), 2);
+    assert_eq!(alone_mode(Some("changed")), 3);
     assert_eq!(alone_mode(Some("0")), 0);
     assert_eq!(alone_mode(Some("none")), 0);
     // A dispatch's records are the ones a culling or shadow pass writes;
@@ -439,6 +444,10 @@ fn in_place_dispatches_are_clamped_alone_unless_asked_otherwise() {
     assert!(alone_for(2, 0));
     assert!(alone_for(2, 10));
     assert!(!alone_for(0, 2));
+    // `changed` never clamps alone: it checks the argument copy's writes.
+    assert!(!alone_for(3, 0));
+    assert!(!alone_for(3, 2));
+    assert!(!alone_for(3, 10));
 }
 
 /// Since the last line: indirect executions with arguments in place, those
@@ -503,6 +512,9 @@ struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
     wrote: u8,
+    /// The shader writes (`Shadow::writes`) of each source the pass read, at
+    /// the time its clamp was recorded: a source written since makes it stale.
+    sources: Vec<(u64, u64)>,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -510,8 +522,11 @@ struct Batch {
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them, each with
+/// its shader-write count.
+fn argument_copies(
+    first: &std::sync::Arc<crate::shadow::Shadow>,
+) -> Vec<(u64, ID3D12Resource, u64)> {
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut sources = vec![first.source()];
     let live: Vec<_> = copies
@@ -531,7 +546,7 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
         .map(std::sync::Arc::downgrade)
         .collect();
     live.iter()
-        .map(|s| (s.source(), s.buffer.clone()))
+        .map(|s| (s.source(), s.buffer.clone(), s.writes()))
         .collect()
 }
 
@@ -5641,6 +5656,8 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        check_writes: bool,
+        wait: bool,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         // Another host list, or this one after its reset ([`windows`]).
@@ -5648,14 +5665,33 @@ impl State {
             self.batch = None;
         }
         let (id, offset) = (args.source(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at));
+        let written = args.writes();
+        if let Some(b) = &mut self.batch {
+            // A source shaders wrote since this clamp was recorded cannot
+            // serve the record: open a new batch after the write instead.
+            let fresh = !check_writes
+                || b.sources
+                    .iter()
+                    .any(|&(source, writes)| source == id && writes == written);
+            if fresh
+                && let Some(at) = b.table.place(id, offset, kind)
+            {
+                return Some((b.scratch.clone(), at));
+            }
         }
         self.batch = None;
+        let recent = argument_copies(args);
+        let mut sources = vec![(id, written)];
+        for &(source, _, writes) in &recent {
+            if sources.len() == crate::indirect::batch::SOURCES {
+                break;
+            }
+            if !sources.iter().any(|&(seen, _)| seen == source) {
+                sources.push((source, writes));
+            }
+        }
         let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+            crate::indirect::open_batch(list, (id, &args.buffer), &recent, wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5663,6 +5699,7 @@ impl State {
             table,
             scratch: scratch.clone(),
             wrote: 0,
+            sources,
         });
         Some((scratch, at))
     }
@@ -5771,10 +5808,13 @@ impl State {
             in_place_indirect(arguments, kind);
         }
         let ordered = in_place;
-        // Alone (`in_place_alone`): no batch at all. Else a batch that a
-        // shader writing buffers was recorded after is not used: a new one is
-        // opened here, after it.
-        let alone = ordered && in_place_alone(kind);
+        // Alone (`in_place_mode`): no batch at all. `changed`: keep the batch
+        // until a shader writes its argument copy, then open one after it,
+        // with a wait for that write. Else a batch that a shader writing
+        // buffers was recorded after is not used: a new one is opened here.
+        let mode = in_place_mode();
+        let alone = ordered && alone_for(mode, kind);
+        let check_writes = ordered && mode == 3;
         if ordered {
             self.window = None;
         }
@@ -5784,7 +5824,7 @@ impl State {
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, check_writes, check_writes)
         } else {
             None
         };
