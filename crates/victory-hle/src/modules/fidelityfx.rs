@@ -303,7 +303,12 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
 }
 
 fn is_fsr_4_1(name: &str) -> bool {
-    name.strip_prefix("4.1.")
+    let version = name
+        .strip_prefix("HLX FSR 4 (")
+        .and_then(|version| version.strip_suffix(")"))
+        .unwrap_or(name);
+    version
+        .strip_prefix("4.1.")
         .is_some_and(|patch| patch.starts_with(|c: char| c.is_ascii_digit()))
 }
 
