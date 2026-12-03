@@ -1062,6 +1062,86 @@ mod moving_bench {
     }
 
     #[test]
+    #[ignore = "run alone; closes and reuses a physical pool during a pending fault"]
+    fn materialize_during_pool_close_and_reuse() {
+        const ID: usize = 3;
+        const OLD: u32 = 0xdecade;
+        const NEW: u32 = 0xcafe;
+        const WRITTEN: u32 = 0x1234;
+        let entry = BOUND | KEPT | ZAPPED | (ID as u64) << POOL;
+        use crate::um::tests::test_pool;
+        assert!(
+            !ACTIVE.swap(true, Ordering::AcqRel),
+            "run in an isolated test process"
+        );
+        for reopen in [false, true] {
+            let state = Mutex::new(State::default());
+            let [view, old_alias] = views();
+            let [rival] = views();
+            let at = view.0;
+            let page = at / K64;
+            // Keep lower slots occupied. The old and replacement pools use the same
+            // ID, title address, physical offset and entry bits, but distinct sections.
+            for id in 0..ID {
+                assert_eq!(state.lock().unwrap().insert_pool(test_pool(0)), id);
+            }
+            assert_eq!(
+                state.lock().unwrap().insert_pool(test_pool(old_alias.0)),
+                ID
+            );
+            pool_opened(ID, old_alias.0, K64 as u64);
+            unsafe { (old_alias.0 as *mut u32).write_volatile(OLD) };
+            unlock(page, entry);
+            std::thread::scope(|scope| {
+                let writer = MOVING[ID].write().unwrap();
+                let (send, attempted) = std::sync::mpsc::channel();
+                let reader = scope.spawn(move || {
+                    READ_ATTEMPT.replace(Some(send));
+                    materialize(at).then(|| unsafe {
+                        let found = (at as *const u32).read_volatile();
+                        (at as *mut u32).write_volatile(WRITTEN);
+                        found
+                    })
+                });
+                assert_eq!(attempted.recv_timeout(Duration::from_secs(5)).unwrap(), ID);
+                drop(view); // Remove both the title mapping and the synthetic lazy entry.
+                close_pool(&state, ID, |_| {
+                    // Run another allocator while the old pool's destructor is active.
+                    let other = state.lock().unwrap().insert_pool(test_pool(rival.0));
+                    pool_opened(other, rival.0, K64 as u64);
+                    drop(pool_closing(ID));
+                    assert_eq!(WINDOWS[other].load(Ordering::Acquire), rival.0);
+                    assert_ne!(other, ID);
+                    drop(pool_closing(other));
+                });
+                let replacement = reopen.then(|| {
+                    let [new_view, alias] = views();
+                    assert_eq!(new_view.0, at);
+                    assert_eq!(state.lock().unwrap().insert_pool(test_pool(alias.0)), ID);
+                    pool_opened(ID, alias.0, K64 as u64);
+                    unsafe { (alias.0 as *mut u32).write_volatile(NEW) };
+                    let mut old = 0;
+                    assert_ne!(
+                        unsafe { mem::VirtualProtect(at as _, K64, mem::PAGE_NOACCESS, &mut old) },
+                        0
+                    );
+                    unlock(page, entry);
+                    (new_view, alias)
+                });
+                drop(writer);
+                assert_eq!(reader.join().unwrap(), reopen.then_some(NEW));
+                assert_eq!(unsafe { (old_alias.0 as *const u32).read_volatile() }, OLD);
+                if let Some((_view, alias)) = replacement {
+                    assert_eq!(unsafe { (alias.0 as *const u32).read_volatile() }, WRITTEN);
+                    uncount(NOW_REAL);
+                    drop(pool_closing(ID));
+                }
+            });
+        }
+        ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
     #[ignore = "run alone; exercises lazy materialization with synthetic Windows RAM"]
     fn materialize_while_batch_holds_moving() {
         const SAMPLES: usize = 240;
