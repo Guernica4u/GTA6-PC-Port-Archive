@@ -5303,10 +5303,34 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        let shared = (count > 4 && super::cluster_guest_loads()).then(|| {
+            let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+            one_guest_page(bits, residue, offset, u32::from(count))
+        }) == Some(true);
+        let shared_view = if shared {
+            let (lo, hi) = self.address_plus(lo, hi, offset);
+            Some(self.memory_view(lo, hi, None, false, nonuniform, usize::from(count.div_ceil(4))))
+        } else {
+            None
+        };
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let (h, byte) = match shared_view {
+                Some((h, start)) => {
+                    let byte = if first == 0 {
+                        start
+                    } else {
+                        let c = self.cur;
+                        let add = self.s.m.i32(4 * u32::from(first));
+                        self.s.m.bin(c, Bin::Add, start, add)
+                    };
+                    (h, byte)
+                }
+                None => {
+                    let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+                    self.memory_view(lo, hi, None, false, nonuniform, 1)
+                }
+            };
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -19269,6 +19293,143 @@ mod tests {
             assert_eq!(old.0, 2);
             assert_eq!(old, grouped, "a rejected cluster must leave the DXIL identical");
         }
+    }
+
+    #[test]
+    fn wide_smem_and_uniform_shifted_guest_loads() {
+        use crate::emit::{TEST_CLUSTER_GUEST_LOADS, TEST_UNIFORM_GUEST_LOADS};
+        use crate::resource::{Address, MEMORY, Resources};
+
+        let lower_smem = |words: Vec<u32>,
+                          layout: Vec<RootParam>,
+                          uniform_flag: bool,
+                          cluster_flag: bool| {
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout,
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name().starts_with("s_load_dword") {
+                        res.scalar.push((
+                            (b, i),
+                            Address {
+                                param: MEMORY,
+                                offset: 0,
+                                dynamic: None,
+                                dynamic2: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            assert!(!res.scalar.is_empty());
+            TEST_UNIFORM_GUEST_LOADS.set(Some(uniform_flag));
+            TEST_CLUSTER_GUEST_LOADS.set(Some(cluster_flag));
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                res: &res,
+                io: &io,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            TEST_UNIFORM_GUEST_LOADS.set(None);
+            TEST_CLUSTER_GUEST_LOADS.set(None);
+            let lowered = lowered.unwrap();
+            (lowered.nonuniform_handles, lowered.dxil)
+        };
+
+        // 1. Shifted user-data s_load_dword becomes dispatch-uniform (nonuniform handles 1 -> 0).
+        let shifted_uniform = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0x8F06_8400,    // s_lshl_b32 s6, s0, 4 (s0 = root constant)
+            0xF400_0202,
+            0x0C00_0000,    // s_load_dword s8, s[4:5], s6 (soffset = s6)
+            S_ENDPGM,
+        ];
+        let constants = RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let off = lower_smem(shifted_uniform.clone(), vec![constants], false, false);
+        let on = lower_smem(shifted_uniform, vec![constants], true, false);
+        assert_eq!((off.0, on.0), (1, 0));
+
+        // 2. Shift with a non-uniform operand stays nonuniform even when flag is on.
+        let shifted_nonuniform = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0x7E0C_0500,    // v_readfirstlane_b32 s6, v0 (not from user buffer)
+            0x8F06_8406,    // s_lshl_b32 s6, s6, 4
+            0xF400_0202,
+            0x0C00_0000,    // s_load_dword s8, s[4:5], s6
+            S_ENDPGM,
+        ];
+        let off_nu = lower_smem(shifted_nonuniform.clone(), vec![constants], false, false);
+        let on_nu = lower_smem(shifted_nonuniform, vec![constants], true, false);
+        assert_eq!((off_nu.0, on_nu.0), (1, 1));
+        assert_eq!(off_nu.1, on_nu.1);
+
+        // 3. Aligned s_load_dwordx8 (2 -> 1 handle) and s_load_dwordx16 (4 -> 1 handle).
+        let x8_aligned = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000 (64-byte / 64K-safe aligned)
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0xF40C_0302,
+            0xFA00_0000,    // s_load_dwordx8 s[12:19], s[4:5], 0
+            S_ENDPGM,
+        ];
+        let old_x8 = lower_smem(x8_aligned.clone(), vec![], false, false);
+        let new_x8 = lower_smem(x8_aligned, vec![], false, true);
+        assert_eq!((old_x8.0, new_x8.0), (2, 1));
+        assert!(new_x8.1.len() < old_x8.1.len());
+
+        let x16_aligned = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0xF410_0202,
+            0xFA00_0000,    // s_load_dwordx16 s[8:23], s[4:5], 0
+            S_ENDPGM,
+        ];
+        let old_x16 = lower_smem(x16_aligned.clone(), vec![], false, false);
+        let new_x16 = lower_smem(x16_aligned, vec![], false, true);
+        assert_eq!((old_x16.0, new_x16.0), (4, 1));
+        assert!(new_x16.1.len() < old_x16.1.len());
+
+        // 4. Page-crossing s_load_dwordx8 (65520 + 32 bytes > 65536) leaves DXIL identical.
+        let x8_cross = vec![
+            0xBE84_03FFu32,
+            65520,          // s_mov_b32 s4, 65520
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0xF40C_0302,
+            0xFA00_0000,    // s_load_dwordx8 s[12:19], s[4:5], 0
+            S_ENDPGM,
+        ];
+        let old_cross = lower_smem(x8_cross.clone(), vec![], false, false);
+        let new_cross = lower_smem(x8_cross, vec![], false, true);
+        assert_eq!(old_cross.0, 2);
+        assert_eq!(old_cross, new_cross, "page-crossing x8 must stay identical");
     }
 
     #[test]
