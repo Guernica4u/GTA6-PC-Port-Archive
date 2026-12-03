@@ -1471,6 +1471,10 @@ impl Bits {
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        self.all_ordered(first, last, std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn all_ordered(&self, first: usize, last: usize, ordering: std::sync::atomic::Ordering) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1479,7 +1483,7 @@ impl Bits {
             let Some(piece) = self.piece(word) else {
                 return false;
             };
-            if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != mask {
+            if piece[word % Bits::WORDS].load(ordering) & mask != mask {
                 return false;
             }
             block = until;
@@ -1847,6 +1851,13 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// Covers the whole range without enumerating its set bits.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        // Guard writers may also hold the shared lock. Keep the same word
+        // load order as the range iterator before the separate BESIDE check.
+        first == last || self.0.all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
         self.0.set_was(block) == Some(false)
@@ -2086,7 +2097,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.covers(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
