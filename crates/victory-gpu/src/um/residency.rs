@@ -563,14 +563,19 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     let Some((_, baseline_room)) = um.vram else {
         return;
     };
-    let Some((total, used)) = um.usage() else {
+    let enabled = pressure_budget_on();
+    let Some((total, used)) = um.usage().filter(|&(total, _)| !enabled || total != 0) else {
+        if enabled {
+            // A missing physical sample must also invalidate the adaptive cap.
+            // Skip this tick because physical headroom is unknown.
+            pressure.reset();
+        }
         return;
     };
     let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
     let physical_free = total.saturating_sub(used);
     let mut free = physical_free;
-    let enabled = pressure_budget_on();
     if pass && baseline_room != 0 && enabled {
         let sample = crate::host::made_host()
             .and_then(|host| host.video_memory())
