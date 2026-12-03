@@ -12,7 +12,9 @@ pub(crate) const BACKLOG_THRESHOLD: usize = 1024;
 
 /// Maximum `by_due` entries inspected per short lock acquisition.
 pub(crate) const STREAM_STEP_MAX: usize = 32;
-const RECENT_WRITE_FRAMES: u64 = 2;
+const RECENT_WRITE_FRAMES: u64 = 4;
+const RECENT_MAX_AGE_FRAMES: u64 = 16;
+const RECENT_PROBE_MAX: usize = 8;
 
 /// Summary of `TextureQueue` state sampled under the queue lock without
 /// allocating a full list of due slots.
@@ -57,25 +59,46 @@ impl ReadyIndex {
     pub(crate) fn next_recent<T>(
         &self,
         frame: u64,
+        floor: u64,
+        cursor: &mut DueCursor,
         remaining: usize,
         mut accept: impl FnMut(u64, u32) -> Option<T>,
     ) -> (Option<T>, usize) {
-        let recent = frame.saturating_sub(RECENT_WRITE_FRAMES);
-        let mut visited = 0;
         // Leave at least one visit for the ordinary due cursor.
-        let limit = remaining.saturating_sub(1).min(STREAM_STEP_MAX - 1);
-        for &(_, written, slot) in self
-            .0
-            .range((recent, 0, 0)..=(frame, u64::MAX, u32::MAX))
-            .rev()
-            .take(limit)
-        {
+        let limit = remaining
+            .saturating_sub(1)
+            .min(RECENT_PROBE_MAX)
+            .min(STREAM_STEP_MAX - 1);
+        if limit == 0 {
+            return (None, 0);
+        }
+        let lower = (floor, 0u64, 0u32);
+        let upper_cap = (frame, u64::MAX, u32::MAX);
+        if lower > upper_cap {
+            cursor.recent_exhausted = true;
+            return (None, 0);
+        }
+        let upper = match cursor.recent_last.filter(|&k| k <= upper_cap) {
+            Some(prev) if prev <= lower => {
+                cursor.recent_exhausted = true;
+                return (None, 0);
+            }
+            Some(prev) => Excluded(prev),
+            None => Included(upper_cap),
+        };
+        let mut visited = 0;
+        for &(ready, written, slot) in self.0.range((Included(lower), upper)).rev().take(limit) {
             visited += 1;
-            if written >= recent
+            cursor.recent_last = Some((ready, written, slot));
+            if written >= floor
                 && let Some(item) = accept(written, slot)
             {
+                cursor.note_recent_pick();
                 return (Some(item), visited);
             }
+        }
+        if visited < limit {
+            cursor.recent_exhausted = true;
         }
         (None, visited)
     }
@@ -83,26 +106,58 @@ impl ReadyIndex {
 
 /// Incremental cursor over `TextureQueue::by_due` (`(due_frame, slot)`).
 ///
-/// Resets at the start of a new frame to prefer the earliest due slots.
-/// The first pick on alternating admitted frames may check recent writes.
+/// Resets at the start of a new frame to prefer the earliest due slots while
+/// interleaving ready recent writes 1:1 with oldest-overdue picks and keeping
+/// an active-frame watermark across skipped background passes.
 /// Within a frame the cursor advances past slots currently
 /// `active` on another worker or already served via `wanted`.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DueCursor {
     last_frame: Option<u64>,
+    prev_active_frame: Option<u64>,
     last: Option<(u64, u32)>,
-    recent_frame: Option<u64>,
-    recent_turn: bool,
+    recent_last: Option<(u64, u64, u32)>,
+    recent_exhausted: bool,
+    old_turn: bool,
 }
 
 impl DueCursor {
-    pub(crate) fn scout_recent(&mut self, frame: u64) -> bool {
-        if self.recent_frame == Some(frame) {
-            return false;
+    fn begin_frame(&mut self, frame: u64) {
+        if self.last_frame == Some(frame) {
+            return;
         }
-        self.recent_frame = Some(frame);
-        self.recent_turn = !self.recent_turn;
-        self.recent_turn
+        self.prev_active_frame = match self.last_frame {
+            Some(prev) if prev < frame => Some(prev),
+            _ => None,
+        };
+        self.last_frame = Some(frame);
+        self.last = None;
+        self.recent_last = None;
+        self.recent_exhausted = false;
+    }
+
+    fn recent_floor(&self, frame: u64) -> u64 {
+        let base = frame.saturating_sub(RECENT_WRITE_FRAMES);
+        let max_age_floor = frame.saturating_sub(RECENT_MAX_AGE_FRAMES);
+        match self.prev_active_frame {
+            Some(prev) => base
+                .min(prev.saturating_sub(RECENT_WRITE_FRAMES))
+                .max(max_age_floor),
+            None => max_age_floor,
+        }
+    }
+
+    pub(crate) fn want_recent(&mut self, frame: u64) -> Option<u64> {
+        self.begin_frame(frame);
+        (!self.old_turn && !self.recent_exhausted).then(|| self.recent_floor(frame))
+    }
+
+    pub(crate) fn note_recent_pick(&mut self) {
+        self.old_turn = true;
+    }
+
+    pub(crate) fn note_due_pick(&mut self) {
+        self.old_turn = false;
     }
 
     pub(crate) fn next_due<T>(
@@ -113,10 +168,7 @@ impl DueCursor {
         max_visit: usize,
         mut accept: impl FnMut(u64, u32) -> Option<T>,
     ) -> (Option<T>, usize) {
-        if self.last_frame != Some(frame) {
-            self.last_frame = Some(frame);
-            self.last = None;
-        }
+        self.begin_frame(frame);
         let limit = remaining.min(max_visit);
         if limit == 0 {
             return (None, 0);
@@ -138,6 +190,9 @@ impl DueCursor {
                 found = Some(item);
                 break;
             }
+        }
+        if found.is_some() {
+            self.note_due_pick();
         }
         if visited == 0 {
             self.last = None;
@@ -217,19 +272,257 @@ mod tests {
         ready.update(2000, 49, 49, true);
         ready.update(2001, 100, 50, true);
         let mut cursor = DueCursor::default();
-        assert!(cursor.scout_recent(50));
+        let floor = cursor.want_recent(50).expect("first pick tries recent");
         assert_eq!(
-            ready.next_recent(50, 2001, |_, slot| Some(slot)),
+            ready.next_recent(50, floor, &mut cursor, 2001, |_, slot| Some(slot)),
             (Some(2000), 1)
         );
-        assert!(!cursor.scout_recent(50));
+        assert!(cursor.want_recent(50).is_none());
         assert_eq!(
             cursor.next_due(&by_due, 50, 2000, STREAM_STEP_MAX, |_, slot| Some(slot)),
             (Some(0), 1)
         );
-        assert!(!cursor.scout_recent(51));
-        assert!(cursor.scout_recent(52));
-        assert_eq!(ready.next_recent(50, 1, |_, slot| Some(slot)), (None, 0));
+        // After a due pick, recent turn flips back on even within the same frame or next frame.
+        assert!(cursor.want_recent(50).is_some());
+        assert!(cursor.want_recent(51).is_some());
+        assert_eq!(
+            ready.next_recent(50, floor, &mut cursor, 1, |_, slot| Some(slot)),
+            (None, 0)
+        );
+    }
+
+    #[test]
+    fn burst_of_recent_writes_interleaves_one_to_one_with_backlog() {
+        let mut ready = ReadyIndex::default();
+        let mut by_due = BTreeSet::new();
+        for slot in 0..2000u32 {
+            ready.update(slot, 1, 1, true);
+            by_due.insert((1, slot));
+        }
+        for slot in 2000..2010u32 {
+            ready.update(slot, 49, 49, true);
+            by_due.insert((49, slot));
+        }
+
+        let mut cursor = DueCursor::default();
+        let mut picks = Vec::new();
+        let mut served = std::collections::HashSet::new();
+        for _ in 0..22 {
+            let mut recent_visits = 0;
+            let picked = if let Some(floor) = cursor.want_recent(50) {
+                let (item, visits) =
+                    ready.next_recent(50, floor, &mut cursor, 2010, |_, slot| {
+                        (!served.contains(&slot)).then_some(slot)
+                    });
+                recent_visits = visits;
+                item
+            } else {
+                None
+            };
+            let slot = picked.unwrap_or_else(|| {
+                cursor
+                    .next_due(&by_due, 50, 2010, STREAM_STEP_MAX - recent_visits, |_, s| {
+                        (!served.contains(&s)).then_some(s)
+                    })
+                    .0
+                    .unwrap()
+            });
+            served.insert(slot);
+            picks.push(slot);
+        }
+
+        // First 20 picks strictly interleave all 10 fresh slots with 10 oldest-overdue slots.
+        let fresh_picks: Vec<_> = picks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (s >= 2000).then_some(i))
+            .collect();
+        assert_eq!(fresh_picks, vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18]);
+        let old_picks: Vec<_> = picks[..20]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (s < 2000).then_some((i, s)))
+            .collect();
+        assert_eq!(
+            old_picks,
+            (0..10u32).map(|k| (2 * k as usize + 1, k)).collect::<Vec<_>>()
+        );
+        // Pick 20 detected the recent lane was exhausted; pick 21 and further calls do O(1) skips.
+        assert!(cursor.want_recent(50).is_none());
+        assert_eq!(picks[20..22], [10, 11]);
+    }
+
+    #[test]
+    fn skipped_background_passes_preserve_recent_write_priority_across_frames() {
+        let mut ready = ReadyIndex::default();
+        let mut by_due = BTreeSet::new();
+        for slot in 0..2000u32 {
+            ready.update(slot, 1, 1, true);
+            by_due.insert((1, slot));
+        }
+
+        let mut cursor = DueCursor::default();
+        // Seed old_turn=true by performing one old pick on frame 48, then frame 50 only does an old pick.
+        cursor.note_recent_pick();
+        assert_eq!(
+            cursor.next_due(&by_due, 50, 2000, STREAM_STEP_MAX, |_, s| Some(s)),
+            (Some(0), 1)
+        );
+        // Write arrives at frame 49; frame 50 ended; frame 51..54 are skipped due to budget exhaustion.
+        ready.update(5000, 49, 49, true);
+        by_due.insert((49, 5000));
+
+        let floor = cursor
+            .want_recent(55)
+            .expect("frame 55 keeps fresh turn after skipped frames");
+        assert!(floor <= 49);
+        let res = ready.next_recent(55, floor, &mut cursor, 2001, |_, s| Some(s));
+        assert_eq!(res, (Some(5000), 1));
+    }
+
+    #[test]
+    fn multi_frame_burst_under_tiny_budget_and_continuous_stream_avoid_starvation() {
+        let mut ready = ReadyIndex::default();
+        let mut by_due = BTreeSet::new();
+        for slot in 0..200u32 {
+            ready.update(slot, 1, 1, true);
+            by_due.insert((1, slot));
+        }
+        // Burst of 10 writes at frame 49, with only 4 picks/frame admitted.
+        for slot in 1000..1010u32 {
+            ready.update(slot, 49, 49, true);
+            by_due.insert((49, slot));
+        }
+        let mut cursor = DueCursor::default();
+        let mut served = std::collections::HashSet::new();
+        let mut fresh_order = Vec::new();
+        let mut old_order = Vec::new();
+        for frame in 50..55u64 {
+            for _ in 0..4 {
+                let mut recent_visits = 0;
+                let pick = cursor.want_recent(frame).and_then(|floor| {
+                    let (item, visits) = ready.next_recent(frame, floor, &mut cursor, 200, |_, s| {
+                        (!served.contains(&s)).then_some(s)
+                    });
+                    recent_visits = visits;
+                    item
+                });
+                let slot = pick.unwrap_or_else(|| {
+                    cursor
+                        .next_due(&by_due, frame, 200, STREAM_STEP_MAX - recent_visits, |_, s| {
+                            (!served.contains(&s)).then_some(s)
+                        })
+                        .0
+                        .unwrap()
+                });
+                served.insert(slot);
+                if slot >= 1000 {
+                    fresh_order.push(slot);
+                } else {
+                    old_order.push(slot);
+                }
+            }
+        }
+        assert_eq!(fresh_order.len(), 10);
+        assert_eq!(old_order, (0..10u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn randomized_multi_seed_queue_mutations_match_exact_oracle() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+        for seed in 1..=200u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+            let mut ready = ReadyIndex::default();
+            let mut by_due = BTreeSet::new();
+            let mut slots: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            let mut cursor = DueCursor::default();
+
+            for frame in 1..=200u64 {
+                let edits = (rng.next() % 5) as usize;
+                for _ in 0..edits {
+                    let slot = (rng.next() % 64) as u32;
+                    if (rng.next() % 5) == 0 {
+                        if let Some((due, written)) = slots.remove(&slot) {
+                            by_due.remove(&(due, slot));
+                            ready.update(slot, due, written, false);
+                        }
+                    } else {
+                        if let Some((due, written)) = slots.remove(&slot) {
+                            by_due.remove(&(due, slot));
+                            ready.update(slot, due, written, false);
+                        }
+                        let due = if (rng.next() % 8) == 0 {
+                            u64::MAX
+                        } else {
+                            frame.saturating_add(rng.next() % 5).saturating_sub(2)
+                        };
+                        let written = frame;
+                        slots.insert(slot, (due, written));
+                        by_due.insert((due, slot));
+                        ready.update(slot, due, written, true);
+                    }
+                }
+                assert_eq!(ready.0.len(), slots.len());
+                let expected_overdue = slots
+                    .values()
+                    .filter(|&&(d, w)| d.max(w) <= frame)
+                    .map(|&(d, w)| frame - d.max(w))
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(ready.ages(frame).1, expected_overdue);
+
+                let budget = if (rng.next() % 4) == 0 {
+                    0
+                } else {
+                    1 + (rng.next() % 4) as usize
+                };
+                let mut picked_this_frame = HashSet::new();
+                for _ in 0..budget {
+                    let rem = slots.len().saturating_sub(picked_this_frame.len()).max(2);
+                    let mut recent_visits = 0;
+                    let recent_item = cursor.want_recent(frame).and_then(|floor| {
+                        let (item, visits) =
+                            ready.next_recent(frame, floor, &mut cursor, rem, |_, s| {
+                                slots
+                                    .get(&s)
+                                    .filter(|&&(d, _)| d <= frame && !picked_this_frame.contains(&s))
+                                    .map(|_| s)
+                            });
+                        recent_visits = visits;
+                        item
+                    });
+                    let (chosen, due_visits) = if let Some(s) = recent_item {
+                        (Some(s), 0)
+                    } else {
+                        cursor.next_due(
+                            &by_due,
+                            frame,
+                            rem - recent_visits,
+                            STREAM_STEP_MAX - recent_visits,
+                            |_, s| {
+                                slots
+                                    .get(&s)
+                                    .filter(|&&(d, _)| d <= frame && !picked_this_frame.contains(&s))
+                                    .map(|_| s)
+                            },
+                        )
+                    };
+                    assert!(recent_visits + due_visits <= STREAM_STEP_MAX);
+                    if let Some(s) = chosen {
+                        assert!(slots[&s].0 <= frame);
+                        assert!(picked_this_frame.insert(s));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

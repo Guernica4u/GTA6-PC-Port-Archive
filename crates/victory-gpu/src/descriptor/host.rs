@@ -1043,12 +1043,20 @@ impl TextureQueue {
             (slot, w.write, age)
         };
         let mut recent_visits = 0;
-        if remaining > 1 && self.stream_cursor.scout_recent(frame) {
-            let (item, visits) = self.stream_ready.next_recent(frame, remaining, |_, slot| {
-                eligible(slot)
-                    .filter(|w| w.looks == 0 && w.mapped == 0)
-                    .map(|w| selected(slot, w))
-            });
+        if remaining > 1
+            && let Some(floor) = self.stream_cursor.want_recent(frame)
+        {
+            let (item, visits) = self.stream_ready.next_recent(
+                frame,
+                floor,
+                &mut self.stream_cursor,
+                remaining,
+                |_, slot| {
+                    eligible(slot)
+                        .filter(|w| w.looks == 0 && w.mapped == 0)
+                        .map(|w| selected(slot, w))
+                },
+            );
             recent_visits = visits;
             if item.is_some() {
                 return (item, recent_visits);
