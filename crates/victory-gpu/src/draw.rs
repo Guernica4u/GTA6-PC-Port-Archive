@@ -3808,6 +3808,7 @@ impl State {
             HEAP_TEXTURES_QUEUE[1].store(stats.due_sample as u64, Ordering::Relaxed);
             HEAP_TEXTURES_QUEUE[2].store(stats.kinds[3], Ordering::Relaxed);
             HEAP_TEXTURES_QUEUE[3].store(stats.kinds[1], Ordering::Relaxed);
+            HEAP_TEXTURES_QUEUE[4].store(stats.sampled_oldest_write, Ordering::Relaxed);
             HEAP_TEXTURES_QUEUE[5].store(stats.kinds[2], Ordering::Relaxed);
             HEAP_TEXTURES_QUEUE[6].store(stats.oldest_overdue, Ordering::Relaxed);
         }

@@ -7967,6 +7967,7 @@ impl Meter {
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
+                    oldest_write_age_may_be_sampled = crate::draw::adaptive_texture_stream(),
                     max_overdue_frames = overdue,
                     peak_overdue_frames =
                         crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),

@@ -926,6 +926,7 @@ impl Waiting {
 /// (`add`), or takes it out.
 fn index_waiting(
     by_due: &mut std::collections::BTreeSet<(u64, u32)>,
+    stream_ready: &mut crate::descriptor::stream_policy::ReadyIndex,
     kinds: &mut [u64; 4],
     index: u32,
     w: &Waiting,
@@ -937,6 +938,9 @@ fn index_waiting(
     } else {
         by_due.remove(&(w.due, index));
         kinds[w.kind()] -= 1;
+    }
+    if crate::draw::adaptive_texture_stream() {
+        stream_ready.update(index, w.due, w.written, add);
     }
 }
 
@@ -957,6 +961,7 @@ pub(crate) struct TextureQueue {
     last_woken: (u64, u32),
     /// Incremental cursor over `by_due` for the optional frame-budgeted streamer.
     stream_cursor: crate::descriptor::stream_policy::DueCursor,
+    stream_ready: crate::descriptor::stream_policy::ReadyIndex,
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
@@ -1027,17 +1032,36 @@ impl TextureQueue {
         let active = &self.active;
         let held = &self.held;
         let slots = &self.slots;
-        self.stream_cursor
-            .next_due(&self.by_due, frame, remaining, STREAM_STEP_MAX, |_due, slot| {
-                if active.contains(&slot) || held.contains_key(&slot) {
-                    return None;
-                }
-                let waiting = slots.get(&slot)?;
-                (waiting.due <= frame).then(|| {
-                    let age = frame.saturating_sub(waiting.due.max(waiting.written));
-                    (slot, waiting.write, age)
-                })
-            })
+        let eligible = |slot| {
+            if active.contains(&slot) || held.contains_key(&slot) {
+                return None;
+            }
+            slots.get(&slot).filter(|w| w.due <= frame)
+        };
+        let selected = |slot, w: &Waiting| {
+            let age = frame.saturating_sub(w.due.max(w.written));
+            (slot, w.write, age)
+        };
+        let mut recent_visits = 0;
+        if remaining > 1 && self.stream_cursor.scout_recent(frame) {
+            let (item, visits) = self.stream_ready.next_recent(frame, remaining, |_, slot| {
+                eligible(slot)
+                    .filter(|w| w.looks == 0 && w.mapped == 0)
+                    .map(|w| selected(slot, w))
+            });
+            recent_visits = visits;
+            if item.is_some() {
+                return (item, recent_visits);
+            }
+        }
+        let (item, visits) = self.stream_cursor.next_due(
+            &self.by_due,
+            frame,
+            remaining - recent_visits,
+            STREAM_STEP_MAX - recent_visits,
+            |_, slot| eligible(slot).map(|w| selected(slot, w)),
+        );
+        (item, recent_visits + visits)
     }
 
     fn forget_hold(&mut self, index: u32) {
@@ -1049,9 +1073,13 @@ impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
         self.forget_hold(index);
         if let Some(old) = self.slots.get(&index) {
-            index_waiting(&mut self.by_due, &mut self.kinds, index, old, false);
+            index_waiting(
+                &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, old, false,
+            );
         }
-        index_waiting(&mut self.by_due, &mut self.kinds, index, &waiting, true);
+        index_waiting(
+            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, &waiting, true,
+        );
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
@@ -1062,7 +1090,9 @@ impl TextureQueue {
         let old = self.slots.remove(&index);
         let was = old.is_some();
         if let Some(old) = old {
-            index_waiting(&mut self.by_due, &mut self.kinds, index, &old, false);
+            index_waiting(
+                &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, &old, false,
+            );
             self.queued.set(index, false);
         }
         was
@@ -1157,9 +1187,13 @@ impl TextureQueue {
         let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
             return false;
         };
-        index_waiting(&mut self.by_due, &mut self.kinds, index, w, false);
+        index_waiting(
+            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, w, false,
+        );
         edit(w);
-        index_waiting(&mut self.by_due, &mut self.kinds, index, w, true);
+        index_waiting(
+            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, w, true,
+        );
         true
     }
 
@@ -2227,12 +2261,7 @@ impl HostHeap {
         let total_slots = q.slots.len();
         let (due_sample, backlog, scan_cap) =
             crate::descriptor::stream_policy::sample_due(&q.by_due, total_slots, frame);
-        let oldest_overdue = q
-            .by_due
-            .first()
-            .filter(|&&(due, _)| due <= frame)
-            .and_then(|&(_, slot)| q.slots.get(&slot))
-            .map_or(0, |w| frame.saturating_sub(w.due.max(w.written)));
+        let (sampled_oldest_write, oldest_overdue) = q.stream_ready.ages(frame);
         (
             ready,
             crate::descriptor::stream_policy::StreamQueueStats {
@@ -2241,6 +2270,7 @@ impl HostHeap {
                 backlog,
                 scan_cap,
                 kinds: q.kinds,
+                sampled_oldest_write,
                 oldest_overdue,
             },
         )
