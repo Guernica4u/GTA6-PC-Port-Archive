@@ -2317,7 +2317,10 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     /// The wide refresh front at close, and how many steps it includes.
-    refresh_front: Option<(usize, std::sync::Arc<ListFront>)>,
+    refresh_front: front_plan::CachedFront<
+        std::sync::Arc<crate::shadow::Shadow>,
+        std::sync::Arc<crate::texture::Staging>,
+    >,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3637,6 +3640,8 @@ pub(crate) mod aside;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod awake;
 pub(crate) mod image_fence;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod front_plan;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
@@ -6836,72 +6841,50 @@ fn record_refresh_front() -> bool {
 }
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
-#[derive(Default)]
-struct ListFront {
-    /// The copies it refreshes, in the order of their first touch, each with
-    /// the span its refreshes cover: what [`join_fronts`] takes.
-    copies: Vec<(usize, usize, usize)>,
-    /// A copy the list refreshes, by address.
-    shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
-    /// The textures to bring up to date, in order.
-    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+type ListFront = front_plan::ListFront<
+    std::sync::Arc<crate::shadow::Shadow>,
+    std::sync::Arc<crate::texture::Staging>,
+>;
+
+fn empty_list_front() -> &'static std::sync::Arc<ListFront> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<ListFront>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| std::sync::Arc::new(ListFront::default()))
 }
 
 /// A list's part of [`front_spans`] ([`ListFront`]).
 fn list_front(steps: &[Step]) -> ListFront {
-    let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
-    let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
-            }
-            Some((key, *from, *from + *len))
-        }
-        Step::Texture(upload) => {
-            staged.push(upload.staging.clone());
-            None
-        }
+    front_plan::build_list_front(steps.iter().filter_map(|step| match step {
+        Step::Refresh(shadow, from, len) => Some(front_plan::FrontStep::Refresh(
+            std::sync::Arc::as_ptr(shadow) as usize,
+            shadow,
+            *from,
+            *len,
+        )),
+        Step::Texture(upload) => Some(front_plan::FrontStep::Texture(
+            std::sync::Arc::as_ptr(&upload.staging) as *const () as usize,
+            &upload.staging,
+        )),
         _ => None,
-    });
-    let copies = front_spans(touches);
-    ListFront {
-        copies,
-        shadows,
-        textures: staged,
-    }
+    }))
 }
 
 impl Deferred {
     fn prepare_refresh_front(&mut self) {
-        self.refresh_front = Some((self.copies.len(), std::sync::Arc::new(list_front(&self.copies))));
+        let front = list_front(&self.copies);
+        self.refresh_front
+            .prepare(self.copies.len(), front, empty_list_front());
     }
 
     fn cached_refresh_front(&self) -> Option<std::sync::Arc<ListFront>> {
-        let (steps, front) = self.refresh_front.as_ref()?;
-        // Refresh and texture steps are only appended or spliced into the
-        // list. Reset discards the steps and the front. Coalescing adjacent
-        // Copy steps in place has no effect on a refresh front.
-        (*steps == self.copies.len()).then(|| front.clone())
+        self.refresh_front.get(self.copies.len())
     }
 }
 
 /// [`front_spans`] of the lists whose parts are `fronts`, with their copies.
 fn join_fronts<'a>(
-    fronts: impl Iterator<Item = &'a ListFront> + Clone,
+    fronts: impl Iterator<Item = &'a ListFront>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-    for front in fronts.clone() {
-        for (key, shadow) in &front.shadows {
-            shadows.entry(*key).or_insert_with(|| shadow.clone());
-        }
-    }
-    front_spans(fronts.flat_map(|f| f.copies.iter().copied()))
-        .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
-        .collect()
+    front_plan::join_list_fronts(fronts)
 }
 
 #[cfg(test)]
@@ -6994,53 +6977,60 @@ impl Batch {
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
-        if runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
-            if record_refresh_front()
-                && let Some(fronts) = runs
-                    .iter()
+        let wide = runs.len() >= 2 && steps >= WIDE_PLAN_STEPS;
+        let record = record_refresh_front();
+        if record || wide {
+            let cached: Vec<Option<std::sync::Arc<ListFront>>> = if record {
+                runs.iter()
                     .map(|list| list.deferred().cached_refresh_front())
-                    .collect::<Option<Vec<_>>>()
-            {
+                    .collect()
+            } else {
+                vec![None; runs.len()]
+            };
+            if let Some(fronts) = front_plan::resolve_fronts(cached, wide, |missing| {
+                if missing.len() == 1 {
+                    return vec![list_front(&runs[missing[0]].deferred().copies)];
+                }
+                #[derive(Clone, Copy)]
+                struct Lists(*const *const HostList, usize);
+                // SAFETY: the lists outlive the call, which waits for every job.
+                unsafe impl Send for Lists {}
+                unsafe impl Sync for Lists {}
+                let lists: Vec<*const HostList> = missing
+                    .iter()
+                    .map(|&idx| std::ptr::from_ref(runs[idx]))
+                    .collect();
+                let at = Lists(lists.as_ptr(), lists.len());
+                let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
+                    std::sync::Arc::new(
+                        (0..missing.len())
+                            .map(|_| std::sync::Mutex::new(None))
+                            .collect(),
+                    );
+                let out = fronts.clone();
+                crate::shadow::wide_each(missing.len(), move |n| {
+                    let at = at;
+                    // SAFETY: as above; a list's deferred steps are behind its lock.
+                    let list = unsafe { &**at.0.add(n) };
+                    debug_assert!(n < at.1);
+                    let front = list_front(&list.deferred().copies);
+                    *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+                });
+                drop(lists);
+                fronts
+                    .iter()
+                    .map(|m| {
+                        m.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            }) {
                 planning.next("refreshes in front: the spans");
                 self.refresh_fronts(fronts.iter().map(std::sync::Arc::as_ref), planning);
                 return;
             }
-            #[derive(Clone, Copy)]
-            struct Lists(*const *const HostList, usize);
-            // SAFETY: the lists outlive the call, which waits for every job.
-            unsafe impl Send for Lists {}
-            unsafe impl Sync for Lists {}
-            let lists: Vec<*const HostList> =
-                runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
-            let at = Lists(lists.as_ptr(), lists.len());
-            let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
-                std::sync::Arc::new(
-                    (0..runs.len())
-                        .map(|_| std::sync::Mutex::new(None))
-                        .collect(),
-                );
-            let out = fronts.clone();
-            crate::shadow::wide_each(runs.len(), move |n| {
-                let at = at;
-                // SAFETY: as above; a list's deferred steps are behind its lock.
-                let list = unsafe { &**at.0.add(n) };
-                debug_assert!(n < at.1);
-                let front = list_front(&list.deferred().copies);
-                *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
-            });
-            drop(lists);
-            planning.next("refreshes in front: the spans");
-            let fronts: Vec<ListFront> = fronts
-                .iter()
-                .map(|m| {
-                    m.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .unwrap_or_default()
-                })
-                .collect();
-            self.refresh_fronts(fronts.iter(), planning);
-            return;
         }
         let mut due = Vec::new();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
@@ -7081,7 +7071,7 @@ impl Batch {
     ) {
         let mut due = Vec::new();
         for front in fronts.clone() {
-            for staging in &front.textures {
+            for (_, staging) in &front.textures {
                 if self.texture_due(staging) {
                     due.push(staging.clone());
                 }
