@@ -381,6 +381,66 @@ struct Window {
 /// The most records clamped in one pass ([`windows`]).
 const WINDOW_MOST: u64 = 64;
 
+/// Which in-place indirect executions are clamped alone, outside any batch
+/// (`VICTORY_IN_PLACE_ALONE`): `dispatch` by default, `all` for every kind,
+/// `0`/`none` to batch them again.
+///
+/// A batch's clamp is recorded where the batch opens, before the commands
+/// between it and the execution that reads the record. That is fine for a
+/// host copy, whose bytes are the title's at submission, but an in-place
+/// argument buffer is read from title memory: a culling or sun-shadow pass
+/// recorded between the two writes the record the execution should read, so
+/// the execution gets an earlier frame's record or none. With triple-buffered
+/// argument buffers this repeats every third or fourth frame, which is the
+/// shadow flicker of #287. Alone, the execution gets a clamp of its own right
+/// before it, after a wait for every earlier shader write.
+fn in_place_alone(kind: u32) -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let set = std::env::var("VICTORY_IN_PLACE_ALONE").ok();
+        let mode = alone_mode(set.as_deref());
+        tracing::info!(
+            kinds = ["none", "dispatches", "all"][usize::from(mode)],
+            "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
+        );
+        mode
+    });
+    alone_for(mode, kind)
+}
+
+/// [`in_place_alone`]'s setting: 0 none, 1 dispatches, 2 every kind.
+fn alone_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("all") => 2,
+        Some("0" | "off" | "none") => 0,
+        // Unset, `dispatch`, or anything else: the shadow dispatches alone.
+        _ => 1,
+    }
+}
+
+/// Whether `kind` is clamped alone under `mode`; PC kind 2 is a dispatch.
+fn alone_for(mode: u8, kind: u32) -> bool {
+    mode == 2 || (mode == 1 && kind == 2)
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_dispatches_are_clamped_alone_unless_asked_otherwise() {
+    assert_eq!(alone_mode(None), 1);
+    assert_eq!(alone_mode(Some("dispatch")), 1);
+    assert_eq!(alone_mode(Some(" all ")), 2);
+    assert_eq!(alone_mode(Some("0")), 0);
+    assert_eq!(alone_mode(Some("none")), 0);
+    // A dispatch's records are the ones a culling or shadow pass writes;
+    // draws and mesh dispatches keep sharing a batch unless `all` asks.
+    assert!(alone_for(1, 2));
+    assert!(!alone_for(1, 0));
+    assert!(!alone_for(1, 10));
+    assert!(alone_for(2, 0));
+    assert!(alone_for(2, 10));
+    assert!(!alone_for(0, 2));
+}
+
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
@@ -5711,13 +5771,18 @@ impl State {
             in_place_indirect(arguments, kind);
         }
         let ordered = in_place;
-        // Alone: no batch at all. Else a batch that a shader writing buffers
-        // was recorded after is not used: a new one is opened here, after it.
+        // Alone (`in_place_alone`): no batch at all. Else a batch that a
+        // shader writing buffers was recorded after is not used: a new one is
+        // opened here, after it.
+        let alone = ordered && in_place_alone(kind);
         if ordered {
             self.window = None;
         }
+        if alone {
+            self.batch = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        let batch = if !alone && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
