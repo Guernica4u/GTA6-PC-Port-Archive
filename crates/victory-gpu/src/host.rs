@@ -6883,8 +6883,13 @@ impl Deferred {
 /// [`front_spans`] of the lists whose parts are `fronts`, with their copies.
 fn join_fronts<'a>(
     fronts: impl Iterator<Item = &'a ListFront>,
+    wide: bool,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    front_plan::join_list_fronts(fronts)
+    if wide {
+        front_plan::join_list_fronts(fronts)
+    } else {
+        front_plan::join_narrow_list_fronts(fronts)
+    }
 }
 
 #[cfg(test)]
@@ -7030,7 +7035,7 @@ impl Batch {
                     .collect()
             }) {
                 planning.next("refreshes in front: the spans");
-                self.refresh_fronts(fronts.iter().map(std::sync::Arc::as_ref), planning);
+                self.refresh_fronts(fronts.iter().map(std::sync::Arc::as_ref), wide, planning);
                 return;
             }
         }
@@ -7069,6 +7074,7 @@ impl Batch {
     fn refresh_fronts<'a>(
         &mut self,
         fronts: impl Iterator<Item = &'a ListFront> + Clone,
+        wide: bool,
         planning: crate::timeline::Span,
     ) {
         let mut due = Vec::new();
@@ -7079,7 +7085,7 @@ impl Batch {
                 }
             }
         }
-        self.refresh_spans(join_fronts(fronts), due, planning);
+        self.refresh_spans(join_fronts(fronts, wide), due, planning);
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in

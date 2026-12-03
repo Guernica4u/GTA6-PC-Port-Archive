@@ -41,7 +41,7 @@ type ByKey<T> = std::collections::HashMap<usize, T, BuildHasherDefault<FrontHash
 /// One list's compacted refresh-front summary: bounding copy spans (matching
 /// `front_spans` min/max merging) and deduplicated texture staging handles, both
 /// in first-touch order. Zero-length point spans participate in per-copy min/max
-/// accumulation and are filtered when `from >= to` during [`join_list_fronts`].
+/// accumulation. Wide submissions discard per-list point spans before joining.
 pub(crate) struct ListFront<S, T> {
     pub(crate) copies: Vec<(usize, S, usize, usize)>,
     pub(crate) textures: Vec<(usize, T)>,
@@ -148,10 +148,23 @@ pub(crate) fn build_list_front<'a, S: Clone + 'a, T: Clone + 'a>(
     ListFront { copies, textures }
 }
 
-/// Merges per-list copy summaries into one `(shadow, from, to)` span per copy
-/// in first-touch order.
+/// Joins wide submissions, discarding empty spans before merging across lists.
 pub(crate) fn join_list_fronts<'a, S: Clone + 'a, T: 'a>(
     fronts: impl Iterator<Item = &'a ListFront<S, T>>,
+) -> Vec<(S, usize, usize)> {
+    join_fronts(fronts, true)
+}
+
+/// Joins cached narrow submissions using the inline planner's global fold.
+pub(crate) fn join_narrow_list_fronts<'a, S: Clone + 'a, T: 'a>(
+    fronts: impl Iterator<Item = &'a ListFront<S, T>>,
+) -> Vec<(S, usize, usize)> {
+    join_fronts(fronts, false)
+}
+
+fn join_fronts<'a, S: Clone + 'a, T: 'a>(
+    fronts: impl Iterator<Item = &'a ListFront<S, T>>,
+    wide: bool,
 ) -> Vec<(S, usize, usize)> {
     let non_empty: Vec<&[(usize, S, usize, usize)]> = fronts
         .filter(|f| !f.copies.is_empty())
@@ -176,6 +189,9 @@ pub(crate) fn join_list_fronts<'a, S: Clone + 'a, T: 'a>(
 
     for slice in non_empty {
         for &(key, ref shadow, from, to) in slice {
+            if wide && from >= to {
+                continue;
+            }
             if last_idx < out.len() && last_key == key {
                 let span = &mut out[last_idx];
                 span.1 = span.1.min(from);
@@ -232,7 +248,8 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        CachedFront, FrontStep, ListFront, build_list_front, join_list_fronts, resolve_fronts,
+        CachedFront, FrontStep, ListFront, build_list_front, join_list_fronts,
+        join_narrow_list_fronts, resolve_fronts,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,7 +296,10 @@ mod tests {
         (spans, textures)
     }
 
-    fn plan_from_lists(lists: &[Vec<RefStep>]) -> (Vec<(CopyObj, usize, usize)>, Vec<TexObj>) {
+    fn plan_from_lists(
+        lists: &[Vec<RefStep>],
+        wide: bool,
+    ) -> (Vec<(CopyObj, usize, usize)>, Vec<TexObj>) {
         let fronts: Vec<_> = lists
             .iter()
             .map(|list| {
@@ -303,7 +323,11 @@ mod tests {
                 }))
             })
             .collect();
-        let spans = join_list_fronts(fronts.iter());
+        let spans = if wide {
+            join_list_fronts(fronts.iter())
+        } else {
+            join_narrow_list_fronts(fronts.iter())
+        };
         let mut seen = HashSet::new();
         let mut textures = Vec::new();
         for front in &fronts {
@@ -341,11 +365,11 @@ mod tests {
             ],
             vec![RefStep::Other],
         ];
-        assert_eq!(plan_from_lists(&streams), reference_plan(&streams));
+        assert_eq!(plan_from_lists(&streams, false), reference_plan(&streams));
 
         // Single non-empty front fast path
         let single = vec![streams[1].clone()];
-        assert_eq!(plan_from_lists(&single), reference_plan(&single));
+        assert_eq!(plan_from_lists(&single, false), reference_plan(&single));
 
         // Deterministic PRNG differential matrix (256 multi-list streams including zero-length points)
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -377,7 +401,22 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            assert_eq!(plan_from_lists(&lists), reference_plan(&lists));
+            let narrow = reference_plan(&lists);
+            assert_eq!(plan_from_lists(&lists, false), narrow);
+            let compacted: Vec<_> = lists
+                .iter()
+                .map(|list| {
+                    reference_plan(std::slice::from_ref(list))
+                        .0
+                        .into_iter()
+                        .map(|(copy, from, to)| RefStep::Refresh(copy.0, from, to - from))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                plan_from_lists(&lists, true),
+                (reference_plan(&compacted).0, narrow.1)
+            );
         }
     }
 
@@ -447,8 +486,11 @@ mod tests {
             RefStep::Refresh(1, 10, 20),
             RefStep::Refresh(2, 7, 0),
         ]];
-        assert_eq!(plan_from_lists(&single), (vec![(CopyObj(1), 10, 50)], vec![]));
-        assert_eq!(plan_from_lists(&single), reference_plan(&single));
+        assert_eq!(
+            plan_from_lists(&single, false),
+            (vec![(CopyObj(1), 10, 50)], vec![])
+        );
+        assert_eq!(plan_from_lists(&single, false), reference_plan(&single));
 
         let multi = vec![
             vec![RefStep::Refresh(1, 50, 0), RefStep::Refresh(3, 10, 0)],
@@ -459,13 +501,17 @@ mod tests {
             ],
         ];
         assert_eq!(
-            plan_from_lists(&multi),
+            plan_from_lists(&multi, false),
             (
                 vec![(CopyObj(1), 10, 50), (CopyObj(3), 10, 50)],
                 vec![]
             )
         );
-        assert_eq!(plan_from_lists(&multi), reference_plan(&multi));
+        assert_eq!(plan_from_lists(&multi, false), reference_plan(&multi));
+        assert_eq!(
+            plan_from_lists(&multi, true),
+            (vec![(CopyObj(1), 10, 30)], vec![])
+        );
     }
 
     #[test]
