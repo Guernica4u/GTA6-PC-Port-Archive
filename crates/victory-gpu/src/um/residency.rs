@@ -1,3 +1,4 @@
+use super::residency_ranking::{self, Move};
 use super::*;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
@@ -195,21 +196,6 @@ fn access_ranking() -> AccessRanking {
     })
 }
 
-/// Negative evidence only. Repeated observations extend the penalty, and
-/// a page without recent evidence keeps its original GPU heat weight.
-fn promotion_weight(hits: u8, now: u64, last_cpu: u64) -> u8 {
-    if last_cpu == 0 {
-        return hits;
-    }
-    let penalty = match now.saturating_sub(last_cpu) {
-        0..=999 => 4,
-        1000..=2499 => 2,
-        2500..=4999 => 1,
-        _ => 0,
-    };
-    hits.saturating_sub(penalty)
-}
-
 struct Paged {
     window: usize,
     bytes: u64,
@@ -231,17 +217,12 @@ impl Paged {
     /// The reverse view check rejects an old forward entry after id reuse.
     fn note_cpu_access(&self, id: usize, index: usize, at: usize, now: u64) {
         if let Some(last) = &self.last_cpu
+            && last[index].load(Ordering::Relaxed) < now
             && self.views_of(index).any(|view| view == at)
             && forward(at >> 16) == Some((id, index))
         {
             last[index].fetch_max(now, Ordering::Relaxed);
         }
-    }
-
-    fn promotion_weight(&self, index: usize, hits: u8, now: u64) -> u8 {
-        self.last_cpu.as_ref().map_or(hits, |last| {
-            promotion_weight(hits, now, last[index].load(Ordering::Relaxed))
-        })
     }
 
     fn pages(&self) -> usize {
@@ -621,30 +602,8 @@ fn strike(paged: &Paged, index: usize) {
     count(STRUCK, 1);
 }
 
-#[derive(Clone)]
-struct Move {
-    id: usize,
-    index: usize,
-    weight: u8,
-}
-
-fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    if most == 0 {
-        return Vec::new();
-    }
-    if moves.len() > most {
-        moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-        moves.truncate(most);
-    }
-    moves.sort_unstable_by_key(|m| (m.id, m.index));
-    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
-    for m in moves {
-        match runs.last_mut() {
-            Some((id, first, n)) if *id == m.id && *first + *n == m.index && *n < RUN => *n += 1,
-            _ => runs.push((m.id, m.index, 1)),
-        }
-    }
-    runs
+fn runs(moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
+    residency_ranking::select_runs(&moves, most, RUN)
 }
 
 fn govern() {
@@ -896,32 +855,30 @@ fn tick(ticks: u64, budget: &mut usize) {
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let mode = access_ranking();
-        let rank = |moves: &mut [Move], now| {
-            for m in moves {
-                if let Some(paged) = by_id(m.id) {
-                    m.weight = paged.promotion_weight(m.index, m.weight, now);
-                }
-            }
-        };
         let limit = most.min(remaining);
         if up.len() > limit && limit != 0 && mode != AccessRanking::Off {
             let now = crate::host::now_ms().saturating_add(1);
+            let mut cached: Option<(usize, &[AtomicU64])> = None;
+            let last_cpu_of = |id: usize, index: usize| -> u64 {
+                if cached.as_ref().is_none_or(|&(cid, _)| cid != id) {
+                    cached = by_id(id)
+                        .and_then(|p| p.last_cpu.as_deref())
+                        .map(|last| (id, last));
+                }
+                cached
+                    .and_then(|(_, last)| last.get(index))
+                    .map_or(0, |a| a.load(Ordering::Relaxed))
+            };
             if mode == AccessRanking::On {
-                rank(&mut up, now);
+                residency_ranking::apply_promotion_weights(&mut up, now, last_cpu_of);
             } else {
                 let started = Instant::now();
-                let mut ranked = up.clone();
-                rank(&mut ranked, now);
-                let pages = |runs: Vec<(usize, usize, usize)>| {
-                    runs.into_iter().flat_map(|(id, first, n)| {
-                        (first..first + n).map(move |index| (id, index))
-                    }).collect::<std::collections::BTreeSet<_>>()
-                };
-                let original = pages(runs(up.clone(), limit));
-                let ranked = pages(runs(ranked, limit));
+                let original = residency_ranking::select_runs(&up, limit, RUN);
+                let ranked = residency_ranking::select_ranked_runs(&up, limit, RUN, now, last_cpu_of);
+                let (would_promote, would_defer) = residency_ranking::diff_run_counts(&original, &ranked);
                 tracing::debug!(
-                    would_promote = ranked.difference(&original).count(),
-                    would_defer = original.difference(&ranked).count(),
+                    would_promote,
+                    would_defer,
                     plan_us = started.elapsed().as_micros() as u64,
                     "physical page promotion ranking shadow"
                 );
@@ -1032,6 +989,7 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::residency_ranking::promotion_weight;
     use super::*;
 
     #[test]
