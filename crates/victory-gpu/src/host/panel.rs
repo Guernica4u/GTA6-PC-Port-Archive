@@ -38,8 +38,10 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
+    VK_F3, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -281,19 +283,86 @@ fn menu_key() -> u16 {
 }
 
 fn parse_menu_key(raw: &str) -> Option<u16> {
-    let name = raw.trim().to_ascii_uppercase();
-    let number = name.strip_prefix('F')?.parse::<u16>().ok()?;
-    (1..=12).contains(&number).then(|| VK_F1 + number - 1)
+    let name = raw.trim().to_ascii_uppercase().replace(' ', "");
+    // The menu uses these itself (navigation, close, save/restart), and F3 is
+    // the panel's key: opening with one of them would fight the menu.
+    if matches!(
+        name.as_str(),
+        "ESCAPE" | "ESC" | "UP" | "DOWN" | "LEFT" | "RIGHT" | "DELETE" | "DEL" | "ENTER"
+            | "RETURN" | "F3" | "F10"
+    ) {
+        return None;
+    }
+    if name.len() == 1 {
+        let byte = name.as_bytes()[0];
+        if byte.is_ascii_uppercase() || byte.is_ascii_digit() {
+            return Some(u16::from(byte));
+        }
+    }
+    if let Some(number) = name.strip_prefix('F').and_then(|s| s.parse::<u16>().ok()) {
+        return ((1..=24).contains(&number) && number != 3 && number != 10)
+            .then(|| VK_F1 + number - 1);
+    }
+    let vk = match name.as_str() {
+        "SPACE" => VK_SPACE,
+        "TAB" => VK_TAB,
+        "BACKSPACE" => VK_BACK,
+        "INSERT" => VK_INSERT,
+        "HOME" => VK_HOME,
+        "END" => VK_END,
+        "PAGEUP" => VK_PRIOR,
+        "PAGEDOWN" => VK_NEXT,
+        "MINUS" | "-" => VK_OEM_MINUS,
+        "EQUALS" | "=" | "PLUS" | "+" => VK_OEM_PLUS,
+        "COMMA" | "," => VK_OEM_COMMA,
+        "PERIOD" | "." => VK_OEM_PERIOD,
+        "SLASH" | "/" | "QUESTIONMARK" | "?" => VK_OEM_2,
+        "SEMICOLON" | ";" | "COLON" | ":" => VK_OEM_1,
+        "QUOTE" | "'" => VK_OEM_7,
+        "OPENBRACKET" | "[" | "OPENCURLYBRACKET" | "{" => VK_OEM_4,
+        "CLOSEBRACKET" | "]" | "CLOSECURLYBRACKET" | "}" => VK_OEM_6,
+        "BACKSLASH" | "\\" | "PIPE" | "|" => VK_OEM_5,
+        "BACKTICK" | "`" => VK_OEM_3,
+        _ => return None,
+    };
+    Some(vk)
 }
 
 /// The configured key, for the panel and menu hints.
 fn menu_key_label() -> String {
     let key = menu_key();
-    if (VK_F1..=VK_F1 + 11).contains(&key) {
-        format!("F{}", key - VK_F1 + 1)
-    } else {
-        "F1".to_string()
+    if (VK_F1..=VK_F1 + 23).contains(&key) {
+        return format!("F{}", key - VK_F1 + 1);
     }
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&key) {
+        return char::from(key as u8).to_string();
+    }
+    if (u16::from(b'0')..=u16::from(b'9')).contains(&key) {
+        return char::from(key as u8).to_string();
+    }
+    let label = match key {
+        VK_SPACE => "Space",
+        VK_TAB => "Tab",
+        VK_BACK => "Backspace",
+        VK_INSERT => "Insert",
+        VK_HOME => "Home",
+        VK_END => "End",
+        VK_PRIOR => "PageUp",
+        VK_NEXT => "PageDown",
+        VK_OEM_MINUS => "Minus",
+        VK_OEM_PLUS => "Equals",
+        VK_OEM_COMMA => "Comma",
+        VK_OEM_PERIOD => "Period",
+        VK_OEM_2 => "Slash",
+        VK_OEM_1 => "Semicolon",
+        VK_OEM_7 => "Quote",
+        VK_OEM_4 => "OpenBracket",
+        VK_OEM_6 => "CloseBracket",
+        VK_OEM_5 => "Backslash",
+        VK_OEM_3 => "Backtick",
+        _ => "F1",
+    };
+    label.to_string()
 }
 
 fn foreground_is_ours() -> bool {
