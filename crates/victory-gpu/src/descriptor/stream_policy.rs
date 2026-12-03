@@ -143,7 +143,7 @@ impl DueCursor {
             Some(prev) => base
                 .min(prev.saturating_sub(RECENT_WRITE_FRAMES))
                 .max(max_age_floor),
-            None => max_age_floor,
+            None => base,
         }
     }
 
