@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -412,8 +412,50 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
     [0, 1].map(|i| CARD_SIDE_BYTES[i].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// A copy in the card's memory, in [`CARDED`]: by the title memory it is of,
+/// so that what was put at an address finds the copies holding it without
+/// looking at all of them (the title's copies into its buffers' memory are
+/// thousands a frame, and each went through every copy, holding each a
+/// moment: `Weak::upgrade` is two changes to two lines of its own).
+struct Carded {
+    shadow: std::sync::Weak<Shadow>,
+    /// The title memory the copy is of: `[start, end)`.
+    start: u64,
+    end: u64,
+    /// The furthest end of this copy and of all before it in [`CARDED`].
+    reach: u64,
+}
+
+/// The copies in the card's memory, in order of the title memory they are of.
+static CARDED: Mutex<Vec<Carded>> = Mutex::new(Vec::new());
+
+/// Puts `shadow`, a copy in the card's memory, into [`CARDED`], in order
+/// of the title memory it is of.
+fn card(shadow: &Arc<Shadow>) {
+    let (start, end) = (shadow.start, shadow.start + shadow.len);
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = carded.partition_point(|c| c.start < start);
+    carded.insert(
+        at,
+        Carded {
+            shadow: Arc::downgrade(shadow),
+            start,
+            end,
+            reach: 0,
+        },
+    );
+    reaching(&mut carded, at);
+}
+
+/// Makes what each of `carded[from..]` reaches over, the furthest end of it
+/// and of all before it: what was there is as it was.
+fn reaching(carded: &mut [Carded], from: usize) {
+    let mut reach = if from > 0 { carded[from - 1].reach } else { 0 };
+    for carded in &mut carded[from..] {
+        reach = reach.max(carded.end);
+        carded.reach = reach;
+    }
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -440,8 +482,10 @@ pub(crate) fn card_stats() -> [u64; 4] {
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
+    // (A copy gone is taken out here, and what the rest reach over made anew.)
+    let mut reach = 0;
+    carded.retain_mut(|carded| {
+        let Some(shadow) = carded.shadow.upgrade() else {
             return false;
         };
         let ranges = shadow
@@ -456,9 +500,214 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
+        reach = reach.max(carded.end);
+        carded.reach = reach;
         true
     });
     out
+}
+
+thread_local! {
+    /// The copies in the card's memory that a copy into title memory
+    /// touched ([`send_copied`]): kept from one to the next, as none is
+    /// made for each.
+    static SENDING: std::cell::RefCell<Vec<Arc<Shadow>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The live copies in the card's memory that hold any of title memory
+/// `[dst, end)` into `found` (emptied first), in order of their start.
+/// Only those that start before `end` can hold any; from the last of them
+/// back, the look stops once none that far reaches over `dst`.
+fn holding(carded: &[Carded], dst: u64, end: u64, found: &mut Vec<Arc<Shadow>>) {
+    found.clear();
+    let mut at = carded.partition_point(|c| c.start < end);
+    while at > 0 && carded[at - 1].reach > dst {
+        at -= 1;
+        if carded[at].end > dst
+            && let Some(shadow) = carded[at].shadow.upgrade()
+        {
+            found.push(shadow);
+        }
+    }
+    found.reverse();
+}
+
+#[cfg(test)]
+mod carded_tests {
+    use super::{CARDED, Carded, card, card_dirty, holding, reaching};
+    use crate::shadow::Shadow;
+    use std::sync::{Arc, Mutex, Weak};
+
+    /// The table is one for all tests: they take it one at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static HELD: std::cell::RefCell<Vec<Arc<Shadow>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The table holding copies of `entries` (start, bytes, alive), in
+    /// order of start; a dead one by a weak to nothing. What was there is
+    /// let go.
+    fn table(entries: &[(u64, u64, bool)]) {
+        let mut all = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        all.clear();
+        let mut entries: Vec<(u64, u64, bool)> = entries.to_vec();
+        entries.sort_unstable_by_key(|&(start, _, _)| start);
+        for &(start, len, alive) in &entries {
+            let shadow = if alive {
+                Arc::downgrade(&Shadow::unbacked(start, std::ptr::null_mut(), len))
+            } else {
+                Weak::new()
+            };
+            all.push(Carded {
+                shadow,
+                start,
+                end: start + len,
+                reach: 0,
+            });
+        }
+        reaching(&mut all, 0);
+    }
+
+    /// The starts of the live copies holding any of `[dst, end)`.
+    fn held(dst: u64, end: u64) -> Vec<u64> {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            holding(
+                &CARDED.lock().unwrap_or_else(|e| e.into_inner()),
+                dst,
+                end,
+                &mut held,
+            );
+            held.iter().map(|s| s.start).collect()
+        })
+    }
+
+    fn cleared() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn table_is(starts: [u64; 3], reaches: [u64; 3]) {
+        let all = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(all.iter().map(|c| c.start).collect::<Vec<_>>(), starts);
+        assert_eq!(all.iter().map(|c| c.reach).collect::<Vec<_>>(), reaches);
+    }
+
+    /// Exactly the live copies holding any of the range come, whoever else
+    /// is in the table: one around it, ones beside it, a dead one in the
+    /// way, none at all.
+    #[test]
+    fn what_holds_a_range_is_found_among_all() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // A 1 MiB arena, a buffer inside it, one over its end, one far on,
+        // and a dead one in the way.
+        table(&[
+            (0x1000_0000, 1 << 20, true),
+            (0x1004_0000, 0x1000, true),
+            (0x100F_0000, 0x20000, true),
+            (0x2000_0000, 0x1000, true),
+            (0x1005_0000, 0x1000, false),
+        ]);
+        assert_eq!(held(0x1004_0800, 0x1004_0900), [0x1000_0000, 0x1004_0000]);
+        assert_eq!(held(0x100F_F800, 0x1010_0800), [0x1000_0000, 0x100F_0000]);
+        assert_eq!(held(0x2000_0000, 0x2000_1000), [0x2000_0000]);
+        assert_eq!(
+            held(0x0FF0_0000, 0x3000_0000),
+            [0x1000_0000, 0x1004_0000, 0x100F_0000, 0x2000_0000]
+        );
+        // Up to the arena's end exactly: not it.
+        assert_eq!(held(0x1010_0000, 0x2000_0000), [0x100F_0000]);
+        assert_eq!(held(0x100F_FFFF, 0x1010_0001), [0x1000_0000, 0x100F_0000]);
+        assert!(held(0x1100_0000, 0x2000_0000).is_empty());
+        // The dead one's range: the arena around it, and not it.
+        assert_eq!(held(0x1005_0000, 0x1005_1000), [0x1000_0000]);
+        assert!(held(0x3000_0000, 0x3000_1000).is_empty());
+        assert!(held(0x0, 0x1000_0000).is_empty());
+        table(&[]);
+        assert!(held(0, u64::MAX).is_empty());
+        cleared();
+    }
+
+    /// What is found by the few steps is what the whole table holds, and
+    /// nothing else, whatever the table and the range.
+    #[test]
+    fn what_is_found_is_what_the_table_holds() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut random = 0x1234_5678_9ABC_DEF0u64;
+        let mut below = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) as usize % n
+        };
+        for round in 0..200 {
+            let entries: Vec<(u64, u64, bool)> = (0..below(40))
+                .map(|_| {
+                    let start = below(64) as u64 * 0x10_0000;
+                    (start, 1 + below(0x180_0000) as u64, below(4) != 0)
+                })
+                .collect();
+            table(&entries);
+            for _ in 0..20 {
+                let dst = below(80) as u64 * 0x10_0000 + below(0x1000) as u64;
+                let end = dst + 1 + below(0x200_0000) as u64;
+                let mut truth: Vec<u64> = entries
+                    .iter()
+                    .filter(|&&(start, len, alive)| alive && start < end && dst < start + len)
+                    .map(|&(start, _, _)| start)
+                    .collect();
+                truth.sort_unstable();
+                assert_eq!(held(dst, end), truth, "round {round}: {dst:#x}..{end:#x}");
+            }
+        }
+        cleared();
+    }
+
+    /// Copies come to the table in order of the title memory they are of,
+    /// whatever order they are made in; one gone is taken out as the table
+    /// is asked, and what the rest reach over is made anew.
+    #[test]
+    fn copies_come_in_order_and_the_gone_go() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        cleared();
+        let (a, b, c) = (
+            Shadow::unbacked(0x3000_0000, std::ptr::null_mut(), 0x1000),
+            Shadow::unbacked(0x1000_0000, std::ptr::null_mut(), 0x1000),
+            Shadow::unbacked(0x2000_0000, std::ptr::null_mut(), 0x1000),
+        );
+        for shadow in [&a, &b, &c] {
+            card(shadow);
+        }
+        table_is(
+            [0x1000_0000, 0x2000_0000, 0x3000_0000],
+            [0x1000_1000, 0x2000_1000, 0x3000_1000],
+        );
+        // One that is gone, in the way of the others and reaching far over
+        // them: none the less not in their way.
+        {
+            let mut all = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+            all.insert(
+                1,
+                Carded {
+                    shadow: Weak::new(),
+                    start: 0x1800_0000,
+                    end: 0x2800_2000,
+                    reach: 0,
+                },
+            );
+            reaching(&mut all, 0);
+        }
+        assert!(held(0x2500_0000, 0x2500_1000).is_empty());
+        assert_eq!(held(0x2000_0800, 0x2000_0900), [0x2000_0000]);
+        assert!(card_dirty().is_empty());
+        table_is(
+            [0x1000_0000, 0x2000_0000, 0x3000_0000],
+            [0x1000_1000, 0x2000_1000, 0x3000_1000],
+        );
+        cleared();
+    }
 }
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
@@ -479,14 +728,19 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not.
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
-            continue;
-        }
-        shadow.copy(from, to);
+    let (low, high) = (dst as u64, (dst + len) as u64);
+    let mut sending = SENDING.with(|sending| std::mem::take(&mut *sending.borrow_mut()));
+    {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        holding(&carded, low, high, &mut sending);
     }
+    // (Not under the table's lock: a copy may wait for the card.)
+    for shadow in &sending {
+        let (from, to) = (low.max(shadow.start), high.min(shadow.start + shadow.len));
+        shadow.copy(from as usize, to as usize);
+    }
+    sending.clear();
+    SENDING.with(|kept| *kept.borrow_mut() = sending);
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
@@ -495,7 +749,7 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(|carded| carded.shadow.upgrade())
         .collect()
 }
 
@@ -532,7 +786,91 @@ const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
 
-type Job = Box<dyn FnOnce() + Send>;
+/// What the kept threads ([`wide`]) are to do, and, when someone waits for
+/// it, what it says so done to.
+enum Job {
+    /// Runs once.
+    Once(Box<dyn FnOnce() + Send>, Option<Arc<Left>>),
+    /// Runs the numbers under `n` that are left to whoever is free
+    /// ([`wide_each`]).
+    Each {
+        each: Arc<Each>,
+        left: Option<Arc<Left>>,
+    },
+}
+
+/// What [`wide_each`] gives the threads to do: the numbers under `n`, the
+/// next to whoever is free.
+struct Each {
+    next: AtomicUsize,
+    n: usize,
+    work: Box<dyn Fn(usize) + Send + Sync>,
+}
+
+impl Each {
+    fn go(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                break;
+            }
+            (self.work)(i);
+        }
+    }
+}
+
+/// How many of a [`wide`]'s jobs are not done, and what says that none is.
+struct Left {
+    count: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl Left {
+    /// Waits until every job is done.
+    fn wait(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = self.done.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// A job is done: the count goes down, and the last of them says so.
+fn done(left: &Left) {
+    let mut count = left.count.lock().unwrap_or_else(|e| e.into_inner());
+    *count -= 1;
+    if *count == 0 {
+        left.done.notify_all();
+    }
+}
+
+impl Job {
+    /// Does it, and says so done if someone waits.
+    fn go(self) {
+        let left = match self {
+            Job::Once(once, left) => {
+                once();
+                left
+            }
+            Job::Each { each, left } => {
+                each.go();
+                left
+            }
+        };
+        if let Some(left) = left {
+            done(&left);
+        }
+    }
+
+    /// The same, saying so done to `left`.
+    fn counted(self, left: &Arc<Left>) -> Job {
+        let left = Some(left.clone());
+        match self {
+            Job::Once(once, _) => Job::Once(once, left),
+            Job::Each { each, .. } => Job::Each { each, left },
+        }
+    }
+}
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
@@ -573,7 +911,7 @@ fn workers() -> &'static Workers {
                             }
                         };
                         let _working = crate::timeline::span("a job for another thread");
-                        job();
+                        job.go();
                     }
                 });
         }
@@ -586,25 +924,20 @@ fn workers() -> &'static Workers {
 fn wide(jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
-            job();
+            job.go();
         }
         return;
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new(Left {
+        count: Mutex::new(jobs.len()),
+        done: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back(job.counted(&left));
         }
     }
     workers.more.notify_all();
@@ -615,35 +948,27 @@ fn wide(jobs: Vec<Job>) {
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
         match job {
-            Some(job) => job(),
+            Some(job) => job.go(),
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
+    left.wait();
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    let each = Arc::new(Each {
+        next: AtomicUsize::new(0),
+        n,
+        work: Box::new(work),
+    });
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    work(i);
-                }
-            }) as Job
+    let jobs: Vec<Job> = (0..threads)
+        .map(|_| Job::Each {
+            each: each.clone(),
+            left: None,
         })
         .collect();
     wide(jobs);
@@ -661,13 +986,18 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
         let group = std::mem::take(group);
         if !group.is_empty() {
-            jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-                }
-            }));
+            jobs.push(Job::Once(
+                Box::new(move || {
+                    for (src, dst, len) in group {
+                        // SAFETY: the caller's ranges: a host copy's mapping and
+                        // its snapshot, which do not overlap.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len)
+                        };
+                    }
+                }),
+                None,
+            ));
         }
     };
     for (src, dst, len) in copies {
@@ -723,7 +1053,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, WIDE_JOB, copy_jobs, wide};
+    use super::{Each, Job, WIDE_JOB, copy_jobs, wide, wide_each};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -736,14 +1066,66 @@ mod wide_tests {
             let jobs: Vec<Job> = (0..n)
                 .map(|i| {
                     let ran = ran.clone();
-                    Box::new(move || {
-                        ran.fetch_add(i + 1, Ordering::Relaxed);
-                    }) as Job
+                    Job::Once(
+                        Box::new(move || {
+                            ran.fetch_add(i + 1, Ordering::Relaxed);
+                        }),
+                        None,
+                    )
                 })
                 .collect();
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
         }
+    }
+
+    /// Every number under `n` is worked once, by whoever is free, and
+    /// `wide_each` returns only when all are: a job to each thread, none
+    /// made for a number.
+    #[test]
+    fn every_number_is_worked_once() {
+        for n in [0usize, 1, 2, 3, 7, 8, 100, 5_000] {
+            let worked: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+            let sum = Arc::new(AtomicUsize::new(0));
+            let worked_ = worked.clone();
+            wide_each(n, move |i| {
+                worked_[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(
+                worked[..n].iter().all(|w| w.load(Ordering::Relaxed) == 1),
+                "{n} numbers"
+            );
+            let sum_ = sum.clone();
+            wide_each(n, move |i| {
+                sum_.fetch_add(i + 1, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} numbers");
+        }
+    }
+
+    /// A job of numbers that is waited for says so done once for each
+    /// thread that took it, and what waits is let go.
+    #[test]
+    fn counted_jobs_say_done() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let left = Arc::new(super::Left {
+            count: std::sync::Mutex::new(1),
+            done: std::sync::Condvar::new(),
+        });
+        let each = Arc::new(Each {
+            next: AtomicUsize::new(0),
+            n: 10,
+            work: Box::new({
+                let ran = ran.clone();
+                move |i| {
+                    ran.fetch_add(i + 1, Ordering::Relaxed);
+                }
+            }),
+        });
+        Job::Each { each, left: None }.counted(&left).go();
+        left.wait();
+        assert_eq!(ran.load(Ordering::Relaxed), 55);
     }
 
     /// Copies cut into jobs copy every byte once: long ones, short ones
@@ -777,12 +1159,11 @@ mod wide_tests {
     }
 }
 
-/// The runs of bytes where `now` differs from `was` (of one length), as
-/// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+/// The runs of bytes where `now` differs from `was` (of one length), each
+/// given to `run` as (offset, bytes) in order: every differing byte is in
+/// a run and no equal byte is.
+fn changed_runs(now: &[u8], was: &[u8], mut run: impl FnMut(usize, usize)) {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, many at a time while they last (a page looked at
@@ -803,8 +1184,15 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        run(first, i - first);
     }
+}
+
+/// [`changed_runs`] as a list (tests).
+#[cfg(test)]
+fn changed_runs_list(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    changed_runs(now, was, |at, n| runs.push((at, n)));
     runs
 }
 
@@ -820,11 +1208,11 @@ pub(crate) fn send_stats() -> [u64; 4] {
 }
 
 /// The dwords (of title memory from `at` on) where `merged` differs from
-/// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
-/// lie between.
-fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (from, n) in changed_runs(merged, title) {
+/// `title`, as (offset, bytes) in order in `runs` (emptied first), joined
+/// where at most `gap` bytes lie between.
+fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize, runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    changed_runs(merged, title, |from, n| {
         // Shaders write dwords: the whole of each.
         let lo = ((at + from) & !3).max(at) - at;
         let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
@@ -832,33 +1220,33 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
             Some((a, len)) if lo <= *a + *len + gap => *len = (*len).max(hi - *a),
             _ => runs.push((lo, hi - lo)),
         }
-    }
-    runs
+    });
 }
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{changed_runs, dword_runs};
+    use super::{changed_runs, changed_runs_list, dword_runs};
 
     /// Whole dwords around every changed byte and no other, whatever the
     /// alignment; small gaps joined only when asked.
     #[test]
     fn dword_runs_hold_the_dwords_that_changed() {
         let title: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
+        let (mut runs, mut joined) = (Vec::new(), Vec::new());
         for at in [0x1000usize, 0x1001, 0x1002, 0x1003] {
             for changes in [vec![0], vec![199], vec![5, 6], vec![8, 12, 40, 41, 43, 120]] {
                 let mut merged = title.clone();
                 for &c in &changes {
                     merged[c] ^= 0x55;
                 }
-                let runs = dword_runs(at, &title, &merged, 0);
+                dword_runs(at, &title, &merged, 0, &mut runs);
                 let held: Vec<usize> = runs.iter().flat_map(|&(a, n)| a..a + n).collect();
                 let mut expect: Vec<usize> = (0..200)
                     .filter(|i| changes.iter().any(|c| (at + c) / 4 == (at + i) / 4))
                     .collect();
                 expect.dedup();
                 assert_eq!(held, expect, "{at:#x} {changes:?}");
-                let joined = dword_runs(at, &title, &merged, 32);
+                dword_runs(at, &title, &merged, 32, &mut joined);
                 assert!(joined.len() <= runs.len());
                 assert!(
                     runs.iter()
@@ -866,7 +1254,8 @@ mod merge_tests {
                 );
             }
         }
-        assert!(dword_runs(0, &title, &title, 0).is_empty());
+        dword_runs(0, &title, &title, 0, &mut runs);
+        assert!(runs.is_empty());
     }
 
     /// What looking at a page that did not change costs, against the look
@@ -894,10 +1283,11 @@ mod merge_tests {
                 .fold(f64::MAX, f64::min)
         };
         let runs = || {
-            drop(std::hint::black_box(changed_runs(
+            changed_runs(
                 std::hint::black_box(&a),
                 std::hint::black_box(&b),
-            )))
+                |_, _| std::hint::black_box(()),
+            );
         };
         println!(
             "64 KiB that are the same: {:.1} us by eights, {:.1} us now",
@@ -925,7 +1315,7 @@ mod merge_tests {
             for &at in &changes {
                 now[at] ^= 0x41;
             }
-            let runs = changed_runs(&now, &was);
+            let runs = changed_runs_list(&now, &was);
             let mut put = was.clone();
             let mut held = Vec::new();
             for &(at, n) in &runs {
@@ -941,7 +1331,7 @@ mod merge_tests {
                 "{changes:?}"
             );
         }
-        assert!(changed_runs(&[], &[]).is_empty());
+        assert!(changed_runs_list(&[], &[]).is_empty());
     }
 }
 
@@ -1065,6 +1455,20 @@ struct Stale {
 
 thread_local! {
     static STALE: std::cell::RefCell<Stale> = std::cell::RefCell::new(Stale::default());
+}
+
+/// What [`Shadow::take`] works with, kept from one taking to the next: a
+/// page of title memory as read, the dwords of it that changed, and the
+/// offsets of the copy that changed over the taking.
+#[derive(Default)]
+struct Taking {
+    title: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    sends: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static TAKING: std::cell::RefCell<Taking> = std::cell::RefCell::new(Taking::default());
 }
 
 /// Copies of windows outside buffers let go since the start, and their
@@ -1653,17 +2057,16 @@ impl Shadow {
     /// `changes_only` the dwords that changed (`known`: the copy held it
     /// before; else all of it goes up).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         if !self.changes_only.load(Ordering::Relaxed) {
             return self.copy(from, to);
         }
         let whole = !known;
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
+        TAKING.with_borrow_mut(|taking| {
+            let Taking { title, runs, sends } = taking;
             title.resize(PAGE, 0);
+            sends.clear();
+            let (mut compared, mut same, mut up, mut count) = (0u64, 0u64, 0u64, 0u64);
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -1675,26 +2078,32 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let runs = if whole {
-                    vec![(0, n)]
+                if whole {
+                    held.copy_from_slice(title);
+                    sends.push((at - start, n));
+                    (up, count) = (up + n as u64, count + 1);
                 } else {
-                    dword_runs(at, held, title, 0)
-                };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    dword_runs(at, title, held, 0, runs);
+                    for &(a, len) in runs.iter() {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        sends.push((at - start + a, len));
+                    }
+                    if runs.is_empty() {
+                        same += n as u64;
+                    }
+                    up += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                    count += runs.len() as u64;
                 }
-                self.card_changed_runs(
-                    runs.iter()
-                        .map(|&(a, len)| (at - start + a, at - start + a + len)),
-                );
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                compared += n as u64;
                 at += n;
             }
+            SEND[0].fetch_add(compared, Ordering::Relaxed);
+            SEND[1].fetch_add(same, Ordering::Relaxed);
+            SEND[2].fetch_add(up, Ordering::Relaxed);
+            SEND[3].fetch_add(count, Ordering::Relaxed);
+            // (Once for all its pages: what takes the list sees them or
+            // finds it set.)
+            self.card_changed_runs(sends.iter().copied());
         });
         to - from
     }
@@ -1939,13 +2348,23 @@ fn card_reads(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // What this thread remembers is as good here: a copy made is one.
+    if let Some(shadow) = found(address, len) {
+        return card_reads(Some(shadow), address, len);
+    }
     let end = address.checked_add(len.max(1))?;
-    let found = buffers_read()
+    let map = buffers_read();
+    let found = map
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
         .find(|(_, e)| e.end >= end)
         .and_then(|(_, e)| e.shadow.clone());
+    // (Nobody changes the map while this lock is held.)
+    if let Some(shadow) = &found {
+        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+    }
+    drop(map);
     card_reads(found, address, len)
 }
 
@@ -2180,10 +2599,7 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         on_card,
     });
     let shadow = Arc::new(shadow);
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+    card(&shadow);
     Some(shadow)
 }
 
