@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+mod asking_ranges;
+use asking_ranges::AskingRanges;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -551,7 +554,7 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+static ASKING: (Mutex<AskingRanges>, Condvar) = (Mutex::new(AskingRanges::new()), Condvar::new());
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
@@ -559,16 +562,16 @@ struct Asking(usize, usize);
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| a < last && first < b) {
+        if held.overlaps_range(first, last) {
             held = waited(0, || {
                 let mut held = held;
-                while held.iter().any(|&(a, b)| a < last && first < b) {
+                while held.overlaps_range(first, last) {
                     held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
         }
-        held.push((first, last));
+        held.insert_range(first, last);
         Asking(first, last)
     }
 
@@ -581,9 +584,7 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
-        }
+        held.remove_range(self.0, self.1);
         drop(held);
         ASKING.1.notify_all();
     }
@@ -598,49 +599,22 @@ fn scoped_ahead_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_AHEAD_SCOPED"))
 }
 
-/// Whether `[first, last)` overlaps any sorted, coalesced interval.
-fn overlaps_asking(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
-    ranges
-        .get(ranges.partition_point(|&(_, end)| end <= first))
-        .is_some_and(|&(start, _)| start < last)
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_asking_excludes_adjacent_pages_but_covers_the_query_gap() {
-    let runs = [(2, 14), (20, 40)];
-    for (first, last, expected) in [(0, 2, false), (4, 8, true), (14, 20, false), (13, 21, true), (40, 41, false)] {
-        assert_eq!(overlaps_asking(&runs, first, last), expected);
-    }
-}
-
 struct AheadAsking(Vec<(usize, usize)>);
 
 impl AheadAsking {
-    fn hold(mut ranges: Vec<(usize, usize)>) -> Self {
-        ranges.sort_unstable();
-        let mut union: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (first, last) in ranges {
-            if let Some((_, end)) = union.last_mut() && first <= *end {
-                *end = (*end).max(last);
-            } else {
-                union.push((first, last));
-            }
-        }
+    fn hold(ranges: Vec<(usize, usize)>) -> Self {
+        let union = AskingRanges::normalize_batch(ranges);
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        let overlaps = |held: &[(usize, usize)]| {
-            held.iter().any(|&(first, last)| overlaps_asking(&union, first, last))
-        };
-        if overlaps(&held) {
+        if held.overlaps_batch(&union) {
             held = waited(0, || {
                 let mut held = held;
-                while overlaps(&held) {
+                while held.overlaps_batch(&union) {
                     held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
         }
-        held.extend_from_slice(&union);
+        held.insert_batch(&union);
         Self(union)
     }
 }
@@ -648,7 +622,7 @@ impl AheadAsking {
 impl Drop for AheadAsking {
     fn drop(&mut self) {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|range| self.0.binary_search(range).is_err());
+        held.remove_batch(&self.0);
         drop(held);
         ASKING.1.notify_all();
     }
@@ -755,24 +729,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        if k - i >= 2 {
-            runs.push((i..k, (first, last)));
-        }
-        i = k;
-    }
+    let runs = asking_ranges::build_ahead_runs(&pieces, AHEAD_GAP, AHEAD_MAX);
     // Even an empty run list supersedes the previous ahead journal entry.
     // Keep the original hold and publication in that case.
     let scoped = !held && !runs.is_empty() && scoped_ahead_on();
