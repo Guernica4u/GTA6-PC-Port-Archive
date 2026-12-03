@@ -271,6 +271,31 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
+/// The key that opens the settings menu (`VICTORY_MENU_KEY`, F1 by default).
+fn menu_key() -> u16 {
+    static KEY: OnceLock<u16> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MENU_KEY").unwrap_or_default();
+        parse_menu_key(&raw).unwrap_or(VK_F1)
+    })
+}
+
+fn parse_menu_key(raw: &str) -> Option<u16> {
+    let name = raw.trim().to_ascii_uppercase();
+    let number = name.strip_prefix('F')?.parse::<u16>().ok()?;
+    (1..=12).contains(&number).then(|| VK_F1 + number - 1)
+}
+
+/// The configured key, for the panel and menu hints.
+fn menu_key_label() -> String {
+    let key = menu_key();
+    if (VK_F1..=VK_F1 + 11).contains(&key) {
+        format!("F{}", key - VK_F1 + 1)
+    } else {
+        "F1".to_string()
+    }
+}
+
 fn foreground_is_ours() -> bool {
     let mut process = 0;
     // SAFETY: plain foreground-window query.
@@ -357,11 +382,19 @@ impl MenuKeys {
             self.held = 0;
             return;
         }
-        const KEYS: [u16; 9] = [
-            VK_F1, VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_DELETE, VK_RETURN, VK_F10,
+        let keys: [u16; 9] = [
+            menu_key(),
+            VK_ESCAPE,
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+            VK_DELETE,
+            VK_RETURN,
+            VK_F10,
         ];
         let mut held = 0u16;
-        for (i, &vk) in KEYS.iter().enumerate() {
+        for (i, &vk) in keys.iter().enumerate() {
             if key_down(vk) {
                 held |= 1 << i;
             }
@@ -375,6 +408,17 @@ impl MenuKeys {
         let open = guard.is_some();
         let toggled = pressed & 1 != 0 || (open && pressed & 2 != 0);
         if toggled {
+            if open {
+                // Closing the menu saves what was changed; F10 is only needed to
+                // restart the game so the values apply.
+                if let Some(m) = guard.as_ref() {
+                    if let Some(path) = menu_file() {
+                        if let Err(e) = m.save(&path) {
+                            tracing::warn!(error = %e, "menu: settings not saved on close");
+                        }
+                    }
+                }
+            }
             menu::set_open(!open);
         }
         if toggled {
@@ -1359,7 +1403,10 @@ impl GdiSurface {
             c1 + 3,
             r(12) + 1,
             col_w,
-            "F3 hide Shift+F3 compact F1 Config",
+            &format!(
+                "F3 hide Shift+F3 compact {} Config",
+                menu_key_label()
+            ),
             COL_DIM,
         );
         self.text(
@@ -1706,11 +1753,14 @@ impl GdiSurface {
             self.text(self.font_reg, 9, y + 52, wide - 18, &note, COL_GREEN);
         }
         let footer = if saved {
-            "Up/Down select  Left/Right change  Del reset  Enter apply  F10 save and restart  F1 close"
+            format!(
+                "Up/Down select  Left/Right change  Del reset  Enter apply  F10 save and restart  {} close (saves)",
+                menu_key_label()
+            )
         } else {
-            "VICTORY_MENU_FILE is not set: changes are not saved"
+            "VICTORY_MENU_FILE is not set: changes are not saved".to_string()
         };
-        self.text(self.font_reg, 9, y + 68, wide - 18, footer, COL_DIM);
+        self.text(self.font_reg, 9, y + 68, wide - 18, &footer, COL_DIM);
         self.text(
             self.font_reg,
             9,
