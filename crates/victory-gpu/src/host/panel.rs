@@ -2098,6 +2098,15 @@ mod tests {
             sys_avail: g(if stress { 1.52 } else { 9.71 }),
             commit_left: g(if stress { 3.4 } else { 16.9 }),
             mem_load_pct: if stress { 97 } else { 68 },
+            read_map_active: true,
+            read_map_bytes: g(if stress { 4.0 } else { 1.5 }),
+            read_map_pieces: if stress { 4096 } else { 1536 },
+            read_map_hits: if stress { 900 } else { 300 },
+            read_map_misses: if stress { 120 } else { 40 },
+            read_map_hit_us: if stress { 200 } else { 80 },
+            read_map_miss_us: if stress { 5000 } else { 1200 },
+            read_map_reading_ms: if stress { 12_000 } else { 3_000 },
+            read_map_reading_now: stress,
             bars_ms: bars,
         }
     }
