@@ -4,6 +4,8 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+mod shadow;
+
 const TICK: Duration = Duration::from_millis(200);
 const COLD: u8 = 150;
 const NEVER: u64 = 600;
@@ -180,7 +182,7 @@ mod access {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccessRanking {
     Off,
     Shadow,
@@ -613,14 +615,23 @@ fn govern() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     let mut ticks = 0u64;
     let mut budget = most();
+    let mode = access_ranking();
+    let mut study = (mode == AccessRanking::Shadow).then(shadow::Study::default);
+    tracing::info!(?mode, "physical page promotion ranking");
     loop {
         std::thread::sleep(TICK);
         ticks += 1;
-        tick(ticks, &mut budget);
+        tick(ticks, &mut budget, study.as_mut());
+        if let Some(study) = &mut study {
+            study.finish_windows(crate::host::now_ms().saturating_add(1));
+            if ticks.is_multiple_of(25) {
+                study.report();
+            }
+        }
     }
 }
 
-fn tick(ticks: u64, budget: &mut usize) {
+fn tick(ticks: u64, budget: &mut usize, study: Option<&mut shadow::Study>) {
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let active = || {
         pools
@@ -836,6 +847,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             &mut remaining,
         ) * K64 as u64;
     }
+    let mut shadow_selection = None;
     count(WAITING, up.len() as u64);
     if !pressed && moves() {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
@@ -882,6 +894,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                     plan_us = started.elapsed().as_micros() as u64,
                     "physical page promotion ranking shadow"
                 );
+                shadow_selection = Some(ranked);
             }
         }
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
@@ -916,6 +929,19 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
         }
     }
+    let mut events = study.as_ref().map(|_| {
+        let warm_runs = plan
+            .iter()
+            .filter(|(_, _, what)| *what == UP && shadow_selection.is_some())
+            .map(|(runs, _, _)| runs.len())
+            .sum();
+        let planned_pages = plan
+            .iter()
+            .flat_map(|(runs, _, _)| runs)
+            .map(|run| run.2)
+            .sum();
+        shadow::Events::new(warm_runs, planned_pages)
+    });
     let mut moved = 0u64;
     let pass_ms = crate::host::now_ms() + 1;
     let moving = lazy::moving();
@@ -929,11 +955,23 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
             moved += n as u64;
             count(what, n as u64);
+            if what == UP
+                && shadow_selection.is_some()
+                && let Some(events) = &mut events
+            {
+                events.warm_runs.push((id, first, n));
+            }
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
                 } else {
-                    returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                    returned(
+                        &paged.promoted[index],
+                        (id, index),
+                        pass_ms,
+                        what == DOWN_TOUCHED,
+                        events.as_mut(),
+                    );
                     if what == DOWN_TOUCHED {
                         strike(paged, index);
                     }
@@ -944,7 +982,13 @@ fn tick(ticks: u64, budget: &mut usize) {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                     if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
                         count(DOWN_TOUCHED, 1);
-                        returned(paged, index, pass_ms, true);
+                        returned(
+                            &paged.promoted[index],
+                            (id, index),
+                            pass_ms,
+                            true,
+                            events.as_mut(),
+                        );
                         strike(paged, index);
                     }
                 }
@@ -978,12 +1022,24 @@ fn tick(ticks: u64, budget: &mut usize) {
     if adaptive() {
         *budget = next_budget(*budget, most(), move_us, interval_us);
     }
+    if let (Some(study), Some(events)) = (study, events) {
+        study.observe(pass_ms, shadow_selection, events);
+    }
 }
 
-fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
-    let at = paged.promoted[index].swap(0, Ordering::Relaxed);
+fn returned(
+    promoted: &AtomicU64,
+    page: (usize, usize),
+    now_ms: u64,
+    touched: bool,
+    events: Option<&mut shadow::Events>,
+) {
+    let at = promoted.swap(0, Ordering::Relaxed);
     if touched && at != 0 && now_ms - at <= QUICK_MS {
         count(QUICK_RETURN, 1);
+        if let Some(events) = events {
+            events.quick.push((at, page));
+        }
     }
 }
 
@@ -991,6 +1047,23 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
 mod tests {
     use super::residency_ranking::promotion_weight;
     use super::*;
+
+    #[test]
+    fn only_a_first_cpu_demotion_within_two_seconds_enters_the_shadow_sample() {
+        let stamp = AtomicU64::new(100);
+        let mut events = shadow::Events::new(0, 4);
+        for (page, now, cpu) in [
+            (0, 100, true),
+            (1, 2100, true),
+            (2, 2101, true),
+            (3, 150, false),
+        ] {
+            stamp.store(100, Ordering::Relaxed);
+            returned(&stamp, (1, page), now, cpu, Some(&mut events));
+            returned(&stamp, (1, page), now, true, Some(&mut events));
+        }
+        assert_eq!(events.quick, vec![(100, (1, 0)), (100, (1, 1))]);
+    }
 
     #[test]
     fn cpu_evidence_lowers_priority_then_expires() {

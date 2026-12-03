@@ -70,6 +70,75 @@ diagnostics run for timing attribution. `VICTORY_BENCH=rt` is the PortWatch
 comparison preset with FSR at 4K output. Use `play` with verified internal
 resolution for native comparisons.
 
+### Test CPU-aware RAM-to-VRAM promotion
+
+This experimental branch builds on [#303](https://github.com/lobomfz/VIctory-xmem/pull/303).
+When eligible pages outnumber available promotion slots, the alternative gives
+less weight to pages recently touched or read back by the CPU. The question is
+whether this avoids transfers that the page mover soon reverses and whether
+that helps frame time on your system.
+
+Build once in a VIctory checkout already configured with patched RADV and Wine.
+Use that executable for every run.
+
+```sh
+git fetch https://github.com/lucalocastro/VIctory-xmem.git codex/page-ranking-validation
+git switch --detach FETCH_HEAD
+PROFILE=diag ./build.sh
+export EXE="$PWD/target/x86_64-pc-windows-msvc/diag/victory.exe"
+```
+
+For the high-pressure follow-up to #303, choose a scene or adapter where the
+residency log shows pages waiting for room. Record `card_mb_for_title` and the
+waiting count. This revision uses a fixed host reserve. The proposed
+`VICTORY_CARD_KEPT_MB` override is unavailable on this base.
+
+Warm up once. Reload the same save and drive the same route for about three
+minutes each time. Keep resolution, RT, driver and paging budget fixed. The
+helper below writes a separate log for each session, including failed runs.
+
+```sh
+rank_run() {
+  mkdir -p local/run
+  ./run.sh play VICTORY_PAGES=1 VICTORY_FIDELITYFX_FRAMEGEN=0 VICTORY_LOG=info \
+    LSFGVK_PROFILE= LSFG_PROCESS= VICTORY_POOL_ACCESS=0 VICTORY_POOL_ACCESS_RANK="$1" \
+    >"local/run/ranking-$2.log" 2>&1
+}
+rank_run shadow shadow
+grep 'page ranking outcomes' local/run/ranking-shadow.log | tail -1
+```
+
+Shadow uses the usual promotion order. In passes where slots ran short it
+tracks successful hot-page promotions in two groups. Divide `deferred_quick` by
+`deferred_promoted` for the pages the alternative would have left in RAM.
+Divide `kept_quick` by `kept_promoted` for pages both policies chose. A quick
+return is a successful CPU-triggered demotion within two seconds of promotion.
+The cumulative counters include only completed two-second windows. A zero
+denominator means no sample for that group. A higher deferred rate suggests
+the ranking identifies short-lived promotions. The benefit of the pages that
+would take their place requires a run with ranking enabled.
+
+For frame timing, run the usual order (A) and the alternative order (B) on the
+same build. Running the second pair in reverse order helps reduce warm-up bias.
+
+```sh
+rank_run 0 A1
+rank_run 1 B1
+rank_run 1 B2
+rank_run 0 A2
+for label in A1 B1 B2 A2; do
+  echo "$label"
+  bash tools/session-fps.sh "local/run/ranking-$label.log"
+done
+```
+
+Share the shadow counters, the four summaries, GPU/VRAM, CPU, driver, RT,
+resolution and any stutter, rendering errors or crashes. Keep the four logs
+for checking the residency lines (pages promoted and quick returns).
+The frame summaries use five-second averages. If you also record individual
+frame times, include the 99th percentile for each run. Use A and B to compare
+frame times since shadow performs extra bookkeeping.
+
 ### Native graphics and shader passes
 
 With `VICTORY_NATIVE_GRAPHICS=1`, native `0x1c8` pipelines cache variants by
