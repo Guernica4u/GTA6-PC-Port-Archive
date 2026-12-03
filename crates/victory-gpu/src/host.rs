@@ -7721,19 +7721,6 @@ const BUFFERS: u32 = 2;
 // Pacing comes from the present's place in the stream; at 1 the compositor's throttling of a hidden window blocks the sender.
 const DIRECT_SYNC_INTERVAL: u32 = 0;
 
-fn present_clock_needed(timing: bool, adaptive: bool, streaming: bool) -> bool {
-    timing || adaptive || streaming
-}
-
-#[cfg(test)]
-#[test]
-fn texture_streaming_activates_the_present_clock_independently() {
-    assert!(present_clock_needed(false, false, true));
-    assert!(present_clock_needed(false, true, false));
-    assert!(present_clock_needed(true, false, false));
-    assert!(!present_clock_needed(false, false, false));
-}
-
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -8767,7 +8754,12 @@ impl Host {
             let timing = crate::framegen::PresentTiming::enabled();
             let adaptive = crate::um::residency::adaptive();
             let streaming = crate::draw::adaptive_texture_stream();
-            let started = present_clock_needed(timing, adaptive, streaming).then(std::time::Instant::now);
+            let started = crate::descriptor::stream_policy::present_clock_needed(
+                timing,
+                adaptive,
+                streaming,
+            )
+            .then(std::time::Instant::now);
             // The proxy paces generated frames against the display.
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
             let kind = if generated { "proxy" } else { "real" };

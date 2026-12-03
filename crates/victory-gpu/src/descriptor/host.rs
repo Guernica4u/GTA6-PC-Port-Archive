@@ -955,8 +955,8 @@ pub(crate) struct TextureQueue {
     active: std::collections::HashSet<u32>,
     release_frame: Option<u64>,
     last_woken: (u64, u32),
-    /// Last slot inspected by the optional frame-budgeted streamer.
-    stream_cursor: Option<u32>,
+    /// Incremental cursor over `by_due` for the optional frame-budgeted streamer.
+    stream_cursor: crate::descriptor::stream_policy::DueCursor,
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
@@ -1023,24 +1023,21 @@ impl Drop for TextureLease<'_> {
 
 impl TextureQueue {
     fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        const MOST: usize = 32;
-        let next = self.stream_cursor.map_or(Unbounded, Excluded);
-        let mut visited = 0;
-        let mut found = None;
-        let wrap = self.stream_cursor.into_iter().flat_map(|last| {
-            self.slots.range((Unbounded, Included(last)))
-        });
-        for (&slot, waiting) in self.slots.range((next, Unbounded)).chain(wrap).take(remaining.min(MOST)) {
-            visited += 1;
-            self.stream_cursor = Some(slot);
-            if waiting.due <= frame && !self.active.contains(&slot) && !self.held.contains_key(&slot) {
-                let age = frame.saturating_sub(waiting.due.max(waiting.written));
-                found = Some((slot, waiting.write, age));
-                break;
-            }
-        }
-        (found, visited)
+        use crate::descriptor::stream_policy::STREAM_STEP_MAX;
+        let active = &self.active;
+        let held = &self.held;
+        let slots = &self.slots;
+        self.stream_cursor
+            .next_due(&self.by_due, frame, remaining, STREAM_STEP_MAX, |_due, slot| {
+                if active.contains(&slot) || held.contains_key(&slot) {
+                    return None;
+                }
+                let waiting = slots.get(&slot)?;
+                (waiting.due <= frame).then(|| {
+                    let age = frame.saturating_sub(waiting.due.max(waiting.written));
+                    (slot, waiting.write, age)
+                })
+            })
     }
 
     fn forget_hold(&mut self, index: u32) {
@@ -1351,17 +1348,17 @@ impl TextureQueue {
 
 #[cfg(test)]
 #[test]
-fn background_cursor_progresses_through_future_slots_and_wraps_to_overdue_slots() {
+fn background_cursor_skips_future_slots_via_due_index_and_wraps_to_overdue_slots() {
     let mut q = TextureQueue::default();
     for slot in 1..=96 {
         q.written(slot, 1, if slot == 4 || slot == 89 { 1 } else { 100 }, false);
     }
     q.active.insert(4);
-    assert_eq!(q.stream_next(50, 96), (None, 32));
-    assert_eq!(q.stream_next(50, 96), (None, 32));
-    assert_eq!(q.stream_next(50, 96), (Some((89, 89, 49)), 25));
+    assert_eq!(q.stream_next(50, 96), (Some((89, 89, 49)), 2));
     q.active.remove(&4);
-    assert_eq!(q.stream_next(50, 96), (Some((4, 4, 49)), 11));
+    assert_eq!(q.stream_next(50, 96), (Some((4, 4, 49)), 1));
+    assert_eq!(q.stream_next(40, 96), (Some((4, 4, 39)), 1));
+    assert_eq!(q.stream_next(50, 0), (None, 0));
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2212,19 +2209,41 @@ impl HostHeap {
         (order, census)
     }
 
-    /// Mandatory material lookups without a background queue walk.
+    /// Mandatory material lookups plus indexed due-queue census without scanning future slots.
     pub(crate) fn texture_stream_priority(
         &self,
         frame: u64,
         wanted: &[(u32, u64)],
-    ) -> (Vec<(u32, u64)>, usize) {
+    ) -> (Vec<(u32, u64)>, crate::descriptor::stream_policy::StreamQueueStats) {
         let q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = wanted.iter().filter_map(|&(slot, stamp)| {
-            let w = q.slots.get(&slot)?;
-            (w.due <= frame && w.write <= stamp && !q.held.contains_key(&slot))
-                .then_some((slot, w.write))
-        }).collect();
-        (ready, q.slots.len())
+        let ready = wanted
+            .iter()
+            .filter_map(|&(slot, stamp)| {
+                let w = q.slots.get(&slot)?;
+                (w.due <= frame && w.write <= stamp && !q.held.contains_key(&slot))
+                    .then_some((slot, w.write))
+            })
+            .collect();
+        let total_slots = q.slots.len();
+        let (due_sample, backlog, scan_cap) =
+            crate::descriptor::stream_policy::sample_due(&q.by_due, total_slots, frame);
+        let oldest_overdue = q
+            .by_due
+            .first()
+            .filter(|&&(due, _)| due <= frame)
+            .and_then(|&(_, slot)| q.slots.get(&slot))
+            .map_or(0, |w| frame.saturating_sub(w.due.max(w.written)));
+        (
+            ready,
+            crate::descriptor::stream_policy::StreamQueueStats {
+                total_slots,
+                due_sample,
+                backlog,
+                scan_cap,
+                kinds: q.kinds,
+                oldest_overdue,
+            },
+        )
     }
 
     pub(crate) fn texture_stream_next(
