@@ -243,8 +243,9 @@ VICTORY_SKIP_INTRO=
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=
 
-# Processes that prepare the pipelines, 1 to 64. Unset: two thirds of the
-# logical processors, at most 16, as many as the memory takes.
+# Processes that prepare the pipelines, 1 to 64. Unset: half the logical
+# processors, at most 16, as many as the memory takes. Too many can stall
+# preparation on some systems: lower this if workers stop making progress.
 VICTORY_WARM_JOBS=
 
 # 1: sync each prepared pipeline's file to the disk as it is written (slower;

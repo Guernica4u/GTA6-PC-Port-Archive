@@ -108,8 +108,14 @@ kept.
 | `VICTORY_SKIP_BINK` | unset | 1, all | `1`: skips one-time movies. `all`: also skips looping menu backgrounds, which stay dark |
 | `VICTORY_SKIP_INTRO` | unset | 0, 1 | Skips only the intro movie |
 | `VICTORY_WARM` | unset | 0, 1 | `0`: no pipeline preparation before start |
-| `VICTORY_WARM_JOBS` | unset | 1 to 64 | Pipeline preparation processes. Unset: two thirds of logical processors, at most 16, limited by memory |
+| `VICTORY_WARM_JOBS` | unset | 1 to 64 | Pipeline preparation processes. Unset: half the logical processors, at least 1 and at most 16, limited by memory |
 | `VICTORY_WARM_SYNC` | unset | 0, 1 | `1`: syncs each prepared pipeline file to disk (slower) |
+
+A preparation worker can use two CPU threads. Too many processes can stall
+preparation on some systems; if workers stop making progress, lower
+`VICTORY_WARM_JOBS` (for example, to 10). An explicit value overrides the CPU
+and memory limits of the default. For standalone `victory warm`, `--jobs`
+takes precedence over `VICTORY_WARM_JOBS`.
 
 ### Textures and glass
 
