@@ -134,7 +134,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v2");
+            bytes.extend_from_slice(b"bounded guest global load clusters v3");
         }
         bytes
     });

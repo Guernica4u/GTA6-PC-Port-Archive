@@ -4916,6 +4916,12 @@ impl<'a> Lower<'a> {
     /// guards not already available in this block use ordinary lowering.
     fn try_guest_load_cluster(&mut self, b: usize, i: usize) -> usize {
         const MOST: usize = 8;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ClusterBase {
+            V64([Value; 2]),
+            Saddr { saddr: [Value; 2], voff: Value },
+        }
+
         if self.s.pixel || self.sick || self.loop_probe || self.fault_tag.is_some()
             || crate::spill::is_spilled(self.x.native) || self.idx.sections.contains_key(&b)
         {
@@ -4937,7 +4943,7 @@ impl<'a> Lower<'a> {
             let Fields::Flat {
                 dst: Some(Operand::Vector { reg: dst, .. }),
                 addr: Some(Operand::Vector { reg: src, .. }),
-                saddr: None | Some(Operand::Scalar { code: NULL, .. }),
+                saddr,
                 offset,
                 cache,
                 lds: false,
@@ -4948,16 +4954,55 @@ impl<'a> Lower<'a> {
             if cache != Default::default() || dst.checked_add(n - 1).is_none() {
                 return None;
             }
-            Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?],
-                  i32::from(offset), dst, n))
+            let base = match saddr {
+                None | Some(Operand::Scalar { code: NULL, .. }) => ClusterBase::V64([
+                    inst.read(Reg::V(src))?,
+                    inst.read(Reg::V(src.checked_add(1)?))?,
+                ]),
+                Some(Operand::Scalar { code, .. }) => ClusterBase::Saddr {
+                    saddr: [
+                        inst.read(Reg::S(code))?,
+                        inst.read(Reg::S(code.checked_add(1)?))?,
+                    ],
+                    voff: inst.read(Reg::V(src))?,
+                },
+                _ => return None,
+            };
+            Some((base, i32::from(offset), dst, n))
         };
         let Some((base, offset, ..)) = info(i) else {
             return 0;
         };
-        let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
-            (self.vals.get(&base[0]), self.vals.get(&base[1]))
-        else {
-            return 0;
+        let (addr_lo, addr_hi, saddr_pair, (bits, residue)) = match base {
+            ClusterBase::V64([v0, v1]) => {
+                let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
+                    (self.vals.get(&v0), self.vals.get(&v1))
+                else {
+                    return 0;
+                };
+                let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+                (lo, hi, None, (bits, residue))
+            }
+            ClusterBase::Saddr {
+                saddr: [s0, s1],
+                voff,
+            } => {
+                let (Some(&Val::I32(blo)), Some(&Val::I32(bhi)), Some(&Val::I32(voff_v))) =
+                    (self.vals.get(&s0), self.vals.get(&s1), self.vals.get(&voff))
+                else {
+                    return 0;
+                };
+                let (b_bits, b_res) = self.s.m.low_bits_of(blo, 8);
+                let (v_bits, v_res) = self.s.m.low_bits_of(voff_v, 8);
+                let bits = b_bits.min(v_bits);
+                let low_mask = if bits == 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << bits) - 1
+                };
+                let residue = b_res.wrapping_add(v_res) & low_mask;
+                (blo, bhi, Some(voff_v), (bits, residue))
+            }
         };
         let mask = self.x.st.guards[b][i];
         if mask.is_some_and(|mask| {
@@ -4965,7 +5010,6 @@ impl<'a> Lower<'a> {
         }) {
             return 0;
         }
-        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
         let mut loads = [(0, 0, 0); MOST];
         let mut count = 0;
         let mut end = offset;
@@ -4997,13 +5041,30 @@ impl<'a> Lower<'a> {
         // lowered values and a cached or constant guard are used below.
         self.local_ok = false;
         self.mask_ok = self.mask_data == MaskData::Console;
-        for value in base {
+        let base_vals = match base {
+            ClusterBase::V64([v0, v1]) => [Some(v0), Some(v1), None],
+            ClusterBase::Saddr {
+                saddr: [s0, s1],
+                voff,
+            } => [Some(s0), Some(s1), Some(voff)],
+        };
+        for value in base_vals.into_iter().flatten() {
             if self.phi_at.contains_key(&value) {
                 self.read_phis.insert(value);
             }
         }
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
+        let (lo, hi) = if let Some(voff_v) = saddr_pair {
+            let c = self.cur;
+            let sum = self.s.m.bin(c, Bin::Add, addr_lo, voff_v);
+            let carry = self.s.m.cmp(c, pred::IULT, sum, addr_lo);
+            let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
+            let hi = self.s.m.bin(c, Bin::Add, addr_hi, carry);
+            (sum, hi)
+        } else {
+            (addr_lo, addr_hi)
+        };
         let (lo, hi) = self.address_plus(lo, hi, offset);
         let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
         let c = self.cur;
@@ -19268,6 +19329,151 @@ mod tests {
             let [old, grouped] = counts(low, &loads);
             assert_eq!(old.0, 2);
             assert_eq!(old, grouped, "a rejected cluster must leave the DXIL identical");
+        }
+    }
+
+    #[test]
+    fn guest_load_clusters_accept_shifted_multiplied_and_saddr_addresses() {
+        use crate::emit::TEST_CLUSTER_GUEST_LOADS;
+        use crate::resource::{Address, MEMORY, Resources};
+
+        let run_words = |words: Vec<u32>, expected_loads: usize| {
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name() == "global_load_dword" {
+                        res.scalar.push((
+                            (b, i),
+                            Address {
+                                param: MEMORY,
+                                offset: 0,
+                                dynamic: None,
+                                dynamic2: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            assert_eq!(res.scalar.len(), expected_loads);
+            [false, true].map(|enabled| {
+                TEST_CLUSTER_GUEST_LOADS.set(Some(enabled));
+                let lowered = lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    res: &res,
+                    io: &io,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                });
+                TEST_CLUSTER_GUEST_LOADS.set(None);
+                let lowered = lowered.unwrap();
+                (lowered.nonuniform_handles, lowered.dxil)
+            })
+        };
+
+        // 1. Shifted index + aligned base (v_lshlrev_b32 + v_add_nc_u32)
+        let mut shifted_words = vec![
+            0x3404_0084u32, // v_lshlrev_b32 v2, 4, v0
+            0x7E08_02FF,
+            0x0000_1000,    // v_mov_b32 v4, 0x1000
+            0x7E06_0284,    // v_mov_b32 v3, 4
+            0x4A04_0504,    // v_add_nc_u32 v2, v4, v2
+        ];
+        for k in 0..4u32 {
+            shifted_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | 0x007D_0002]);
+        }
+        shifted_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(shifted_words, 4);
+        assert_eq!((old.0, grouped.0), (4, 1));
+        assert!(grouped.1.len() < old.1.len());
+
+        // 2. Strided multiply index (v_mul_lo_u32 v2, v0, 16)
+        let mut mul_words = vec![
+            0xD569_0002u32,
+            0x0001_2100,    // v_mul_lo_u32 v2, v0, 16
+            0x7E06_0284,    // v_mov_b32 v3, 4
+        ];
+        for k in 0..4u32 {
+            mul_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | 0x007D_0002]);
+        }
+        mul_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(mul_words, 4);
+        assert_eq!((old.0, grouped.0), (4, 1));
+        assert!(grouped.1.len() < old.1.len());
+
+        // 3. GFX10 saddr (aligned SGPR base s[4:5] + shifted VGPR offset v2)
+        let mut saddr_words = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0x3404_0084,    // v_lshlrev_b32 v2, 4, v0
+        ];
+        for k in 0..4u32 {
+            saddr_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | (4 << 16) | 2]);
+        }
+        saddr_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(saddr_words, 4);
+        assert_eq!((old.0, grouped.0), (4, 1));
+        assert!(grouped.1.len() < old.1.len());
+
+        // 4. Rejections for saddr: stride-crossing base (60 with v0 << 4), page-crossing (65532),
+        //    mismatched saddr registers, overlapping dst, out-of-order offset
+        for bad in [
+            vec![
+                0xBE84_03FFu32, 60, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 65532, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384,
+                0xBE86_03FF, 0x1000, 0xBE87_0384,
+                0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (6 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (8 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8004, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8000, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+        ] {
+            let [old, grouped] = run_words(bad, 2);
+            assert_eq!(old.0, 2);
+            assert_eq!(old, grouped, "rejected saddr case must leave DXIL identical");
         }
     }
 
