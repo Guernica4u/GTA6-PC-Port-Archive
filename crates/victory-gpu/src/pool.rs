@@ -94,6 +94,13 @@ fn spares(memory: Option<[u64; 4]>) -> usize {
 /// ([`Pool::by_fence`]).
 const REST: u64 = 5000;
 
+/// Shorter quarantine for [`STAGING`] pieces. A staging piece comes back
+/// with the last list that names it, which has finished by then, so the
+/// clock alone only has to cover lists recorded but not yet sent: 250 ms
+/// lets upload-heap blocks be reused and retired sooner during streaming
+/// bursts, where 5 s would hold the GTT.
+const STAGING_REST: u64 = 250;
+
 /// How many submissions must have finished after the newest one that may
 /// name what a piece held, before the piece is used again by the fence
 /// ([`Pool::by_fence`]): as `host::BURY_LAG`, about two frames, for the
@@ -277,6 +284,9 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// How long a piece given back rests before the clock alone frees it
+    /// ([`REST`], or [`STAGING_REST`] for the staging pool).
+    rest_ms: u64,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -284,6 +294,10 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize, fenced: bool) -> Pool<B> {
+        Self::with_rest(most, fenced, REST)
+    }
+
+    const fn with_rest(most: usize, fenced: bool, rest_ms: u64) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
@@ -292,6 +306,7 @@ impl<B: Clone> Pool<B> {
             fenced,
             spare: 0,
             most,
+            rest_ms,
             retry_growth_at: 0,
         }
     }
@@ -520,7 +535,7 @@ impl<B: Clone> Pool<B> {
         let free_from = begun.saturating_add(FENCE_LAG);
         self.least = self.least.min(free_from);
         self.resting.push_back(Resting {
-            rested_at: now + REST,
+            rested_at: now + self.rest_ms,
             free_from,
             piece,
         });
@@ -654,7 +669,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64, true));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, false));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, false, STAGING_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1331,6 +1346,32 @@ mod tests {
         pool.reclaim(REST, SPARE, false, 0);
         assert_eq!(pool.resting_bytes, 0);
         assert_eq!(pool.least, u64::MAX);
+    }
+
+    /// A staging piece rests [`STAGING_REST`] where a texture's rests
+    /// [`REST`]: the upload heap is reused and retired sooner during
+    /// streaming bursts.
+    #[test]
+    fn a_staging_piece_rests_less_than_a_texture_piece() {
+        let mut staging: Pool<u32> = Pool::with_rest(STAGING_KEPT, false, STAGING_REST);
+        let mut textures: Pool<u32> = Pool::new(64, true);
+        let mut next = 0u32;
+        let mut make = || {
+            next += 1;
+            Some(next)
+        };
+        let (stg, _, _) = staging.take(24 << 20, 65536, 100, &mut make).0.unwrap();
+        let (tex, _, _) = textures.take(24 << 20, 65536, 100, &mut make).0.unwrap();
+        staging.give(stg, 100);
+        textures.give(tex, 100);
+        staging.reclaim(100 + STAGING_REST - 1, 0, true, 0);
+        assert!(staging.resting_bytes > 0);
+        staging.reclaim(100 + STAGING_REST, 0, true, 0);
+        assert_eq!(staging.resting_bytes, 0);
+        textures.reclaim(100 + STAGING_REST, 0, true, 0);
+        assert!(textures.resting_bytes > 0);
+        textures.reclaim(100 + REST, 0, true, 0);
+        assert_eq!(textures.resting_bytes, 0);
     }
 
     #[test]
