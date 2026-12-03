@@ -30,8 +30,9 @@ export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") V
 # plays (kept off the game's disk; VICTORY_READ_MAP= in run.conf turns it off).
 # config/read-map.txt is the shipped map, used until the player has their own.
 mkdir -p "$HOME/.cache/victory"
-export VICTORY_READ_MAP=$(win "$HOME/.cache/victory/read-map.txt")
-export VICTORY_READ_MAP_DEFAULT=$(win "$root/config/read-map.txt")
+# An explicit VICTORY_READ_MAP in run.conf wins, including an empty one (off).
+export VICTORY_READ_MAP=${VICTORY_READ_MAP-$(win "$HOME/.cache/victory/read-map.txt")}
+export VICTORY_READ_MAP_DEFAULT=${VICTORY_READ_MAP_DEFAULT-$(win "$root/config/read-map.txt")}
 export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dxil.dll")
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
