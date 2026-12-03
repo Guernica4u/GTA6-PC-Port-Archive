@@ -51,13 +51,18 @@ choices or the accepted range.
 |---|---|---|---|
 | `VICTORY_BVH_BUILDER` | `1` | 0, 1 | Ray tracing; `0` turns it off |
 | `VICTORY_BVH_HARDWARE` | unset | 0, 1 | Ray tracing with the card's own node test; `0` runs without it |
+| `VICTORY_BVH_LOOKAHEAD` | `0` | 0, 1 | After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against `0` |
+| `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
+| `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
+| `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
+| `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |
 | `VICTORY_GPU_GUARD` | unset | 0, 1 | Stop a play run before the card driver's GTT limit on 16 GB APUs, instead of letting the kernel freeze the desktop when it is reached. Off by default; `VICTORY_STEAMDECK=1` is its Steam Deck name |
 | `VICTORY_GPU_GUARD_PERCENT` | `85` | 80, 85, 90 | GTT percentage at which `VICTORY_GPU_GUARD` stops the run |
@@ -134,5 +139,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
+| `VICTORY_RECORD_PLACES=1` | Shaders find a texture's view at the places its record in the title's heap carries instead of hashing its key every wave (`2`: typed buffers too). Off by default; changes the translations, so shaders are prepared again once (`./run.sh shaders` and a warm) |
+| `VICTORY_RECORD_RANGES=1` | Shaders read a buffer they read as raw bytes (constant buffers among them) by its record in the title's heap alone: a constant buffer by the address and size its record names, any other buffer by the range the host writes into its record, instead of looking it up in the host's table (one load less in the chain before the data, some 15 scalar instructions less per buffer). Typed buffers then hash their places at any `VICTORY_RECORD_PLACES` level. Off by default; changes the translations, so shaders are prepared again once |
 | `VICTORY_PARTS_ONE_CALL=1` | A submission's joined parts go to the queue in one `ExecuteCommandLists` call, with a global barrier between each two parts, instead of one call each (fewer kernel submissions a frame). Needs enhanced barriers. Off by default; the per-second "calls to the queue per frame by submissions sent ahead" line counts them |
 | `VICTORY_KEEP_HOST_BUFFERS=1` | Host lists' and preludes' command allocators are kept instead of made anew every 60 s, and idle host lists are not let go for age, while the card's memory is within its budget: the driver's command memory (command and upload blocks, in the card's memory) stays at the largest a list recorded instead of being freed and grown back block by block, each free an unmap whose page-table update waits for all queued work. Off by default; the per-second "host command allocators a second" line counts what is made and let go |
