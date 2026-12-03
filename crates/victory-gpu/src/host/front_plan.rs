@@ -38,8 +38,10 @@ impl std::hash::Hasher for FrontHash {
 
 type ByKey<T> = std::collections::HashMap<usize, T, BuildHasherDefault<FrontHash>>;
 
-/// One list's compacted refresh-front summary: non-empty bounding copy spans
-/// and deduplicated texture staging handles, both in first-touch order.
+/// One list's compacted refresh-front summary: bounding copy spans (matching
+/// `front_spans` min/max merging) and deduplicated texture staging handles, both
+/// in first-touch order. Zero-length point spans participate in per-copy min/max
+/// accumulation and are filtered when `from >= to` during [`join_list_fronts`].
 pub(crate) struct ListFront<S, T> {
     pub(crate) copies: Vec<(usize, S, usize, usize)>,
     pub(crate) textures: Vec<(usize, T)>,
@@ -114,9 +116,6 @@ pub(crate) fn build_list_front<'a, S: Clone + 'a, T: Clone + 'a>(
     for step in steps {
         match step {
             FrontStep::Refresh(key, shadow, from, len) => {
-                if len == 0 {
-                    continue;
-                }
                 let to = from + len;
                 if let Some(entry) = copies.get_mut(last_copy)
                     && entry.0 == key
@@ -165,6 +164,7 @@ pub(crate) fn join_list_fronts<'a, S: Clone + 'a, T: 'a>(
     if non_empty.len() == 1 {
         return non_empty[0]
             .iter()
+            .filter(|(_, _, from, to)| from < to)
             .map(|(_, shadow, from, to)| (shadow.clone(), *from, *to))
             .collect();
     }
@@ -194,6 +194,7 @@ pub(crate) fn join_list_fronts<'a, S: Clone + 'a, T: 'a>(
         }
     }
 
+    out.retain(|span| span.1 < span.2);
     out
 }
 
@@ -257,9 +258,6 @@ mod tests {
             for step in list {
                 match *step {
                     RefStep::Refresh(id, from, len) => {
-                        if len == 0 {
-                            continue;
-                        }
                         let to = from + len;
                         let idx = *copy_at.entry(id).or_insert_with(|| {
                             spans.push((CopyObj(id), from, to));
@@ -277,6 +275,7 @@ mod tests {
                 }
             }
         }
+        spans.retain(|s| s.1 < s.2);
         (spans, textures)
     }
 
@@ -348,7 +347,7 @@ mod tests {
         let single = vec![streams[1].clone()];
         assert_eq!(plan_from_lists(&single), reference_plan(&single));
 
-        // Deterministic PRNG differential matrix (64 multi-list streams)
+        // Deterministic PRNG differential matrix (256 multi-list streams including zero-length points)
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -356,7 +355,7 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for _ in 0..64 {
+        for _ in 0..256 {
             let list_count = (next() % 8) + 1;
             let lists: Vec<Vec<RefStep>> = (0..list_count)
                 .map(|_| {
@@ -438,5 +437,59 @@ mod tests {
         assert!(Arc::ptr_eq(&wide[0], &first));
         assert!(Arc::ptr_eq(&wide[2], &first));
         assert_eq!(wide[1].copies, vec![(11, CopyObj(11), 10, 30)]);
+    }
+
+    #[test]
+    fn zero_length_refreshes_match_main_front_spans_semantics() {
+        // Mirrors origin/main's `list_front` + `front_spans` behavior on zero-length points.
+        let single = vec![vec![
+            RefStep::Refresh(1, 50, 0),
+            RefStep::Refresh(1, 10, 20),
+            RefStep::Refresh(2, 7, 0),
+        ]];
+        assert_eq!(plan_from_lists(&single), (vec![(CopyObj(1), 10, 50)], vec![]));
+        assert_eq!(plan_from_lists(&single), reference_plan(&single));
+
+        let multi = vec![
+            vec![RefStep::Refresh(1, 50, 0), RefStep::Refresh(3, 10, 0)],
+            vec![
+                RefStep::Refresh(1, 10, 20),
+                RefStep::Refresh(2, 7, 0),
+                RefStep::Refresh(3, 50, 0),
+            ],
+        ];
+        assert_eq!(
+            plan_from_lists(&multi),
+            (
+                vec![(CopyObj(1), 10, 50), (CopyObj(3), 10, 50)],
+                vec![]
+            )
+        );
+        assert_eq!(plan_from_lists(&multi), reference_plan(&multi));
+    }
+
+    #[test]
+    fn non_empty_changed_list_allocates_distinct_front_arc() {
+        static EMPTY: OnceLock<Arc<ListFront<CopyObj, TexObj>>> = OnceLock::new();
+        let empty = EMPTY.get_or_init(|| Arc::new(ListFront::default()));
+
+        let make_front = |steps: &[(usize, usize)]| {
+            let obj = CopyObj(1);
+            build_list_front(
+                steps
+                    .iter()
+                    .map(|&(from, len)| FrontStep::Refresh(1, &obj, from, len)),
+            )
+        };
+        let mut cache: CachedFront<CopyObj, TexObj> = CachedFront::default();
+        cache.prepare(1, make_front(&[(10, 20)]), empty);
+        let first = cache.get(1).unwrap();
+        assert!(!first.is_empty());
+
+        // Appending/splicing changes step count, invalidating the cache and allocating a fresh Arc.
+        assert!(cache.get(2).is_none());
+        cache.prepare(2, make_front(&[(10, 20), (30, 10)]), empty);
+        let second = cache.get(2).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 }

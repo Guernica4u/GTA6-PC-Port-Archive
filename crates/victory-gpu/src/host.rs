@@ -6910,7 +6910,9 @@ mod front_spans_tests {
         deferred.copies.splice(0..0, [Step::Fill(4, 5, 6)]);
         assert!(deferred.cached_refresh_front().is_none());
         deferred.prepare_refresh_front();
-        assert!(!std::sync::Arc::ptr_eq(&first, &deferred.cached_refresh_front().unwrap()));
+        let second = deferred.cached_refresh_front().unwrap();
+        assert!(second.is_empty());
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
         deferred.copies.push(Step::Copy(7, 8, 9));
         assert!(deferred.cached_refresh_front().is_none());
         deferred = Deferred::default();
