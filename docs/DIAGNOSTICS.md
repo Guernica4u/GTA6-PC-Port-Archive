@@ -78,20 +78,19 @@ less weight to pages recently touched or read back by the CPU. The question is
 whether this avoids transfers that the page mover soon reverses and whether
 that helps frame time on your system.
 
-Build once in a VIctory checkout already configured with patched RADV and Wine.
-Use that executable for every run.
+Check out the revision you want to test in a VIctory checkout configured with
+patched RADV and Wine. Record its commit in your report and use the same
+executable for every run.
 
 ```sh
-git fetch https://github.com/lucalocastro/VIctory-xmem.git codex/page-ranking-validation
-git switch --detach FETCH_HEAD
+git rev-parse HEAD
 PROFILE=diag ./build.sh
 export EXE="$PWD/target/x86_64-pc-windows-msvc/diag/victory.exe"
 ```
 
 For the high-pressure follow-up to #303, choose a scene or adapter where the
 residency log shows pages waiting for room. Record `card_mb_for_title` and the
-waiting count. This revision uses a fixed host reserve. The proposed
-`VICTORY_CARD_KEPT_MB` override is unavailable on this base.
+waiting count. This revision uses a fixed host reserve.
 
 Warm up once. Reload the same save and drive the same route for about three
 minutes each time. Keep resolution, RT, driver and paging budget fixed. The
