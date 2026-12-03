@@ -171,7 +171,7 @@ pub(crate) fn with_state(
 /// and roots are set again before its next draw or dispatch. (After
 /// VIctory-NVIDIA PR #3706, as ported by MJ26 365fad515.)
 #[cfg(windows)]
-pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) -> bool + Send>;
 
 /// Runs `work` at this place of title list `this`: now, or, with thin
 /// lists, when the list's calls are translated (in their order), without
@@ -196,10 +196,25 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        if work(host, state) {
             state.external_compute();
         }
     });
+}
+
+/// A mark of `crate::builder_lean::skipping` at this place of title list
+/// `this`: from here on the structure builder's dispatches are dropped
+/// (`on`) or run again. (A list that records nowhere takes no dispatch
+/// either.)
+#[cfg(windows)]
+pub(crate) fn builder_skip(this: This, on: bool) {
+    external(
+        this,
+        Box::new(move |_, state| {
+            state.set_builder_skip(on);
+            false
+        }),
+    );
 }
 
 /// A hardware ray-tracing structure operation (`VICTORY_HW_RT=1`,
@@ -207,7 +222,7 @@ fn run_external(this: This, work: External) {
 /// own builder recorded the same request there ([`external`] work).
 #[cfg(windows)]
 pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
-    if !external(this, Box::new(move |host| crate::hwrt::execute_op(host, op))) {
+    if !external(this, Box::new(move |host, _| crate::hwrt::execute_op(host, op))) {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::error!("hwrt: a structure operation on a list that records nowhere is dropped (a bug)");
@@ -348,17 +363,23 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        // Idle lists are kept with the command memory they hold
+        // (`crate::host::keep_host_buffers`), but past the card's budget.
+        let age_trim = !crate::host::keep_host_buffers() || crate::host::card_over_budget_lately();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
             let secs = crate::host::ALLOCATOR_TRIM;
-            let n = idle
-                .0
-                .iter()
-                .take_while(|i| now.saturating_sub(i.2) > secs * 1000)
-                .count();
+            let n = if age_trim {
+                idle.0
+                    .iter()
+                    .take_while(|i| now.saturating_sub(i.2) > secs * 1000)
+                    .count()
+            } else {
+                0
+            };
             let gone: Vec<Idle> = idle.0.drain(..n).collect();
             idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
             TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);

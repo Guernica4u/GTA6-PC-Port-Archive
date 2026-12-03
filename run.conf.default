@@ -54,7 +54,13 @@ VICTORY_PRESET=
 # choices: series-x|series-s
 CONSOLE=series-x
 
-# Output size. With FSR 4: 3840x2160 unless set.
+# Series X streaming heap in MiB (the title's own: 6236). 3977 is Series S's
+# size: less RAM, for PCs with 16 GB, but Series X may count on the larger heap
+# (more streaming, possible issues).
+# choices: 3977|4500|5000|5500
+VICTORY_TILE_HEAP_MB=
+
+# Output size. With FSR 4: 3840x2160 unless set. Series S: 1920x1080 unless set, and no larger.
 # choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
 VICTORY_OUTPUT=2560x1440
 
@@ -67,6 +73,20 @@ VICTORY_FULLSCREEN_RES=
 
 # With VICTORY_FULLSCREEN=1, black bars on non-16:9 screens.
 VICTORY_PILLARBOX=
+
+# Guard pixel quad reads from lanes that did not run the block; 2: also the
+# pixel swizzle quad reads.
+# choices: 1|2
+VICTORY_QUAD_GUARD=
+
+# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
+# Decided at start; needs an HDR display shown through gamescope --hdr-enabled
+# (xmem.sh hdr). Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+VICTORY_HDR=
+
+# Peak brightness of the display in nits, for the game's HDR tone mapping.
+# choices: 400|600|800|1000|1500|2000
+VICTORY_HDR_NITS=1000
 
 # Ray tracing (0: off).
 VICTORY_BVH_BUILDER=1
@@ -103,6 +123,22 @@ VICTORY_CARD_PULL=
 
 # Also move to the card pages it was only shown, never read hot.
 VICTORY_PAGES_SEEN=
+
+# Stop a play run before the card driver's GTT limit on 16 GB APUs: one run
+# whose driver memory reaches the guard line is stopped instead of freezing
+# the desktop. Off by default.
+VICTORY_GPU_GUARD=
+
+# Steam Deck name for VICTORY_GPU_GUARD: either one enables the guard.
+VICTORY_STEAMDECK=
+
+# GTT percentage at which the guard stops the run (85 by default).
+# choices: 80|85|90
+VICTORY_GPU_GUARD_PERCENT=
+
+# RAM-pressure "full" percentage over 10 s that stops the run (40 by default).
+# choices: 20|30|40|50
+VICTORY_RAM_GUARD_STALL=
 
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
 # choices: 2048|4096|8192|12288

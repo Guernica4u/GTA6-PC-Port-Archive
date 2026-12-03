@@ -29,12 +29,37 @@ use windows::core::Interface;
 /// against the copy's 0.7. (With room for the card being busier in play.)
 pub(crate) const LEAST: usize = 32 << 10;
 
-/// Bytes one copy moves at most: each reading thread's read-back buffer.
+/// Size of the original copy and of the readback buffer for small reads.
 const PIECE: usize = 4 << 20;
+const BATCH: usize = 4 * PIECE;
+/// Limit for live readback capacity above the original per-thread buffers.
+const EXTRA_LIMIT: u64 = 128 << 20;
+static EXTRA: AtomicU64 = AtomicU64::new(0);
 
-/// Milliseconds a copy may take; one that takes longer turns the card's
-/// copies off for the run (its thread's buffer is never used again).
+/// Keep the same time allowance for every 4 MiB of a copy.
 const LONGEST_MS: u32 = 2000;
+
+fn batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PULL_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Prefer a contiguous span in the same mirror and keep the original
+/// piece size where the larger lookup fails (a hole or a mirror boundary).
+fn next_copy<T>(
+    left: usize,
+    capacity: usize,
+    mut lookup: impl FnMut(usize) -> Option<T>,
+) -> Option<(T, usize)> {
+    let large = left.min(capacity);
+    if let Some(span) = lookup(large) {
+        return Some((span, large));
+    }
+    if large <= PIECE {
+        return None;
+    }
+    lookup(PIECE).map(|span| (span, PIECE))
+}
 
 /// Turned on by a copy that did not end in time, or by copies that turned
 /// out no faster than the processor's reads.
@@ -190,22 +215,42 @@ fn queue(device: &ID3D12Device) -> Option<&'static Queue> {
         .as_ref()
 }
 
+struct Extra(u64);
+
+impl Drop for Extra {
+    fn drop(&mut self) {
+        EXTRA.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
 /// A reading thread's list, read-back buffer and event.
 struct Reader {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     buffer: ID3D12Resource,
-    /// The buffer's mapping, [`PIECE`] bytes.
+    /// The buffer's mapping, `capacity` bytes.
     data: *const u8,
+    capacity: usize,
     event: HANDLE,
+    // Dropped after the readback buffer. A reader abandoned on timeout
+    // continues to hold its reservation with the resource.
+    extra: Extra,
 }
 
 impl Reader {
-    fn new(host: &crate::host::Host) -> Option<Reader> {
-        let buffer = host.read_back_buffer(PIECE as u64)?;
+    fn mapped_buffer(host: &crate::host::Host, capacity: usize) -> Option<(ID3D12Resource, *const u8)> {
+        let buffer = host.read_back_buffer(capacity as u64)?;
         crate::host::name(&buffer, || {
             "title memory on the card, read back (a thread's)".into()
         });
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live CPU-visible readback buffer.
+        unsafe { buffer.Map(0, None, Some(&mut data)).ok()? };
+        (!data.is_null()).then_some((buffer, data.cast_const().cast()))
+    }
+
+    fn new(host: &crate::host::Host) -> Option<Reader> {
+        let (buffer, data) = Self::mapped_buffer(host, PIECE)?;
         // SAFETY: plain object creation; the read-back buffer stays mapped
         // for as long as it lives.
         let made = unsafe {
@@ -220,26 +265,55 @@ impl Reader {
                     None,
                 )?;
                 list.Close()?;
-                let mut data = std::ptr::null_mut();
-                buffer.Map(0, None, Some(&mut data))?;
                 let event = CreateEventW(None, false, false, None)?;
                 Ok(Reader {
                     allocator,
                     list,
-                    buffer: buffer.clone(),
-                    data: data.cast_const().cast(),
+                    buffer,
+                    data,
+                    capacity: PIECE,
                     event,
+                    extra: Extra(0),
                 })
             })()
         };
         match made {
-            Ok(reader) if !reader.data.is_null() => Some(reader),
-            Ok(_) => None,
+            Ok(reader) => Some(reader),
             Err(e) => {
                 tracing::warn!(error = %e, "no list to read title memory on the card back with");
                 None
             }
         }
+    }
+
+    fn grow(&mut self, host: &crate::host::Host, len: usize) {
+        let capacity = len.min(BATCH).next_multiple_of(PIECE);
+        if capacity <= self.capacity || !batch_on() {
+            return;
+        }
+        // Reserve the entire new buffer while the old one is still alive.
+        if EXTRA
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+                let want = used + capacity as u64;
+                (want <= EXTRA_LIMIT).then_some(want)
+            })
+            .is_err()
+        {
+            return;
+        }
+        let release = if let Some((buffer, data)) = Self::mapped_buffer(host, capacity) {
+            let old = self.capacity;
+            // The thread completes every submitted copy before reusing its
+            // reader. An uncertain submission abandons the reader entirely.
+            self.buffer = buffer;
+            self.data = data;
+            self.capacity = capacity;
+            self.extra.0 = (capacity - PIECE) as u64;
+            old
+        } else {
+            capacity
+        };
+        EXTRA.fetch_sub(release as u64, Ordering::AcqRel);
     }
 
     /// Copies `n` bytes of `mirror` from `offset` into the buffer and waits
@@ -279,7 +353,8 @@ impl Reader {
                         .fence
                         .SetEventOnCompletion(value, self.event)
                         .map_err(|_| true)?;
-                    if WaitForSingleObject(self.event, LONGEST_MS) != WAIT_OBJECT_0 {
+                    let timeout = LONGEST_MS * n.div_ceil(PIECE) as u32;
+                    if WaitForSingleObject(self.event, timeout) != WAIT_OBJECT_0 {
                         return Err(true);
                     }
                     break;
@@ -305,7 +380,7 @@ thread_local! {
 }
 
 /// Copies `len` bytes of title memory at `src` (on the card, at least in
-/// part) into `dst` by copies the card makes, [`PIECE`] bytes at a time.
+/// part) into `dst` by copies the card makes, up to 16 MiB per fence.
 /// False if it cannot: shorter than [`LEAST`], a part the card is not shown
 /// (`crate::um::mirror_at`), no copy queue, a copy that failed or did not end
 /// in time. Then `dst` holds nothing to go by, and the caller reads it.
@@ -333,16 +408,15 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
                 return false;
             }
         }
-        let outcome = cell
-            .as_ref()
-            .map_or(Err(false), |reader| pieces(reader, queue, src, dst, len));
+        let reader = cell.as_mut().expect("a reader was made");
+        reader.grow(host, len);
+        let outcome = pieces(reader, queue, src, dst, len);
         if outcome == Err(true) {
             // The card may still write this thread's buffer: it is not used,
             // nor freed, again.
             OFF.store(true, Ordering::Relaxed);
             std::mem::forget(cell.take());
             tracing::warn!(
-                ms = LONGEST_MS,
                 "a copy of title memory on the card did not end in time: the processor reads it from now on"
             );
         }
@@ -357,7 +431,7 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
     true
 }
 
-/// [`read`]'s copies, one [`PIECE`] at a time, each into `dst` once it ended.
+/// [`read`]'s copies, each into `dst` once it ended.
 /// `Err(true)`: one was sent and did not end in time.
 fn pieces(
     reader: &Reader,
@@ -368,9 +442,18 @@ fn pieces(
 ) -> Result<(), bool> {
     let mut at = 0;
     while at < len {
-        let n = (len - at).min(PIECE);
-        let (mirror, offset) = crate::um::mirror_at((src + at) as u64, n as u64).ok_or(false)?;
-        reader.copy(queue, &mirror, offset, n)?;
+        let ((mirror, offset), n) = next_copy(len - at, reader.capacity, |n| {
+            crate::um::mirror_at((src + at) as u64, n as u64)
+        })
+        .ok_or(false)?;
+        if let Err(late) = reader.copy(queue, &mirror, offset, n) {
+            if late {
+                // The queue may still read this resource. The reader and
+                // its destination are also retained in that case.
+                std::mem::forget(mirror);
+            }
+            return Err(late);
+        }
         // SAFETY: `n` bytes of the mapped buffer the copy just filled, into
         // the caller's `len` bytes.
         unsafe { std::ptr::copy_nonoverlapping(reader.data, dst.add(at), n) };
@@ -382,6 +465,56 @@ fn pieces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn larger_reads_preserve_the_old_mirror_coverage_and_copy_order() {
+        fn plan(
+            from: usize,
+            bytes: usize,
+            capacity: usize,
+            mirror: usize,
+        ) -> (usize, Vec<(usize, usize)>) {
+            let mut at = from;
+            let mut copies = Vec::new();
+            while at < from + bytes {
+                let Some((source, n)) = next_copy(from + bytes - at, capacity, |n| {
+                    (at / mirror == (at + n - 1) / mirror).then_some(at)
+                }) else {
+                    break;
+                };
+                copies.push((source, n));
+                at += n;
+            }
+            (at, copies)
+        }
+
+        let mut random = 17u64;
+        for _ in 0..8192 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let from = (random as usize & 31) * (PIECE / 2);
+            let bytes = 1 + ((random >> 8) as usize & (8 * BATCH - 1));
+            let mirror = PIECE * (1 + ((random >> 32) as usize & 7));
+            let (old_end, _) = plan(from, bytes, PIECE, mirror);
+            for capacity in [2 * PIECE, 3 * PIECE, BATCH] {
+                let (new_end, copies) = plan(from, bytes, capacity, mirror);
+                assert_eq!(new_end, old_end);
+                let mut next = from;
+                for (offset, copied) in copies {
+                    assert_eq!(next, offset);
+                    assert!((1..=capacity).contains(&copied));
+                    next += copied;
+                }
+                assert_eq!(next, old_end);
+            }
+        }
+        for (mib, old_count, grouped_count) in [(20, 5, 2), (60, 15, 4)] {
+            let size = mib << 20;
+            assert_eq!(plan(0, size, PIECE, size).1.len(), old_count);
+            assert_eq!(plan(0, size, BATCH, size).1.len(), grouped_count);
+        }
+    }
 
     /// Copies are kept only where they are clearly faster than the
     /// processor's reads; an unmeasured speed leaves them alone.

@@ -890,6 +890,9 @@ impl Memory {
         }
         let started = crate::clock::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let (now, mut written) = answer
+            .as_ref()
+            .map_or((1, None), |(now, notes)| (*now, Some(notes.as_slice())));
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -899,11 +902,9 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer.as_ref().map(|(_, w)| {
-                w.binary_search_by_key(&(page as usize), |w| w.0)
-                    .map_or(0, |i| w[i].1)
-            });
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = written
+                .as_mut()
+                .map(|notes| take_write_stamp(notes, page as usize));
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -1331,12 +1332,7 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
-        }
+        list.refresh_address_copies(&self.directory.1, &self.copies);
     }
 
     /// Every ten seconds or so, what was used.
@@ -1348,6 +1344,8 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        #[cfg(windows)]
+        crate::builder_lean::walked(s.uses[0] as f64 / frames);
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -1477,6 +1475,9 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    // Shaders test the whole first dword for zero. A read-only entry
+    // must always carry a real slot in its low bits as well.
+    debug_assert!((n & !(MEMORY_READ_ONLY as usize)) < COPIES as usize);
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
@@ -1494,6 +1495,22 @@ fn packed_len(header: u64) -> Option<u64> {
     // builder's own program of a structure's size stores one more.
     let len = (nodes + 1) * 64;
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
+}
+
+/// The page's write stamp from an ascending series of queries. Adjacent
+/// results need no search. Jump over unused notes for gaps in held pages.
+fn take_write_stamp(notes: &mut &[(usize, u64)], page: usize) -> u64 {
+    if notes.first().is_some_and(|&(at, _)| at < page) {
+        *notes = &notes[notes.partition_point(|&(at, _)| at < page)..];
+    }
+    if let Some((&(at, stamp), rest)) = notes.split_first()
+        && at == page
+    {
+        *notes = rest;
+        stamp
+    } else {
+        0
+    }
 }
 
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
@@ -2004,6 +2021,63 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_flags_keep_presence_separate_from_write_access() {
+        let outcomes = |number: u32| {
+            let masked = number & !MEMORY_READ_ONLY;
+            let written = if number & MEMORY_READ_ONLY == 0 { masked } else { 0 };
+            assert_eq!(number != 0, masked != 0);
+            assert_eq!((number as i32).max(0) as u32, written);
+            (masked, written)
+        };
+        assert_eq!(outcomes(0), (0, 0));
+        for n in 0..COPIES as usize {
+            for readonly in [false, true] {
+                let mut entry = [0; 2];
+                if readonly {
+                    close(entry.as_mut_ptr(), n, 0x10000);
+                } else {
+                    fill(entry.as_mut_ptr(), n, 0x10000);
+                }
+                let index = n as u32 + 1;
+                assert_eq!(outcomes(entry[0]), (index, if readonly { 0 } else { index }));
+                assert_eq!(entry[1], 0x10000);
+            }
+        }
+    }
+
+    #[test]
+    fn write_cursor_matches_binary_search_across_gaps() {
+        let mut random = 17u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for mask in [0, 1, 3, 15] {
+            for _ in 0..128 {
+                let all: Vec<_> = (0..256)
+                    .filter_map(|page| {
+                        if next() & mask == 0 {
+                            Some((page, next() | 1))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut left = all.as_slice();
+                for page in (0..256).filter(|_| next() & mask == 0) {
+                    let expected = all
+                        .binary_search_by_key(&page, |&(at, _)| at)
+                        .map_or(0, |i| all[i].1);
+                    assert_eq!(take_write_stamp(&mut left, page), expected);
+                }
+            }
+        }
+        assert_eq!(take_write_stamp(&mut &[][..], 5), 0);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
