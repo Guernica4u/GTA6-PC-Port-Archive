@@ -104,6 +104,11 @@ struct Taken {
 }
 
 /// How many ranges taken whole a copy remembers ([`Whole`]).
+///
+/// Eviction past this cap is unconditional (the smallest range goes, ties
+/// broken by highest address): a title cycling through more than `WHOLE_MOST`
+/// whole-taken views per frame silently falls back to re-copying the smallest
+/// evicted views rather than risking stale data.
 const WHOLE_MOST: usize = 16;
 
 /// Ranges of title memory a copy took whole, each with the asking after
@@ -2080,13 +2085,13 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 if whole {
                     held.copy_from_slice(title);
-                    sends.push((at - start, n));
+                    sends.push((at - start, at - start + n));
                     (up, count) = (up + n as u64, count + 1);
                 } else {
                     dword_runs(at, title, held, 0, runs);
                     for &(a, len) in runs.iter() {
                         held[a..a + len].copy_from_slice(&title[a..a + len]);
-                        sends.push((at - start + a, len));
+                        sends.push((at - start + a, at - start + a + len));
                     }
                     if runs.is_empty() {
                         same += n as u64;
@@ -2136,13 +2141,23 @@ impl Shadow {
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
-    /// [`Shadow::card_changed`] of each of `runs`.
+    /// [`Shadow::card_changed`] of each of `runs` (each pair is `[from, to)`
+    /// buffer end-offsets, never `(offset, len)`).
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
             return;
         };
         let most = runs.size_hint().0;
-        let mut runs = runs.filter(|r| r.0 < r.1).peekable();
+        let len = self.len as usize;
+        let mut runs = runs
+            .inspect(|&(from, to)| {
+                debug_assert!(
+                    from <= to && to <= len,
+                    "card_changed_runs expects [from, to) end-offsets within 0..={len}, got ({from}, {to})"
+                );
+            })
+            .filter(|r| r.0 < r.1)
+            .peekable();
         if runs.peek().is_none() {
             return;
         }
@@ -3005,6 +3020,39 @@ mod views_tests {
                 assert!(copied <= len);
             }
         }
+    }
+
+    /// `Shadow::take` marks `[offset, offset + len)` (not `[offset, len)`) on
+    /// `card.dirty` for both whole-page takes and changed-dword runs past page 0.
+    #[test]
+    fn take_marks_dirty_end_offsets_after_keep_stores() {
+        const LEN: usize = 4 * PAGE;
+        let region = title(LEN);
+        let data = memory(LEN);
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64);
+        copy.keep_stores();
+        // SAFETY: the test's own memory.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 0x11, LEN) };
+
+        let off = 2 * PAGE + 100;
+        let end = 2 * PAGE + 300;
+        copy.take(region + off, region + end, false);
+        let dirty = {
+            let mut g = copy.card.as_ref().unwrap().dirty.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        assert_eq!(dirty, vec![(off, end)]);
+
+        // Now change a single dword inside that range and take with `known = true`.
+        let dw_off = 2 * PAGE + 160;
+        // SAFETY: the test's own memory, 4-byte aligned.
+        unsafe { ((region + dw_off) as *mut u32).write_volatile(0xDEAD_BEEF) };
+        copy.take(region + off, region + end, true);
+        let dirty = {
+            let mut g = copy.card.as_ref().unwrap().dirty.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        assert_eq!(dirty, vec![(dw_off, dw_off + 4)]);
     }
 }
 
