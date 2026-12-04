@@ -339,6 +339,30 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Hardware ray tracing: the title's structure walks become DXR 1.1 ray queries
+# on structures the host builds. Experimental; needs DXR 1.1 and ray tracing
+# on, uses more card memory, and shaders are prepared again once after a
+# change. The switches below do nothing without it.
+# label: Hardware ray tracing
+VICTORY_HW_RT=
+
+# Hardware ray tracing: 0 builds an updated structure again each time instead
+# of refitting it. On by default with hardware ray tracing.
+# label: Hardware RT: refit updates
+VICTORY_HW_RT_REFIT=1
+
+# Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
+# lifts none (every program keeps its software walk). On by default with
+# hardware ray tracing; shaders are prepared again once after a change.
+# label: Hardware RT: lift the walks
+VICTORY_HW_RT_LIFT=1
+
+# Hardware ray tracing, diagnostic: print to stderr each structure walk lifted
+# or not and why (2, 3: more detail).
+# choices: 1|2|3
+# label: Hardware RT: say why
+VICTORY_HW_RT_WHY=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
