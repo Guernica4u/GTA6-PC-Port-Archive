@@ -3640,7 +3640,7 @@ impl State {
         // now (`full_card_pass`).
         let baking = crate::texture::BAKING.get();
         // Copies that came back small first and waited for room grow now.
-        if room {
+        if room && !crate::vram::backlog() {
             crate::resource::grow_parked();
         }
         if room && (baking) {
@@ -3669,6 +3669,11 @@ impl State {
         let on_time = due.len();
         if let Some(m) = &mut measure {
             m.due = on_time;
+        }
+        // Behind: new copies are made small first; caught up again: those
+        // grow (`crate::vram::small_backlog`).
+        if !baking && crate::vram::backlog_due(on_time) {
+            crate::resource::grow_parked();
         }
         if baking {
             let known: std::collections::HashSet<u32> =
