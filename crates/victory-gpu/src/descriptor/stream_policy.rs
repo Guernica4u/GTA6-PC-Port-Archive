@@ -61,14 +61,11 @@ impl ReadyIndex {
         frame: u64,
         floor: u64,
         cursor: &mut DueCursor,
-        remaining: usize,
+        max_probe: usize,
         mut accept: impl FnMut(u64, u32) -> Option<T>,
     ) -> (Option<T>, usize) {
-        // Leave at least one visit for the ordinary due cursor.
-        let limit = remaining
-            .saturating_sub(1)
-            .min(RECENT_PROBE_MAX)
-            .min(STREAM_STEP_MAX - 1);
+        // Leave at least one per-lock visit for the ordinary due cursor.
+        let limit = max_probe.min(RECENT_PROBE_MAX).min(STREAM_STEP_MAX - 1);
         if limit == 0 {
             return (None, 0);
         }
@@ -274,7 +271,9 @@ mod tests {
         let mut cursor = DueCursor::default();
         let floor = cursor.want_recent(50).expect("first pick tries recent");
         assert_eq!(
-            ready.next_recent(50, floor, &mut cursor, 2001, |_, slot| Some(slot)),
+            ready.next_recent(50, floor, &mut cursor, STREAM_STEP_MAX - 1, |_, slot| Some(
+                slot
+            )),
             (Some(2000), 1)
         );
         assert!(cursor.want_recent(50).is_none());
@@ -286,7 +285,7 @@ mod tests {
         assert!(cursor.want_recent(50).is_some());
         assert!(cursor.want_recent(51).is_some());
         assert_eq!(
-            ready.next_recent(50, floor, &mut cursor, 1, |_, slot| Some(slot)),
+            ready.next_recent(50, floor, &mut cursor, 0, |_, slot| Some(slot)),
             (None, 0)
         );
     }
@@ -311,7 +310,7 @@ mod tests {
             let mut recent_visits = 0;
             let picked = if let Some(floor) = cursor.want_recent(50) {
                 let (item, visits) =
-                    ready.next_recent(50, floor, &mut cursor, 2010, |_, slot| {
+                    ready.next_recent(50, floor, &mut cursor, STREAM_STEP_MAX - 1, |_, slot| {
                         (!served.contains(&slot)).then_some(slot)
                     });
                 recent_visits = visits;
@@ -321,9 +320,13 @@ mod tests {
             };
             let slot = picked.unwrap_or_else(|| {
                 cursor
-                    .next_due(&by_due, 50, 2010, STREAM_STEP_MAX - recent_visits, |_, s| {
-                        (!served.contains(&s)).then_some(s)
-                    })
+                    .next_due(
+                        &by_due,
+                        50,
+                        2010,
+                        STREAM_STEP_MAX - recent_visits,
+                        |_, s| (!served.contains(&s)).then_some(s),
+                    )
                     .0
                     .unwrap()
             });
@@ -345,7 +348,9 @@ mod tests {
             .collect();
         assert_eq!(
             old_picks,
-            (0..10u32).map(|k| (2 * k as usize + 1, k)).collect::<Vec<_>>()
+            (0..10u32)
+                .map(|k| (2 * k as usize + 1, k))
+                .collect::<Vec<_>>()
         );
         // Pick 20 detected the recent lane was exhausted; pick 21 and further calls do O(1) skips.
         assert!(cursor.want_recent(50).is_none());
@@ -376,7 +381,7 @@ mod tests {
             .want_recent(55)
             .expect("frame 55 keeps fresh turn after skipped frames");
         assert!(floor <= 49);
-        let res = ready.next_recent(55, floor, &mut cursor, 2001, |_, s| Some(s));
+        let res = ready.next_recent(55, floor, &mut cursor, STREAM_STEP_MAX - 1, |_, s| Some(s));
         assert_eq!(res, (Some(5000), 1));
     }
 
@@ -401,17 +406,25 @@ mod tests {
             for _ in 0..4 {
                 let mut recent_visits = 0;
                 let pick = cursor.want_recent(frame).and_then(|floor| {
-                    let (item, visits) = ready.next_recent(frame, floor, &mut cursor, 200, |_, s| {
-                        (!served.contains(&s)).then_some(s)
-                    });
+                    let (item, visits) = ready.next_recent(
+                        frame,
+                        floor,
+                        &mut cursor,
+                        STREAM_STEP_MAX - 1,
+                        |_, s| (!served.contains(&s)).then_some(s),
+                    );
                     recent_visits = visits;
                     item
                 });
                 let slot = pick.unwrap_or_else(|| {
                     cursor
-                        .next_due(&by_due, frame, 200, STREAM_STEP_MAX - recent_visits, |_, s| {
-                            (!served.contains(&s)).then_some(s)
-                        })
+                        .next_due(
+                            &by_due,
+                            frame,
+                            200,
+                            STREAM_STEP_MAX - recent_visits,
+                            |_, s| (!served.contains(&s)).then_some(s),
+                        )
                         .0
                         .unwrap()
                 });
@@ -449,7 +462,7 @@ mod tests {
                 let edits = (rng.next() % 5) as usize;
                 for _ in 0..edits {
                     let slot = (rng.next() % 64) as u32;
-                    if (rng.next() % 5) == 0 {
+                    if rng.next().is_multiple_of(5) {
                         if let Some((due, written)) = slots.remove(&slot) {
                             by_due.remove(&(due, slot));
                             ready.update(slot, due, written, false);
@@ -459,7 +472,7 @@ mod tests {
                             by_due.remove(&(due, slot));
                             ready.update(slot, due, written, false);
                         }
-                        let due = if (rng.next() % 8) == 0 {
+                        let due = if rng.next().is_multiple_of(8) {
                             u64::MAX
                         } else {
                             frame.saturating_add(rng.next() % 5).saturating_sub(2)
@@ -479,23 +492,30 @@ mod tests {
                     .unwrap_or(0);
                 assert_eq!(ready.ages(frame).1, expected_overdue);
 
-                let budget = if (rng.next() % 4) == 0 {
+                let budget = if rng.next().is_multiple_of(4) {
                     0
                 } else {
                     1 + (rng.next() % 4) as usize
                 };
                 let mut picked_this_frame = HashSet::new();
                 for _ in 0..budget {
-                    let rem = slots.len().saturating_sub(picked_this_frame.len()).max(2);
+                    let rem = slots.len().saturating_sub(picked_this_frame.len()).max(1);
                     let mut recent_visits = 0;
                     let recent_item = cursor.want_recent(frame).and_then(|floor| {
-                        let (item, visits) =
-                            ready.next_recent(frame, floor, &mut cursor, rem, |_, s| {
+                        let (item, visits) = ready.next_recent(
+                            frame,
+                            floor,
+                            &mut cursor,
+                            STREAM_STEP_MAX - 1,
+                            |_, s| {
                                 slots
                                     .get(&s)
-                                    .filter(|&&(d, _)| d <= frame && !picked_this_frame.contains(&s))
+                                    .filter(|&&(d, _)| {
+                                        d <= frame && !picked_this_frame.contains(&s)
+                                    })
                                     .map(|_| s)
-                            });
+                            },
+                        );
                         recent_visits = visits;
                         item
                     });
@@ -505,12 +525,14 @@ mod tests {
                         cursor.next_due(
                             &by_due,
                             frame,
-                            rem - recent_visits,
+                            rem,
                             STREAM_STEP_MAX - recent_visits,
                             |_, s| {
                                 slots
                                     .get(&s)
-                                    .filter(|&&(d, _)| d <= frame && !picked_this_frame.contains(&s))
+                                    .filter(|&&(d, _)| {
+                                        d <= frame && !picked_this_frame.contains(&s)
+                                    })
                                     .map(|_| s)
                             },
                         )
@@ -521,6 +543,273 @@ mod tests {
                         assert!(picked_this_frame.insert(s));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_recent_probes_do_not_exhaust_due_selection_budget() {
+        #[derive(Clone, Copy)]
+        struct Entry {
+            due: u64,
+            written: u64,
+            looks: u8,
+        }
+
+        fn run_single_pass(
+            frame: u64,
+            slots: &mut BTreeMap<u32, Entry>,
+            by_due: &mut BTreeSet<(u64, u32)>,
+            ready: &mut ReadyIndex,
+            cursor: &mut DueCursor,
+        ) -> Vec<u32> {
+            let (_, _, mut remaining) = sample_due(by_due, slots.len(), frame);
+            let mut picks = Vec::new();
+            while remaining != 0 {
+                let mut recent_visits = 0;
+                let recent_pick = cursor.want_recent(frame).and_then(|floor| {
+                    let (item, visits) =
+                        ready.next_recent(frame, floor, cursor, STREAM_STEP_MAX - 1, |_, slot| {
+                            slots
+                                .get(&slot)
+                                .filter(|e| e.due <= frame && e.looks == 0)
+                                .map(|_| slot)
+                        });
+                    recent_visits = visits;
+                    item
+                });
+                let (picked, budget_cost, due_visits) = if let Some(slot) = recent_pick {
+                    (Some(slot), 1, 0)
+                } else {
+                    let (item, visits) = cursor.next_due(
+                        by_due,
+                        frame,
+                        remaining,
+                        STREAM_STEP_MAX - recent_visits,
+                        |_, slot| slots.get(&slot).filter(|e| e.due <= frame).map(|_| slot),
+                    );
+                    (item, visits, visits)
+                };
+                assert!(recent_visits + due_visits <= STREAM_STEP_MAX);
+                if budget_cost == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(budget_cost);
+                if let Some(slot) = picked {
+                    let old = slots.remove(&slot).unwrap();
+                    by_due.remove(&(old.due, slot));
+                    ready.update(slot, old.due, old.written, false);
+                    picks.push(slot);
+                }
+            }
+            picks
+        }
+
+        // Case A: 10 slots written at frame 1, deferred with `later` to due=50, nothing else due.
+        {
+            let mut slots = BTreeMap::new();
+            let mut by_due = BTreeSet::new();
+            let mut ready = ReadyIndex::default();
+            let mut cursor = DueCursor::default();
+            for slot in 0..10u32 {
+                let e = Entry {
+                    due: 50,
+                    written: 1,
+                    looks: 0,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            let picks = run_single_pass(50, &mut slots, &mut by_due, &mut ready, &mut cursor);
+            assert_eq!(picks.len(), 10);
+            assert!(slots.is_empty());
+        }
+
+        // Case B: 5 recent writes with looks == 1 + 13 older due slots, all due at frame 50.
+        {
+            let mut slots = BTreeMap::new();
+            let mut by_due = BTreeSet::new();
+            let mut ready = ReadyIndex::default();
+            let mut cursor = DueCursor::default();
+            for slot in 0..5u32 {
+                let e = Entry {
+                    due: 50,
+                    written: 49,
+                    looks: 1,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            for slot in 5..18u32 {
+                let e = Entry {
+                    due: 50,
+                    written: 1,
+                    looks: 0,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            let picks = run_single_pass(50, &mut slots, &mut by_due, &mut ready, &mut cursor);
+            assert_eq!(picks.len(), 18);
+            assert!(slots.is_empty());
+        }
+
+        // Case C: mixed rejected recent (looks == 1), fresh recent (looks == 0), and old due slots.
+        {
+            let mut slots = BTreeMap::new();
+            let mut by_due = BTreeSet::new();
+            let mut ready = ReadyIndex::default();
+            let mut cursor = DueCursor::default();
+            for slot in 0..5u32 {
+                let e = Entry {
+                    due: 50,
+                    written: 49,
+                    looks: 1,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            for slot in 100..103u32 {
+                let e = Entry {
+                    due: 49,
+                    written: 49,
+                    looks: 0,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            for slot in 200..206u32 {
+                let e = Entry {
+                    due: 1,
+                    written: 1,
+                    looks: 0,
+                };
+                slots.insert(slot, e);
+                by_due.insert((e.due, slot));
+                ready.update(slot, e.due, e.written, true);
+            }
+            let picks = run_single_pass(50, &mut slots, &mut by_due, &mut ready, &mut cursor);
+            assert_eq!(picks.len(), 14);
+            assert!(slots.is_empty());
+            let first_six: Vec<bool> = picks[..6]
+                .iter()
+                .map(|&s| (100..103).contains(&s))
+                .collect();
+            assert_eq!(first_six, vec![true, false, true, false, true, false]);
+        }
+    }
+
+    #[test]
+    fn light_workload_leaves_no_eligible_due_slots_behind_across_frames() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+
+        for seed in 1..=100u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+            let mut slots: BTreeMap<u32, (u64, u64, u8)> = BTreeMap::new();
+            let mut by_due = BTreeSet::new();
+            let mut ready = ReadyIndex::default();
+            let mut cursor = DueCursor::default();
+
+            for frame in 1..=200u64 {
+                let edits = (rng.next() % 5) as usize;
+                for _ in 0..edits {
+                    let slot = (rng.next() % 24) as u32;
+                    if let Some((due, written, _)) = slots.remove(&slot) {
+                        by_due.remove(&(due, slot));
+                        ready.update(slot, due, written, false);
+                    }
+                    if !rng.next().is_multiple_of(5) {
+                        let due = if rng.next().is_multiple_of(10) {
+                            u64::MAX
+                        } else if rng.next().is_multiple_of(3) {
+                            frame.saturating_add(rng.next() % 6)
+                        } else {
+                            frame.saturating_sub(rng.next() % 20)
+                        };
+                        let written = if rng.next().is_multiple_of(4) {
+                            1
+                        } else {
+                            frame.saturating_sub(rng.next() % 3)
+                        };
+                        let looks = u8::from(!rng.next().is_multiple_of(3));
+                        slots.insert(slot, (due, written, looks));
+                        by_due.insert((due, slot));
+                        ready.update(slot, due, written, true);
+                    }
+                }
+
+                let (_, _, mut remaining) = sample_due(&by_due, slots.len(), frame);
+                let mut picked_this_frame = HashSet::new();
+                while remaining != 0 {
+                    let mut recent_visits = 0;
+                    let recent_pick = cursor.want_recent(frame).and_then(|floor| {
+                        let (item, visits) = ready.next_recent(
+                            frame,
+                            floor,
+                            &mut cursor,
+                            STREAM_STEP_MAX - 1,
+                            |_, s| {
+                                slots
+                                    .get(&s)
+                                    .filter(|&&(d, _, looks)| {
+                                        d <= frame && looks == 0 && !picked_this_frame.contains(&s)
+                                    })
+                                    .map(|_| s)
+                            },
+                        );
+                        recent_visits = visits;
+                        item
+                    });
+                    let (picked, budget_cost, due_visits) = if let Some(slot) = recent_pick {
+                        (Some(slot), 1, 0)
+                    } else {
+                        let (item, visits) = cursor.next_due(
+                            &by_due,
+                            frame,
+                            remaining,
+                            STREAM_STEP_MAX - recent_visits,
+                            |_, s| {
+                                slots
+                                    .get(&s)
+                                    .filter(|&&(d, _, _)| {
+                                        d <= frame && !picked_this_frame.contains(&s)
+                                    })
+                                    .map(|_| s)
+                            },
+                        );
+                        (item, visits, visits)
+                    };
+                    assert!(recent_visits + due_visits <= STREAM_STEP_MAX);
+                    if budget_cost == 0 {
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(budget_cost);
+                    if let Some(slot) = picked {
+                        picked_this_frame.insert(slot);
+                        let (due, written, _) = slots.remove(&slot).unwrap();
+                        by_due.remove(&(due, slot));
+                        ready.update(slot, due, written, false);
+                    }
+                }
+
+                let left_behind = slots.values().filter(|&&(d, _, _)| d <= frame).count();
+                assert_eq!(
+                    left_behind, 0,
+                    "seed {seed} frame {frame} left eligible slots"
+                );
             }
         }
     }

@@ -1029,6 +1029,9 @@ impl Drop for TextureLease<'_> {
 impl TextureQueue {
     fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {
         use crate::descriptor::stream_policy::STREAM_STEP_MAX;
+        if remaining == 0 {
+            return (None, 0);
+        }
         let active = &self.active;
         let held = &self.held;
         let slots = &self.slots;
@@ -1043,14 +1046,12 @@ impl TextureQueue {
             (slot, w.write, age)
         };
         let mut recent_visits = 0;
-        if remaining > 1
-            && let Some(floor) = self.stream_cursor.want_recent(frame)
-        {
+        if let Some(floor) = self.stream_cursor.want_recent(frame) {
             let (item, visits) = self.stream_ready.next_recent(
                 frame,
                 floor,
                 &mut self.stream_cursor,
-                remaining,
+                STREAM_STEP_MAX - 1,
                 |_, slot| {
                     eligible(slot)
                         .filter(|w| w.looks == 0 && w.mapped == 0)
@@ -1059,17 +1060,17 @@ impl TextureQueue {
             );
             recent_visits = visits;
             if item.is_some() {
-                return (item, recent_visits);
+                return (item, 1);
             }
         }
         let (item, visits) = self.stream_cursor.next_due(
             &self.by_due,
             frame,
-            remaining - recent_visits,
+            remaining,
             STREAM_STEP_MAX - recent_visits,
             |_, slot| eligible(slot).map(|w| selected(slot, w)),
         );
-        (item, recent_visits + visits)
+        (item, visits)
     }
 
     fn forget_hold(&mut self, index: u32) {
