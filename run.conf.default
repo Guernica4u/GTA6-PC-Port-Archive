@@ -368,6 +368,22 @@ VICTORY_HW_RT_DEMOTE=
 # label: Hardware RT: return sparse blocks
 VICTORY_HW_RT_PACK=
 
+# Hardware ray tracing: host structures of the structures the title has
+# written over are dropped; without it their memory grows all play long.
+# Experimental.
+# label: Hardware RT: drop overwritten structures
+VICTORY_HW_RT_REUSE=
+
+# Hardware ray tracing, diagnostic: counts which kept structures the title
+# has written over (log only).
+# label: Hardware RT: count overwritten structures
+VICTORY_HW_RT_NAMED=
+
+# Hardware ray tracing, diagnostic: with the count above on, the structures
+# kept are listed in the log once a minute. Long.
+# label: Hardware RT: list kept structures
+VICTORY_HW_RT_NAMED_DUMP=
+
 # Hardware ray tracing: the title's own structure builder runs only for the
 # builds whose size the title reads back. Experimental; a program left on the
 # software walk then shows a wrong picture (counted in the log).
