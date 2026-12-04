@@ -351,6 +351,12 @@ VICTORY_HW_RT=
 # label: Hardware RT: refit updates
 VICTORY_HW_RT_REFIT=1
 
+# Hardware ray tracing: the title's own structure builder runs only for the
+# builds whose size the title reads back. Experimental; a program left on the
+# software walk then shows a wrong picture (counted in the log).
+# label: Hardware RT: lean builder
+VICTORY_HW_RT_LEAN_BUILDER=
+
 # Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
 # lifts none (every program keeps its software walk). On by default with
 # hardware ray tracing; shaders are prepared again once after a change.
