@@ -57,12 +57,37 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// HDR output is not yet implemented; report enabled with the host display's
-// luminance once the swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// 1: enabled, with the host display's luminance (`VICTORY_HDR=1` on a
+/// display in HDR); else 2: disabled, as we present in SDR and the title
+/// must render SDR.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
+    if let Some([min, max, max_full]) = victory_gpu::hdr_display_info() {
+        if !info.is_null() {
+            // SAFETY: the title passes room for the structure or null.
+            unsafe {
+                info.write(HdrModeInfo {
+                    min_tone_map_luminance: min,
+                    max_tone_map_luminance: max,
+                    max_full_frame_tone_map_luminance: max_full,
+                });
+            }
+        }
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(preference, min, max, max_full, "HDR mode: enabled");
+        }
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
+}
+
+/// `XDisplayHdrModeInfo`, in nits.
+#[repr(C)]
+pub struct HdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -176,7 +201,7 @@ mod tests {
 
     #[test]
     fn sdr_and_display_deferrals() {
-        type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
+        type Hdr = extern "system" fn(This, u32, *mut HdrModeInfo) -> u32;
         assert_eq!(
             method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
             2

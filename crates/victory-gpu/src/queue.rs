@@ -681,7 +681,7 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     static ONCE: AtomicBool = AtomicBool::new(false);
     let on = crate::compose::on();
     if !ONCE.swap(true, Ordering::Relaxed) {
-        let second = overlay_resource(parameters);
+        let second = plane_resource(parameters, 1);
         tracing::info!(
             planes,
             second = ?second,
@@ -693,13 +693,49 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
+/// Plane `index`'s colour space, from a retail PresentX; none for a caller
+/// passing only the prefix (unreadable).
 #[cfg(windows)]
-fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
+fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
+    if parameters.is_null() {
+        return None;
+    }
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    let mut bytes = [0; size_of::<u32>()];
+    crate::host::read_into(at, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
+/// The plane indices shown as `[scene, interface]`. With HDR on, the title
+/// passes its interface first (SDR) and the HDR scene second; the console
+/// shows the scene under the interface.
+#[cfg(windows)]
+fn plane_order(parameters: *const Plane, planes: u32) -> [usize; 2] {
+    if planes < 2 {
+        return [0, 1];
+    }
+    let spaces = [plane_color_space(parameters, 0), plane_color_space(parameters, 1)];
+    static LAST: std::sync::Mutex<Option<[Option<u32>; 2]>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some(spaces) {
+        *last = Some(spaces);
+        tracing::info!(?spaces, "the colour spaces of the title's present planes");
+    }
+    let hdr = crate::host::hdr::is_hdr_color_space;
+    if hdr(spaces[1]) && !hdr(spaces[0]) { [1, 0] } else { [0, 1] }
+}
+
+/// Plane `index`'s first resource.
+#[cfg(windows)]
+fn plane_resource(parameters: *const Plane, index: usize) -> Option<This> {
+    // Read only the prefix at the 72-byte retail PresentX stride. A caller
+    // using a different layout can still present its base plane safely.
+    let at = parameters.cast::<RetailPlane>().wrapping_add(index).cast::<u8>();
     let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
+    if !crate::host::read_into(at, &mut prefix) {
         return None;
     }
     // SAFETY: the prefix has the C layout above and its bytes were copied.
@@ -1057,9 +1093,13 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
+    let order = plane_order(plane_parameters, planes);
+    #[cfg(windows)]
+    let color_space = plane_color_space(plane_parameters, order[0]);
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
+        let first = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
             && let Some(plane) = unsafe { plane_parameters.as_ref() }
             && plane.count > 0
@@ -1070,6 +1110,7 @@ extern "system" fn present(
         } else {
             None
         };
+        let base_res = if order[0] == 0 { first } else { first.and(plane_resource(plane_parameters, order[0])) };
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
@@ -1082,7 +1123,7 @@ extern "system" fn present(
         };
         let texture = base_res.and_then(take_copy);
         let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
+            .then(|| if order[1] == 0 { first } else { plane_resource(plane_parameters, order[1]) })
             .flatten()
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
@@ -1091,7 +1132,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
+            Shown { frame, resource, color_space },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1105,7 +1146,8 @@ extern "system" fn present(
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
+        && let first = unsafe { *plane.resources }
+        && let Some(resource) = if order[0] == 0 { Some(first) } else { plane_resource(plane_parameters, order[0]) }
         && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1113,7 +1155,7 @@ extern "system" fn present(
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
         let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
+            .then(|| if order[1] == 0 { Some(first) } else { plane_resource(plane_parameters, order[1]) })
             .flatten()
             .filter(|&over_res| over_res != resource)
             .and_then(|over_res| {
@@ -1127,7 +1169,7 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
+            Shown { frame, resource: resource as usize, color_space },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1189,6 +1231,8 @@ fn frame_ends() {
 struct Shown {
     frame: u64,
     resource: usize,
+    /// The scene plane's `DXGI_COLOR_SPACE_TYPE`, from a retail PresentX.
+    color_space: Option<u32>,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1202,6 +1246,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    crate::host::hdr::set_plane_color_space(what.color_space);
     let shown = host.present_planes(texture, state, overlay, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
