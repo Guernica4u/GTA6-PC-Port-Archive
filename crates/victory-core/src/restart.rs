@@ -1,7 +1,7 @@
 //! A run that comes back: the in-game menu's "Restart game".
 //!
-//! The menu asks the title's window to close with `WM_CLOSE`, so the title's
-//! own shutdown (and its save) runs; the process then ends with [`AGAIN`]
+//! The menu asks the title's window to close with `WM_SYSCOMMAND`/`SC_CLOSE`, so
+//! the title's own shutdown (and its save) runs; the process then ends with [`AGAIN`]
 //! instead of the title's own code, and the launcher starts it again when it
 //! reads that code. Started from a shell instead, the code is just the
 //! process's exit status.
