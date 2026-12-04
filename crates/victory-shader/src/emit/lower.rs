@@ -16758,8 +16758,17 @@ impl<'a> Lower<'a> {
             }
             // shortcut: stores are taken to write all four channels of a
             // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
+            // A view the program also counts in is one 32-bit integer
+            // channel (`is_counter`): the store writes channel 0 (the
+            // first data register: the channels the mask names, packed in
+            // order) as that integer, whatever else the mask names; the
+            // format has no other channel to take them. A mask without
+            // channel 0 writes none the format has; whether the console
+            // keeps the texel or writes 0 there is not settled: refused.
+            let counter = self.is_counter(src);
+            if counter && *dmask & 1 == 0 {
+                return Err("an image store to a counter without its channel");
+            }
             // The first one, two or three channels (R, RG, RGB): the data
             // holds those, packed; a view of a format with that many has no
             // others to keep (the title's own compute programs, P.4, write
@@ -16796,7 +16805,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
-                // number either way only if it is known to be small.
+                // number either way only if it is known to be small (and,
+                // the register holding channel 1 too in its high half when
+                // the mask names it, known whole).
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
