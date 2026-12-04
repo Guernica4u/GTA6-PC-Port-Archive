@@ -14,6 +14,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use victory_core::i18n::{Language, Message, language, set_language, tr};
+use victory_core::{message_format, ui_format};
 use anyhow::Result;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -43,8 +45,8 @@ use super::choices::{
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
 use super::{
-    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep, kept,
-    load_save_profiles, probe_cache, selected_gpu, start, wide,
+    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, font_face, home, keep, kept,
+    load_save_profiles, message_box, probe_cache, selected_gpu, start, wide,
 };
 use victory_hle::profiles::{self, ProfileInfo};
 use victory_shader::emit::host::{AdapterInfo, GpuVendor};
@@ -163,6 +165,7 @@ enum What {
     TabSettings,
     TabProfiles,
     GpuSelect,
+    Language,
     Minimize,
     Close,
     // Play (Hero Hub) telemetry strip & command bar
@@ -265,70 +268,71 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 53] = [
+const WIDGETS: [Widget; 54] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
-    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
-    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
-    Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "PROFILES", help: "Manage isolated save-game profiles for separate playthroughs or testing.", at: [430, 0, 124, 46] },
-    Widget { what: What::GpuSelect, scope: Scope::Global, kind: Kind::GpuPill, label: "GPU", help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.", at: [794, 0, 270, 46] },
-    Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1064, 0, 44, 46] },
-    Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1108, 0, 44, 46] },
+    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "launcher.play", help: "launcher.tab_play.help", at: [192, 0, 114, 46] },
+    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "launcher.settings", help: "launcher.tab_settings.help", at: [306, 0, 124, 46] },
+    Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "launcher.profiles", help: "launcher.tab_profiles.help", at: [430, 0, 124, 46] },
+    Widget { what: What::Language, scope: Scope::Global, kind: Kind::CompactDropdown, label: "launcher.language", help: "launcher.language.help", at: [630, 0, 164, TOP_H] },
+    Widget { what: What::GpuSelect, scope: Scope::Global, kind: Kind::GpuPill, label: "launcher.gpu.brand", help: "launcher.gpu_select.help", at: [794, 0, 270, 46] },
+    Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "launcher.window.minimize_symbol", help: "launcher.minimize.help", at: [1064, 0, 44, 46] },
+    Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "launcher.window.close_symbol", help: "launcher.close.help", at: [1108, 0, 44, 46] },
     // --- Play tab (Full-width hairline telemetry strip + bottom command bar) ---
-    Widget { what: What::HomeProfileManage, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCardLink, label: "Save profile", help: "Click to open the Save Profiles manager.", at: [0, 478, 336, 36] },
-    Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "Save profile", help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).", at: [22, 518, 292, 34] },
-    Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
-    Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
-    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Game & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
-    button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
+    Widget { what: What::HomeProfileManage, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCardLink, label: "launcher.profile.label", help: "launcher.home_profile_manage.help", at: [0, 478, 336, 36] },
+    Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "launcher.profile.label", help: "launcher.home_profile.help", at: [22, 518, 292, 34] },
+    Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "launcher.display_and_upscaling", help: "launcher.home_display_card.help", at: [336, 478, 346, 94] },
+    Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "launcher.shader_and_pipeline_cache", help: "launcher.home_health_card.help", at: [682, 478, 280, 94] },
+    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "launcher.system_status", help: "launcher.home_status_area.help", at: [24, 578, 850, 64] },
+    button(What::HomePlay, Scope::Tab(Tab::Play), "launcher.launch", [896, 587, 228, 46], "launcher.home_play.help"),
     // --- Shared bottom command bar (Settings & Profiles) ---
-    Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Cache or locate the game executable.", at: [24, 578, 850, 64] },
-    button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
+    Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "launcher.system_status", help: "launcher.dock_status_area.help", at: [24, 578, 850, 64] },
+    button(What::DockPlay, Scope::Dock, "launcher.launch", [896, 587, 228, 46], "launcher.home_play.help"),
     // --- Settings left navigation rail (4 clean single-column categories) ---
-    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
-    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
-    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Memory", help: "Fast/Safe presets, worker threads, in-place memory, logs, pagefile, and overrides.", at: [0, 166, 226, 40] },
-    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Game & Cache", help: "Game executable location, startup options, shader translation, and pipeline warming.", at: [0, 206, 226, 40] },
+    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "launcher.display_and_output", help: "launcher.sub_display.help", at: [0, 86, 226, 40] },
+    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "launcher.upscaling_and_quality", help: "launcher.sub_upscaling.help", at: [0, 126, 226, 40] },
+    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "launcher.engine_and_memory", help: "launcher.sub_engine.help", at: [0, 166, 226, 40] },
+    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "launcher.game_and_cache", help: "launcher.sub_game.help", at: [0, 206, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
-    disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
-    disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 164, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
-    disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
-    disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
-    disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    disp_row(What::Resolution, Kind::Dropdown, "launcher.output_resolution", 106, "launcher.resolution.help"),
+    disp_row(What::Ultrawide, Kind::Switch, "launcher.ultrawide_hor_patch", 164, "launcher.ultrawide.help"),
+    disp_row(What::Cap, Kind::Dropdown, "launcher.frame_cap", 222, "launcher.cap.help"),
+    disp_row(What::Borderless, Kind::Switch, "launcher.borderless_fullscreen", 280, "launcher.borderless.help"),
+    disp_row(What::Console, Kind::Dropdown, "launcher.console_target", 338, "launcher.console.help"),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
-    upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
-    upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
-    upsc_row(What::Framegen, Kind::Switch, "Frame generation", 212, "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler."),
-    upsc_row(What::FramegenVersion, Kind::Dropdown, "Generated by", 266, "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x/4x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1."),
-    upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 320, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
-    upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 374, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
+    upsc_row(What::Fsr, Kind::Dropdown, "launcher.upscaler_tier", 104, "launcher.fsr.help"),
+    upsc_row(What::FsrVersion, Kind::Dropdown, "launcher.upscaler_engine", 158, "launcher.fsr_version.help"),
+    upsc_row(What::Framegen, Kind::Switch, "common.framegen.label", 212, "launcher.framegen.help"),
+    upsc_row(What::FramegenVersion, Kind::Dropdown, "launcher.generated_by", 266, "launcher.framegen_version.help"),
+    upsc_row(What::RayTracing, Kind::Switch, "launcher.ray_traced_lighting", 320, "launcher.ray_tracing.help"),
+    upsc_row(What::PcQuality, Kind::Switch, "launcher.pc_high_quality_preset", 374, "launcher.pc_quality.help"),
     // --- Settings -> Engine & Memory (Left column: Renderer & Engine) ---
-    button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [260, 112, 140, 34], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
-    button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [408, 112, 126, 34], "Turns newer optimizations off: the first preset to try if something goes wrong."),
-    button(What::Defaults, Scope::Settings(SettingsSub::Engine), "DEFAULTS", [542, 112, 134, 34], "Restores all settings recommended for your detected GPU while keeping your game path and save profile."),
-    eng_left(What::Threads, Kind::Dropdown, "Worker threads", 158, 48, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
-    eng_left(What::Inplace, Kind::Dropdown, "In-place memory", 210, 48, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
-    button(What::AdvancedToggle, Scope::Settings(SettingsSub::Engine), "Individual renderer flags", [260, 270, 416, 34], "Show or hide individual renderer switches (Fast renderer, Streaming limits, Soft page table, Extra GPU optimizations)."),
-    eng_left(What::Fast, Kind::Switch, "Fast renderer", 312, 42, "The renderer settings measured to save time. Recommended."),
-    eng_left(What::Stream, Kind::Switch, "Larger streaming limits", 356, 42, "The game's streaming limits raised from the console's. Recommended."),
-    eng_left(What::Soft, Kind::Switch, "Software page table", 400, 42, "Streams through a page table of ours: no freezes while driving. Recommended."),
-    eng_left(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 444, 42, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
+    button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "launcher.fast_rec", [260, 112, 140, 34], "launcher.preset_fast.help"),
+    button(What::Safe, Scope::Settings(SettingsSub::Engine), "launcher.safe_mode.button", [408, 112, 126, 34], "launcher.safe.help"),
+    button(What::Defaults, Scope::Settings(SettingsSub::Engine), "launcher.defaults", [542, 112, 134, 34], "launcher.defaults.help"),
+    eng_left(What::Threads, Kind::Dropdown, "launcher.worker_threads", 158, 48, "launcher.threads.help"),
+    eng_left(What::Inplace, Kind::Dropdown, "launcher.in_place_memory", 210, 48, "launcher.inplace.help"),
+    button(What::AdvancedToggle, Scope::Settings(SettingsSub::Engine), "launcher.individual_renderer_flags", [260, 270, 416, 34], "launcher.advanced_toggle.help"),
+    eng_left(What::Fast, Kind::Switch, "launcher.fast_renderer", 312, 42, "launcher.fast.help"),
+    eng_left(What::Stream, Kind::Switch, "launcher.larger_streaming_limits", 356, 42, "launcher.stream.help"),
+    eng_left(What::Soft, Kind::Switch, "launcher.software_page_table", 400, 42, "launcher.soft.help"),
+    eng_left(What::GpuOpt, Kind::Switch, "launcher.extra_gpu_optimizations", 444, 42, "launcher.gpu_opt.help"),
     // --- Settings -> Engine & Memory (Right column: Diagnostics & Overrides) ---
-    Widget { what: What::Log, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "Write run logs", help: "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs.", at: [700, 112, 416, 48] },
-    button(What::ToolsLogs, Scope::Settings(SettingsSub::Engine), "OPEN LOGS FOLDER", [700, 172, 202, 34], "Opens the folder where run logs and launcher output are kept."),
-    button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [914, 172, 202, 34], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
+    Widget { what: What::Log, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "launcher.write_run_logs", help: "launcher.log.help", at: [700, 112, 416, 48] },
+    button(What::ToolsLogs, Scope::Settings(SettingsSub::Engine), "launcher.open_logs_folder", [700, 172, 202, 34], "launcher.tools_logs.help"),
+    button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "launcher.pagefile_setup", [914, 172, 202, 34], "launcher.tools_pagefile.help"),
     // --- Settings -> Game & Cache ---
-    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [1004, 116, 112, 38], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
-    Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Skip starting intro", help: "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.", at: [260, 172, 418, 52] },
-    Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 172, 418, 52] },
-    button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 452, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
-    button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 452, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
-    button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
+    button(What::Browse, Scope::Settings(SettingsSub::Game), "launcher.browse", [1004, 116, 112, 38], "launcher.browse.help"),
+    Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "launcher.skip_starting_intro", help: "launcher.skip_intro.help", at: [260, 172, 418, 52] },
+    Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "launcher.auto_warm_before_playing", help: "launcher.prepare.help", at: [698, 172, 418, 52] },
+    button(What::Shaders, Scope::Settings(SettingsSub::Game), "launcher.translate_shaders", [260, 452, 274, 40], "launcher.shaders.help"),
+    button(What::Warm, Scope::Settings(SettingsSub::Game), "launcher.warm_used", [551, 452, 274, 40], "launcher.warm.help"),
+    button(What::WarmAll, Scope::Settings(SettingsSub::Game), "launcher.warm_all", [842, 452, 274, 40], "launcher.warm_all.help"),
     // --- Profiles tab ---
-    button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
-    button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
-    button(What::ProfileRename, Scope::Tab(Tab::Profiles), "RENAME", [688, 493, 110, 36], "Renames the selected custom save profile without losing its saves. The Default profile is protected."),
-    button(What::ProfileFolder, Scope::Tab(Tab::Profiles), "OPEN FOLDER", [806, 493, 134, 36], "Opens the active save profile's folder in Explorer."),
-    button(What::ProfileDelete, Scope::Tab(Tab::Profiles), "DELETE", [948, 493, 112, 36], "Permanently deletes the selected custom save profile. The Default profile is protected."),
+    button(What::ProfileNew, Scope::Tab(Tab::Profiles), "launcher.new_profile", [936, 68, 140, 34], "launcher.profile_new.help"),
+    button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "launcher.duplicate", [564, 493, 116, 36], "launcher.profile_duplicate.help"),
+    button(What::ProfileRename, Scope::Tab(Tab::Profiles), "common.rename", [688, 493, 110, 36], "launcher.profile_rename.help"),
+    button(What::ProfileFolder, Scope::Tab(Tab::Profiles), "launcher.open_folder", [806, 493, 134, 36], "launcher.profile_folder.help"),
+    button(What::ProfileDelete, Scope::Tab(Tab::Profiles), "launcher.delete", [948, 493, 112, 36], "launcher.profile_delete.help"),
 ];
 
 /// Decoded GDI+ bitmaps kept for the process's life.
@@ -410,6 +414,33 @@ impl OpenDropdown {
     }
 }
 
+#[derive(Clone, Default)]
+enum Status {
+    #[default]
+    Idle,
+    Notice(Message),
+    Running(Job),
+    Finished { code: u32, play: bool },
+}
+
+impl Status {
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Finished { code, .. } if !matches!(*code, 0 | CANCELLED_CODE))
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Idle => String::new(),
+            Self::Notice(message) => message.to_string(),
+            Self::Running(job) => format!("{} ...", job.name()),
+            Self::Finished { code: 0, play } => tr(if *play { "launcher.the_game_has_ended" } else { "launcher.done" }).to_owned(),
+            Self::Finished { code: CANCELLED_CODE, .. } => tr("launcher.cancelled").to_owned(),
+            Self::Finished { code: u32::MAX, .. } => tr("launcher.not_started").to_owned(),
+            Self::Finished { code, .. } => ui_format!("launcher.run.exit_code", code = code),
+        }
+    }
+}
+
 struct State {
     choices: Choices,
     tab: Tab,
@@ -421,7 +452,7 @@ struct State {
     open_dropdown: Option<OpenDropdown>,
     /// Last focused/hovered setting on the active settings sub-tab (drives the contextual help panel).
     selected: Option<usize>,
-    status: String,
+    status: Status,
     cache: CacheHealth,
     progress: Option<Progress>,
     gpu: Option<AdapterInfo>,
@@ -429,6 +460,18 @@ struct State {
     pagefile: PagefileInfo,
     title_data_dir: Option<PathBuf>,
     profiles: Vec<ProfileInfo>,
+}
+
+impl State {
+    fn select_language(
+        &mut self,
+        next: Language,
+        persist: impl FnOnce(Language) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.open_dropdown = None;
+        // A failed save already changed the active language. Reselecting it must retry the write.
+        persist(next)
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -485,17 +528,17 @@ fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, 
 fn aspect_label(w: u32, h: u32) -> &'static str {
     let ratio = w as f64 / h.max(1) as f64;
     if (ratio - 16.0 / 9.0).abs() < 0.03 {
-        "16:9 Standard"
+        tr("launcher.16_9_standard")
     } else if (ratio - 16.0 / 10.0).abs() < 0.03 {
-        "16:10 Widescreen"
+        tr("launcher.16_10_widescreen")
     } else if (ratio - 21.0 / 9.0).abs() < 0.12 {
-        "21:9 Ultrawide"
+        tr("launcher.21_9_ultrawide")
     } else if (ratio - 32.0 / 9.0).abs() < 0.15 {
-        "32:9 Super UW"
+        tr("launcher.32_9_super_uw")
     } else if ratio > 16.0 / 9.0 {
-        "Ultrawide"
+        tr("launcher.ultrawide")
     } else {
-        "Custom"
+        tr("launcher.custom")
     }
 }
 
@@ -505,22 +548,27 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
 }
 
 fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<String>, usize) {
-    let fixed = |names: &[&str], at: usize| (names.iter().map(|n| (*n).to_owned()).collect(), at);
+    let labels = |ids: &[&str], at: usize| (ids.iter().map(|id| tr(id).to_owned()).collect(), at);
+    let options = |names: &[&str], at: usize| (names.iter().map(|name| (*name).to_owned()).collect(), at);
     match what {
+        What::Language => (
+            Language::ALL.iter().map(|lang| lang.name().to_owned()).collect(),
+            Language::ALL.iter().position(|&lang| lang == language()).unwrap_or(0),
+        ),
         What::Fsr => {
             let out = c.effective_output();
             if out == (3840, 2160) {
-                fixed(&PROFILES.map(|(_, name)| name), c.fsr)
+                labels(&PROFILES.map(|(_, name)| name), c.fsr)
             } else {
                 let names = PROFILES
                     .iter()
                     .enumerate()
                     .map(|(i, (_, fallback))| match (i, upscaler_render_size(i, out)) {
-                        (1, Some((rw, rh))) => format!("Quality ({rw}\u{00d7}{rh})"),
-                        (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
-                        (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
-                        (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
-                        _ => (*fallback).to_owned(),
+                        (1, Some((rw, rh))) => ui_format!("launcher.upscaler.quality", rw = rw, rh = rh),
+                        (2, Some((rw, rh))) => ui_format!("launcher.upscaler.balanced", rw = rw, rh = rh),
+                        (3, Some((rw, rh))) => ui_format!("launcher.upscaler.performance", rw = rw, rh = rh),
+                        (4, Some((rw, rh))) => ui_format!("launcher.upscaler.ultra_performance", rw = rw, rh = rh),
+                        _ => tr(fallback).to_owned(),
                     })
                     .collect();
                 (names, c.fsr.min(PROFILES.len() - 1))
@@ -528,15 +576,15 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
         }
         What::FsrVersion => {
             if c.nvidia {
-                fixed(&["FSR 4", "FSR 3.1", "NVIDIA DLSS"], if c.dlss { 2 } else { usize::from(!c.fsr4) })
+                options(&["FSR 4", "FSR 3.1", "NVIDIA DLSS"], if c.dlss { 2 } else { usize::from(!c.fsr4) })
             } else {
-                fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4))
+                options(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4))
             }
         }
         What::FramegenVersion => {
             if c.nvidia {
-                fixed(
-                    &["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"],
+                options(
+                    &["FSR 4", "FSR 3.1", tr("launcher.dlss_fg_2x"), tr("launcher.dlss_fg_3x"), tr("launcher.dlss_fg_4x")],
                     match c.dlss_fg {
                         2 => 2,
                         3 => 3,
@@ -545,7 +593,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                     },
                 )
             } else {
-                fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3))
+                options(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3))
             }
         }
         What::Resolution => {
@@ -558,9 +606,9 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                     } else if *k == "native"
                         && let Some((mw, mh)) = victory_loader::resolution::primary_monitor_size()
                     {
-                        format!("Native ({mw}\u{00d7}{mh})")
+                        ui_format!("launcher.native_mw_x_mh", mw = mw, mh = mh)
                     } else {
-                        (*label).to_owned()
+                        tr(label).to_owned()
                     }
                 })
                 .collect();
@@ -575,13 +623,13 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             {
                 pos
             } else {
-                names.push(format!("{cur} (Custom)"));
+                names.push(ui_format!("launcher.cur_custom", cur = cur));
                 names.len() - 1
             };
             (names, at)
         }
-        What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
-        What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
+        What::Console => options(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::Inplace => labels(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Threads => {
             let cpus = logical_cpus();
             let names: Vec<String> = THREAD_PROFILES
@@ -589,20 +637,20 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 .enumerate()
                 .map(|(i, (_, label))| {
                     let (thin, wide) = threads_for(i, cpus);
-                    format!("{label} ({thin} thin \u{00b7} {wide} wide)")
+                    ui_format!("launcher.label_thin_thin_wide_wide", label = tr(label), thin = thin, wide = wide)
                 })
                 .collect();
             (names, c.threads.min(THREAD_PROFILES.len() - 1))
         }
         What::HomeProfile => {
             if save_profiles.is_empty() {
-                return (vec!["Default (Player)".to_owned()], 0);
+                return (vec![tr("launcher.default_player").to_owned()], 0);
             }
             let names: Vec<String> = save_profiles
                 .iter()
                 .map(|p| {
                     if p.is_default {
-                        format!("{} ({})", p.name, p.gamertag)
+                        format!("{} ({})", tr("launcher.default"), p.gamertag)
                     } else {
                         p.name.clone()
                     }
@@ -620,9 +668,9 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 matches!((v.parse::<f64>(), c.cap.parse::<f64>()), (Result::Ok(a), Result::Ok(b)) if (a - b).abs() < 0.05)
             };
             match CAPS.iter().position(|(v, _)| near(v)) {
-                Some(at) => fixed(&CAPS.map(|(_, name)| name), at),
+                Some(at) => labels(&CAPS.map(|(_, name)| name), at),
                 None => {
-                    let mut all: Vec<String> = CAPS.iter().map(|(_, n)| (*n).to_owned()).collect();
+                    let mut all: Vec<String> = CAPS.iter().map(|(_, n)| tr(n).to_owned()).collect();
                     let ms = c.cap.parse::<f64>().unwrap_or(0.0);
                     all.push(format!("{:.0} fps", 1000.0 / ms.max(1.0)));
                     let at = all.len() - 1;
@@ -702,6 +750,14 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
     }
 }
 
+fn profile_label(name: &str) -> &str {
+    if profiles::is_default_name(name) { tr("launcher.default") } else { name }
+}
+
+fn save_file_summary(p: &ProfileInfo) -> String {
+    victory_core::plural_format!("launcher.profile.files", p.files, size = profiles::format_size(p.bytes))
+}
+
 fn active_profile<'a>(c: &Choices, save_profiles: &'a [ProfileInfo]) -> Option<&'a ProfileInfo> {
     let want = profiles::display_name(&c.save_profile);
     save_profiles
@@ -769,25 +825,25 @@ fn warm_jobs_for(cache: CacheHealth) -> Vec<Job> {
 
 fn cache_summary(health: CacheHealth) -> (String, u32) {
     match health {
-        CacheHealth::Checking => ("Checking cache...".into(), SUBTEXT),
-        CacheHealth::Cold => ("Cache empty \u{2014} Translate & Warm needed".into(), AMBER),
+        CacheHealth::Checking => (tr("launcher.checking_cache").into(), SUBTEXT),
+        CacheHealth::Cold => (tr("launcher.cache_empty_translate_and_warm_needed").into(), AMBER),
         CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.used_missing > 0) {
             (true, true) => (
-                format!("Shaders stale \u{00b7} {} used to warm", fmt_num(c.used_missing)),
+                ui_format!("launcher.cache.stale_and_pending", fmt_num(c.used_missing)),
                 AMBER,
             ),
-            (true, false) => ("Shaders out of date for current settings".into(), AMBER),
+            (true, false) => (tr("launcher.shaders_out_of_date_for_current_settings").into(), AMBER),
             (false, true) => (
-                format!("{} of {} used pipelines to warm", fmt_num(c.used_missing), fmt_num(c.used_total)),
+                ui_format!("launcher.cache.pending_pipelines", fmt_num(c.used_missing), fmt_num(c.used_total)),
                 AMBER,
             ),
-            (false, false) => ("Up to date".into(), GOOD),
+            (false, false) => (tr("launcher.up_to_date").into(), GOOD),
         },
         CacheHealth::Warm(c) => {
             if c.used_total > 0 {
-                (format!("Warm \u{00b7} {} pipelines", fmt_num(c.used_total)), GOOD)
+                (ui_format!("launcher.cache.ready_pipelines", fmt_num(c.used_total)), GOOD)
             } else {
-                (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
+                (ui_format!("launcher.shaders_ready", fmt_num(c.shaders_count)), GOOD)
             }
         }
     }
@@ -955,7 +1011,7 @@ impl Canvas {
         line.pop();
         // SAFETY: a font of ours, restored and deleted; `line` has `line.len()` UTF-16 units.
         unsafe {
-            let font = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(font_face()).as_ptr());
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, colour(rgb));
             DrawTextW(self.dc, line.as_mut_ptr(), line.len() as i32, &mut rect, format | DT_NOPREFIX);
@@ -1042,14 +1098,24 @@ fn draw_top_bar(c: &Canvas, s: &State) {
                 if selected {
                     c.fill_rect_argb(w.at, 0xff14171e);
                     c.fill_rect_argb([w.at[0], w.at[1] + w.at[3] - 2, w.at[2], 2], 0xff00_0000 | ACCENT);
-                    c.text(w.label, w.at, 12, 700, INK, LINE | DT_CENTER);
+                    c.text(tr(w.label), w.at, 12, 700, INK, LINE | DT_CENTER);
                 } else {
                     if hot {
                         c.fill_rect_argb(w.at, 0xff12151c);
                     }
-                    c.text(w.label, w.at, 12, 600, if hot { INK } else { DIM }, LINE | DT_CENTER);
+                    c.text(tr(w.label), w.at, 12, 600, if hot { INK } else { DIM }, LINE | DT_CENTER);
                 }
                 c.line_argb(w.at[0] + w.at[2], 0, w.at[0] + w.at[2], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
+            }
+            Kind::CompactDropdown if w.what == What::Language => {
+                if hot {
+                    c.fill_rect_argb(w.at, 0xff14171e);
+                }
+                c.line_argb(w.at[0], 0, w.at[0], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
+                let [x, y, width, height] = w.at;
+                let color = if hot { INK } else { SUBTEXT };
+                c.text(language().name(), [x + 4, y, width - 26, height], 12, 600, color, LINE | DT_CENTER);
+                c.text("▾", [x + width - 22, y, 18, height], 12, 600, color, LINE | DT_CENTER);
             }
             Kind::WinBtn => {
                 c.line_argb(w.at[0], 0, w.at[0], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
@@ -1061,7 +1127,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
                     };
                     c.fill_rect_argb(w.at, bg);
                 }
-                c.text(w.label, w.at, 13, 600, if hot { 0xffffff } else { DIM }, LINE | DT_CENTER);
+                c.text(tr(w.label), w.at, 13, 600, if hot { 0xffffff } else { DIM }, LINE | DT_CENTER);
             }
             _ => {}
         }
@@ -1082,7 +1148,7 @@ fn draw_play_button(c: &Canvas, s: &State, idx: usize, w: &Widget) {
             (0x2800_0000 | CLOSE_HOT, 0xff00_0000 | CLOSE_HOT, DANGER_FG)
         };
         c.slate_panel(w.at, fill, border);
-        c.text("CANCEL", w.at, 14, 700, fg, LINE | DT_CENTER);
+        c.text(tr("common.cancel"), w.at, 14, 700, fg, LINE | DT_CENTER);
     } else if !exe_ok && !busy {
         let (fill, border, fg) = if hot {
             (0xff00_0000 | ACCENT_HOT, 0xff00_0000 | ACCENT_HOT, INK_DARK)
@@ -1090,14 +1156,14 @@ fn draw_play_button(c: &Canvas, s: &State, idx: usize, w: &Widget) {
             (0x2200_0000 | ACCENT, 0xff00_0000 | ACCENT, ACCENT)
         };
         c.slate_panel(w.at, fill, border);
-        c.text("LOCATE GAME", w.at, 13, 700, fg, LINE | DT_CENTER);
+        c.text(tr("launcher.locate_game"), w.at, 13, 700, fg, LINE | DT_CENTER);
     } else if on && matches!(s.cache, CacheHealth::Warm(_)) {
         let fill = if hot { ACCENT_HOT } else { ACCENT };
         c.round_argb(w.at, 2, 0xff00_0000 | fill);
         let tx = w.at[0] as f32 + 64.0;
         let ty = w.at[1] as f32 + (w.at[3] as f32) * 0.5;
         c.triangle_argb([(tx, ty - 6.0), (tx, ty + 6.0), (tx + 10.0, ty)], 0xff00_0000 | INK_DARK);
-        c.text("LAUNCH", [w.at[0] + 16, w.at[1], w.at[2] - 16, w.at[3]], 15, 800, INK_DARK, LINE | DT_CENTER);
+        c.text(tr("launcher.launch"), [w.at[0] + 16, w.at[1], w.at[2] - 16, w.at[3]], 15, 800, INK_DARK, LINE | DT_CENTER);
     } else if on {
         let (fill, border, fg) = if hot {
             (0xff00_0000 | ACCENT_HOT, 0xff00_0000 | ACCENT_HOT, INK_DARK)
@@ -1105,13 +1171,13 @@ fn draw_play_button(c: &Canvas, s: &State, idx: usize, w: &Widget) {
             (0x2400_0000 | ACCENT, 0xff00_0000 | ACCENT, ACCENT)
         };
         c.slate_panel(w.at, fill, border);
-        c.text("WARM FIRST", w.at, 13, 700, fg, LINE | DT_CENTER);
+        c.text(tr("launcher.warm_first"), w.at, 13, 700, fg, LINE | DT_CENTER);
     } else if busy {
         c.slate_panel(w.at, PANEL_BG_ARGB, HAIRLINE_ARGB);
-        c.text("BUSY...", w.at, 13, 700, FAINT, LINE | DT_CENTER);
+        c.text(tr("launcher.busy"), w.at, 13, 700, FAINT, LINE | DT_CENTER);
     } else {
         c.slate_panel(w.at, PANEL_BG_ARGB, HAIRLINE_ARGB);
-        c.text("CHECKING...", w.at, 13, 700, DIM, LINE | DT_CENTER);
+        c.text(tr("launcher.checking.button"), w.at, 13, 700, DIM, LINE | DT_CENTER);
     }
 }
 
@@ -1121,15 +1187,17 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         let w = area[2] - 12;
         let row1_y = area[1] + 5;
         c.fill_rect_argb([x, row1_y + 4, 3, 12], 0xff00_0000 | ACCENT);
-        let heading = if p.steps > 1 {
-            format!("STEP {}/{} \u{00b7} {}", p.step, p.steps, p.title.to_ascii_uppercase())
+        let heading = if CANCELLED.load(Ordering::Acquire) {
+            tr("launcher.cancelling").to_owned()
+        } else if p.steps > 1 {
+            ui_format!("launcher.step", p.step, p.steps, p.job.name().to_ascii_uppercase())
         } else {
-            p.title.to_ascii_uppercase()
+            p.job.name().to_ascii_uppercase()
         };
         c.text(&heading, [x + 12, row1_y, w - 106, 20], 12, 700, INK, LINE);
         let pct_text = (p.done.min(p.total) * 100)
             .checked_div(p.total)
-            .map_or_else(|| "WORKING".to_owned(), |pct| format!("{pct}%"));
+            .map_or_else(|| tr("launcher.working").to_owned(), |pct| format!("{pct}%"));
         let pct_col = if p.total > 0 && p.done >= p.total { GOOD } else { ACCENT };
         c.text(&pct_text, [x + w - 92, row1_y, 92, 20], 12, 700, pct_col, LINE | DT_RIGHT);
 
@@ -1145,7 +1213,7 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
             let col = if p.total > 0 && p.done >= p.total { GOOD } else { ACCENT };
             c.fill_rect_argb(fill, 0xff00_0000 | col);
         }
-        c.text(&p.detail, [x, area[1] + 41, w, 20], 11, 400, DIM, LINE);
+        c.text(&p.detail_text(), [x, area[1] + 41, w, 20], 11, 400, DIM, LINE);
         return;
     }
 
@@ -1156,21 +1224,21 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
 
     let exe_ok = Path::new(&s.choices.exe).is_file();
     let busy = BUSY.load(Ordering::Acquire);
-    let is_error = s.status.starts_with("Ended with") || s.status.starts_with("Not started");
+    let is_error = s.status.is_error();
     let (bar_col, state_label, state_col) = if busy {
-        (ACCENT, "WORKING", ACCENT)
+        (ACCENT, tr("launcher.working"), ACCENT)
     } else if !exe_ok {
-        (AMBER, "GAME EXECUTABLE MISSING", AMBER)
+        (AMBER, tr("launcher.game_executable_missing.badge"), AMBER)
     } else if is_error {
-        (DANGER_FG, "LAST RUN ERROR", DANGER_FG)
+        (DANGER_FG, tr("launcher.last_run_error"), DANGER_FG)
     } else if matches!(s.cache, CacheHealth::Checking) {
-        (DIM, "CHECKING CACHE", SUBTEXT)
+        (DIM, tr("launcher.cache.checking.badge"), SUBTEXT)
     } else if !matches!(s.cache, CacheHealth::Warm(_)) {
-        (AMBER, "CACHE NEEDS WARM", AMBER)
+        (AMBER, tr("launcher.cache_needs_warm"), AMBER)
     } else if s.pagefile.needs_attention() {
-        (AMBER, "PAGEFILE ATTENTION", AMBER)
+        (AMBER, tr("launcher.pagefile_attention"), AMBER)
     } else {
-        (GOOD, "READY TO LAUNCH", INK)
+        (GOOD, tr("launcher.ready_to_launch"), INK)
     };
 
     // Signature 3px vertical status bar.
@@ -1178,8 +1246,8 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
     c.text(state_label, [area[0] + 18, area[1] + 11, 220, 20], 12, 700, state_col, LINE);
 
     if s.tab != Tab::Play {
-        let prof_name = profiles::display_name(&s.choices.save_profile);
-        let tag_lbl = format!("SAVE: {}", prof_name.to_ascii_uppercase());
+        let prof_name = profile_label(&s.choices.save_profile);
+        let tag_lbl = ui_format!("launcher.save", prof_name.to_ascii_uppercase());
         let pw = (tag_lbl.len() as i32 * 6 + 18).clamp(84, 190);
         let chip = [area[0] + 226, area[1] + 11, pw, 20];
         c.slate_panel(chip, PANEL_BG_ARGB, BORDER_CRISP_ARGB);
@@ -1187,46 +1255,46 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
     }
 
     // Row 2: concise hover help, live message, or clean telemetry line.
-    let has_live_msg = !s.status.is_empty() && s.status != "Ready." && !s.status.starts_with("Choose the game");
+    let has_live_msg = !matches!(s.status, Status::Idle);
     let hovered_help = s
         .hot
         .map(|i| &WIDGETS[i])
         .filter(|w| !matches!(w.what, What::HomeStatusArea | What::DockStatusArea) && (w.scope == Scope::Global || s.tab == Tab::Play || s.tab == Tab::Profiles))
-        .map(|w| w.help);
+        .map(|w| tr(w.help));
 
-    let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
+    let (detail, detail_col): (String, u32) = if busy && has_live_msg {
+        (s.status.text(), ACCENT)
+    } else if let Some(help) = hovered_help {
         (help.to_owned(), SUBTEXT)
-    } else if busy {
-        (s.status.clone(), ACCENT)
     } else if is_error {
-        (s.status.clone(), DANGER_FG)
+        (s.status.text(), DANGER_FG)
     } else if has_live_msg {
-        (s.status.clone(), GOOD)
+        (s.status.text(), GOOD)
     } else if !exe_ok {
-        (format!("Select {TITLE} to enable launching."), AMBER)
+        (ui_format!("launcher.select_title_to_enable_launching", TITLE = TITLE), AMBER)
     } else if matches!(s.cache, CacheHealth::Cold | CacheHealth::NeedsWork(_)) {
         let (msg, col) = cache_summary(s.cache);
-        (format!("{msg} \u{00b7} Click WARM FIRST or open Settings"), col)
+        (ui_format!("launcher.msg_click_warm_first_or_open_settings", msg = msg), col)
     } else if s.pagefile.health() == PagefileHealth::Low {
         (
-            format!("Windows pagefile is {} (32 GB+ recommended) \u{00b7} Click for setup helper", s.pagefile.live_gb_text()),
+            ui_format!("launcher.pagefile.low", s.pagefile.live_gb_text()),
             AMBER,
         )
     } else if s.pagefile.health() == PagefileHealth::PendingReboot {
         (
-            format!("Pagefile set to {} \u{00b7} Restart Windows before playing so it takes effect", s.pagefile.configured_text()),
+            ui_format!("launcher.pagefile.restart_required", s.pagefile.configured_text()),
             AMBER,
         )
     } else {
         let (cache_lbl, _) = cache_summary(s.cache);
         let overrides = extra(&s.choices.extra).len();
-        if overrides > 0 {
-            (format!("{cache_lbl} \u{00b7} F1 menu synced \u{00b7} {overrides} override{}", if overrides == 1 { "" } else { "s" }), DIM)
-        } else {
-            (format!("{cache_lbl} \u{00b7} F1 overlay & F3 telemetry synced"), DIM)
-        }
+        let detail = match overrides {
+            0 => ui_format!("launcher.cache.no_overrides", cache_lbl = cache_lbl),
+            _ => victory_core::plural_format!("launcher.cache.overrides", overrides, cache_lbl = cache_lbl),
+        };
+        (detail, DIM)
     };
-    c.text(&detail, [area[0] + 18, area[1] + 34, area[2] - 26, 20], 11, 400, detail_col, LINE);
+    c.text(&detail, [area[0] + 18, area[1] + 34, area[2] - 26, area[3] - 34], 11, 400, detail_col, DT_WORDBREAK);
 }
 
 fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
@@ -1244,7 +1312,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         c.slate_panel(banner, 0xe412151c, BORDER_CRISP_ARGB);
         c.fill_rect_argb([banner[0], banner[1], 3, banner[3]], 0xff00_0000 | AMBER);
         c.text(
-            "NVIDIA GPU SUPPORT IS WIP  \u{00b7}  AUTO-COMPATIBILITY ACTIVE",
+            tr("launcher.nvidia_gpu_support_is_wip_auto_compatibility_active"),
             [banner[0] + 8, banner[1], banner[2] - 12, banner[3]],
             10,
             700,
@@ -1268,7 +1336,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     c.image(a.logo, [lx, ly, draw_w, draw_h]);
 
     let target_name = if s.choices.series_s { "XBOX SERIES S" } else { "XBOX SERIES X" };
-    let subtitle = format!("{target_name}  \u{00b7}  DIRECT3D 12 RUNTIME  \u{00b7}  F1 OVERLAY & F3 TELEMETRY");
+    let subtitle = ui_format!("launcher.runtime.subtitle", target_name = target_name);
     c.text(
         &subtitle,
         [80, ly + draw_h + 14, WIDTH - 160, 20],
@@ -1286,14 +1354,14 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     // --- Column 1 (x = 0..336): SAVE PROFILE ---
     let manage_idx = WIDGETS.iter().position(|w| w.what == What::HomeProfileManage);
     let drop_idx = WIDGETS.iter().position(|w| w.what == What::HomeProfile);
-    c.text("SAVE PROFILE", [22, strip_y + 12, 130, 16], 10, 700, DIM, LINE);
+    c.text(tr("launcher.profile.heading"), [22, strip_y + 12, 130, 16], 10, 700, DIM, LINE);
     let prof_meta = match active_profile(&s.choices, &s.profiles) {
-        Some(p) if p.files > 0 => format!("{} \u{00b7} {} files", profiles::format_size(p.bytes), p.files),
-        _ => "Empty save".to_owned(),
+        Some(p) if p.files > 0 => save_file_summary(p),
+        _ => tr("launcher.empty_save").to_owned(),
     };
     c.text(&prof_meta, [118, strip_y + 12, 128, 16], 10, 600, FAINT, LINE);
     c.text(
-        "Manage \u{203a}",
+        tr("launcher.manage"),
         [244, strip_y + 12, 70, 16],
         11,
         600,
@@ -1310,7 +1378,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             if open { 0xff00_0000 | ACCENT } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB },
         );
         let (all, at) = values_for(What::HomeProfile, &s.choices, &s.profiles);
-        let label = all.get(at).map_or("Default", String::as_str);
+        let label = all.get(at).map_or(tr("launcher.default"), String::as_str);
         c.text(label, [dw.at[0] + 10, dw.at[1], dw.at[2] - 32, dw.at[3]], 12, 600, INK, LINE);
         c.text(
             if open { "\u{25b4}" } else { "\u{25be}" },
@@ -1329,14 +1397,14 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         if hot {
             c.fill_rect_argb([w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2], 0xff14171f);
         }
-        c.text("DISPLAY & UPSCALING", [w.at[0] + 22, w.at[1] + 14, 190, 16], 10, 700, DIM, LINE);
-        c.text("Configure \u{203a}", [w.at[0] + w.at[2] - 94, w.at[1] + 14, 72, 16], 11, 600, if hot { ACCENT } else { FAINT }, LINE | DT_RIGHT);
+        c.text(tr("launcher.display_and_upscaling.heading"), [w.at[0] + 22, w.at[1] + 14, 190, 16], 10, 700, DIM, LINE);
+        c.text(tr("launcher.configure"), [w.at[0] + w.at[2] - 94, w.at[1] + 14, 72, 16], 11, 600, if hot { ACCENT } else { FAINT }, LINE | DT_RIGHT);
 
         let (out_w, out_h) = s.choices.effective_output();
         let (caps, cap_i) = values(What::Cap, &s.choices);
         let cap_lbl = caps.get(cap_i).map_or("30 fps", String::as_str);
         let res_line = if s.choices.ultrawide || victory_loader::resolution::is_non_16_9(out_w, out_h) {
-            format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}")
+            ui_format!("launcher.out_w_x_out_h_uw_cap_lbl", out_w = out_w, out_h = out_h, cap_lbl = cap_lbl)
         } else {
             format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}")
         };
@@ -1344,9 +1412,9 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
 
         let fsr_on = s.choices.fsr != 0;
         let up_line = if s.choices.series_s && !fsr_on {
-            "Xbox Series S mode".to_owned()
+            tr("launcher.xbox_series_s_mode").to_owned()
         } else if !fsr_on {
-            format!("Native / Game Upscaler{}", if s.choices.ray_tracing { " \u{00b7} Ray Tracing" } else { "" })
+            ui_format!("launcher.native_game_upscaler", if s.choices.ray_tracing { tr("launcher.ray_tracing") } else { "" })
         } else {
             let eng = if s.choices.nvidia && s.choices.dlss {
                 "DLSS"
@@ -1356,17 +1424,17 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
                 "FSR 3.1"
             };
             let tier = match s.choices.fsr {
-                1 => "Quality",
-                2 => "Balanced",
-                3 => "Performance",
-                4 => "Ultra Performance",
-                _ => "Performance",
+                1 => tr("launcher.quality"),
+                2 => tr("common.balanced"),
+                3 => tr("common.performance"),
+                4 => tr("launcher.ultra_performance"),
+                _ => tr("common.performance"),
             };
             let fg = if s.choices.framegen {
                 match s.choices.dlss_fg {
-                    2..=4 if s.choices.nvidia => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
-                    _ if s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
-                    _ => " \u{00b7} Frame Gen".into(),
+                    2..=4 if s.choices.nvidia => ui_format!("launcher.framegen.multiplier", s.choices.dlss_fg),
+                    _ if s.choices.framegen_3 => tr("launcher.fg_3_1").into(),
+                    _ => tr("launcher.frame_gen").into(),
                 }
             } else {
                 String::new()
@@ -1385,44 +1453,44 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         }
         let exe_ok = Path::new(&s.choices.exe).is_file();
         let has_warn = !exe_ok || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) || s.pagefile.needs_attention();
-        c.text("SHADER & CACHE", [w.at[0] + 22, w.at[1] + 14, 150, 16], 10, 700, DIM, LINE);
+        c.text(tr("launcher.shader_and_cache"), [w.at[0] + 22, w.at[1] + 14, 150, 16], 10, 700, DIM, LINE);
         let action_hint = if !exe_ok {
-            "Browse \u{203a}"
+            tr("launcher.browse.link")
         } else if s.pagefile.needs_attention() && matches!(s.cache, CacheHealth::Warm(_)) {
-            "Fix \u{203a}"
+            tr("launcher.fix")
         } else {
-            "Inspect \u{203a}"
+            tr("launcher.inspect")
         };
         c.text(action_hint, [w.at[0] + w.at[2] - 86, w.at[1] + 14, 64, 16], 11, 600, if has_warn { AMBER } else if hot { GOOD } else { FAINT }, LINE | DT_RIGHT);
 
         let (headline, hcol) = if !exe_ok {
-            ("Game executable missing".to_owned(), AMBER)
+            (tr("launcher.game_executable_missing").to_owned(), AMBER)
         } else if !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) {
             cache_summary(s.cache)
         } else if s.pagefile.health() == PagefileHealth::Low {
-            (format!("Low pagefile ({})", s.pagefile.live_gb_text()), AMBER)
+            (ui_format!("launcher.low_pagefile", s.pagefile.live_gb_text()), AMBER)
         } else if s.pagefile.health() == PagefileHealth::PendingReboot {
-            ("Restart Windows for pagefile".to_owned(), AMBER)
+            (tr("launcher.restart_windows_for_pagefile").to_owned(), AMBER)
         } else {
             cache_summary(s.cache)
         };
-        c.text(&headline, [w.at[0] + 22, w.at[1] + 36, w.at[2] - 40, 22], 14, 700, hcol, LINE);
+        c.text(&headline, [w.at[0] + 22, w.at[1] + 32, w.at[2] - 40, 35], 14, 700, hcol, DT_WORDBREAK);
 
-        let mode_lbl = if s.choices.safe() { "Safe Mode" } else { "Fast Renderer" };
+        let mode_lbl = if s.choices.safe() { tr("launcher.safe_mode") } else { tr("launcher.fast_renderer.preset") };
         let sub_line = format!(
             "{mode_lbl}{}{}",
-            if s.choices.skip_intro { " \u{00b7} Skip Intro" } else { "" },
-            if s.choices.prepare { " \u{00b7} Auto-Warm" } else { "" }
+            if s.choices.skip_intro { tr("launcher.skip_intro") } else { "" },
+            if s.choices.prepare { tr("launcher.auto_warm") } else { "" }
         );
-        c.text(&sub_line, [w.at[0] + 22, w.at[1] + 61, w.at[2] - 40, 18], 11, 400, DIM, LINE);
+        c.text(&sub_line, [w.at[0] + 22, w.at[1] + 69, w.at[2] - 40, 18], 11, 400, DIM, LINE);
     }
     c.line_argb(962, strip_y, 962, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
     // --- Column 4 (x = 962..1152): BUILD TARGET ---
-    c.text("TARGET", [984, strip_y + 14, 146, 16], 10, 700, DIM, LINE);
+    c.text(tr("launcher.target"), [984, strip_y + 14, 146, 16], 10, 700, DIM, LINE);
     let console_lbl = if s.choices.series_s { "Xbox Series S" } else { "Xbox Series X" };
     c.text(console_lbl, [984, strip_y + 36, 146, 22], 14, 700, INK, LINE);
-    let extra_tag = if s.choices.borderless { "Borderless \u{00b7} F1" } else { "Windowed \u{00b7} F1" };
+    let extra_tag = if s.choices.borderless { tr("launcher.borderless_f1") } else { tr("launcher.windowed_f1") };
     c.text(extra_tag, [984, strip_y + 61, 146, 18], 11, 400, DIM, LINE);
 
     // Solid bottom command bar (`y = DOCK_Y..HEIGHT`).
@@ -1439,19 +1507,19 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
 /// Crisp single-line subtitle shown directly beneath wide single-column setting rows.
 fn short_row_desc(what: What) -> Option<&'static str> {
     Some(match what {
-        What::Resolution => "Presentation resolution — non-16:9 automatically enables Hor+ ultrawide.",
-        What::Ultrawide => "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch.",
-        What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
-        What::Borderless => "Borderless fullscreen window matching your desktop display.",
-        What::Console => "Emulated console profile (internal resolution targets and memory tier).",
-        What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
-        What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
-        What::Framegen => "Interpolates generated frames between real frames (requires a PC upscaler).",
-        What::FramegenVersion => "Selects DLSS Frame Generation (2x/3x/4x + Reflex) or AMD FSR Frame Gen.",
-        What::RayTracing => "Enables the title's ray-traced indirect illumination (~30% heavier GPU load).",
-        What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
-        What::SkipIntro => "Skips only the 4K startup intro movie.",
-        What::Prepare => "Translates shaders & warms pipelines before launch.",
+        What::Resolution => tr("launcher.presentation_resolution_non_16_9_automatically_enables"),
+        What::Ultrawide => tr("launcher.true_hor_camera_perspective_for_16_10_21_9_and_32_9"),
+        What::Cap => tr("launcher.target_framerate_cap_synced_live_with_the_in_game_f1"),
+        What::Borderless => tr("launcher.borderless_fullscreen_window_matching_your_desktop"),
+        What::Console => tr("launcher.emulated_console_profile_internal_resolution_targets"),
+        What::Fsr => tr("launcher.pc_upscaling_render_tier_nvidia_dlss_or_amd_fsr_in"),
+        What::FsrVersion => tr("launcher.active_upscaling_backend_nvidia_dlss_via_streamline"),
+        What::Framegen => tr("launcher.interpolates_generated_frames_between_real_frames"),
+        What::FramegenVersion => tr("launcher.selects_dlss_frame_generation_2x_3x_4x_reflex_or_amd"),
+        What::RayTracing => tr("launcher.enables_the_title_s_ray_traced_indirect_illumination"),
+        What::PcQuality => tr("launcher.tuned_pc_high_quality_tiers_small_object_cull_1_35_and"),
+        What::SkipIntro => tr("launcher.skips_only_the_4k_startup_intro_movie"),
+        What::Prepare => tr("launcher.translates_shaders_and_warms_pipelines_before_launch"),
         _ => return None,
     })
 }
@@ -1466,10 +1534,10 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
     let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 7, wide - 120, 20], 13, 600, fg, LINE);
+        c.text(tr(w.label), [x + 2, y + 7, wide - 120, 20], 13, 600, fg, LINE);
         c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
-        c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
+        c.text(tr(w.label), [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
 
     // Sharp rectangular `OFF | ON` segmented toggle (`96 × 26`, 2px corner radius).
@@ -1488,7 +1556,7 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     }
     c.line_argb(seg[0] + half, seg[1] + 1, seg[0] + half, seg[1] + seg_h - 1, 1.0, HAIRLINE_ARGB);
     c.text(
-        "OFF",
+        tr("common.toggle.off"),
         [seg[0], seg[1], half, seg_h],
         10,
         700,
@@ -1496,7 +1564,7 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
         LINE | DT_CENTER,
     );
     c.text(
-        "ON",
+        tr("common.toggle.on"),
         [seg[0] + half, seg[1], half, seg_h],
         10,
         700,
@@ -1517,10 +1585,10 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, value: &str, on: bool, hot: bool, o
     let fg = if !on { FAINT } else if hot || open { 0xffffff } else { INK };
     let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 7, wide - box_w - 20, 20], 13, 600, fg, LINE);
+        c.text(tr(w.label), [x + 2, y + 7, wide - box_w - 20, 20], 13, 600, fg, LINE);
         c.text(sub, [x + 2, y + 28, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
-        c.text(w.label, [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
+        c.text(tr(w.label), [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
     }
 
     // Flat rectangular dropdown trigger on the right.
@@ -1570,7 +1638,7 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
             c.fill_rect_argb([w.at[0], w.at[1], 2, w.at[3]], 0xff00_0000 | ACCENT);
         }
         let chevron = if s.advanced_engine { "\u{25be}" } else { "\u{25b8}" };
-        c.text("Individual renderer flags", [w.at[0] + 12, w.at[1], w.at[2] - 40, w.at[3]], 12, 600, if hot || s.advanced_engine { INK } else { SUBTEXT }, LINE);
+        c.text(tr("launcher.individual_renderer_flags"), [w.at[0] + 12, w.at[1], w.at[2] - 40, w.at[3]], 12, 600, if hot || s.advanced_engine { INK } else { SUBTEXT }, LINE);
         c.text(chevron, [w.at[0] + w.at[2] - 28, w.at[1], 20, w.at[3]], 13, 700, if s.advanced_engine { ACCENT } else { DIM }, LINE | DT_CENTER);
         return;
     }
@@ -1578,7 +1646,7 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
     if is_primary && on {
         let fill = if hot { ACCENT_HOT } else { ACCENT };
         c.round_argb(w.at, 2, 0xff00_0000 | fill);
-        c.text(w.label, w.at, 11, 700, INK_DARK, LINE | DT_CENTER);
+        c.text(tr(w.label), w.at, 11, 700, INK_DARK, LINE | DT_CENTER);
         return;
     }
 
@@ -1605,7 +1673,7 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
         (PANEL_BG_ARGB, BORDER_CRISP_ARGB, INK)
     };
     c.slate_panel(w.at, fill, border);
-    c.text(w.label, w.at, 11, 700, fg, LINE | DT_CENTER);
+    c.text(tr(w.label), w.at, 11, 700, fg, LINE | DT_CENTER);
 }
 
 fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
@@ -1617,32 +1685,32 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
     let w = 186;
     let y = 278;
     c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
-    c.text(&wgt.label.to_ascii_uppercase(), [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
-    c.text(wgt.help, [x, y + 26, w, 194], 11, 400, SUBTEXT, DT_WORDBREAK);
+    c.text(&tr(wgt.label).to_ascii_uppercase(), [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
+    c.text(tr(wgt.help), [x, y + 26, w, 194], 11, 400, SUBTEXT, DT_WORDBREAK);
 
     // Compact live metadata readout at the bottom of the left rail.
     let (k, v, col) = match wgt.what {
         What::Resolution | What::Ultrawide => {
             let (ow, oh) = s.choices.effective_output();
-            ("ASPECT", format!("{} ({:.2}:1)", aspect_label(ow, oh), ow as f64 / oh.max(1) as f64), GOOD)
+            (tr("launcher.aspect"), format!("{} ({:.2}:1)", aspect_label(ow, oh), ow as f64 / oh.max(1) as f64), GOOD)
         }
         What::Fsr | What::FsrVersion | What::Framegen | What::FramegenVersion => {
             if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, s.choices.effective_output()) {
-                ("RENDER", format!("{rw}\u{00d7}{rh}"), GOOD)
+                (tr("launcher.render"), format!("{rw}\u{00d7}{rh}"), GOOD)
             } else {
-                ("SYNC", "Shared with F1 menu".into(), ACCENT)
+                (tr("launcher.sync"), tr("launcher.shared_with_f1_menu").into(), ACCENT)
             }
         }
         What::Threads => {
             let (thin, wide) = thread_counts(s.choices.threads);
-            ("POOL", format!("{thin} thin \u{00b7} {wide} wide ({} CPU)", logical_cpus()), GOOD)
+            (tr("launcher.pool"), ui_format!("launcher.thin_thin_wide_wide_cpu", logical_cpus(), thin = thin, wide = wide), GOOD)
         }
         What::ToolsPagefile => (
-            "ACTIVE",
-            format!("{} / 32 GB+ rec.", s.pagefile.live_gb_text()),
+            tr("common.active"),
+            ui_format!("launcher.32_gb_rec", s.pagefile.live_gb_text()),
             if s.pagefile.needs_attention() { AMBER } else { GOOD },
         ),
-        _ => ("SHORTCUT", "Q/E tabs \u{00b7} Esc Home".into(), DIM),
+        _ => (tr("launcher.shortcut"), tr("launcher.q_e_tabs_esc_home").into(), DIM),
     };
     c.line_argb(x, 512, x + w, 512, 1.0, HAIRLINE_SOFT_ARGB);
     c.text(k, [x, 520, w, 16], 10, 700, FAINT, LINE);
@@ -1655,20 +1723,20 @@ fn draw_settings(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, TOP_H, 226, DOCK_Y - TOP_H], SIDEBAR_BG_ARGB);
     c.line_argb(226, TOP_H, 226, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
-    c.text("CONFIGURATION", [20, 62, 186, 16], 10, 700, FAINT, LINE);
+    c.text(tr("launcher.configuration"), [20, 62, 186, 16], 10, 700, FAINT, LINE);
 
     // Right-hand structured AAA video-menu content per sub-tab.
     match s.settings_sub {
         SettingsSub::Display => {
-            c.text("DISPLAY & OUTPUT", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("Presentation resolution, Hor+ ultrawide patch & frame pacing", [560, 62, 556, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(tr("launcher.display_and_output.heading"), [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text(tr("launcher.presentation_resolution_hor_ultrawide_patch_and_frame"), [560, 62, 556, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean 4-column live output summary strip at bottom of Display pane.
             let info_box = [260, 424, 856, 118];
             c.slate_panel(info_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([info_box[0], info_box[1], 2, info_box[3]], 0xff00_0000 | ACCENT);
-            c.text("ACTIVE OUTPUT SUMMARY", [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
+            c.text(tr("launcher.active_output_summary"), [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
             c.line_argb(info_box[0] + 16, info_box[1] + 34, info_box[0] + info_box[2] - 16, info_box[1] + 34, 1.0, HAIRLINE_SOFT_ARGB);
 
             let (out_w, out_h) = s.choices.effective_output();
@@ -1677,18 +1745,18 @@ fn draw_settings(c: &Canvas, s: &State) {
             let render_str = if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, (out_w, out_h)) {
                 format!("{rw}\u{00d7}{rh}")
             } else {
-                "Native / Dynamic".into()
+                tr("launcher.native_dynamic").into()
             };
             let cols = [
-                ("OUTPUT", format!("{out_w}\u{00d7}{out_h}"), aspect_label(out_w, out_h), INK),
+                (tr("launcher.output"), format!("{out_w}\u{00d7}{out_h}"), aspect_label(out_w, out_h), INK),
                 (
-                    "HOR+ PATCH",
-                    if uw_on { "Active".into() } else { "Off".into() },
-                    if non_16_9 { "Auto-enabled" } else if uw_on { "Manual override" } else { "16:9 stock" },
+                    tr("launcher.hor_patch"),
+                    if uw_on { tr("launcher.active").into() } else { tr("common.off").into() },
+                    if non_16_9 { tr("launcher.auto_enabled") } else if uw_on { tr("launcher.manual_override") } else { tr("launcher.16_9_stock") },
                     if uw_on { GOOD } else { DIM },
                 ),
-                ("RENDER TARGET", render_str, if s.choices.fsr != 0 { "Upscaler input" } else { "Title controlled" }, GOOD),
-                ("SHADER CACHE", "No rebuild".into(), "Resolution safe", SUBTEXT),
+                (tr("launcher.render_target"), render_str, if s.choices.fsr != 0 { tr("launcher.upscaler_input") } else { tr("launcher.title_controlled") }, GOOD),
+                (tr("launcher.shader_cache"), tr("launcher.no_rebuild").into(), tr("launcher.resolution_safe"), SUBTEXT),
             ];
             let col_w = info_box[2] / 4;
             for (i, (k, v, sub, col)) in cols.into_iter().enumerate() {
@@ -1702,24 +1770,24 @@ fn draw_settings(c: &Canvas, s: &State) {
             }
         }
         SettingsSub::Upscaling => {
-            c.text("UPSCALING & QUALITY", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("NVIDIA DLSS / AMD FSR, frame generation, ray tracing & PC High", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(tr("launcher.upscaling_and_quality.heading"), [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text(tr("launcher.nvidia_dlss_amd_fsr_frame_generation_ray_tracing_and"), [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             let sync_box = [260, 456, 856, 86];
             c.slate_panel(sync_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([sync_box[0], sync_box[1], 2, sync_box[3]], 0xff00_0000 | ACCENT);
-            c.text("IN-GAME F1 OVERLAY SYNC", [sync_box[0] + 16, sync_box[1] + 14, 300, 16], 10, 700, ACCENT, LINE);
+            c.text(tr("launcher.in_game_f1_overlay_sync"), [sync_box[0] + 16, sync_box[1] + 14, 300, 16], 10, 700, ACCENT, LINE);
             let sync_note = if s.choices.dlss {
-                "NVIDIA DLSS via Streamline 2.14 active. Frame cap, upscaler profile, and frame generation stay synced with the in-game F1 drawer."
+                tr("launcher.nvidia_dlss_via_streamline_2_14_active_frame_cap")
             } else {
-                "Upscaler tier, FSR 3.1 / FSR 4 version, frame generation, and frame cap stay synced live with the in-game F1 drawer."
+                tr("launcher.upscaler_tier_fsr_3_1_fsr_4_version_frame_generation")
             };
             c.text(sync_note, [sync_box[0] + 16, sync_box[1] + 36, sync_box[2] - 32, 38], 12, 400, SUBTEXT, DT_WORDBREAK);
         }
         SettingsSub::Engine => {
-            c.text("ENGINE & MEMORY", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Renderer presets, worker threads, pagefile health & overrides", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(tr("launcher.engine_and_memory.heading"), [260, 62, 340, 22], 12, 700, ACCENT, LINE);
+            c.text(tr("launcher.renderer_presets_worker_threads_pagefile_health_and"), [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Vertical divider between Engine column and Diagnostics column.
@@ -1728,19 +1796,19 @@ fn draw_settings(c: &Canvas, s: &State) {
             if !s.advanced_engine {
                 let sum = [260, 318, 416, 160];
                 c.slate_panel(sum, PANEL_BG_ARGB, HAIRLINE_ARGB);
-                c.text("ACTIVE ENGINE PROFILE", [sum[0] + 14, sum[1] + 12, 240, 16], 10, 700, DIM, LINE);
+                c.text(tr("launcher.active_engine_profile"), [sum[0] + 14, sum[1] + 12, 240, 16], 10, 700, DIM, LINE);
                 c.line_argb(sum[0] + 14, sum[1] + 34, sum[0] + sum[2] - 14, sum[1] + 34, 1.0, HAIRLINE_SOFT_ARGB);
                 let items = [
-                    ("Fast renderer", s.choices.fast),
-                    ("Larger streaming limits", s.choices.stream),
-                    ("Software page table", s.choices.soft),
-                    ("Extra GPU optimizations", s.choices.gpu_opt),
+                    (tr("launcher.fast_renderer"), s.choices.fast),
+                    (tr("launcher.larger_streaming_limits"), s.choices.stream),
+                    (tr("launcher.software_page_table"), s.choices.soft),
+                    (tr("launcher.extra_gpu_optimizations"), s.choices.gpu_opt),
                 ];
                 let mut ry = sum[1] + 42;
                 for (name, on) in items {
                     c.fill_rect_argb([sum[0] + 16, ry + 7, 6, 6], 0xff00_0000 | if on { GOOD } else { FAINT });
                     c.text(name, [sum[0] + 30, ry, 250, 22], 12, 400, if on { INK } else { DIM }, LINE);
-                    c.text(if on { "ON" } else { "OFF" }, [sum[0] + 300, ry, 100, 22], 11, 700, if on { GOOD } else { FAINT }, LINE | DT_RIGHT);
+                    c.text(if on { tr("common.toggle.on") } else { tr("common.toggle.off") }, [sum[0] + 300, ry, 100, 22], 11, 700, if on { GOOD } else { FAINT }, LINE | DT_RIGHT);
                     ry += 27;
                 }
             }
@@ -1751,14 +1819,14 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.slate_panel(pf_box, PANEL_BG_ARGB, if pf_warn { 0xff00_0000 | AMBER } else { HAIRLINE_ARGB });
             c.fill_rect_argb([pf_box[0], pf_box[1], 2, pf_box[3]], 0xff00_0000 | if pf_warn { AMBER } else { GOOD });
             let pf_status = match s.pagefile.health() {
-                PagefileHealth::Ok => ("Pagefile OK (32 GB+)", GOOD),
-                PagefileHealth::PendingReboot => ("Restart Windows to apply", AMBER),
-                PagefileHealth::Low => ("Below 32 GB recommended", AMBER),
+                PagefileHealth::Ok => (tr("launcher.pagefile_ok_32_gb"), GOOD),
+                PagefileHealth::PendingReboot => (tr("launcher.restart_windows_to_apply"), AMBER),
+                PagefileHealth::Low => (tr("launcher.below_32_gb_recommended"), AMBER),
             };
-            c.text("WINDOWS PAGEFILE", [pf_box[0] + 14, pf_box[1] + 10, 150, 16], 10, 700, DIM, LINE);
+            c.text(tr("launcher.windows_pagefile"), [pf_box[0] + 14, pf_box[1] + 10, 150, 16], 10, 700, DIM, LINE);
             c.text(pf_status.0, [pf_box[0] + 168, pf_box[1] + 10, pf_box[2] - 182, 16], 11, 700, pf_status.1, LINE | DT_RIGHT);
-            let pf_detail = format!(
-                "Active {} \u{00b7} RAM {} \u{00b7} Free {} on {}",
+            let pf_detail = ui_format!(
+                "launcher.active_ram_free_on",
                 s.pagefile.live_gb_text(),
                 pagefile::fmt_gb(s.pagefile.phys_mb),
                 pagefile::fmt_gb(s.pagefile.free_mb),
@@ -1767,22 +1835,22 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.text(&pf_detail, [pf_box[0] + 14, pf_box[1] + 33, pf_box[2] - 28, 18], 11, 400, SUBTEXT, LINE);
 
             // Launch overrides EDIT frame (right column).
-            c.text("LAUNCH OVERRIDES", [700, 296, 416, 18], 10, 700, DIM, LINE);
+            c.text(tr("launcher.launch_overrides"), [700, 296, 416, 18], 10, 700, DIM, LINE);
             c.slate_panel([700, 318, 416, 36], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
-            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [700, 360, 416, 32], 11, 400, DIM, DT_WORDBREAK);
+            c.text(tr("launcher.semicolon_separated_victory_variables_applied_over_all"), [700, 360, 416, 32], 11, 400, DIM, DT_WORDBREAK);
 
             if s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia()) {
                 let nv_box = [700, 406, 416, 68];
                 c.slate_panel(nv_box, PANEL_BG_ARGB, 0xff00_0000 | AMBER);
                 c.fill_rect_argb([nv_box[0], nv_box[1], 2, nv_box[3]], 0xff00_0000 | AMBER);
-                c.text("NVIDIA COMPATIBILITY MODE", [nv_box[0] + 14, nv_box[1] + 10, nv_box[2] - 28, 16], 10, 700, AMBER, LINE);
-                c.text("Enabled automatically on NVIDIA GPUs. NVIDIA support is still work in progress and may have visual or stability bugs.", [nv_box[0] + 14, nv_box[1] + 29, nv_box[2] - 28, 32], 11, 400, SUBTEXT, DT_WORDBREAK);
+                c.text(tr("launcher.nvidia_compatibility_mode"), [nv_box[0] + 14, nv_box[1] + 10, nv_box[2] - 28, 16], 10, 700, AMBER, LINE);
+                c.text(tr("launcher.enabled_automatically_on_nvidia_gpus_nvidia_support_is"), [nv_box[0] + 14, nv_box[1] + 29, nv_box[2] - 28, 32], 11, 400, SUBTEXT, DT_WORDBREAK);
             }
         }
         SettingsSub::Game => {
-            c.text("GAME EXECUTABLE & STARTUP", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text(tr("launcher.game_executable_and_startup"), [260, 62, 360, 22], 12, 700, ACCENT, LINE);
             let found = Path::new(&s.choices.exe).is_file();
-            let (st_lbl, st_col) = if found { ("BINARY VERIFIED", GOOD) } else { ("NOT SELECTED", AMBER) };
+            let (st_lbl, st_col) = if found { (tr("launcher.binary_verified"), GOOD) } else { (tr("launcher.not_selected"), AMBER) };
             c.slate_panel([982, 61, 134, 22], PANEL_BG_ARGB, 0xff00_0000 | st_col);
             c.text(st_lbl, [982, 61, 134, 22], 10, 700, st_col, LINE | DT_CENTER);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
@@ -1792,27 +1860,27 @@ fn draw_settings(c: &Canvas, s: &State) {
 
             // Shaders & Pipeline Cache section.
             c.line_argb(260, 246, 1116, 246, 1.0, HAIRLINE_ARGB);
-            c.text("SHADERS & PIPELINE CACHE", [260, 262, 340, 20], 12, 700, ACCENT, LINE);
+            c.text(tr("launcher.shaders_and_pipeline_cache"), [260, 262, 340, 20], 12, 700, ACCENT, LINE);
             let (csum, ccol) = cache_summary(s.cache);
             c.text(&csum, [610, 262, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
 
             let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col) = match s.cache {
-                CacheHealth::Checking => ("Checking...".into(), "Inspecting cache fingerprint".into(), SUBTEXT, "Checking...".into(), "Counting recorded pipelines".into(), SUBTEXT),
-                CacheHealth::Cold => ("Not translated".into(), "Run Translate Shaders first".into(), AMBER, "None recorded".into(), "Populates after first play or Warm All".into(), DIM),
+                CacheHealth::Checking => (tr("launcher.checking").into(), tr("launcher.inspecting_cache_fingerprint").into(), SUBTEXT, tr("launcher.checking").into(), tr("launcher.counting_recorded_pipelines").into(), SUBTEXT),
+                CacheHealth::Cold => (tr("launcher.not_translated").into(), tr("launcher.run_translate_shaders_first").into(), AMBER, tr("launcher.none_recorded").into(), tr("launcher.populates_after_first_play_or_warm_all").into(), DIM),
                 CacheHealth::NeedsWork(cnt) | CacheHealth::Warm(cnt) => {
                     let (sv, ss, sc) = if cnt.shaders_fresh {
-                        (format!("{} shaders up to date", fmt_num(cnt.shaders_count)), "Matches current renderer flags".into(), GOOD)
+                        (ui_format!("launcher.cache.fresh_shaders", fmt_num(cnt.shaders_count)), tr("launcher.matches_current_renderer_flags").into(), GOOD)
                     } else if cnt.shaders_any {
-                        ("Rebuild needed".into(), "Renderer settings changed since last build".into(), AMBER)
+                        (tr("launcher.rebuild_needed").into(), tr("launcher.renderer_settings_changed_since_last_build").into(), AMBER)
                     } else {
-                        ("Not translated".into(), "Run Translate Shaders first".into(), AMBER)
+                        (tr("launcher.not_translated").into(), tr("launcher.run_translate_shaders_first").into(), AMBER)
                     };
                     let (pv, ps, pc) = if cnt.used_total == 0 {
-                        ("None recorded yet".into(), "Run once or use Warm All".into(), DIM)
+                        (tr("launcher.none_recorded_yet").into(), tr("launcher.run_once_or_use_warm_all").into(), DIM)
                     } else if cnt.used_missing > 0 {
-                        (format!("{} to warm", fmt_num(cnt.used_missing)), format!("{} total used pipelines recorded", fmt_num(cnt.used_total)), AMBER)
+                        (ui_format!("launcher.to_warm", fmt_num(cnt.used_missing)), ui_format!("launcher.cache.recorded_pipelines", fmt_num(cnt.used_total)), AMBER)
                     } else {
-                        (format!("{} / {} warm", fmt_num(cnt.used_total), fmt_num(cnt.used_total)), "Ready for stutter-free launch".into(), GOOD)
+                        (ui_format!("launcher.warm", fmt_num(cnt.used_total), fmt_num(cnt.used_total)), tr("launcher.ready_for_stutter_free_launch").into(), GOOD)
                     };
                     (sv, ss, sc, pv, ps, pc)
                 }
@@ -1820,8 +1888,8 @@ fn draw_settings(c: &Canvas, s: &State) {
             let box_l = [260, 298, 418, 128];
             let box_r = [698, 298, 418, 128];
             for (bx, title, val, sub, col) in [
-                (box_l, "TRANSLATED SHADERS", sh_val, sh_sub, sh_col),
-                (box_r, "USED PIPELINES", pl_val, pl_sub, pl_col),
+                (box_l, tr("launcher.translated_shaders"), sh_val, sh_sub, sh_col),
+                (box_r, tr("launcher.used_pipelines"), pl_val, pl_sub, pl_col),
             ] {
                 c.slate_panel(bx, PANEL_BG_ARGB, HAIRLINE_ARGB);
                 c.fill_rect_argb([bx[0], bx[1], 2, bx[3]], 0xff00_0000 | col);
@@ -1864,13 +1932,13 @@ fn draw_settings(c: &Canvas, s: &State) {
                 if selected {
                     c.fill_rect_argb(w.at, 0xff151922);
                     c.fill_rect_argb([w.at[0], w.at[1], 2, w.at[3]], 0xff00_0000 | ACCENT);
-                    c.text(w.label, [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 600, INK, LINE);
+                    c.text(tr(w.label), [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 600, INK, LINE);
                     c.text(count, [w.at[0] + w.at[2] - 34, w.at[1], 18, w.at[3]], 10, 700, ACCENT, LINE | DT_RIGHT);
                 } else {
                     if hot {
                         c.fill_rect_argb(w.at, 0xff12151c);
                     }
-                    c.text(w.label, [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 400, if hot { INK } else { SUBTEXT }, LINE);
+                    c.text(tr(w.label), [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 400, if hot { INK } else { SUBTEXT }, LINE);
                     c.text(count, [w.at[0] + w.at[2] - 34, w.at[1], 18, w.at[3]], 10, 600, FAINT, LINE | DT_RIGHT);
                 }
             }
@@ -1913,9 +1981,9 @@ fn profile_row_at(s: &State, x: i32, y: i32) -> Option<usize> {
 fn draw_profiles(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, TOP_H, WIDTH, DOCK_Y - TOP_H], STAGE_BG_ARGB);
 
-    c.text("SAVE PROFILES", [76, 66, 360, 22], 13, 700, ACCENT, LINE);
+    c.text(tr("launcher.save_profiles"), [76, 66, 360, 22], 13, 700, ACCENT, LINE);
     c.text(
-        "Isolated save folders for separate runs or testing \u{00b7} also switchable in-game via Account Picker (Y)",
+        tr("launcher.isolated_save_folders_for_separate_runs_or_testing"),
         [76, 90, 780, 18],
         12,
         400,
@@ -1955,36 +2023,36 @@ fn draw_profiles(c: &Canvas, s: &State) {
         // Sharp rectangular initial badge.
         let av = [r[0] + 14, r[1] + 10, 36, 36];
         c.slate_panel(av, if is_active { 0xff00_0000 | ACCENT } else { INPUT_BG_ARGB }, if is_active { 0xff00_0000 | ACCENT } else { BORDER_CRISP_ARGB });
-        let initial = p.name.chars().next().unwrap_or('P').to_ascii_uppercase().to_string();
+        let initial = profile_label(&p.name).chars().next().unwrap_or('P').to_ascii_uppercase().to_string();
         c.text(&initial, av, 14, 700, if is_active { INK_DARK } else { INK }, LINE | DT_CENTER);
 
         // Name + sharp status tags.
-        c.text(&p.name, [r[0] + 64, r[1] + 9, 320, 20], 14, 700, INK, LINE);
-        let mut bx = r[0] + 64 + (p.name.len() as i32 * 8 + 16).min(240);
+        c.text(profile_label(&p.name), [r[0] + 64, r[1] + 9, 320, 20], 14, 700, INK, LINE);
+        let mut bx = r[0] + 64 + (profile_label(&p.name).len() as i32 * 8 + 16).min(240);
         if is_active {
             let chip = [bx, r[1] + 10, 62, 18];
             c.slate_panel(chip, 0x2000_0000 | GOOD, 0xff00_0000 | GOOD);
-            c.text("ACTIVE", chip, 9, 700, GOOD, LINE | DT_CENTER);
+            c.text(tr("common.active"), chip, 9, 700, GOOD, LINE | DT_CENTER);
             bx += 70;
         }
         if p.is_default {
             let chip = [bx, r[1] + 10, 76, 18];
             c.slate_panel(chip, INPUT_BG_ARGB, BORDER_CRISP_ARGB);
-            c.text("PROTECTED", chip, 9, 600, DIM, LINE | DT_CENTER);
+            c.text(tr("launcher.protected"), chip, 9, 600, DIM, LINE | DT_CENTER);
         }
 
         // Subtitle with gamertag + save count/size.
         let save_desc = if p.files == 0 {
-            "Empty (new game)".to_owned()
+            tr("launcher.empty_new_game").to_owned()
         } else {
-            format!("{} \u{00b7} {} file{}", profiles::format_size(p.bytes), p.files, if p.files == 1 { "" } else { "s" })
+            save_file_summary(p)
         };
-        let sub = format!("In-game: {} \u{00b7} {save_desc}", p.gamertag);
+        let sub = ui_format!("launcher.in_game_save_desc", p.gamertag, save_desc = save_desc);
         c.text(&sub, [r[0] + 64, r[1] + 31, 600, 18], 11, 400, SUBTEXT, LINE);
 
         // Right-side indicator.
         c.text(
-            if is_active { "SELECTED" } else { "CLICK TO SWITCH" },
+            if is_active { tr("launcher.selected.badge") } else { tr("launcher.click_to_switch") },
             [r[0] + r[2] - 150, r[1], 134, r[3]],
             10,
             700,
@@ -1994,8 +2062,8 @@ fn draw_profiles(c: &Canvas, s: &State) {
     }
 
     if s.profiles.len() > PROF_VISIBLE_ROWS {
-        let hint = format!(
-            "Showing {}-{} of {} profiles (scroll wheel to browse)",
+        let hint = ui_format!(
+            "launcher.showing_of_profiles_scroll_wheel_to_browse",
             s.profile_scroll + 1,
             (s.profile_scroll + visible).min(s.profiles.len()),
             s.profiles.len()
@@ -2007,11 +2075,11 @@ fn draw_profiles(c: &Canvas, s: &State) {
     let bar = [76, 480, 1000, 62];
     c.slate_panel(bar, SIDEBAR_BG_ARGB, HAIRLINE_ARGB);
     if let Some(p) = active_profile(&s.choices, &s.profiles) {
-        c.text(&format!("Selected: {}", p.name), [bar[0] + 18, bar[1] + 11, 420, 18], 13, 700, INK, LINE);
+        c.text(&ui_format!("launcher.selected", profile_label(&p.name)), [bar[0] + 18, bar[1] + 11, 420, 18], 13, 700, INK, LINE);
         let storage = if p.is_default {
-            "Legacy saves/ folder (protected)"
+            tr("launcher.legacy_saves_folder_protected")
         } else {
-            "Isolated save-profiles/ folder"
+            tr("launcher.isolated_save_profiles_folder")
         };
         c.text(storage, [bar[0] + 18, bar[1] + 33, 420, 16], 11, 400, DIM, LINE);
     }
@@ -2238,8 +2306,13 @@ fn set_text(window: HWND, id: i32, text: &str) {
     unsafe { SetWindowTextW(GetDlgItem(window, id), wide(text).as_ptr()) };
 }
 
-pub(super) fn status(window: HWND, text: &str) {
-    with(|s| s.status = text.to_owned());
+pub(super) fn job_started(window: HWND, job: Job) {
+    with(|s| s.status = Status::Running(job));
+    again(window);
+}
+
+fn status(window: HWND, message: impl Into<Message>) {
+    with(|s| s.status = Status::Notice(message.into()));
     again(window);
 }
 
@@ -2260,8 +2333,7 @@ fn refresh_cache(window: HWND) {
 }
 
 pub(super) fn say(window: HWND, text: &str) {
-    // SAFETY: NUL-terminated texts.
-    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONWARNING) };
+    message_box(window, text, "ReVIctory", MB_OK | MB_ICONWARNING);
 }
 
 pub(super) fn hide(window: HWND) {
@@ -2293,7 +2365,9 @@ fn show(window: HWND, c: Choices) {
 
 fn browse(window: HWND) {
     let mut file = vec![0u16; 1024];
-    let filter = wide(&format!("The game ({TITLE})\0{TITLE}\0Programs\0*.exe\0"));
+    let game_filter = ui_format!("launcher.the_game_title", TITLE = TITLE);
+    let programs = tr("launcher.programs");
+    let filter = wide(&format!("{game_filter}\0{TITLE}\0{programs}\0*.exe\0"));
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: window,
@@ -2310,9 +2384,6 @@ fn browse(window: HWND) {
         set_text(window, EXE, &picked);
         with(|s| {
             s.choices.exe = picked;
-            if s.status.starts_with("Choose the game") {
-                s.status = "Ready.".to_owned();
-            }
         });
         refresh_profiles(window);
         refresh_cache(window);
@@ -2338,7 +2409,7 @@ fn open_pagefile_helper(window: HWND) {
     with(|s| {
         s.pagefile = refreshed;
         if let Some(m) = msg {
-            s.status = m;
+            s.status = Status::Notice(m.into());
         }
     });
     again(window);
@@ -2348,10 +2419,7 @@ fn start_agility_install(window: HWND) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    status(
-        window,
-        &format!("Downloading D3D12 Agility SDK {} (~34 MB)...", agility::SDK_VERSION),
-    );
+    status(window, message_format!("launcher.agility.downloading", agility::SDK_VERSION));
     let hwnd = window as usize;
     std::thread::spawn(move || {
         let res = agility::download_and_install();
@@ -2362,12 +2430,20 @@ fn start_agility_install(window: HWND) {
 }
 
 fn apply_dropdown_choice(window: HWND, what: What, idx: usize) {
+    if what == What::Language {
+        let Some(&next) = Language::ALL.get(idx) else { return };
+        if let Some(Err(e)) = with(|s| s.select_language(next, set_language)) {
+            say(window, &ui_format!("launcher.language.save_failed", e = e));
+        }
+        again(window);
+        return;
+    }
     let save_now = with(|s| {
         choose_for(what, idx, &mut s.choices, &s.profiles);
         s.open_dropdown = None;
         if what == What::HomeProfile {
             let active = profiles::display_name(&s.choices.save_profile);
-            s.status = format!("Active save profile: {active}");
+            s.status = Status::Notice(message_format!("launcher.active_save_profile", profile_label(&active)));
             Some(s.choices.clone())
         } else {
             None
@@ -2420,11 +2496,11 @@ fn pressed(window: HWND, n: usize, back: bool) {
                 s.choices.adapter = next.name.clone();
                 s.choices.apply_vendor_defaults(next.vendor);
                 let vram_gb = (next.vram_mb + 512) / 1024;
-                s.status = if vram_gb > 0 {
-                    format!("Selected GPU: {} ({vram_gb} GB) \u{2014} vendor defaults applied.", next.name)
+                s.status = Status::Notice(if vram_gb > 0 {
+                    message_format!("launcher.selected_gpu_vram_gb_gb_vendor_defaults_applied", next.name, vram_gb = vram_gb)
                 } else {
-                    format!("Selected GPU: {} \u{2014} vendor defaults applied.", next.name)
-                };
+                    message_format!("launcher.selected_gpu_vendor_defaults_applied", next.name)
+                });
                 Some(s.choices.clone())
             })
             .flatten();
@@ -2498,7 +2574,9 @@ fn pressed(window: HWND, n: usize, back: bool) {
                 return;
             }
             with(|s| {
-                s.selected = Some(n);
+                if w.what != What::Language {
+                    s.selected = Some(n);
+                }
                 if s.open_dropdown.as_ref().is_some_and(|d| d.what == w.what) {
                     s.open_dropdown = None;
                 } else {
@@ -2528,9 +2606,9 @@ fn pressed(window: HWND, n: usize, back: bool) {
     again(window);
 }
 
-fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
+fn open_folder_in_explorer(window: HWND, dir: &Path, label: Message) {
     if let Err(e) = std::fs::create_dir_all(dir) {
-        say(window, &format!("Could not create {label} folder {}: {e:#}", dir.display()));
+        say(window, &ui_format!("launcher.folder.create_error", dir.display(), label = label, e = e));
         return;
     }
     let path = dir.to_string_lossy().replace('/', "\\");
@@ -2543,12 +2621,12 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
         ShellExecuteW(window, verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize
     };
     if rc > 32 {
-        status(window, &format!("Opened {label} folder: {path}"));
+        status(window, message_format!("launcher.opened_label_folder_path", label = label, path = path));
         return;
     }
     match std::process::Command::new("explorer.exe").arg(path).spawn() {
-        Result::Ok(_) => status(window, &format!("Opened {label} folder: {path}")),
-        Err(e) => say(window, &format!("Could not open {label} folder ({path}): ShellExecuteW={rc}, explorer={e}")),
+        Result::Ok(_) => status(window, message_format!("launcher.opened_label_folder_path", label = label, path = path)),
+        Err(e) => say(window, &ui_format!("launcher.folder.open_error", label = label, path = path, rc = rc, e = e)),
     }
 }
 
@@ -2556,11 +2634,11 @@ fn open_logs_folder(window: HWND) {
     let logs = match home() {
         Result::Ok(h) => h.join("logs"),
         Err(e) => {
-            say(window, &format!("Could not locate the logs folder: {e:#}"));
+            say(window, &ui_format!("launcher.logs.directory_missing", e = e));
             return;
         }
     };
-    open_folder_in_explorer(window, &logs, "logs");
+    open_folder_in_explorer(window, &logs, "launcher.logs".into());
 }
 
 fn refresh_profiles(window: HWND) {
@@ -2586,7 +2664,7 @@ fn require_title_data_dir(window: HWND) -> Option<PathBuf> {
     if dir.is_none() {
         say(
             window,
-            &format!("Locate {TITLE} first so ReVIctory knows which title's save folder to manage."),
+            &ui_format!("launcher.profile.select_game_first", TITLE = TITLE),
         );
     }
     dir
@@ -2615,18 +2693,18 @@ fn create_save_profile(window: HWND, duplicate: bool) {
             }
         };
         (
-            "Duplicate Save Profile",
-            format!("Copy all saves from \"{active_name}\" into a new profile:"),
+            tr("launcher.duplicate_save_profile"),
+            ui_format!("launcher.copy_all_saves_from_active_name_into_a_new_profile", active_name = profile_label(&active_name)),
             suggested,
             None,
             true,
         )
     } else {
         (
-            "New Save Profile",
-            "Create a separate save profile (Default saves stay untouched):".to_owned(),
+            tr("launcher.new_save_profile"),
+            tr("launcher.create_a_separate_save_profile_default_saves_stay").to_owned(),
             String::new(),
-            Some(format!("Copy current saves from \"{active_name}\"")),
+            Some(ui_format!("launcher.copy_current_saves_from_active_name", active_name = profile_label(&active_name))),
             false,
         )
     };
@@ -2639,7 +2717,7 @@ fn create_save_profile(window: HWND, duplicate: bool) {
         existing,
         copy_label.as_deref(),
         copy_default,
-        "Create",
+        tr("launcher.create"),
     ) else {
         return;
     };
@@ -2649,11 +2727,11 @@ fn create_save_profile(window: HWND, duplicate: bool) {
         Result::Ok(created) => {
             let saved = with(|s| {
                 s.choices.save_profile = created.name.clone();
-                s.status = if copy_from.is_some() {
-                    format!("Created \"{}\" (copied from \"{active_name}\").", created.name)
+                s.status = Status::Notice(if copy_from.is_some() {
+                    message_format!("launcher.created_copied_from_active_name", created.name, active_name = profile_label(&active_name))
                 } else {
-                    format!("Created empty save profile \"{}\".", created.name)
-                };
+                    message_format!("launcher.created_empty_save_profile", created.name)
+                });
                 s.choices.clone()
             });
             refresh_profiles(window);
@@ -2680,20 +2758,20 @@ fn rename_save_profile(window: HWND) {
     .unwrap_or_else(|| (profiles::DEFAULT_NAME.to_owned(), Vec::new()));
 
     if profiles::is_default_name(&active_name) {
-        say(window, "The Default profile is protected and cannot be renamed.");
+        say(window, tr("launcher.the_default_profile_is_protected_and_cannot_be_renamed"));
         return;
     }
 
-    let subtitle = format!("Enter a new name for save profile \"{active_name}\":");
+    let subtitle = ui_format!("launcher.enter_a_new_name_for_save_profile_active_name", active_name = profile_label(&active_name));
     let Some(res) = profile_dialog::prompt(
         window,
-        "Rename Save Profile",
+        tr("launcher.rename_save_profile"),
         &subtitle,
         &active_name,
         existing,
         None,
         false,
-        "Rename",
+        tr("launcher.rename"),
     ) else {
         return;
     };
@@ -2706,7 +2784,7 @@ fn rename_save_profile(window: HWND) {
         Result::Ok(renamed) => {
             let saved = with(|s| {
                 s.choices.save_profile = renamed.name.clone();
-                s.status = format!("Renamed save profile \"{active_name}\" to \"{}\".", renamed.name);
+                s.status = Status::Notice(message_format!("launcher.renamed_save_profile_active_name_to", renamed.name, active_name = profile_label(&active_name)));
                 s.choices.clone()
             });
             refresh_profiles(window);
@@ -2724,9 +2802,9 @@ fn delete_save_profile(window: HWND) {
         let name = profiles::display_name(&s.choices.save_profile);
         let detail = active_profile(&s.choices, &s.profiles).map(|p| {
             if p.files == 0 {
-                "empty".to_owned()
+                tr("launcher.empty").to_owned()
             } else {
-                format!("{}, {} files", profiles::format_size(p.bytes), p.files)
+                save_file_summary(p)
             }
         });
         (name, detail.unwrap_or_default())
@@ -2734,23 +2812,16 @@ fn delete_save_profile(window: HWND) {
     .unwrap_or_else(|| (profiles::DEFAULT_NAME.to_owned(), String::new()));
 
     if profiles::is_default_name(&active_name) {
-        say(window, "The Default profile is protected and cannot be deleted.");
+        say(window, tr("launcher.the_default_profile_is_protected_and_cannot_be_deleted"));
         return;
     }
 
-    let prompt = format!(
-        "Permanently delete save profile \"{active_name}\" ({detail})?\n\n\
-         Your Default saves and all other profiles will not be affected."
+    let prompt = ui_format!(
+        "launcher.profile.confirm_delete", active_name = profile_label(&active_name), detail = detail
     );
-    // SAFETY: standard Win32 Yes/No confirmation box over our window.
-    let answer = unsafe {
-        MessageBoxW(
-            window,
-            wide(&prompt).as_ptr(),
-            wide("Delete Save Profile").as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        )
-    };
+    let answer = message_box(
+        window, &prompt, tr("launcher.delete_save_profile"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    );
     if answer != IDYES {
         return;
     }
@@ -2759,7 +2830,7 @@ fn delete_save_profile(window: HWND) {
         Result::Ok(()) => {
             let saved = with(|s| {
                 s.choices.save_profile.clear();
-                s.status = format!("Deleted save profile \"{active_name}\". Switched to Default.");
+                s.status = Status::Notice(message_format!("launcher.deleted_save_profile_active_name_switched_to_default", active_name = profile_label(&active_name)));
                 s.choices.clone()
             });
             refresh_profiles(window);
@@ -2775,8 +2846,7 @@ fn open_profile_folder(window: HWND) {
     let Some(title_dir) = require_title_data_dir(window) else { return };
     let active = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
     let dir = profiles::saves_dir_for(&title_dir, &active);
-    let label = format!("{} save profile", profiles::display_name(&active));
-    open_folder_in_explorer(window, &dir, &label);
+    open_folder_in_explorer(window, &dir, message_format!("launcher.profile.action", profile_label(&active)));
 }
 
 fn act(window: HWND, what: What) {
@@ -2811,7 +2881,7 @@ fn act(window: HWND, what: What) {
             with(|s| {
                 let c = &mut s.choices;
                 (c.fast, c.stream, c.soft, c.gpu_opt) = (true, true, true, true);
-                s.status = "Applied Fast (Recommended) renderer preset.".to_owned();
+                s.status = Status::Notice("launcher.applied_fast_recommended_renderer_preset".into());
             });
             refresh_cache(window);
             return;
@@ -2835,7 +2905,7 @@ fn act(window: HWND, what: What) {
             with(|s| {
                 let c = &mut s.choices;
                 (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.inplace) = (false, false, false, false, false, 0);
-                s.status = "Applied Safe Mode preset.".to_owned();
+                s.status = Status::Notice("launcher.applied_safe_mode_preset".into());
             });
             refresh_cache(window);
             return;
@@ -2853,7 +2923,7 @@ fn act(window: HWND, what: What) {
         What::WarmAll => vec![Job::WarmAll],
         w if is_play(w) && with(|s| s.progress.is_some()).unwrap_or(false) => {
             cancel();
-            status(window, "Cancelling...");
+            status(window, "launcher.cancelling");
             return;
         }
         w if is_play(w) => {
@@ -2874,10 +2944,10 @@ fn act(window: HWND, what: What) {
     };
     let c = chosen(window);
     if !Path::new(&c.exe).is_file() {
-        return say(window, &format!("Choose the game's {TITLE} first (or put this program into its folder)."));
+        return say(window, &ui_format!("launcher.game.select_executable", TITLE = TITLE));
     }
     if let Err(e) = keep(&c) {
-        say(window, &format!("The settings could not be saved: {e:#}"));
+        say(window, &ui_format!("launcher.the_settings_could_not_be_saved_e_number", e = e));
     }
     if jobs.iter().any(|j| matches!(j, Job::Warm | Job::WarmAll | Job::Play)) && agility::needs_install() {
         match agility::prompt_before_launch(window) {
@@ -3023,7 +3093,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 let saved = with(|s| {
                     if let Some(p) = s.profiles.get(row_idx) {
                         s.choices.save_profile = if p.is_default { String::new() } else { p.name.clone() };
-                        s.status = format!("Active save profile: {}", p.name);
+                        s.status = Status::Notice(message_format!("launcher.active_save_profile", profile_label(&p.name)));
                         return Some(s.choices.clone());
                     }
                     None
@@ -3145,12 +3215,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             BUSY.store(false, Ordering::Release);
             if let Some(result) = AGILITY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 if result.is_ok() {
-                    status(
-                        window,
-                        &format!("D3D12 Agility SDK {} installed. Ready.", agility::SDK_VERSION),
-                    );
+                    status(window, message_format!("launcher.agility.ready", agility::SDK_VERSION));
                 } else {
-                    status(window, "D3D12 Agility SDK install failed.");
+                    status(window, "launcher.d3d12_agility_sdk_install_failed");
                 }
                 again(window);
                 agility::notify_result(window, &result);
@@ -3159,6 +3226,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         DONE => {
             let (code, play) = (w as u32, l == Job::Play as LPARAM);
+            if play {
+                victory_core::i18n::reload_language();
+            }
             show(window, kept());
             refresh_profiles(window);
             refresh_cache(window);
@@ -3167,20 +3237,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 ShowWindow(window, SW_SHOW);
                 SetForegroundWindow(window);
             }
-            match code {
-                0 => status(window, if play { "The game has ended." } else { "Done." }),
-                CANCELLED_CODE => status(window, "Cancelled."),
-                u32::MAX => status(window, "Not started."),
-                _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
-            }
+            with(|s| s.status = Status::Finished { code, play });
+            again(window);
             0
         }
         WM_CLOSE => {
             if BUSY.load(Ordering::Acquire) {
                 let msg = if with(|s| s.progress.is_some()).unwrap_or(false) {
-                    "A shader or pipeline build is running. Click CANCEL first, or wait for it to finish."
+                    tr("launcher.a_shader_or_pipeline_build_is_running_click_cancel")
                 } else {
-                    "Wait until what is running has ended (or close its window)."
+                    tr("launcher.wait_until_what_is_running_has_ended_or_close_its")
                 };
                 say(window, msg);
                 return 0;
@@ -3222,7 +3288,7 @@ fn edits(window: HWND) {
                 GetModuleHandleW(null()),
                 null(),
             );
-            let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(font_face()).as_ptr());
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
             SendMessageW(edit, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
             EnableWindow(edit, 1);
@@ -3243,7 +3309,7 @@ pub(super) fn run() -> Result<()> {
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         DPI.store(GetDpiForSystem().max(96), Ordering::Relaxed);
-        anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, "GDI+ could not be started");
+        anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, tr("launcher.gdi_could_not_be_started"));
     }
     let mut first = kept();
     let (title_data_dir, profiles) = load_save_profiles(&first.exe);
@@ -3255,7 +3321,6 @@ pub(super) fn run() -> Result<()> {
     let gpus = detected_gpus().to_vec();
     let gpu = selected_gpu(&first.adapter);
     let pf = pagefile::probe();
-    let ready = if first.exe.is_empty() { "Choose the game's executable to begin." } else { "Ready." };
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
         choices: first.clone(),
         tab: Tab::Play,
@@ -3266,7 +3331,7 @@ pub(super) fn run() -> Result<()> {
         profile_scroll: 0,
         open_dropdown: None,
         selected: first_inspectable(SettingsSub::Display),
-        status: ready.to_owned(),
+        status: Status::Idle,
         cache: CacheHealth::Checking,
         progress: None,
         gpu,
@@ -3286,14 +3351,14 @@ pub(super) fn run() -> Result<()> {
             lpszClassName: class.as_ptr(),
             ..Default::default()
         };
-        anyhow::ensure!(RegisterClassW(&description) != 0, "the launcher's window class was refused");
+        anyhow::ensure!(RegisterClassW(&description) != 0, tr("launcher.the_launcher_s_window_class_was_refused"));
         let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
         let name = wide("ReVIctory");
         let window = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), instance, null());
-        anyhow::ensure!(!window.is_null(), "the launcher's window could not be made");
+        anyhow::ensure!(!window.is_null(), tr("launcher.the_launcher_s_window_could_not_be_made"));
         let corner_round = 3i32; // DWMWCP_ROUNDSMALL (crisp sharp corners)
         let border = colour(0x292d36);
         DwmSetWindowAttribute(window, 33, (&raw const corner_round).cast(), 4);
@@ -3370,7 +3435,7 @@ mod tests {
             profile_scroll: 0,
             open_dropdown: None,
             selected: first_inspectable(sub),
-            status: "Ready.".into(),
+            status: Status::Idle,
             cache: CacheHealth::Checking,
             progress: None,
             gpu: Some(AdapterInfo {
@@ -3414,6 +3479,28 @@ mod tests {
     }
 
     #[test]
+    fn english_widgets_and_dialogs_show_catalog_text() {
+        victory_core::i18n::with_language(Language::English, || {
+            for w in &WIDGETS {
+                assert_ne!(tr(w.label), w.label, "{:?} label", w.what);
+                assert_ne!(tr(w.help), w.help, "{:?} help", w.what);
+            }
+            let steps = tr("launcher.pagefile.manual_steps");
+            assert_eq!(steps.lines().count(), 7);
+            assert!(steps.lines().nth(4).unwrap().contains("Initial size (MB): 32768"));
+            assert!(steps.lines().nth(5).unwrap().contains("Maximum size (MB): 49152"));
+
+            let mut profile = ProfileInfo {
+                name: "High".into(), gamertag: "High".into(), is_default: false,
+                saves_dir: PathBuf::new(), bytes: 1024, files: 1, modified_secs: None,
+            };
+            assert_eq!(save_file_summary(&profile), "1 KB · 1 file");
+            profile.files = 2;
+            assert_eq!(save_file_summary(&profile), "1 KB · 2 files");
+        });
+    }
+
+    #[test]
     fn values_are_gone_through() {
         let mut c = Choices::default();
         for what in [
@@ -3440,23 +3527,66 @@ mod tests {
         assert!(c.ultrawide);
         choose(What::Resolution, 0, &mut c);
         assert!(!c.ultrawide);
-        c.output = "3000x2000".into();
-        assert_eq!(values(What::Resolution, &c).0.last().unwrap(), "3000x2000 (Custom)");
-        c.cap = "20.000".into();
-        assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
-        // AMD / non-NVIDIA hides NVIDIA DLSS and DLSS FG options; NVIDIA exposes both.
-        let amd = Choices::default_for(Some(GpuVendor::Amd));
-        assert_eq!(values(What::FsrVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
-        assert_eq!(values(What::FramegenVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
-        let nv = Choices::default_for(Some(GpuVendor::Nvidia));
-        assert_eq!(values(What::FsrVersion, &nv).0, vec!["FSR 4", "FSR 3.1", "NVIDIA DLSS"]);
-        assert_eq!(
-            values(What::FramegenVersion, &nv).0,
-            vec!["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"]
-        );
+        victory_core::i18n::with_language(Language::English, || {
+            c.output = "3000x2000".into();
+            assert_eq!(values(What::Resolution, &c).0.last().unwrap(), "3000x2000 (Custom)");
+            c.cap = "20.000".into();
+            assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
+            // AMD / non-NVIDIA hides NVIDIA DLSS and DLSS FG options; NVIDIA exposes both.
+            let amd = Choices::default_for(Some(GpuVendor::Amd));
+            assert_eq!(values(What::FsrVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
+            assert_eq!(values(What::FramegenVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
+            let nv = Choices::default_for(Some(GpuVendor::Nvidia));
+            assert_eq!(values(What::FsrVersion, &nv).0, vec!["FSR 4", "FSR 3.1", "NVIDIA DLSS"]);
+            assert_eq!(
+                values(What::FramegenVersion, &nv).0,
+                vec!["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"]
+            );
+        });
+        victory_core::i18n::with_language(Language::SimplifiedChinese, || {
+            assert_eq!(values(What::Resolution, &c).0.last().unwrap(), "3000x2000（自定义）");
+            let nv = Choices::default_for(Some(GpuVendor::Nvidia));
+            assert_eq!(values(What::FramegenVersion, &nv).0[2], "DLSS 帧生成（2 倍）");
+            assert_eq!(profile_label("High"), "High");
+        });
+        let expected: Vec<_> = Language::ALL.iter().map(|lang| lang.name().to_owned()).collect();
+        for (index, &lang) in Language::ALL.iter().enumerate() {
+            victory_core::i18n::with_language(lang, || {
+                let dropdown = build_dropdown(
+                    WIDGETS.iter().find(|w| w.what == What::Language).unwrap(),
+                    &test_state(Tab::Play, SettingsSub::Display, false),
+                ).unwrap();
+                assert_eq!(dropdown.selected, index);
+                assert_eq!(dropdown.items, expected);
+            });
+        }
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));
+    }
+
+    #[test]
+    fn selecting_the_active_language_retries_a_failed_save_and_keeps_the_notice() {
+        use victory_core::i18n::with_language;
+        let mut state = test_state(Tab::Play, SettingsSub::Display, false);
+        state.status = Status::Notice(message_format!("launcher.agility.downloading", agility::SDK_VERSION));
+        with_language(Language::English, || {
+            assert!(state.status.text().starts_with("Downloading D3D12"));
+        });
+        with_language(Language::SimplifiedChinese, || {
+            let next = language();
+            assert!(state.select_language(next, |_| Err(std::io::Error::other("read only"))).is_err());
+            let mut saved = None;
+            state.select_language(next, |choice| {
+                saved = Some(choice);
+                Result::Ok(())
+            }).unwrap();
+            assert_eq!(saved, Some(next));
+            assert!(state.status.text().starts_with("正在下载 D3D12"));
+        });
+        state.status = Status::Notice("launcher.cancelling".into());
+        with_language(Language::English, || assert_eq!(state.status.text(), "Cancelling..."));
+        with_language(Language::SimplifiedChinese, || assert_eq!(state.status.text(), "正在取消…"));
     }
 
     #[test]
@@ -3591,7 +3721,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: None,
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: amd_gpu.clone(),
@@ -3613,7 +3743,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Display),
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: amd_gpu.clone(),
@@ -3635,7 +3765,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Upscaling),
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: amd_gpu.clone(),
@@ -3657,7 +3787,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Engine),
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: nv_gpu.clone(),
@@ -3679,7 +3809,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Game),
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: amd_gpu.clone(),
@@ -3701,7 +3831,7 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: None,
-                    status: "Ready.".into(),
+                    status: Status::Idle,
                     cache: warm_cache,
                     progress: None,
                     gpu: amd_gpu,
@@ -3723,15 +3853,15 @@ mod tests {
                     profile_scroll: 0,
                     open_dropdown: None,
                     selected: None,
-                    status: "Warming the pipelines you have used ...".into(),
+                    status: Status::Running(Job::Warm),
                     cache: CacheHealth::Checking,
                     progress: Some(Progress {
                         step: 2,
                         steps: 2,
-                        title: "Warming the pipelines you have used".into(),
+                        job: Job::Warm,
                         done: 1_280,
                         total: 2_000,
-                        detail: "1,280 / 2,000 \u{00b7} 420 cached, 860 compiled \u{00b7} 14s".into(),
+                        detail: super::super::BuildProgress::Pipelines { cached: 420, compiled: 860, elapsed: 14 },
                     }),
                     gpu: nv_gpu,
                     gpus: Vec::new(),

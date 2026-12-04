@@ -1,0 +1,4 @@
+name = "简体中文"
+aliases = ["zh", "zh-Hans"]
+windows_font = "Microsoft YaHei UI"
+overlay_fonts = ["msyh.ttc", "simsun.ttc", "msjh.ttc", "simhei.ttf", "Deng.ttf"]

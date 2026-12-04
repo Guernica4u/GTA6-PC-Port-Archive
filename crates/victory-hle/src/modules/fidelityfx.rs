@@ -29,6 +29,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use victory_core::message_format;
 use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
@@ -455,7 +456,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
         version,
         "FidelityFX: selected PC upscaler (in place of the title's console FidelityFX)"
     );
-    victory_gpu::overlay::set_upscaler(format!("AMD FSR {version} (PC FidelityFX)"));
+    victory_gpu::overlay::set_upscaler(message_format!("gpu_status.amd_fsr_pc_fidelity_fx", version));
     // FSR frame generation, if asked for (VICTORY_FSR_FRAMEGEN): its DLL from
     // the same folder; without it, upscaling only (said which file to copy).
     victory_gpu::framegen::use_dir(dir);
@@ -1164,9 +1165,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         };
         if changed && code == OK {
             let name = other.as_ref().map_or(host.provider_name.as_str(), |(_, name)| name.as_str());
-            victory_gpu::overlay::set_upscaler(format!(
-                "AMD FSR {name} (PC FidelityFX) · {}×{} → {}×{}",
-                dispatch.render_size[0], dispatch.render_size[1], output_size[0], output_size[1]
+            victory_gpu::overlay::set_upscaler(message_format!(
+                "gpu_status.amd_fsr_pc_fidelity_fx_x_to_x",
+                name, dispatch.render_size[0], dispatch.render_size[1], output_size[0], output_size[1]
             ));
         }
         code
@@ -1439,8 +1440,8 @@ fn record_dispatch(
             tracing::info!(provider = host.provider_name, render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
                 "FidelityFX recorded the title's temporal dispatch");
-            victory_gpu::overlay::set_upscaler(format!(
-                "AMD FSR {} (PC FidelityFX) · {}×{} → {}×{}",
+            victory_gpu::overlay::set_upscaler(message_format!(
+                "gpu_status.amd_fsr_pc_fidelity_fx_x_to_x",
                 host.provider_name,
                 dispatch.render_size[0],
                 dispatch.render_size[1],

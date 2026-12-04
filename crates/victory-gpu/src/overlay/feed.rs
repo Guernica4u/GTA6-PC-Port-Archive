@@ -15,6 +15,8 @@
 //!   ([`take_cheat_request`]) and hands it to the game's own task queue, and
 //!   what the game did is said back ([`cheat_outcome`]).
 
+use victory_core::i18n::{Language, Message, language};
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
@@ -22,13 +24,13 @@ use std::time::Instant;
 struct Section {
     name: &'static str,
     at: Instant,
-    rows: Vec<(String, String)>,
+    rows: Vec<(String, Message)>,
 }
 
 static SECTIONS: Mutex<Vec<Section>> = Mutex::new(Vec::new());
 
 /// Puts `rows` in place of what section `name` held.
-pub fn publish(name: &'static str, rows: Vec<(String, String)>) {
+pub fn publish(name: &'static str, rows: Vec<(String, Message)>) {
     let mut sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let at = Instant::now();
     match sections.iter_mut().find(|s| s.name == name) {
@@ -40,7 +42,7 @@ pub fn publish(name: &'static str, rows: Vec<(String, String)>) {
 /// Each section's name, seconds since it was given, and rows.
 pub(crate) fn sections() -> Vec<(&'static str, f32, Vec<(String, String)>)> {
     let sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    sections.iter().map(|s| (s.name, s.at.elapsed().as_secs_f32(), s.rows.clone())).collect()
+    sections.iter().map(|s| (s.name, s.at.elapsed().as_secs_f32(), s.rows.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())).collect()
 }
 
 /// A quality level of the title's settings.
@@ -60,10 +62,10 @@ pub struct TitleKnob {
 #[derive(Clone, Debug)]
 pub(crate) struct TitleSettings {
     pub(crate) knobs: Vec<TitleKnob>,
-    pub(crate) edit: Result<(), String>,
+    pub(crate) edit: Result<(), Message>,
     pub(crate) at: Instant,
     /// What came of the last change asked for, and when.
-    pub(crate) done: Option<(Outcome, String, Instant)>,
+    pub(crate) done: Option<(Outcome, Message, Instant)>,
     /// The game's settings update as our hook saw it: calls, and seconds
     /// since the last one (`None`: not since the start).
     pub(crate) update: (u64, Option<f32>),
@@ -100,12 +102,12 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 /// When the waiting request was asked for.
 static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 /// What came of the last request before the levels were first published.
-static OUTCOME: Mutex<Option<(Outcome, String, Instant)>> = Mutex::new(None);
+static OUTCOME: Mutex<Option<(Outcome, Message, Instant)>> = Mutex::new(None);
 
 /// The title's quality levels as read now; `edit`: whether the menu can
 /// change them (`Err`: why not, shown in the menu); `update`: the game's
 /// settings update's calls and seconds since its last.
-pub fn publish_title_settings(knobs: Vec<TitleKnob>, edit: Result<(), String>, update: (u64, Option<f32>)) {
+pub fn publish_title_settings(knobs: Vec<TitleKnob>, edit: Result<(), Message>, update: (u64, Option<f32>)) {
     let mut title = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let done = OUTCOME.lock().unwrap_or_else(|e| e.into_inner()).clone();
     *title = Some(TitleSettings { knobs, edit, at: Instant::now(), done, update });
@@ -113,7 +115,7 @@ pub fn publish_title_settings(knobs: Vec<TitleKnob>, edit: Result<(), String>, u
 
 /// What came of the change asked for, for the menu (and the log, by the
 /// caller).
-pub fn title_settings_outcome(outcome: Outcome, text: String) {
+pub fn title_settings_outcome(outcome: Outcome, text: Message) {
     let at = Instant::now();
     *OUTCOME.lock().unwrap_or_else(|e| e.into_inner()) = Some((outcome, text.clone(), at));
     if let Some(title) = TITLE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -206,7 +208,7 @@ pub enum Cheat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VehicleEntry {
     pub hash: u64,
-    pub name: String,
+    pub name: Message,
     pub make: String,
     pub class_name: String,
 }
@@ -214,10 +216,29 @@ pub struct VehicleEntry {
 impl VehicleEntry {
     /// Display label used in the dropdown (`"Vapid Dominator"` or `"Dominator"`).
     pub fn display_label(&self) -> String {
-        if self.make.is_empty() || self.name.to_ascii_lowercase().starts_with(&self.make.to_ascii_lowercase()) {
-            self.name.clone()
+        self.display_label_in(language())
+    }
+
+    /// A search remains valid when another UI language is selected. The caller
+    /// trims and lowercases the needle once for the entire catalog.
+    pub(super) fn matches_filter(&self, class: &str, needle: &str) -> bool {
+        if !class.is_empty() && self.class_name != class {
+            return false;
+        }
+        needle.is_empty() || Language::ALL.into_iter().any(|lang| {
+            victory_core::i18n::with_language(lang, || {
+                self.display_label().to_ascii_lowercase().contains(needle)
+                    || victory_core::i18n::tr_in("vehicle_class", &self.class_name).to_ascii_lowercase().contains(needle)
+            })
+        })
+    }
+
+    pub fn display_label_in(&self, lang: Language) -> String {
+        let name = self.name.in_language(lang);
+        if self.make.is_empty() || name.to_ascii_lowercase().starts_with(&self.make.to_ascii_lowercase()) {
+            name.to_owned()
         } else {
-            format!("{} {}", self.make, self.name)
+            format!("{} {}", self.make, name)
         }
     }
 }
@@ -227,7 +248,7 @@ impl VehicleEntry {
 pub struct WeatherEntry {
     pub index: u32,
     pub hash: u32,
-    pub name: String,
+    pub name: Message,
 }
 
 /// Live weather catalog + current active weather indices.
@@ -243,20 +264,32 @@ pub struct WeatherCatalog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClothingEntry {
     pub hash: u32,
-    pub name: String,
-    pub category: String,
+    pub name: Message,
+    pub category: Message,
     pub category_hash: u32,
     pub is_outfit: bool,
+}
+
+impl ClothingEntry {
+    pub(super) fn matches_filter(&self, category_key: &str, needle: &str) -> bool {
+        if !category_key.is_empty() && self.category.in_language(Language::English) != category_key {
+            return false;
+        }
+        needle.is_empty() || Language::ALL.into_iter().any(|lang| {
+            self.name.in_language(lang).to_ascii_lowercase().contains(needle)
+                || self.category.in_language(lang).to_ascii_lowercase().contains(needle)
+        })
+    }
 }
 
 /// Live wardrobe catalog for the active player character.
 #[derive(Clone, Debug, Default)]
 pub struct ClothingCatalog {
     pub bucket: u8,
-    pub character_label: String,
+    pub character_label: Message,
     pub outfits: Vec<ClothingEntry>,
     pub items: Vec<ClothingEntry>,
-    pub categories: Vec<String>,
+    pub categories: Vec<Message>,
 }
 
 /// Fallback cheat vehicle hashes (used if the live vehicle metadata store has
@@ -314,7 +347,7 @@ impl Cheat {
         Cheat::ALL.iter().position(|&c| c == k).unwrap_or(0)
     }
 
-    /// What the menu calls it.
+    /// English action name used in diagnostic logs.
     pub fn label(self) -> &'static str {
         match self {
             Cheat::Heal => "Heal",
@@ -349,9 +382,9 @@ impl Cheat {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cheats {
     /// `None`: not checked yet.
-    pub(crate) each: Option<Vec<(Cheat, Result<(), String>)>>,
+    pub(crate) each: Option<Vec<(Cheat, Result<(), Message>)>>,
     /// The last outcome of each cheat asked for, and when.
-    pub(crate) done: Vec<(Cheat, Outcome, String, Instant)>,
+    pub(crate) done: Vec<(Cheat, Outcome, Message, Instant)>,
 }
 
 static CHEATS: Mutex<Cheats> = Mutex::new(Cheats { each: None, done: Vec::new() });
@@ -379,7 +412,7 @@ static WEATHER_CATALOG: Mutex<WeatherCatalog> = Mutex::new(WeatherCatalog {
 });
 static CLOTHING_CATALOG: Mutex<ClothingCatalog> = Mutex::new(ClothingCatalog {
     bucket: 0,
-    character_label: String::new(),
+    character_label: Message::Label(""),
     outfits: Vec::new(),
     items: Vec::new(),
     categories: Vec::new(),
@@ -472,7 +505,7 @@ pub fn cheats_enabled() -> bool {
 }
 
 /// Whether each cheat can be made (`Err`: why not, shown in the menu).
-pub fn publish_cheats(each: Vec<(Cheat, Result<(), String>)>) {
+pub fn publish_cheats(each: Vec<(Cheat, Result<(), Message>)>) {
     CHEATS.lock().unwrap_or_else(|e| e.into_inner()).each = Some(each);
 }
 
@@ -482,12 +515,12 @@ pub(crate) fn cheats() -> Cheats {
 
 /// What the menu was told of `cheat` last.
 pub fn last_cheat_outcome(cheat: Cheat) -> Option<(Outcome, String)> {
-    cheats().done.iter().find(|d| d.0.kind() == cheat.kind()).map(|d| (d.1, d.2.clone()))
+    cheats().done.iter().find(|d| d.0.kind() == cheat.kind()).map(|d| (d.1, d.2.to_string()))
 }
 
 /// What came of a cheat asked for, for the menu (and the log, by the
 /// caller).
-pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
+pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: Message) {
     let mut cheats = CHEATS.lock().unwrap_or_else(|e| e.into_inner());
     cheats.done.retain(|d| d.0.kind() != cheat.kind());
     cheats.done.push((cheat, outcome, text, Instant::now()));
@@ -496,14 +529,14 @@ pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
 /// The menu asks for `cheat` (a click). Refused when the tab is off, when
 /// the HLE side said it cannot be made, or when too many wait.
 pub(crate) fn request_cheat(cheat: Cheat) {
-    let refused = |why: &str| cheat_outcome(cheat, Outcome::Refused, why.to_owned());
+    let refused = |why: Message| cheat_outcome(cheat, Outcome::Refused, why);
     if !cheats_enabled() {
-        return refused("Cheats are off (Switches, Overlay, Cheats tab).");
+        return refused("overlay.cheats_are_off_switches_overlay_cheats_tab".into());
     }
     match cheats().each.as_ref().and_then(|each| each.iter().find(|e| e.0 == cheat.kind()).map(|e| e.1.clone())) {
         Some(Ok(())) => {}
-        Some(Err(why)) => return refused(&why),
-        None => return refused("Not checked yet: the game's code is compared once it is loaded."),
+        Some(Err(why)) => return refused(why),
+        None => return refused("overlay.not_checked_yet_the_game_s_code_is_compared_once_it_is".into()),
     }
     let mut queue = CHEAT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     // A second click on the same kind replaces the value (another hour).
@@ -513,13 +546,13 @@ pub(crate) fn request_cheat(cheat: Cheat) {
     }
     if queue.len() >= CHEAT_QUEUE_MAX {
         drop(queue);
-        return refused("The game has not taken the last ones yet; try again in a moment.");
+        return refused("overlay.the_game_has_not_taken_the_last_ones_yet_try_again_in".into());
     }
     queue.push_back((cheat, Instant::now()));
     CHEAT_PENDING.store(true, Relaxed);
     drop(queue);
     tracing::info!(cheat = cheat.label(), "menu: cheat asked for (made by the game's own functions on its update)");
-    cheat_outcome(cheat, Outcome::Waiting, "Asked; waiting for one of the game's threads.".to_owned());
+    cheat_outcome(cheat, Outcome::Waiting, "overlay.asked_waiting_for_one_of_the_game_s_threads".into());
 }
 
 /// Whether a cheat waits (one load: the title's threads ask often).
@@ -553,9 +586,9 @@ pub fn take_cheat_request() -> Option<Cheat> {
 
 /// The cheats that wait, each said refused with `why` (the tab was turned
 /// off before the game took them).
-pub fn drop_cheat_requests(why: &str) {
+pub fn drop_cheat_requests(reason_id: &str) {
     while let Some(cheat) = take_cheat_request() {
-        cheat_outcome(cheat, Outcome::Refused, why.to_owned());
+        cheat_outcome(cheat, Outcome::Refused, Message::new(|| victory_core::i18n::tr(reason_id).to_owned()));
     }
 }
 
@@ -571,7 +604,7 @@ pub(crate) fn request_title_settings(changes: Vec<(&'static str, u32)>) {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     FORCE.store(true, Relaxed);
     PENDING.store(true, Relaxed);
-    title_settings_outcome(Outcome::Waiting, "Applying on the game's next frame...".to_owned());
+    title_settings_outcome(Outcome::Waiting, "overlay.applying_on_the_game_s_next_frame".into());
 }
 
 /// The menu's "Force apply": the waiting change may be made at the next
@@ -586,7 +619,7 @@ pub(crate) fn force_title_settings() {
     if PENDING.load(Relaxed) {
         tracing::info!("menu: the waiting change of the title's quality levels is forced (made at the title's next call into ours, on its frame or input thread)");
         FORCE.store(true, Relaxed);
-        title_settings_outcome(Outcome::Waiting, "Forced; making it at the game's next frame.".to_owned());
+        title_settings_outcome(Outcome::Waiting, "overlay.forced_making_it_at_the_game_s_next_frame".into());
     }
 }
 
@@ -638,6 +671,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_filters_match_either_language_after_switching() {
+        let vehicles = [VehicleEntry {
+            hash: 7,
+            name: Message::context("vehicle", "Cheat Vehicle #7"),
+            make: "Vapid".into(),
+            class_name: "Sedans".into(),
+        }];
+        let clothes = [ClothingEntry {
+            hash: 1,
+            name: victory_core::message_format!("runtime.wardrobe.unnamed_outfit", 1, hash = 1),
+            category: Message::context("clothing", "Tops"),
+            category_hash: 2,
+            is_outfit: false,
+        }];
+        for lang in Language::ALL {
+            victory_core::i18n::with_language(lang, || {
+                for query in ["vapid", "vapid cheat vehicle", "作弊载具", "sedans", "轿车"] {
+                    assert_eq!(vehicles.iter().filter(|v| v.matches_filter("Sedans", query)).count(), 1, "{query}");
+                }
+                for query in ["outfit", "套装", "tops", "上装"] {
+                    assert_eq!(clothes.iter().filter(|e| e.matches_filter("Tops", query)).count(), 1, "{query}");
+                }
+                assert!(!vehicles[0].matches_filter("Vans", "vapid"));
+                assert!(!clothes[0].matches_filter("Footwear", "套装"));
+                assert!(!clothes[0].matches_filter("", "unknown"));
+            });
+        }
+    }
+
+    #[test]
     fn a_section_is_replaced() {
         publish("test section", vec![("a".into(), "1".into())]);
         publish("test section", vec![("b".into(), "2".into())]);
@@ -645,6 +708,13 @@ mod tests {
         let found: Vec<_> = all.iter().filter(|s| s.0 == "test section").collect();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].2, vec![("b".to_string(), "2".to_string())]);
+
+        publish("test telemetry", vec![("rate".into(), victory_core::message_format!("runtime.streaming.frame_rate", 24.0))]);
+        let rate = |lang| victory_core::i18n::with_language(lang, || {
+            sections().into_iter().find(|s| s.0 == "test telemetry").unwrap().2[0].1.clone()
+        });
+        assert_eq!(rate(Language::English), "24.0 a second");
+        assert_eq!(rate(Language::SimplifiedChinese), "每秒 24.0 帧");
     }
 
     #[test]
@@ -692,10 +762,10 @@ mod tests {
         crate::live::CHEATS.store(true);
         request_cheat(Cheat::Heal);
         assert!(!cheats_pending());
-        assert!(last_outcome(Cheat::Heal).unwrap().1.starts_with("Not checked yet"));
+        assert!(victory_core::i18n::with_language(Language::English, || last_outcome(Cheat::Heal).unwrap().1.starts_with("Not checked yet")));
 
         let mut each: Vec<_> = Cheat::ALL.iter().map(|c| (*c, Ok(()))).collect();
-        each[Cheat::NextWeather.kind_index()].1 = Err("Not available: another build.".to_owned());
+        each[Cheat::NextWeather.kind_index()].1 = Err("Not available: another build.".into());
         publish_cheats(each);
         request_cheat(Cheat::NextWeather);
         assert!(!cheats_pending());
@@ -738,5 +808,14 @@ mod tests {
         drop_cheat_requests("Cheats were turned off.");
         assert!(!cheats_pending());
         assert_eq!(last_outcome(Cheat::WantedDown), Some((Outcome::Refused, "Cheats were turned off.".to_owned())));
+
+        cheat_outcome(Cheat::RepairVehicle, Outcome::Applied, Message::new(|| victory_core::plural_format!("runtime.vehicle.repaired", 3)));
+        for (lang, expected) in [
+            (Language::English, "Repaired vehicle (3 parts)."),
+            (Language::SimplifiedChinese, "载具已修复，共修复 3 个部件。"),
+        ] {
+            let cached = victory_core::i18n::with_language(lang, || last_outcome(Cheat::RepairVehicle).unwrap());
+            assert_eq!(cached, (Outcome::Applied, expected.to_string()));
+        }
     }
 }

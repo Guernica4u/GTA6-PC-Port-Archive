@@ -7,6 +7,8 @@
 //! or mouse. While open, [`super::captured`] returns `true` so all title input
 //! is cleanly paused.
 
+use victory_core::{i18n::tr, ui_format};
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
@@ -160,32 +162,32 @@ pub fn push_nav(nav: PadNav) {
 fn validate_inline_name(raw: &str, entries: &[PickerEntry], ignore_name: Option<&str>) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err("Enter a profile name.".to_owned());
+        return Err(tr("overlay.enter_a_profile_name").to_owned());
     }
     if name.len() > 24 {
-        return Err("Name must be 24 characters or fewer.".to_owned());
+        return Err(tr("overlay.name_must_be_24_characters_or_fewer").to_owned());
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
     {
-        return Err("Use letters, numbers, spaces, - or _ only.".to_owned());
+        return Err(tr("overlay.use_letters_numbers_spaces_or_only").to_owned());
     }
     if name.eq_ignore_ascii_case("Default") || name.eq_ignore_ascii_case("Player") {
-        return Err(format!("\"{name}\" is reserved for the default profile."));
+        return Err(ui_format!("overlay.name_is_reserved_for_the_default_profile", name = name));
     }
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-        return Err(format!("\"{name}\" is a reserved Windows name."));
+        return Err(ui_format!("overlay.name_is_a_reserved_windows_name", name = name));
     }
     if entries.iter().any(|e| {
         e.name.eq_ignore_ascii_case(name)
             && !ignore_name.is_some_and(|ign| e.name.eq_ignore_ascii_case(ign))
     }) {
-        return Err(format!("Profile \"{name}\" already exists."));
+        return Err(ui_format!("overlay.profile_name_already_exists", name = name));
     }
     Ok(name.to_owned())
 }
@@ -253,6 +255,10 @@ pub(crate) fn draw(ctx: &egui::Context) {
     let Some(session) = guard.as_mut() else {
         return;
     };
+    draw_session(ctx, session);
+}
+
+fn draw_session(ctx: &egui::Context, session: &mut Session) {
     if session.result.is_some() {
         return;
     }
@@ -361,10 +367,10 @@ pub(crate) fn draw(ctx: &egui::Context) {
 
             // Header
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ACCOUNT PICKER").font(FontId::proportional(19.0)).strong().color(TEXT));
+                ui.label(RichText::new(tr("overlay.account_picker")).font(FontId::proportional(19.0)).strong().color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{} PROFILE{}", session.entries.len(), if session.entries.len() == 1 { "" } else { "S" }))
+                        RichText::new(victory_core::plural_format!("overlay.profile.count", session.entries.len()))
                             .font(FontId::proportional(11.0))
                             .strong()
                             .color(ROSE),
@@ -373,9 +379,9 @@ pub(crate) fn draw(ctx: &egui::Context) {
             });
             ui.add_space(2.0);
             let subtitle = match &session.mode {
-                Mode::Create => "Create a new isolated save profile. Your Default saves stay untouched.".to_owned(),
-                Mode::Rename { old_name } => format!("Rename save profile \"{old_name}\" without losing its saves."),
-                Mode::List => "Choose a save profile. Each profile keeps its own separate saves.".to_owned(),
+                Mode::Create => tr("overlay.create_a_new_isolated_save_profile_your_default_saves").to_owned(),
+                Mode::Rename { old_name } => ui_format!("overlay.rename_save_profile_old_name_without_losing_its_saves", old_name = old_name),
+                Mode::List => tr("overlay.choose_a_save_profile_each_profile_keeps_its_own").to_owned(),
             };
             ui.label(
                 RichText::new(subtitle)
@@ -389,13 +395,13 @@ pub(crate) fn draw(ctx: &egui::Context) {
 
             match session.mode.clone() {
                 Mode::Create => {
-                    ui.label(RichText::new("PROFILE NAME").font(FontId::proportional(11.0)).strong().color(DIM));
+                    ui.label(RichText::new(tr("overlay.profile_name")).font(FontId::proportional(11.0)).strong().color(DIM));
                     ui.add_space(4.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut session.new_name)
                             .desired_width(ui.available_width())
                             .char_limit(24)
-                            .hint_text("e.g. Testing, Story, Modded"),
+                            .hint_text(tr("common.e_g_testing_story_modded")),
                     );
                     if session.focus_input {
                         resp.request_focus();
@@ -406,7 +412,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     ui.add_space(10.0);
                     ui.checkbox(
                         &mut session.copy_from_active,
-                        RichText::new(format!("Copy current saves from \"{}\"", session.active_name))
+                        RichText::new(ui_format!("overlay.copy_current_saves_from", session.active_name))
                             .font(FontId::proportional(13.0))
                             .color(TEXT),
                     );
@@ -419,7 +425,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     let mut submit = enter_submit;
                     ui.horizontal(|ui| {
                         let create_btn = egui::Button::new(
-                            RichText::new("CREATE & SWITCH").font(FontId::proportional(12.5)).strong().color(INK_DARK),
+                            RichText::new(tr("overlay.create_and_switch")).font(FontId::proportional(12.5)).strong().color(INK_DARK),
                         )
                         .fill(ROSE)
                         .corner_radius(CornerRadius::same(3));
@@ -428,7 +434,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                         }
                         ui.add_space(8.0);
                         let back_btn = egui::Button::new(
-                            RichText::new("BACK").font(FontId::proportional(12.5)).strong().color(TEXT),
+                            RichText::new(tr("overlay.back")).font(FontId::proportional(12.5)).strong().color(TEXT),
                         )
                         .fill(PANEL_DARK)
                         .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
@@ -453,13 +459,13 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     }
                 }
                 Mode::Rename { old_name } => {
-                    ui.label(RichText::new("NEW PROFILE NAME").font(FontId::proportional(11.0)).strong().color(DIM));
+                    ui.label(RichText::new(tr("overlay.new_profile_name")).font(FontId::proportional(11.0)).strong().color(DIM));
                     ui.add_space(4.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut session.new_name)
                             .desired_width(ui.available_width())
                             .char_limit(24)
-                            .hint_text("Enter new profile name"),
+                            .hint_text(tr("overlay.enter_new_profile_name")),
                     );
                     if session.focus_input {
                         resp.request_focus();
@@ -476,7 +482,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     let mut submit = enter_submit;
                     ui.horizontal(|ui| {
                         let rename_btn = egui::Button::new(
-                            RichText::new("RENAME & SELECT").font(FontId::proportional(12.5)).strong().color(INK_DARK),
+                            RichText::new(tr("overlay.rename_and_select")).font(FontId::proportional(12.5)).strong().color(INK_DARK),
                         )
                         .fill(ROSE)
                         .corner_radius(CornerRadius::same(3));
@@ -485,7 +491,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                         }
                         ui.add_space(8.0);
                         let back_btn = egui::Button::new(
-                            RichText::new("BACK").font(FontId::proportional(12.5)).strong().color(TEXT),
+                            RichText::new(tr("overlay.back")).font(FontId::proportional(12.5)).strong().color(TEXT),
                         )
                         .fill(PANEL_DARK)
                         .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
@@ -538,7 +544,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                             let sub_fg = if is_selected { Color32::from_rgb(76, 56, 94) } else { DIM };
 
                             let title = if entry.is_default {
-                                format!("{}  (Default)", entry.gamertag)
+                                ui_format!("overlay.default", entry.gamertag)
                             } else {
                                 entry.gamertag.clone()
                             };
@@ -550,14 +556,9 @@ pub(crate) fn draw(ctx: &egui::Context) {
                                 fg,
                             );
                             let detail = if entry.files == 0 {
-                                "New game (no saves yet)".to_owned()
+                                tr("overlay.new_game_no_saves_yet").to_owned()
                             } else {
-                                format!(
-                                    "{}  \u{00b7}  {} file{}",
-                                    entry.size_text,
-                                    entry.files,
-                                    if entry.files == 1 { "" } else { "s" }
-                                )
+                                victory_core::plural_format!("overlay.profile.files", entry.files, size = entry.size_text)
                             };
                             ui.painter().text(
                                 pos2(row_rect.left() + 14.0, row_rect.bottom() - 12.0),
@@ -579,7 +580,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                                 ui.painter().text(
                                     badge.center(),
                                     Align2::CENTER_CENTER,
-                                    "ACTIVE",
+                                    tr("common.active"),
                                     FontId::proportional(10.0),
                                     badge_fg,
                                 );
@@ -616,7 +617,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                                 ui.painter().text(
                                     rbtn.center(),
                                     Align2::CENTER_CENTER,
-                                    "RENAME",
+                                    tr("common.rename"),
                                     FontId::proportional(9.5),
                                     rfg,
                                 );
@@ -668,7 +669,7 @@ pub(crate) fn draw(ctx: &egui::Context) {
                         ui.painter().text(
                             row_rect.center(),
                             Align2::CENTER_CENTER,
-                            "+  CREATE NEW PROFILE",
+                            tr("overlay.create_new_profile"),
                             FontId::proportional(12.5),
                             if is_selected { INK_DARK } else { TEAL },
                         );
@@ -692,29 +693,33 @@ pub(crate) fn draw(ctx: &egui::Context) {
                     .get(session.selected)
                     .is_some_and(|e| !e.is_default);
                 let hint = match &session.mode {
-                    Mode::Create => "[Enter] Create   \u{00b7}   [Esc / B] Back",
-                    Mode::Rename { .. } => "[Enter] Rename   \u{00b7}   [Esc / B] Back",
+                    Mode::Create => tr("overlay.enter_create_esc_b_back"),
+                    Mode::Rename { .. } => tr("overlay.enter_rename_esc_b_back"),
                     Mode::List if can_rename_sel => {
-                        "[\u{2191}\u{2193} / D-Pad] Move   \u{00b7}   [Enter / A] Select   \u{00b7}   [F2] Rename"
+                        tr("overlay.d_pad_move_enter_a_select_f2_rename")
                     }
                     Mode::List => {
-                        "[\u{2191}\u{2193} / D-Pad] Move   \u{00b7}   [Enter / A] Select   \u{00b7}   [Esc / B] Cancel"
+                        tr("overlay.d_pad_move_enter_a_select_esc_b_cancel")
                     }
                 };
-                ui.label(
-                    RichText::new(hint)
-                        .font(FontId::proportional(11.0))
-                        .color(DIM),
-                );
+                let cancel_width = 74.0;
+                let hint_width = if session.mode == Mode::List {
+                    (ui.available_width() - cancel_width - ui.spacing().item_spacing.x).max(1.0)
+                } else {
+                    ui.available_width()
+                };
+                ui.allocate_ui_with_layout(vec2(hint_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.add(egui::Label::new(RichText::new(hint).font(FontId::proportional(11.0)).color(DIM)).wrap());
+                });
                 if session.mode == Mode::List {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cancel_btn = egui::Button::new(
-                            RichText::new("CANCEL").font(FontId::proportional(11.0)).strong().color(SUBTEXT),
+                            RichText::new(tr("common.cancel")).font(FontId::proportional(11.0)).strong().color(SUBTEXT),
                         )
                         .fill(PANEL_DARK)
                         .stroke(Stroke::new(1.0_f32, BORDER_CRISP))
                         .corner_radius(CornerRadius::same(3));
-                        if ui.add_sized(vec2(74.0, 24.0), cancel_btn).clicked() {
+                        if ui.add_sized(vec2(cancel_width, 24.0), cancel_btn).clicked() {
                             session.result = Some(PickerResult::Cancelled);
                             DONE.notify_all();
                         }
@@ -727,6 +732,50 @@ pub(crate) fn draw(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_keyboard_hint_reserves_space_for_cancel() {
+        use victory_core::i18n::{Language, with_language};
+
+        let mut session = Session {
+            entries: Vec::new(),
+            active_name: String::new(),
+            selected: 0,
+            mode: Mode::List,
+            new_name: String::new(),
+            copy_from_active: false,
+            error: None,
+            focus_input: false,
+            pad_queue: VecDeque::new(),
+            result: None,
+        };
+        with_language(Language::English, || {
+            for (width, expected_lines) in [(360.0, 2), (800.0, 1)] {
+                let ctx = egui::Context::default();
+                let frame = || egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.0))),
+                    ..Default::default()
+                };
+                // egui measures a floating window before painting it at its final size.
+                for _ in 0..3 {
+                    let _ = ctx.run(frame(), |ctx| draw_session(ctx, &mut session));
+                }
+                let output = ctx.run(frame(), |ctx| draw_session(ctx, &mut session));
+                let find = |needle: &str| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                            Some((Rect::from_min_size(t.pos, t.galley.size()), t.galley.rows.len()))
+                        }
+                        _ => None,
+                    }).expect("picker footer text")
+                };
+                let (hint, lines) = find("D-Pad");
+                let (cancel, _) = find("CANCEL");
+                assert_eq!(lines, expected_lines);
+                assert!(hint.right() < cancel.left() && cancel.right() <= width);
+            }
+        });
+    }
 
     #[test]
     fn inline_name_validation_matches_profile_rules() {

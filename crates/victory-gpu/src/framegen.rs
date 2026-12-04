@@ -45,6 +45,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_core::i18n::{Language, Message, tr};
+use victory_core::{message_format, ui_format};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -333,7 +335,7 @@ pub(crate) enum Status {
     /// Asked for; the DLL is not in the folder (its path).
     Missing(PathBuf),
     /// Asked for; the DLL or its swap chain failed (why).
-    Failed(String),
+    Failed(Message),
     /// The DLL is loaded; no swap chain yet.
     Loaded,
     /// The swap chain is FFX's: generation switches from frame to frame.
@@ -418,13 +420,13 @@ pub fn use_dir(dir: &Path) {
             }
         }
         Err(e) => {
-            tracing::warn!(error = %e, "FidelityFX frame generation could not be used: upscaling only");
+            tracing::warn!(error = %e.in_language(Language::English), "FidelityFX frame generation could not be used: upscaling only");
             set_status(Status::Failed(e));
         }
     }
 }
 
-fn load(path: &Path) -> Result<Api, String> {
+fn load(path: &Path) -> Result<Api, Message> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -441,17 +443,15 @@ fn load(path: &Path) -> Result<Api, String> {
         )
     };
     if module.is_null() {
-        return Err(format!(
-            "{DLL} did not load ({})",
-            std::io::Error::last_os_error()
-        ));
+        let error = std::io::Error::last_os_error();
+        return Err(message_format!("gpu_status.dll_did_not_load", error, DLL = DLL));
     }
     let library = Library(module);
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
             .map(|f| f as *const c_void)
-            .ok_or_else(|| format!("{DLL} has no {}", name.to_string_lossy()))
+            .ok_or_else(|| message_format!("gpu_status.dll_has_no", name.to_string_lossy(), DLL = DLL))
     };
     // SAFETY: the API's exports, with its signatures.
     let (create, destroy, configure, query, dispatch) = unsafe {
@@ -464,7 +464,7 @@ fn load(path: &Path) -> Result<Api, String> {
         )
     };
     let device = crate::host::host()
-        .ok_or("there is no host GPU")?
+        .ok_or("gpu_status.there_is_no_host_gpu")?
         .device
         .clone();
     let offered = versions(query, &device);
@@ -1099,9 +1099,7 @@ impl Swap {
                     code,
                     "FidelityFX did not make its frame generation swap chain: an ordinary one, upscaling only"
                 );
-                set_status(Status::Failed(format!(
-                    "the swap chain was refused (code {code})"
-                )));
+                set_status(Status::Failed(message_format!("gpu_status.the_swap_chain_was_refused_code_code", code = code)));
                 return None;
             }
         };
@@ -1109,7 +1107,7 @@ impl Swap {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "FidelityFX's swap chain is not a swap chain 3: an ordinary one, upscaling only");
-                set_status(Status::Failed(e.to_string()));
+                set_status(Status::Failed(e.to_string().into()));
                 return None;
             }
         };
@@ -1844,26 +1842,27 @@ pub(crate) fn status_line() -> (String, bool) {
         return dlss_line;
     }
     match status() {
-        Status::Off => ("Not started with it: applies on restart.".to_owned(), false),
+        Status::Off => (tr("gpu_status.not_started_with_it_applies_on_restart").to_owned(), false),
         Status::NoUpscaler => (
-            "Needs the PC FSR upscaler (-Fsr3 / -Fsr4K): applies on restart with it.".to_owned(),
+            tr("gpu_status.needs_the_pc_fsr_upscaler_fsr3_fsr4k_applies_on").to_owned(),
             false,
         ),
         Status::Missing(path) => (
-            format!(
-                "{} is missing ({}): copy it from {SOURCE}; applies on restart.",
+            ui_format!(
+                "gpu_status.framegen.missing_dll",
                 DLL,
-                path.display()
+                path.display(),
+                SOURCE = SOURCE
             ),
             false,
         ),
         Status::Failed(why) => (
-            format!("Could not be used: {why}. Upscaling only; see the log."),
+            ui_format!("gpu_status.framegen.failed", why = why),
             false,
         ),
-        Status::Loaded => ("Loaded; waiting for the swap chain.".to_owned(), false),
+        Status::Loaded => (tr("gpu_status.loaded_waiting_for_the_swap_chain").to_owned(), false),
         Status::Ready => (
-            "Switches at the next frame (FFX's swap chain is in place).".to_owned(),
+            tr("gpu_status.switches_at_the_next_frame_ffx_s_swap_chain_is_in_place").to_owned(),
             true,
         ),
     }
@@ -2022,14 +2021,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!dir.path().join(DLL).is_file());
         assert!(SOURCE.contains("v2.4.0") && SOURCE.contains(DLL));
-        let (line, live) = {
-            set_status(Status::Missing(dir.path().join(DLL)));
-            status_line()
-        };
-        assert!(
-            !live && line.contains(DLL) && line.contains("restart"),
-            "{line}"
-        );
+        set_status(Status::Missing(dir.path().join(DLL)));
+        for (lang, restart) in [(Language::English, "restart"), (Language::SimplifiedChinese, "重启")] {
+            let (line, live) = victory_core::i18n::with_language(lang, status_line);
+            assert!(!live && line.contains(DLL) && line.contains(restart), "{line}");
+        }
         set_status(Status::Off);
     }
 }

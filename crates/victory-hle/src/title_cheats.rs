@@ -12,6 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use victory_core::i18n::{Language, Message, tr};
+use victory_core::message_format;
 use victory_gpu::overlay::feed::{self, Cheat, ClothingCatalog, ClothingEntry, Outcome, VehicleEntry, WeatherEntry};
 
 use crate::title_settings::peek;
@@ -550,7 +552,7 @@ fn same_code(at: usize, expected: &[u8]) -> Result<(), Option<usize>> {
 }
 
 /// Whether each cheat can be made in the image at `base`.
-fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
+fn verify(base: usize) -> Vec<(Cheat, Result<(), Message>)> {
     let mut differ: Vec<&str> = Vec::new();
     for c in &CHECKS {
         let skip = if c.at == RUN_IN_PHASE && victory_loader::queue_hook::hooked() == Some(Ok(())) {
@@ -571,7 +573,7 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
             let allowed = if bad.is_empty() {
                 Ok(())
             } else {
-                Err(format!("Not offered: the game's code is not the one expected ({}; another build of the game?).", bad.join(", ")))
+                Err(message_format!("runtime.cheat.unsupported_build", bad.join(", ")))
             };
             (cheat, allowed)
         })
@@ -792,16 +794,17 @@ fn title_case_identifier(raw: &str) -> String {
         .join(" ")
 }
 
-fn weather_name_from_hash(base: usize, hash: u32, index: u32) -> String {
+fn weather_name_from_hash(base: usize, hash: u32, index: u32) -> Message {
     for &name in KNOWN_WEATHER_NAMES {
         if joaat(name) == hash {
-            return title_case_identifier(name);
+            let source = title_case_identifier(name);
+            return Message::context("weather", source);
         }
     }
     if let Some(loc) = localized_string(base, hash) {
-        return loc;
+        return loc.into();
     }
-    format!("Weather #{} ({hash:#010x})", index + 1)
+    message_format!("runtime.weather.unknown_hash", index + 1, hash = hash)
 }
 
 /// Strips RAGE inline formatting tags like `~s~`, `~w~`, `~h~`, `~n~` and collapses whitespace.
@@ -874,7 +877,7 @@ fn localized_string(base: usize, hash: u32) -> Option<String> {
 /// The image the cheats act on (set at start; a test's fake one).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// What [`verify`] found, once the image is there.
-static ALLOWED: OnceLock<Vec<(Cheat, Result<(), String>)>> = OnceLock::new();
+static ALLOWED: OnceLock<Vec<(Cheat, Result<(), Message>)>> = OnceLock::new();
 
 /// Rich cheat dispatch table keyed by u32 ticket (so `COPY_U32` closures work
 /// for arbitrary 64-bit vehicle hashes, clothing hashes, etc.).
@@ -1020,21 +1023,21 @@ fn tick_due() -> bool {
     millis_since_start().saturating_sub(TICK_LAST.load(Relaxed)) >= TICK_EVERY.as_millis() as u64
 }
 
-fn is_allowed(allowed: &[(Cheat, Result<(), String>)], cheat: Cheat) -> Result<(), String> {
+fn is_allowed(allowed: &[(Cheat, Result<(), Message>)], cheat: Cheat) -> Result<(), Message> {
     allowed
         .iter()
         .find(|a| a.0 == cheat.kind())
         .map(|a| a.1.clone())
-        .unwrap_or_else(|| Err("Unknown cheat.".to_owned()))
+        .unwrap_or_else(|| Err("runtime.unknown_cheat".into()))
 }
 
 fn point(on_update: bool) {
     if !feed::cheats_enabled() {
-        feed::drop_cheat_requests("Not made: the Cheats tab was turned off.");
+        feed::drop_cheat_requests("runtime.not_made_the_cheats_tab_was_turned_off");
         let mut turned_off = false;
         if GOD.swap(false, Relaxed) {
             feed::set_god_mode(false);
-            feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
+            feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "runtime.off_the_cheats_tab_was_turned_off".into());
             turned_off = true;
         }
         if NEVER_WANTED.swap(false, Relaxed) {
@@ -1109,7 +1112,7 @@ struct Closure {
 
 fn queue(base: usize, cheat: Cheat) {
     tracing::info!(cheat = cheat.label(), thread = crate::title_settings::thread_id(), "title cheats: handed to the game's task queue");
-    feed::cheat_outcome(cheat, Outcome::Waiting, "Handed to the game's update; waiting for it to run.".to_owned());
+    feed::cheat_outcome(cheat, Outcome::Waiting, "runtime.handed_to_the_game_s_update_waiting_for_it_to_run".into());
     let ticket = stash_cheat(cheat);
     hand_to_game(base, ticket);
 }
@@ -1137,7 +1140,7 @@ extern "system" fn run(ticket: *const u32) {
         return;
     }
     let Some(cheat) = take_stashed(ticket) else { return };
-    let done = std::panic::catch_unwind(|| apply(base, cheat)).unwrap_or_else(|_| Err("a panic in our code".to_owned()));
+    let done = std::panic::catch_unwind(|| apply(base, cheat)).unwrap_or_else(|_| Err("runtime.a_panic_in_our_code".into()));
     match done {
         Ok(text) => {
             tracing::info!(cheat = cheat.label(), what = %text, "title cheats: made by the game");
@@ -1174,9 +1177,9 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
     Some((f(0x40)?, f(0x38)?))
 }
 
-fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, String> {
+fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, Message> {
     unsafe { game::<Entity>(base, REPAIR_VEHICLE)(vehicle) };
-    let id = peek(vehicle + ENTITY_ID, 4).ok_or("the vehicle cannot be read")? as u32;
+    let id = peek(vehicle + ENTITY_ID, 4).ok_or("runtime.the_vehicle_cannot_be_read")? as u32;
     let parts = unsafe { game::<EntityToComponent>(base, VEHICLE_PARTS)(id) };
     let count = if parts == 0 { 0 } else { peek(parts + 0xc4, 4).unwrap_or(0) as usize };
     let list = if count == 0 { 0 } else { peek(parts + 0xc8, 8).unwrap_or(0) as usize };
@@ -1188,7 +1191,7 @@ fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, String> {
     Ok(if list != 0 { count } else { 0 })
 }
 
-fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
+fn apply(base: usize, cheat: Cheat) -> Result<Message, Message> {
     let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
     let needs_ped = !matches!(
         cheat,
@@ -1203,20 +1206,20 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::RefreshCatalogs
     );
     if ped == 0 && needs_ped {
-        return Err("No player in the world yet (the game's player pointer is empty).".to_owned());
+        return Err("runtime.no_player_in_the_world_yet_the_game_s_player_pointer".into());
     }
     match cheat {
         Cheat::Heal => {
-            let id = peek(ped + ENTITY_ID, 4).ok_or("the player cannot be read")? as u32;
+            let id = peek(ped + ENTITY_ID, 4).ok_or("runtime.the_player_cannot_be_read")? as u32;
             type Guard = unsafe extern "system" fn(u32) -> u8;
             if unsafe { game::<Guard>(base, HEAL_GUARD)(id) } & 1 != 0 {
-                return Err("The game does not heal the player now (dead, or a state it keeps).".to_owned());
+                return Err("runtime.the_game_does_not_heal_the_player_now_dead_or_a_state".into());
             }
             let before = health(base, ped);
             unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
             Ok(match (before, health(base, ped)) {
-                (Some((was, _)), Some((now, most))) => format!("Health {was:.0} -> {now:.0} (max {most:.0})."),
-                _ => "Refilled health.".to_owned(),
+                (Some((was, _)), Some((now, most))) => message_format!("runtime.health.restored", was = was, now = now, most = most),
+                _ => "runtime.refilled_health".into(),
             })
         }
         Cheat::ClearWanted => {
@@ -1224,9 +1227,9 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
             unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             match (before, wanted_level(base, ped)) {
-                (Some(was), Some(0)) => Ok(format!("Wanted level {was} -> 0.")),
-                (_, Some(now)) => Err(format!("Wanted level {now} (clearing).")),
-                _ => Ok("Cleared wanted level.".to_owned()),
+                (Some(was), Some(0)) => Ok(message_format!("runtime.wanted.cleared", was = was)),
+                (_, Some(now)) => Err(message_format!("runtime.wanted_level_now_clearing", now = now)),
+                _ => Ok("runtime.cleared_wanted_level".into()),
             }
         }
         Cheat::WantedUp | Cheat::WantedDown => {
@@ -1234,9 +1237,9 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             let at = if cheat == Cheat::WantedUp { WANTED_UP } else { WANTED_DOWN };
             unsafe { game::<Entity>(base, at)(ped) };
             match (before, wanted_level(base, ped)) {
-                (Some(was), Some(now)) if was != now => Ok(format!("Wanted level {was} -> {now}.")),
-                (Some(was), Some(_)) => Err(format!("Wanted level stays {was}.")),
-                _ => Ok("Updated wanted level.".to_owned()),
+                (Some(was), Some(now)) if was != now => Ok(message_format!("runtime.wanted_level_was_now", was = was, now = now)),
+                (Some(was), Some(_)) => Err(message_format!("runtime.wanted_level_stays_was", was = was)),
+                _ => Ok("runtime.updated_wanted_level".into()),
             }
         }
         Cheat::NeverWanted(on) => {
@@ -1247,15 +1250,15 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
                 unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             }
-            Ok(if on { "Never wanted enabled.".to_owned() } else { "Never wanted disabled.".to_owned() })
+            Ok(if on { "runtime.never_wanted_enabled".into() } else { "runtime.never_wanted_disabled".into() })
         }
         Cheat::RepairVehicle => {
             let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
             if vehicle == 0 {
-                return Err("No current vehicle.".to_owned());
+                return Err("runtime.no_current_vehicle".into());
             }
             let parts = repair_vehicle_ptr(base, vehicle)?;
-            Ok(format!("Repaired vehicle ({parts} parts)."))
+            Ok(Message::new(|| victory_core::plural_format!("runtime.vehicle.repaired", parts)))
         }
         Cheat::VehicleGodMode(on) => {
             VEH_GOD.store(on, Relaxed);
@@ -1267,7 +1270,7 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                     let _ = repair_vehicle_ptr(base, vehicle);
                 }
             }
-            Ok(if on { "Vehicle god mode enabled.".to_owned() } else { "Vehicle god mode disabled.".to_owned() })
+            Ok(if on { "runtime.vehicle_god_mode_enabled".into() } else { "runtime.vehicle_god_mode_disabled".into() })
         }
         Cheat::FlipVehicle => flip_vehicle(base),
         Cheat::DeleteVehicle => delete_vehicle(base),
@@ -1279,8 +1282,8 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             unsafe { game::<Step>(base, NEXT_WEATHER)() };
             refresh_weather_catalog(base);
             Ok(match (before, types()) {
-                (Some(was), Some(now)) => format!("Weather {}/{} -> {}/{}.", was.0, was.1, now.0, now.1),
-                _ => "Cycled to next weather.".to_owned(),
+                (Some(was), Some(now)) => message_format!("runtime.weather", was.0, was.1, now.0, now.1),
+                _ => "runtime.cycled_to_next_weather".into(),
             })
         }
         Cheat::SetWeather { index, lock } => set_weather_immediate(base, index, lock),
@@ -1294,12 +1297,13 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             feed::set_god_mode(on);
             sync_ticking();
             if !on {
-                return Ok(format!("God mode off ({} refills while on).", GOD_REFILLS.load(Relaxed)));
+                let refills = GOD_REFILLS.load(Relaxed);
+                return Ok(message_format!("runtime.god_mode_off_refills_while_on", refills));
             }
             GOD_REFILLS.store(0, Relaxed);
             Ok(match health(base, ped) {
-                Some((now, most)) => format!("God mode on ({now:.0}/{most:.0} HP)."),
-                None => "God mode on.".to_owned(),
+                Some((now, most)) => message_format!("runtime.god_mode.enabled_health", now = now, most = most),
+                None => "runtime.god_mode_on".into(),
             })
         }
         Cheat::EquipClothing { hash, is_outfit } => equip_clothing(base, ped, hash, is_outfit),
@@ -1348,7 +1352,7 @@ fn periodic_tick(base: usize) {
                 GOD_LOGGED.store(now_ms, Relaxed);
                 tracing::info!(refills = n, was, now, most, "title cheats: god mode refilled health");
             }
-            feed::cheat_outcome(Cheat::GodMode(true), Outcome::Applied, format!("God mode on ({n} refills, {now:.0}/{most:.0} HP)."));
+            feed::cheat_outcome(Cheat::GodMode(true), Outcome::Applied, message_format!("runtime.god_mode.refill_status", n = n, now = now, most = most));
         }
     }
 
@@ -1369,10 +1373,10 @@ fn periodic_tick(base: usize) {
 // Weather & Clock
 // ---------------------------------------------------------------------------
 
-fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, String> {
+fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<Message, Message> {
     let count = peek(base + WEATHER_COUNT, 4).unwrap_or(0) as u32;
     if count == 0 || index >= count {
-        return Err(format!("Weather index {index} out of range (table has {count} entries)."));
+        return Err(message_format!("runtime.weather.index_out_of_range", index = index, count = count));
     }
     type SetImmediate = unsafe extern "system" fn(u32, u32);
     // SAFETY: verified at load; flags bit 0 = lock weather.
@@ -1383,11 +1387,11 @@ fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, 
         .iter()
         .find(|e| e.index == index)
         .map(|e| e.name.clone())
-        .unwrap_or_else(|| format!("Weather #{index}"));
-    Ok(format!("Weather set to {label}{}.", if lock { " (locked)" } else { "" }))
+        .unwrap_or_else(|| message_format!("runtime.weather.unknown_index", index = index));
+    Ok(message_format!("runtime.weather_set_to_label", if lock { tr("runtime.locked") } else { "" }, label = label))
 }
 
-fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Result<String, String> {
+fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Result<Message, Message> {
     let h = u32::from(hour % 24);
     let m = u32::from(minute % 60);
     let clock = || Some((peek(base + CLOCK_TIME, 4)? as u32, peek(base + CLOCK_TIME + 4, 4)? as u32));
@@ -1396,20 +1400,20 @@ fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Resul
     let target = if advance_day { ADVANCE_CLOCK } else { SET_CLOCK_EXACT };
     unsafe { game::<SetClock>(base, target)(h, m, 0) };
     match (before, clock()) {
-        (Some(was), Some(now)) => Ok(format!("Clock {:02}:{:02} -> {:02}:{:02}.", was.0, was.1, now.0, now.1)),
-        _ => Ok(format!("Clock set to {:02}:{:02}.", h, m)),
+        (Some(was), Some(now)) => Ok(message_format!("runtime.clock.changed", was.0, was.1, now.0, now.1)),
+        _ => Ok(message_format!("runtime.clock.set", h, m)),
     }
 }
 
-fn freeze_time(base: usize, on: bool) -> Result<String, String> {
+fn freeze_time(base: usize, on: bool) -> Result<Message, Message> {
     // SAFETY: verified `CLOCK_UPDATE` checks `g_bClockPaused` at `base + CLOCK_PAUSED` (1 byte).
     let ptr = (base + CLOCK_PAUSED) as *mut u8;
     if peek(base + CLOCK_PAUSED, 1).is_none() {
-        return Err("Clock pause byte is not readable.".to_owned());
+        return Err("runtime.clock_pause_byte_is_not_readable".into());
     }
     unsafe { std::ptr::write_volatile(ptr, u8::from(on)) };
     feed::set_freeze_time(on);
-    Ok(if on { "Time frozen.".to_owned() } else { "Time resumed.".to_owned() })
+    Ok(if on { "runtime.time_frozen".into() } else { "runtime.time_resumed".into() })
 }
 
 // ---------------------------------------------------------------------------
@@ -1475,7 +1479,7 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
                 feed::cheat_outcome(
                     Cheat::SpawnVehicle { hash: 0, warp_in: true },
                     Outcome::Applied,
-                    "Spawned on ground and seated in driver seat.".to_owned(),
+                    "runtime.spawned_on_ground_and_seated_in_driver_seat".into(),
                 );
                 return;
             }
@@ -1483,7 +1487,7 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
         feed::cheat_outcome(
             Cheat::SpawnVehicle { hash: 0, warp_in: false },
             Outcome::Applied,
-            "Spawned on ground in front of you (drivable).".to_owned(),
+            "runtime.spawned_on_ground_in_front_of_you_drivable".into(),
         );
     });
 }
@@ -1493,25 +1497,25 @@ extern "system" fn on_vehicle_spawn_failed(_capture: *const u32) {
         feed::cheat_outcome(
             Cheat::SpawnVehicle { hash: 0, warp_in: false },
             Outcome::Refused,
-            "Vehicle factory cancelled the spawn (model busy or space blocked; try again).".to_owned(),
+            "runtime.vehicle_factory_cancelled_the_spawn_model_busy_or".into(),
         );
     });
 }
 
-fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> Result<String, String> {
+fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> Result<Message, Message> {
     if hash == 0 {
-        return Err("Select a vehicle first.".to_owned());
+        return Err("runtime.select_a_vehicle_first".into());
     }
     type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
     let mut index = NO_MODEL;
     let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(hash, &mut index, 0) };
     let model_idx = index & NO_MODEL;
     if model_idx == NO_MODEL || info == 0 {
-        return Err(format!("Model {hash:#018x} is not registered in the game right now."));
+        return Err(message_format!("runtime.vehicle.model_unregistered", hash = hash));
     }
     let before = spawn_pool_free(base);
     if before.is_some_and(|free| free <= 4) {
-        return Err(format!("Vehicle pool is full ({} free slots).", before.unwrap_or(0)));
+        return Err(message_format!("runtime.vehicle_pool_is_full_free_slots", before.unwrap_or(0)));
     }
 
     // Load model synchronously using the game's own streaming helper.
@@ -1523,7 +1527,7 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     let loaded = unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(stream_req.as_ptr()) } != 0;
     if !loaded {
         unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
-        return Err("Model is still streaming in — click Spawn again in a moment.".to_owned());
+        return Err("runtime.model_is_still_streaming_in_click_spawn_again_in_a".into());
     }
 
     // Read player world position and horizontal forward direction.
@@ -1625,23 +1629,23 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
     unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
 
     if req_id == -1 {
-        return Err("Vehicle factory refused the spawn request (try again in open space).".to_owned());
+        return Err("runtime.vehicle_factory_refused_the_spawn_request_try_again_in".into());
     }
     Ok(if warp_in {
-        format!("Spawning vehicle on ground (z={spawn_z:.1}) and seating you inside...")
+        message_format!("runtime.vehicle.spawning_with_driver", spawn_z = spawn_z)
     } else {
-        format!("Spawning vehicle on ground (z={spawn_z:.1}) in front of you...")
+        message_format!("runtime.vehicle.spawning_in_front", spawn_z = spawn_z)
     })
 }
 
-fn flip_vehicle(base: usize) -> Result<String, String> {
+fn flip_vehicle(base: usize) -> Result<Message, Message> {
     let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
     if vehicle == 0 {
-        return Err("You are not in a vehicle.".to_owned());
+        return Err("runtime.you_are_not_in_a_vehicle".into());
     }
-    let vtable = peek(vehicle, 8).filter(|&v| v != 0).ok_or("Vehicle vtable unreadable.")? as usize;
-    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
-    let raw_pos = read(vehicle + 0x70, 16).ok_or("Vehicle position unreadable.")?;
+    let vtable = peek(vehicle, 8).filter(|&v| v != 0).ok_or("runtime.vehicle_vtable_unreadable")? as usize;
+    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("runtime.set_matrix_vtable_slot_missing")? as usize;
+    let raw_pos = read(vehicle + 0x70, 16).ok_or("runtime.vehicle_position_unreadable")?;
 
     let mut fwd_x = peek(vehicle + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
     let mut fwd_y = peek(vehicle + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
@@ -1680,43 +1684,42 @@ fn flip_vehicle(base: usize) -> Result<String, String> {
     {
         unsafe { std::ptr::write_volatile((vehicle + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
     }
-    Ok("Flipped vehicle upright.".to_owned())
+    Ok("runtime.flipped_vehicle_upright".into())
 }
 
-fn delete_vehicle(base: usize) -> Result<String, String> {
+fn delete_vehicle(base: usize) -> Result<Message, Message> {
     let mut vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
-    let mut label = "current vehicle";
+    let current = vehicle != 0;
     if vehicle == 0 {
         let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
         if last_id != 0 {
             vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
-            label = "last spawned vehicle";
         }
     }
     if vehicle == 0 {
-        return Err("No current or last spawned vehicle to delete.".to_owned());
+        return Err("runtime.no_current_or_last_spawned_vehicle_to_delete".into());
     }
     type DelEntity = unsafe extern "system" fn(usize, u8);
     unsafe { game::<DelEntity>(base, ENTITY_DELETE_DEFERRED)(vehicle, 0) };
-    if label == "last spawned vehicle" {
+    if !current {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
     }
-    Ok(format!("Deleted {label}."))
+    Ok(message_format!("runtime.deleted_label", label = if current { tr("runtime.current_vehicle") } else { tr("runtime.last_spawned_vehicle") }))
 }
 
-fn warp_into_last_vehicle(base: usize, ped: usize) -> Result<String, String> {
+fn warp_into_last_vehicle(base: usize, ped: usize) -> Result<Message, Message> {
     let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
     if last_id == 0 {
-        return Err("No spawned vehicle recorded yet.".to_owned());
+        return Err("runtime.no_spawned_vehicle_recorded_yet".into());
     }
     let vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
     if vehicle == 0 {
         LAST_SPAWNED_VEH_ID.store(0, Relaxed);
-        return Err("Last spawned vehicle no longer exists.".to_owned());
+        return Err("runtime.last_spawned_vehicle_no_longer_exists".into());
     }
     type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
     unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
-    Ok("Seated in last spawned vehicle.".to_owned())
+    Ok("runtime.seated_in_last_spawned_vehicle".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,14 +1745,14 @@ fn apply_clothing_id_now(base: usize, ped: usize, item_id: &ClothingItemId) -> b
     unsafe { game::<EquipFn>(base, CLOTHING_EQUIP)(ped, item_id, 1, 0, &zero_ok, &zero_fail) != 0 }
 }
 
-fn clothing_label_by_hash(hash: u32, is_outfit: bool) -> String {
+fn clothing_label_by_hash(hash: u32, is_outfit: bool) -> Message {
     let cat = feed::clothing();
     let list = if is_outfit { &cat.outfits } else { &cat.items };
     list.iter()
         .find(|e| e.hash == hash)
         .or_else(|| cat.outfits.iter().chain(cat.items.iter()).find(|e| e.hash == hash))
         .map(|e| e.name.clone())
-        .unwrap_or_else(|| format!("{hash:#010x}"))
+        .unwrap_or_else(|| format!("{hash:#010x}").into())
 }
 
 extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
@@ -1770,9 +1773,9 @@ extern "system" fn on_clothing_streamed(item_id_ptr: *const ClothingItemId) {
         let ok = apply_clothing_id_now(base, ped, &item_id);
         let outcome = if ok { Outcome::Applied } else { Outcome::Refused };
         let msg = if ok {
-            format!("Equipped {label} live on player.")
+            message_format!("runtime.equipped_label_live_on_player", label = label)
         } else {
-            format!("Streamed {label}, but ped rejected equip (incompatible slot/character).")
+            message_format!("runtime.wardrobe.equip_incompatible", label = label)
         };
         feed::cheat_outcome(Cheat::EquipClothing { hash: item_id.0[0], is_outfit: false }, outcome, msg);
     });
@@ -1785,32 +1788,32 @@ extern "system" fn on_clothing_stream_failed(item_id_ptr: *const ClothingItemId)
         feed::cheat_outcome(
             Cheat::EquipClothing { hash, is_outfit: false },
             Outcome::Refused,
-            format!("Could not stream clothing asset {label}."),
+            message_format!("runtime.could_not_stream_clothing_asset_label", label = label),
         );
     });
 }
 
-fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result<String, String> {
+fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result<Message, Message> {
     if hash == 0 {
-        return Err("Select an outfit or clothing item first.".to_owned());
+        return Err("runtime.select_an_outfit_or_clothing_item_first".into());
     }
     let label = clothing_label_by_hash(hash, is_outfit);
-    let bucket = current_ped_bucket(base, ped).ok_or("Could not determine current character clothing bucket.")?;
+    let bucket = current_ped_bucket(base, ped).ok_or("runtime.could_not_determine_current_character_clothing_bucket")?;
     let mut item_id = ClothingItemId([0; 3]);
     type BuildId = unsafe extern "system" fn(*mut ClothingItemId, u32, u32) -> *mut ClothingItemId;
     // SAFETY: `FUN_141a678a0` builds the 12-byte ClothingItemId for either an outfit or an item.
     unsafe { game::<BuildId>(base, CLOTHING_BUILD_ID)(&mut item_id, hash, u32::from(bucket)) };
     if item_id.0[0] == 0 {
-        return Err(format!("{label} is not valid for this character."));
+        return Err(message_format!("runtime.label_is_not_valid_for_this_character", label = label));
     }
 
     type IsLoaded = unsafe extern "system" fn(*const ClothingItemId) -> u8;
     let loaded = unsafe { game::<IsLoaded>(base, CLOTHING_IS_LOADED)(&item_id) } != 0;
     if loaded {
         if apply_clothing_id_now(base, ped, &item_id) {
-            return Ok(format!("Equipped {label} live."));
+            return Ok(message_format!("runtime.equipped_label_live", label = label));
         }
-        return Err(format!("Game rejected {label} on this ped."));
+        return Err(message_format!("runtime.game_rejected_label_on_this_ped", label = label));
     }
 
     // Stream asynchronously and apply immediately on completion.
@@ -1831,25 +1834,25 @@ fn equip_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result
     type StreamAsync = unsafe extern "system" fn(*mut ClothingItemId, *const ClothingItemId, u32, *const [u64; 2], *const Closure, *const Closure);
     unsafe { game::<StreamAsync>(base, CLOTHING_STREAM_ASYNC)(&mut out_id, &item_id, 6, &zero_ctx, &on_ok, &on_fail) };
     if out_id.0[0] == 0 {
-        return Err(format!("Game could not queue streaming for {label}."));
+        return Err(message_format!("runtime.game_could_not_queue_streaming_for_label", label = label));
     }
-    Ok(format!("Streaming & equipping {label}..."))
+    Ok(message_format!("runtime.streaming_and_equipping_label", label = label))
 }
 
-fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result<String, String> {
+fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Result<Message, Message> {
     if hash == 0 {
-        return Err("Select an outfit or clothing item to remove.".to_owned());
+        return Err("runtime.select_an_outfit_or_clothing_item_to_remove".into());
     }
     let label = clothing_label_by_hash(hash, is_outfit);
-    let ped_id = peek(ped + ENTITY_ID, 4).ok_or("Player ped id unreadable.")? as u32;
+    let ped_id = peek(ped + ENTITY_ID, 4).ok_or("runtime.player_ped_id_unreadable")? as u32;
     if is_outfit {
         type RemoveOutfit = unsafe extern "system" fn(u32, u32);
         unsafe { game::<RemoveOutfit>(base, CLOTHING_REMOVE_OUTFIT)(ped_id, hash) };
-        Ok(format!("Removed outfit {label}."))
+        Ok(message_format!("runtime.removed_outfit_label", label = label))
     } else {
         type RemoveItem = unsafe extern "system" fn(u32, u32, u32);
         unsafe { game::<RemoveItem>(base, CLOTHING_REMOVE_ITEM)(ped_id, hash, 0) };
-        Ok(format!("Removed {label}."))
+        Ok(message_format!("runtime.removed_label", label = label))
     }
 }
 
@@ -1857,7 +1860,7 @@ fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Resul
 // Live Dynamic Catalog Discovery (Vehicles, Weathers, Wardrobe)
 // ---------------------------------------------------------------------------
 
-fn refresh_all_catalogs(base: usize, manual: bool) -> String {
+fn refresh_all_catalogs(base: usize, manual: bool) -> Message {
     let veh_count = refresh_vehicle_catalog(base);
     let weather_count = refresh_weather_catalog(base);
     let (outfit_count, item_count) = refresh_clothing_catalog(base);
@@ -1866,7 +1869,7 @@ fn refresh_all_catalogs(base: usize, manual: bool) -> String {
         sync_ticking();
     }
     tracing::info!(veh_count, weather_count, outfit_count, item_count, "title cheats: refreshed live catalogs");
-    format!("Loaded {veh_count} vehicles, {weather_count} weathers, {outfit_count} outfits, {item_count} clothing items.")
+    message_format!("runtime.catalog.loaded", veh_count = veh_count, weather_count = weather_count, outfit_count = outfit_count, item_count = item_count)
 }
 
 /// Resolves the RAGE `eVehicleClass` byte (`*(u8*)(CVehicleModelInfo + 0x3da) & 0x1f`,
@@ -2001,15 +2004,15 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                 if !name.is_empty() {
                     localized_out.push(VehicleEntry {
                         hash: model_hash,
-                        name,
+                        name: name.into(),
                         make,
                         class_name,
                     });
                 } else {
                     let label = if !make.is_empty() {
-                        format!("{make} ({model_hash:#010x})")
+                        format!("{make} ({model_hash:#010x})").into()
                     } else {
-                        format!("Vehicle #{:03} ({model_hash:#010x})", fallback_out.len() + 1)
+                        message_format!("runtime.vehicle.unnamed_model", fallback_out.len() + 1, model_hash = model_hash)
                     };
                     fallback_out.push(VehicleEntry {
                         hash: model_hash,
@@ -2043,7 +2046,7 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
             .iter()
             .map(|&(hash, label)| VehicleEntry {
                 hash,
-                name: label.to_owned(),
+                name: Message::context("vehicle", label),
                 make: String::new(),
                 class_name: "Cheat".to_owned(),
             })
@@ -2051,7 +2054,7 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
     };
 
     if out.len() > FALLBACK_VEHICLES.len() {
-        out.sort_by_key(|a| a.display_label().to_ascii_lowercase());
+        out.sort_by_cached_key(|e| e.display_label_in(Language::English).to_ascii_lowercase());
     }
     let n = out.len();
     feed::publish_vehicles(out);
@@ -2457,18 +2460,26 @@ fn current_ped_is_female(base: usize, ped: usize) -> Option<bool> {
 fn disambiguate_clothing_names(entries: &mut [ClothingEntry]) {
     let mut totals: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
     for e in entries.iter() {
-        *totals.entry((e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase())).or_insert(0) += 1;
+        *totals.entry((e.category.in_language(Language::English).to_ascii_lowercase(), e.name.in_language(Language::English).to_ascii_lowercase())).or_insert(0) += 1;
     }
     let mut seen: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
     for e in entries.iter_mut() {
-        let key = (e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase());
+        let key = (e.category.in_language(Language::English).to_ascii_lowercase(), e.name.in_language(Language::English).to_ascii_lowercase());
         if totals.get(&key).copied().unwrap_or(0) > 1 {
             let n = seen.entry(key).or_insert(0);
             *n += 1;
             if *n > 1 {
-                e.name = format!("{} ({n})", e.name);
+                e.name = Message::new(|| format!("{} ({n})", e.name));
             }
         }
+    }
+}
+
+fn clothing_category(name: Option<String>, inherited_cat: u32) -> Message {
+    match name {
+        Some(source) => Message::context("clothing", source),
+        None if inherited_cat != 0 => message_format!("runtime.wardrobe.unknown_slot", inherited_cat = inherited_cat),
+        None => "common.other".into(),
     }
 }
 
@@ -2517,18 +2528,14 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
                     continue;
                 }
                 let loc_name = item_db.display_name(base, hash).or_else(|| localized_string(base, hash));
-                let category = catalog
-                    .item_categories
-                    .get(&hash)
-                    .cloned()
-                    .unwrap_or_else(|| "Outfits".to_owned());
+                let category = Message::context("clothing", catalog.item_categories.get(&hash).map_or("Outfits", String::as_str));
                 if let Some(name) = loc_name {
                     if outfit_samples.len() < 5 {
                         outfit_samples.push(format!("{hash:#010x}={name:?}[{category}]"));
                     }
                     localized_outfits.push(ClothingEntry {
                         hash,
-                        name,
+                        name: name.into(),
                         category,
                         category_hash: 0,
                         is_outfit: true,
@@ -2536,7 +2543,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
                 } else if fallback_outfits.len() < 2048 {
                     fallback_outfits.push(ClothingEntry {
                         hash,
-                        name: format!("Outfit #{:03} ({hash:#010x})", fallback_outfits.len() + 1),
+                        name: message_format!("runtime.wardrobe.unnamed_outfit", fallback_outfits.len() + 1, hash = hash),
                         category,
                         category_hash: 0,
                         is_outfit: true,
@@ -2608,14 +2615,8 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
                     .cloned()
                     .or_else(|| resolve_category_hash(base, &item_db, inherited_cat))
                     .or_else(|| resolve_category_hash(base, &item_db, item_info_cat))
-                    .or_else(|| resolve_category_hash(base, &item_db, item_info_group))
-                    .unwrap_or_else(|| {
-                        if inherited_cat != 0 {
-                            format!("Slot {inherited_cat:#010x}")
-                        } else {
-                            "Other".to_owned()
-                        }
-                    });
+                    .or_else(|| resolve_category_hash(base, &item_db, item_info_group));
+                let category = clothing_category(category, inherited_cat);
 
                 let loc_name = item_db.display_name(base, hash).or_else(|| localized_string(base, hash));
                 if let Some(name) = loc_name {
@@ -2626,7 +2627,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
                     }
                     localized_items.push(ClothingEntry {
                         hash,
-                        name,
+                        name: name.into(),
                         category,
                         category_hash: inherited_cat,
                         is_outfit: false,
@@ -2634,7 +2635,7 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
                 } else if fallback_items.len() < 4000 {
                     fallback_items.push(ClothingEntry {
                         hash,
-                        name: format!("{category} #{:03} ({hash:#010x})", fallback_items.len() + 1),
+                        name: Message::new(|| format!("{category} #{:03} ({hash:#010x})", fallback_items.len() + 1)),
                         category,
                         category_hash: inherited_cat,
                         is_outfit: false,
@@ -2666,25 +2667,25 @@ fn refresh_clothing_catalog(base: usize) -> (usize, usize) {
     let mut outfits = if !localized_outfits.is_empty() { localized_outfits } else { fallback_outfits };
     let mut items = if !localized_items.is_empty() { localized_items } else { fallback_items };
 
-    outfits.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then_with(|| a.hash.cmp(&b.hash)));
-    items.sort_by(|a, b| {
-        a.category
-            .to_ascii_lowercase()
-            .cmp(&b.category.to_ascii_lowercase())
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.hash.cmp(&b.hash))
-    });
+    outfits.sort_by_cached_key(|e| (e.name.in_language(Language::English).to_ascii_lowercase(), e.hash));
+    items.sort_by_cached_key(|e| (
+        e.category.in_language(Language::English).to_ascii_lowercase(),
+        e.name.in_language(Language::English).to_ascii_lowercase(),
+        e.hash,
+    ));
     disambiguate_clothing_names(&mut outfits);
     disambiguate_clothing_names(&mut items);
 
-    let cat_set: std::collections::BTreeSet<String> = items.iter().map(|e| e.category.clone()).collect();
-    let categories: Vec<String> = cat_set.into_iter().collect();
+    let categories: std::collections::BTreeMap<_, _> = items.iter()
+        .map(|e| (e.category.in_language(Language::English), &e.category))
+        .collect();
+    let categories = categories.into_values().cloned().collect();
     let o_len = outfits.len();
     let i_len = items.len();
     let character_label = match (bucket, is_female) {
-        (0, Some(false)) => "Jason".to_owned(),
-        (0, Some(true)) => "Lucia".to_owned(),
-        _ => format!("Character Slot {}", bucket + 1),
+        (0, Some(false)) => "Jason".to_owned().into(),
+        (0, Some(true)) => "Lucia".to_owned().into(),
+        _ => message_format!("runtime.character_slot", bucket + 1),
     };
     feed::publish_clothing(ClothingCatalog {
         bucket,
@@ -2764,19 +2765,19 @@ struct RewardRequest {
     rest: [u32; 9],
 }
 
-fn add_cash(base: usize) -> Result<String, String> {
+fn add_cash(base: usize) -> Result<Message, Message> {
     type Inventory = unsafe extern "system" fn() -> usize;
     type InventoryId = unsafe extern "system" fn(usize) -> u32;
     type CashIn = unsafe extern "system" fn(u32, u32) -> i64;
     type Grant = unsafe extern "system" fn(usize, *mut u32, *const RewardRequest, *mut u8);
     let inventory = unsafe { game::<Inventory>(base, PLAYER_INVENTORY)() };
     if inventory == 0 {
-        return Err("The player has no inventory yet.".to_owned());
+        return Err("runtime.the_player_has_no_inventory_yet".into());
     }
-    let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("Inventory unreadable.")?;
+    let id_fn = peek(inventory, 8).and_then(|vtable| peek(vtable as usize + 8, 8)).filter(|f| *f != 0).ok_or("runtime.inventory_unreadable")?;
     let inventory_id = unsafe { std::mem::transmute::<usize, InventoryId>(id_fn as usize)(inventory) };
     let Some((package, times)) = pick_cash_package(&cash_packages(base)) else {
-        return Err("No cash-only reward package available right now.".to_owned());
+        return Err("runtime.no_cash_only_reward_package_available_right_now".into());
     };
     let mut areas = CASH_AREAS.to_vec();
     if package.area != 0 && !areas.contains(&package.area) {
@@ -2805,15 +2806,16 @@ fn add_cash(base: usize) -> Result<String, String> {
     }
     let after = cash();
     match (taken, after - before) {
-        (0, _) => Err(format!("The game refused the cash grant (cash stays {}).", dollars(before))),
-        (_, 0) => Ok(format!("Granted {taken}x {} (updates next tick).", dollars(package.amount))),
-        (_, gained) => Ok(format!("Cash {} -> {} (+{}).", dollars(before), dollars(after), dollars(gained))),
+        (0, _) => Err(message_format!("runtime.the_game_refused_the_cash_grant_cash_stays", dollars(before))),
+        (_, 0) => Ok(message_format!("runtime.granted_taken_x_updates_next_tick", dollars(package.amount), taken = taken)),
+        (_, gained) => Ok(message_format!("runtime.cash", dollars(before), dollars(after), dollars(gained))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_core::ui_format;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     #[test]
@@ -2884,6 +2886,20 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_wardrobe_slot_retains_its_filter_key_in_both_languages() {
+        use victory_core::i18n::with_language;
+        let slot = with_language(Language::SimplifiedChinese, || clothing_category(None, 0x1a));
+        let key = slot.in_language(Language::English);
+        assert_eq!(key, "Slot 0x0000001a");
+        with_language(Language::SimplifiedChinese, || {
+            assert_eq!(slot.as_str(), "部位 0x0000001a");
+            let refreshed = clothing_category(None, 0x1a);
+            assert_eq!(refreshed.in_language(Language::English), key);
+        });
+        assert_eq!(slot.in_language(Language::English), key);
+    }
+
+    #[test]
     fn gxt_cleaning_and_disambiguation() {
         assert_eq!(clean_gxt_text("~w~Vice ~h~Shirt~s~"), Some("Vice Shirt".to_owned()));
         assert_eq!(clean_gxt_text("Line1~n~Line2"), Some("Line1 Line2".to_owned()));
@@ -2896,9 +2912,9 @@ mod tests {
             ClothingEntry { hash: 3, name: "Blue Jeans".into(), category: "Pants".into(), category_hash: 0, is_outfit: false },
         ];
         disambiguate_clothing_names(&mut list);
-        assert_eq!(list[0].name, "White Tee");
-        assert_eq!(list[1].name, "White Tee (2)");
-        assert_eq!(list[2].name, "Blue Jeans");
+        assert_eq!(list[0].name.as_str(), "White Tee");
+        assert_eq!(list[1].name.as_str(), "White Tee (2)");
+        assert_eq!(list[2].name.as_str(), "Blue Jeans");
     }
 
     #[test]
@@ -2958,7 +2974,7 @@ mod tests {
         let allowed = verify(fake.base);
         for (cheat, a) in &allowed {
             if *cheat == Cheat::NextWeather {
-                assert!(a.as_ref().unwrap_err().contains("next weather"));
+                assert!(a.as_ref().unwrap_err().as_str().contains("next weather"));
             } else {
                 assert!(a.is_ok(), "{cheat:?}");
             }
@@ -2971,7 +2987,7 @@ mod tests {
         fake.write(NEXT_WEATHER + 3, &bytes(&next_w.hex[6..8]));
         assert!(verify(fake.base).iter().all(|(_, a)| a.is_ok()));
         fake.write(RUN_IN_PHASE + 0xc, &[0x90]);
-        assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.contains("task queue"))));
+        assert!(verify(fake.base).iter().all(|(_, a)| a.as_ref().is_err_and(|w| w.as_str().contains("task queue"))));
     }
 
     #[test]
@@ -3007,7 +3023,7 @@ mod tests {
         fake.write(WEATHER_LOCKED, &[0]);
         BASE.store(b, Relaxed);
         queue(b, Cheat::NextWeather);
-        assert_eq!(feed::last_cheat_outcome(Cheat::NextWeather), Some((Outcome::Applied, "Weather 3/3 -> 7/8.".to_owned())));
+        assert_eq!(feed::last_cheat_outcome(Cheat::NextWeather), Some((Outcome::Applied, ui_format!("runtime.weather", 3, 3, 7, 8))));
 
         // Clock
         let mut advance = vec![0x48, 0xb8];
@@ -3016,7 +3032,7 @@ mod tests {
         fake.write(ADVANCE_CLOCK, &advance);
         fake.write(CLOCK_TIME, &[14, 0, 0, 0, 37, 0, 0, 0]);
         queue(b, Cheat::SetHour(21));
-        assert_eq!(feed::last_cheat_outcome(Cheat::SetHour(0)), Some((Outcome::Applied, "Clock 14:37 -> 21:00.".to_owned())));
+        assert_eq!(feed::last_cheat_outcome(Cheat::SetHour(0)), Some((Outcome::Applied, ui_format!("runtime.clock.changed", 14, 37, 21, 0))));
 
         // Freeze time
         fake.write(CLOCK_PAUSED, &[0]);

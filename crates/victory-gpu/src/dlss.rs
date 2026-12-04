@@ -38,6 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_core::i18n::{Message, tr};
+use victory_core::{message_format, ui_format};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -625,7 +627,7 @@ static API: OnceLock<Option<Api>> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static FRAME_COUNTER: AtomicU32 = AtomicU32::new(1);
 static LAST_FG_STATUS: AtomicU32 = AtomicU32::new(0);
-static FG_STATUS_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static FG_STATUS_TEXT: Mutex<Option<Message>> = Mutex::new(None);
 
 /// Holds Streamline COM proxy interfaces alive for the lifetime of the device.
 ///
@@ -793,27 +795,27 @@ pub fn fg_status_line() -> Option<(String, bool)> {
     if !fg_requested() {
         return None;
     }
-    let text = FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let text = FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(ToString::to_string);
     if fg_ready() {
         let state = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         let mult = fg_multiplier().min(state.dlssg_max_gen.saturating_add(1).max(2));
         let msg = if let Some(t) = text {
             t
         } else if state.dlssg_active {
-            format!("NVIDIA DLSS Frame Generation ({mult}x + Reflex)")
+            ui_format!("gpu_status.nvidia_dlss_frame_generation_mult_x_reflex", mult = mult)
         } else {
-            format!("NVIDIA DLSS Frame Generation ({mult}x, standby)")
+            ui_format!("gpu_status.nvidia_dlss_frame_generation_mult_x_standby", mult = mult)
         };
         Some((msg, true))
     } else {
         Some((
-            text.unwrap_or_else(|| "NVIDIA DLSS Frame Generation unavailable (missing Streamline DLLs or unsupported GPU)".to_owned()),
+            text.unwrap_or_else(|| tr("gpu_status.nvidia_dlss_frame_generation_unavailable_missing").to_owned()),
             false,
         ))
     }
 }
 
-fn set_fg_status(text: impl Into<String>) {
+fn set_fg_status(text: impl Into<Message>) {
     *FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
 }
 
@@ -926,7 +928,7 @@ pub(crate) fn init_for_device(device: &ID3D12Device) -> Option<ID3D12CommandQueu
 fn init_api(device: &ID3D12Device) -> Option<Api> {
     if !victory_shader::emit::host::is_nvidia(device) {
         tracing::warn!("NVIDIA DLSS / DLSS Frame Generation requested, but the active GPU is not an NVIDIA adapter");
-        set_fg_status("DLSS Frame Generation requires an NVIDIA RTX GPU");
+        set_fg_status("gpu_status.dlss_frame_generation_requires_an_nvidia_rtx_gpu");
         return None;
     }
     let Some(dir) = find_streamline_dir(None) else {
@@ -935,7 +937,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
             hint = SDK_HINT,
             "NVIDIA DLSS requested, but sl.interposer.dll was not found (set VICTORY_STREAMLINE_DIR, [paths].streamline_dir, or place DLLs in a streamline/ folder next to victory.exe)"
         );
-        set_fg_status("Missing sl.interposer.dll — copy NVIDIA Streamline SDK DLLs to streamline/");
+        set_fg_status("gpu_status.missing_sl_interposer_dll_copy_nvidia_streamline_sdk");
         return None;
     };
     let dll_path = dir.join(INTERPOSER_DLL);
@@ -956,7 +958,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     if module.is_null() {
         let err = std::io::Error::last_os_error();
         tracing::warn!(path = %dll_path.display(), error = %err, "could not load sl.interposer.dll");
-        set_fg_status(format!("Failed to load sl.interposer.dll: {err}"));
+        set_fg_status(message_format!("gpu_status.failed_to_load_sl_interposer_dll_err", err = err));
         return None;
     }
 
@@ -1063,7 +1065,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     let res = unsafe { init(&prefs, ffi::SDK_VERSION) };
     if res != ffi::RESULT_OK {
         tracing::warn!(res, dir = %dir.display(), "Streamline slInit failed");
-        set_fg_status(format!("Streamline slInit failed (code {res})"));
+        set_fg_status(message_format!("gpu_status.streamline_sl_init_failed_code_res", res = res));
         return None;
     }
     INITIALIZED.store(true, Relaxed);
@@ -1092,15 +1094,15 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     let dlssg_supported = dlssg_res == ffi::RESULT_OK;
     if want_fg && !dlssg_supported {
         let reason = match dlssg_res {
-            2 => "NVIDIA driver out of date for DLSS Frame Generation",
-            3 => "Windows 10 2004+ / Windows 11 required for DLSS Frame Generation",
-            4 => "Enable Hardware-Accelerated GPU Scheduling (HAGS) in Windows Graphics Settings for DLSS Frame Generation",
-            6 | 7 => "GPU does not support DLSS Frame Generation (requires RTX 40/50 series)",
-            15 => "NVIDIA NGX DLSS-G model unavailable (ensure nvngx_dlssg.dll is in streamline/ or NVIDIA App OTA is active)",
-            31 | 32 | 34 => "DLSS Frame Generation plugin missing or failed to load",
-            _ => "DLSS Frame Generation plugin unavailable or unsupported",
+            2 => "gpu_status.nvidia_driver_out_of_date_for_dlss_frame_generation",
+            3 => "gpu_status.windows_10_2004_windows_11_required_for_dlss_frame",
+            4 => "gpu_status.enable_hardware_accelerated_gpu_scheduling_hags_in",
+            6 | 7 => "gpu_status.gpu_does_not_support_dlss_frame_generation_requires",
+            15 => "gpu_status.nvidia_ngx_dlss_g_model_unavailable_ensure_nvngx_dlssg",
+            31 | 32 | 34 => "gpu_status.dlss_frame_generation_plugin_missing_or_failed_to_load",
+            _ => "gpu_status.dlss_frame_generation_plugin_unavailable_or_unsupported",
         };
-        tracing::warn!(code = dlssg_res, reason, "NVIDIA DLSS-G unsupported on this system");
+        tracing::warn!(code = dlssg_res, reason = Message::from(reason).in_language(victory_core::i18n::Language::English), "NVIDIA DLSS-G unsupported on this system");
         set_fg_status(reason);
     }
 
@@ -1113,7 +1115,7 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
     let dev_res = unsafe { set_d3d_device(device.as_raw()) };
     if dev_res != ffi::RESULT_OK {
         tracing::warn!(dev_res, "Streamline slSetD3DDevice failed");
-        set_fg_status(format!("Streamline slSetD3DDevice failed (code {dev_res})"));
+        set_fg_status(message_format!("gpu_status.streamline_sl_set_d3ddevice_failed_code_dev_res", dev_res = dev_res));
         return None;
     }
 
@@ -1603,7 +1605,7 @@ impl DlssSwap {
             let res = (api.upgrade_interface)(&mut raw);
             if res != ffi::RESULT_OK || raw.is_null() || raw == factory.as_raw() {
                 tracing::warn!(res, "Streamline: slUpgradeInterface(IDXGIFactory2) failed; disabling DLSS Frame Generation");
-                set_fg_status(format!("Streamline factory upgrade failed (code {res})"));
+                set_fg_status(message_format!("gpu_status.streamline_factory_upgrade_failed_code_res", res = res));
                 return None;
             }
             let proxy_factory = IDXGIFactory2::from_raw(raw);
@@ -1614,7 +1616,7 @@ impl DlssSwap {
                 Ok(sc) => sc,
                 Err(e) => {
                     tracing::warn!(error = %e, "Streamline: proxy CreateSwapChainForHwnd failed");
-                    set_fg_status(format!("DLSS-G swap chain creation failed: {e}"));
+                    set_fg_status(message_format!("gpu_status.dlss_g_swap_chain_creation_failed_err", err = e));
                     return None;
                 }
             };
@@ -1687,7 +1689,7 @@ impl DlssSwap {
             max_multiplier = max_gen + 1,
             "NVIDIA DLSS Frame Generation swap chain active (toggles live in F1 menu)"
         );
-        set_fg_status(format!("NVIDIA DLSS Frame Generation ({mult}x + Reflex)"));
+        set_fg_status(message_format!("gpu_status.nvidia_dlss_frame_generation_mult_x_reflex", mult = mult));
 
         Some((
             Self {

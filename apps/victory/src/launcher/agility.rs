@@ -14,13 +14,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use victory_core::i18n::tr;
+use victory_core::ui_format;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL,
-    MessageBoxW,
 };
 
-use super::{here, wide};
+use super::{here, message_box};
 
 /// Agility SDK NuGet package version matching `agility::SDK_VERSION` (621) in `main.rs`.
 pub(super) const SDK_VERSION: &str = "1.621.0";
@@ -62,37 +63,24 @@ pub(super) enum PromptChoice {
 /// Startup prompt: asks whether to download and install Agility SDK 1.621.0 now.
 pub(super) fn prompt_on_startup(owner: HWND) -> bool {
     let dir = dll_dir();
-    let title = wide("D3D12 Agility SDK Required (Windows 10)");
-    let body = wide(&format!(
-        "Your Windows D3D12 runtime does not support Shader Model 6.6 directly indexed \
-         descriptor heaps (standard on Windows 10).\n\n\
-         Without the Microsoft D3D12 Agility SDK ({SDK_VERSION}), GPU pipelines cannot compile \
-         and the game will close shortly after opening.\n\n\
-         Would you like ReVIctory to automatically download (~34 MB from Microsoft NuGet) \
-         and install D3D12Core.dll into:\n{}\n\n\
-         Click Yes to install automatically, or No to skip for now.",
-        dir.display()
-    ));
-    // SAFETY: modal Win32 message box owned by our launcher window.
-    unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
+    let title = tr("launcher.d3d12_agility_sdk_required_windows_10");
+    let body = ui_format!(
+        "launcher.agility.install_prompt",
+        dir.display(), SDK_VERSION = SDK_VERSION
+    );
+    message_box(owner, &body, title, MB_YESNO | MB_ICONWARNING) == IDYES
 }
 
 /// Pre-launch gate prompt if the user skipped installation at startup and then
 /// clicks Launch or Warm.
 pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
     let dir = dll_dir();
-    let title = wide("D3D12 Agility SDK Missing (Windows 10)");
-    let body = wide(&format!(
-        "Windows 10's built-in D3D12 runtime will reject all shaders without the \
-         Microsoft D3D12 Agility SDK ({SDK_VERSION}).\n\n\
-         Download and install D3D12Core.dll into:\n{}\n\n\
-         Yes = Download & install automatically (~34 MB)\n\
-         No = Continue anyway\n\
-         Cancel = Go back",
-        dir.display()
-    ));
-    // SAFETY: modal Win32 message box owned by our launcher window.
-    let ans = unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
+    let title = tr("launcher.d3d12_agility_sdk_missing_windows_10");
+    let body = ui_format!(
+        "launcher.agility.install_warning",
+        dir.display(), SDK_VERSION = SDK_VERSION
+    );
+    let ans = message_box(owner, &body, title, MB_YESNOCANCEL | MB_ICONWARNING);
     match ans {
         IDYES => PromptChoice::Install,
         IDNO => PromptChoice::SkipAndLaunch,
@@ -104,29 +92,20 @@ pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
 pub(super) fn notify_result(owner: HWND, result: &Result<PathBuf, String>) {
     match result {
         Ok(dir) => {
-            let title = wide("D3D12 Agility SDK Installed");
-            let body = wide(&format!(
-                "Microsoft D3D12 Agility SDK {SDK_VERSION} has been installed to:\n{}\n\n\
-                 You're ready to warm shaders and launch the game.",
-                dir.display()
-            ));
-            // SAFETY: modal Win32 message box owned by our launcher window.
-            unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+            let title = tr("launcher.d3d12_agility_sdk_installed");
+            let body = ui_format!(
+                "launcher.agility.installed",
+                dir.display(), SDK_VERSION = SDK_VERSION
+            );
+            message_box(owner, &body, title, MB_OK | MB_ICONINFORMATION);
         }
         Err(err) => {
-            let title = wide("D3D12 Agility SDK Install Failed");
-            let body = wide(&format!(
-                "Could not install the D3D12 Agility SDK automatically:\n{err}\n\n\
-                 Manual fix:\n\
-                 1. Download Microsoft.Direct3D.D3D12 {SDK_VERSION} from:\n\
-                    {NUGET_PAGE}\n\
-                 2. Rename the .nupkg file to .zip and open it.\n\
-                 3. Copy build\\native\\bin\\x64\\D3D12Core.dll and d3d12SDKLayers.dll into:\n\
-                    {}",
-                dll_dir().display()
-            ));
-            // SAFETY: modal Win32 message box owned by our launcher window.
-            unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+            let title = tr("launcher.agility.install_failed.title");
+            let body = ui_format!(
+                "launcher.agility.manual_install",
+                dll_dir().display(), err = err, SDK_VERSION = SDK_VERSION, NUGET_PAGE = NUGET_PAGE
+            );
+            message_box(owner, &body, title, MB_OK | MB_ICONERROR);
         }
     }
 }
@@ -136,18 +115,18 @@ pub(super) fn notify_result(owner: HWND, result: &Result<PathBuf, String>) {
 pub(super) fn download_and_install() -> Result<PathBuf, String> {
     let target = dll_dir();
     std::fs::create_dir_all(&target).map_err(|e| {
-        format!(
-            "Could not create {} ({e}). Move victory.exe to a writable folder or run as administrator.",
-            target.display()
+        ui_format!(
+            "launcher.folder.create_permission_error",
+            target.display(), e = e
         )
     })?;
 
     // Quick write-permission check before spending bandwidth on a 34 MB download.
     let probe = target.join(".write-test.tmp");
     std::fs::write(&probe, b"").map_err(|e| {
-        format!(
-            "Folder {} is not writable ({e}). Move victory.exe to a writable folder or run as administrator.",
-            target.display()
+        ui_format!(
+            "launcher.folder_is_not_writable_e_move_victory_exe_to_a",
+            target.display(), e = e
         )
     })?;
     let _ = std::fs::remove_file(&probe);
@@ -191,7 +170,7 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to start PowerShell: {e}"))?;
+        .map_err(|e| ui_format!("launcher.failed_to_start_power_shell_e", e = e))?;
 
     let _ = std::fs::remove_file(&temp_zip);
 
@@ -203,15 +182,15 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("PowerShell exited with {}", out.status)
+            ui_format!("launcher.power_shell_exited_with", out.status)
         };
         return Err(detail);
     }
 
     let core = target.join(REQUIRED_DLL);
     if !is_valid_pe_dll(&core) {
-        return Err(format!(
-            "{} was not found or is not a valid Windows DLL after extraction.",
+        return Err(ui_format!(
+            "launcher.bundle.invalid_dll",
             core.display()
         ));
     }

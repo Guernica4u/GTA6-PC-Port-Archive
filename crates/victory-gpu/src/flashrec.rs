@@ -41,6 +41,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, mpsc};
 
+use victory_core::{i18n::tr, ui_format};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Frames on their way back at most; one more is missed.
@@ -153,25 +154,26 @@ pub(crate) fn mark() -> Option<String> {
             let caught = AUTO_CAUGHT.load(Relaxed);
             let last_ms = AUTO_LAST_MS.load(Relaxed);
             if last_ms != 0 && crate::host::now_ms() < last_ms + 4000 {
-                return Some(format!(
-                    "FLASH CAUGHT f{} ({} parts, #{caught})",
+                return Some(ui_format!(
+                    "gpu_status.recording.flash_captured",
                     AUTO_LAST_FRAME.load(Relaxed),
-                    AUTO_LAST_PARTS.load(Relaxed)
+                    AUTO_LAST_PARTS.load(Relaxed),
+                    caught = caught
                 ));
             }
             let saving = AUTO_SAVING.load(Relaxed);
             if saving > 0 {
-                Some(format!("AUTO-REC  saving #{caught}  (F11 stops)"))
+                Some(ui_format!("gpu_status.recording.auto_saving", caught = caught))
             } else {
-                Some(format!("AUTO-REC  caught {caught}  (F11 stops)"))
+                Some(ui_format!("gpu_status.recording.auto_captured", caught = caught))
             }
         }
-        RECORDING => Some(format!("REC  (F11 stops)  {} s", SPAN.load(Relaxed) / 1000)),
-        SAVING => Some(format!("SAVING  {} %", SAVED.load(Relaxed) * 100 / KEPT.load(Relaxed).max(1))),
+        RECORDING => Some(ui_format!("gpu_status.recording.elapsed", SPAN.load(Relaxed) / 1000)),
+        SAVING => Some(ui_format!("gpu_status.saving_percent", SAVED.load(Relaxed) * 100 / KEPT.load(Relaxed).max(1))),
         _ => {
             let done = DONE.load(Relaxed);
             let shown = done != 0 && crate::host::now_ms() < done + 4000;
-            shown.then(|| if WHOLE.load(Relaxed) { "SAVED" } else { "NOT SAVED (see the log)" }.to_owned())
+            shown.then(|| tr(if WHOLE.load(Relaxed) { "gpu_status.saved" } else { "gpu_status.not_saved_see_the_log" }).to_owned())
         }
     }
 }

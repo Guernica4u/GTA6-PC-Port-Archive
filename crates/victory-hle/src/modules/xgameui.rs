@@ -189,9 +189,9 @@ mod dialog {
         let edit_style = wm::WS_BORDER | tab | wm::ES_AUTOHSCROLL as u32;
         item(edit_style, [7, 20, 226, 12], EDIT as u16, edit, default);
         let ok = wm::BS_DEFPUSHBUTTON as u32 | tab;
-        item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, "OK");
+        item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, victory_core::i18n::tr("launcher.dialog.ok"));
         let cancel = wm::BS_PUSHBUTTON as u32 | tab;
-        item(cancel, [183, 40, 50, 14], wm::IDCANCEL as u16, button, "Cancel");
+        item(cancel, [183, 40, 50, 14], wm::IDCANCEL as u16, button, victory_core::i18n::tr("launcher.cancel"));
         // The template must start on a DWORD.
         let template: Vec<u32> = t
             .chunks(2)

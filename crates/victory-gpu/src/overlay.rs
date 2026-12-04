@@ -19,6 +19,7 @@
 //! Hidden, a frame costs a look at two flags.
 
 pub mod feed;
+mod fonts;
 pub mod input;
 pub(crate) mod paint;
 pub mod picker;
@@ -28,6 +29,14 @@ pub(crate) mod ui;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Show the same setting name in the receipt and in the menu that issued it.
+pub fn setting_feedback_name(key: &str) -> &str {
+    match ui::knob_label(key) {
+        "" => key,
+        label => label,
+    }
+}
 
 /// Whether the overlay is there at all (`VICTORY_OVERLAY`, on unless `0`).
 pub(crate) fn enabled() -> bool {
@@ -154,11 +163,11 @@ pub(crate) fn set_menu(open: bool) {
 
 /// The upscaler serving the title's FidelityFX, as the Stats tab names it
 /// (`victory_hle::modules::fidelityfx`); `None`: the title's own.
-static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static UPSCALER: std::sync::Mutex<Option<victory_core::i18n::Message>> = std::sync::Mutex::new(None);
 
 /// Names the upscaler for the Stats tab (read-only there).
-pub fn set_upscaler(line: String) {
-    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+pub fn set_upscaler(line: impl Into<victory_core::i18n::Message>) {
+    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.into());
 }
 
 /// The FSR version the menu chose while playing (3 or 4; 0: none chosen).
@@ -193,7 +202,7 @@ pub(crate) fn frame_interval(ms: f64) {
 
 /// What [`set_upscaler`] named last.
 pub(crate) fn upscaler() -> Option<String> {
-    UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(ToString::to_string)
 }
 
 /// Pixels per egui point for a picture `height` lines high, at the scale

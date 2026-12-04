@@ -44,6 +44,8 @@
 
 use std::time::{Duration, Instant};
 
+use victory_core::message_format;
+
 /// An instruction that addresses a global RIP-relative: its offset in the
 /// image, its bytes, where its displacement lies in them, and the global's
 /// offset it names.
@@ -264,19 +266,19 @@ impl Window {
         let share = |n: u64| n as f64 * 100.0 / self.looks.max(1) as f64;
         let mean = |sum: u64| sum as f64 / self.looks.max(1) as f64;
         let rows = vec![
-            ("Title frames".to_owned(), format!("{:.1} a second", end.frame.wrapping_sub(start.frame) as f64 / seconds)),
+            ("runtime.title_frames".to_owned(), message_format!("runtime.streaming.frame_rate", end.frame.wrapping_sub(start.frame) as f64 / seconds)),
             (
-                "Texture level pool".to_owned(),
-                format!("{} MB in use (most {}, peak {}) of {} MB", mb(end.used), mb(self.max_used), mb(end.peak), mb(end.limit)),
+                "runtime.texture_level_pool".to_owned(),
+                message_format!("runtime.mb_in_use_most_peak_of_mb", mb(end.used), mb(self.max_used), mb(end.peak), mb(end.limit)),
             ),
             (
-                "Over the limit".to_owned(),
-                format!("mark set at {:.0}% of looks, within 2% at {:.0}%", share(self.over), share(self.near_limit)),
+                "runtime.over_the_limit".to_owned(),
+                message_format!("runtime.streaming.pool_limit", share(self.over), share(self.near_limit)),
             ),
             (
-                "Batch ring".to_owned(),
-                format!(
-                    "{:.1} begun/s, {:.1} retired/s, at most {} in flight, {} MB in flight or reserved",
+                "runtime.batch_ring".to_owned(),
+                message_format!(
+                    "runtime.streaming.job_throughput",
                     end.begun.wrapping_sub(start.begun) as f64 / seconds,
                     end.retired.wrapping_sub(start.retired) as f64 / seconds,
                     self.max_out,
@@ -284,9 +286,9 @@ impl Window {
                 ),
             ),
             (
-                "Job lists".to_owned(),
-                format!(
-                    "{:.1} waiting (most {}), {:.1} issued (most {}), {:.1} to let go, at least {} free of 64",
+                "runtime.job_lists".to_owned(),
+                message_format!(
+                    "runtime.streaming.first_list",
                     mean(self.waiting.0),
                     self.waiting.1,
                     mean(self.issued.0),
@@ -296,16 +298,16 @@ impl Window {
                 ),
             ),
             (
-                "First list".to_owned(),
-                format!(
-                    "due yet held at {:.0}% of looks ({} frames), not due yet at {:.0}%",
+                "runtime.first_list".to_owned(),
+                message_format!(
+                    "runtime.streaming.batch_status",
                     share(self.held),
                     self.held_frames,
                     share(self.not_due)
                 ),
             ),
         ];
-        victory_gpu::overlay::feed::publish("Title streaming (VICTORY_TITLE_STREAM_PROBE)", rows);
+        victory_gpu::overlay::feed::publish("runtime.title_streaming_victory_title_stream_probe", rows);
     }
 
     fn line(&self, start: &Look, end: &Look, seconds: f64) {
