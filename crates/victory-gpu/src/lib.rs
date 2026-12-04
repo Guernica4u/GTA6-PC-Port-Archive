@@ -43,6 +43,12 @@ pub(crate) mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
+// Per-object D3D12 method tables: the replay recorder's, and frame
+// generation's pipeline swap (`framegen::edge`).
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[path = "replay/hook.rs"]
+pub(crate) mod hook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]

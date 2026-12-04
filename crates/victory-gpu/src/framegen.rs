@@ -36,6 +36,7 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 pub(crate) mod camera;
+pub(crate) mod edge;
 mod slot;
 pub(crate) use slot::Trigger;
 
@@ -385,6 +386,7 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
         }
     };
     let _ = API.set(api);
+    edge::loaded(dir);
     Ok(path.display().to_string())
 }
 
@@ -1264,7 +1266,14 @@ impl Presentation {
             max_render: render,
             format: RGBA8_UNORM,
         };
-        match Context::create(self.api, &mut args.header) {
+        // The screen-edge fade is for the built-in FSR 3.1 generator only:
+        // the driver's ML one has no such band.
+        let made = if ml.is_none() {
+            edge::create(|| Context::create(self.api, &mut args.header))
+        } else {
+            Context::create(self.api, &mut args.header)
+        };
+        match made {
             Ok(context) => {
                 let provider = context.provider();
                 tracing::info!(

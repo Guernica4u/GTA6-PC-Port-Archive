@@ -1,0 +1,77 @@
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -80,6 +80,17 @@
+     fInPaintingWeight = ffxSaturate(ffxMax(fInPaintingWeight, fFactor));
+ }
+ 
++FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fOffsetPx)
++{
++    // The nearer of the two opposite warps is |offset| closer to either edge.
++    // Cap the 12-display-pixel feather by displacement so a static border is unchanged.
++    const FfxFloat32x2 fMotionPx = abs(fOffsetPx);
++    const FfxFloat32x2 fWarpMarginPx = fRectMarginPx - fMotionPx;
++    const FfxFloat32x2 fFeatherPx = clamp(fMotionPx, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON), ffxBroadcast2(12.0f));
++    const FfxFloat32x2 fFade = 1.0f - smoothstep(ffxBroadcast2(0.0f), fFeatherPx, fWarpMarginPx);
++    return ffxMax(fFade.x, fFade.y);
++}
++
+ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+ {
+     const FfxFloat32x2 fUvInUpscalerOutputSpace = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
+@@ -97,6 +108,18 @@
+     VectorFieldEntry ofMv;
+     SampleOpticalFlowMotionVectorField(fUvInScreenSpace, ofMv);
+ 
++    const FfxFloat32x2 fPxCenter = FfxFloat32x2(iPxPos) + 0.5f;
++    const FfxFloat32x2 fRectMin = FfxFloat32x2(InterpolationRectBase());
++    const FfxFloat32x2 fRectMax = fRectMin + InterpolationRectSize();
++    const FfxFloat32x2 fRectMarginPx = ffxMin(fPxCenter - fRectMin, fRectMax - fPxCenter);
++    const FfxFloat32 fEdgeFade = ComputeGenerationEdgeFade(fRectMarginPx, gameMv.fMotionVector * ColorRectSize());
++    if (fEdgeFade >= 1.0f)
++    {
++        fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++        fInPaintingWeight = 0.0f;
++        return;
++    }
++
+     // Binarize disucclusion factor
+     FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInUpscalerOutputSpace).xy), FfxFloat32x2(1.0, 1.0)));
+ 
+@@ -152,7 +175,7 @@
+             ofT = 1;
+         }
+ 
+-        const FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
++        FfxFloat32x3 ofColor = ffxLerp(fPrevColorOF.fRaw, fCurrColorOF.fRaw, ofT);
+ 
+         FfxFloat32 fOF_Sim = NormalizedDot3(fPrevColorOF.fRaw, fCurrColorOF.fRaw);
+         FfxFloat32 fGame_Sim = NormalizedDot3(fPrevColorGame.fRaw, fCurrColorGame.fRaw);
+@@ -163,7 +186,26 @@
+         const FfxFloat32 fFrameIndexFactor = FfxFloat32(FrameIndexSinceLastReset() < 10);
+         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
+ 
+-        fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
++        fGameMvBias = ffxSaturate(fGameMvBias);
++        const FfxFloat32 fOFEdgeFade = fGameMvBias < 1.0f
++            ? ComputeGenerationEdgeFade(fRectMarginPx, ofMv.fMotionVector * ColorRectSize())
++            : 0.0f;
++        if (fEdgeFade > 0.0f || fOFEdgeFade > 0.0f)
++        {
++            const FfxFloat32x3 fCurrentColor = LoadCurrentBackbuffer(iPxPos).rgb;
++            ofColor = ffxLerp(ofColor, fCurrentColor, fOFEdgeFade);
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++            if (fEdgeFade > 0.0f)
++            {
++                // Preserve the current-color share when a later pass applies inpainting.
++                fInPaintingWeight *= 1.0f - fEdgeFade;
++                fInterpolatedColor = ffxLerp(fInterpolatedColor, fCurrentColor, fEdgeFade / (1.0f - fInPaintingWeight));
++            }
++        }
++        else
++        {
++            fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, fGameMvBias);
++        }
+     }
+ }
+ 

@@ -13,6 +13,7 @@ VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
 DXC=(https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1)
+DXC_LINUX=(https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz 96faadc7f5c282d2ffda49804beb4c3ee38127bc252b723234e3c5cdf7aa39a1)
 DXVK=(https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608)
 D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e0e3eb455f4d00f3b5946/dll/d3dcompiler_47.dll 4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3)
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
@@ -273,6 +274,44 @@ step_fsr4() {
   fi
   install -m 644 "$bridge" "$deps/fsr4/system32/amdxc64.dll"
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
+  fsr3_framegen
+}
+
+# The FidelityFX SDK source the patched passes are built from: only its api
+# and fsr3 frame-generation folders, fetched once. FidelityFX SDK v2.4.0,
+# the release of amd_fidelityfx_framegeneration_dx12.dll.
+FSR3_SDK_REVISION=7539ae8b6568ad29ed78a753404351daf3b5cca7
+fsr3_sdk() {
+  local dir=$deps/fidelityfx-sdk kit=Kits/FidelityFX archive=FidelityFX-SDK-$FSR3_SDK_REVISION
+  if [ "$(cat "$dir/.stamp" 2>/dev/null)" = "$FSR3_SDK_REVISION" ]; then return; fi
+  echo "fetching FidelityFX SDK source ${FSR3_SDK_REVISION:0:7} (once)"
+  rm -rf "$dir" "$dir.part"
+  mkdir -p "$dir.part"
+  curl -fL --retry 3 -sS "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tar.gz/$FSR3_SDK_REVISION" \
+    | tar -xz -C "$dir.part" --strip-components=1 "$archive/$kit/api" "$archive/$kit/framegeneration/fsr3"
+  echo "$FSR3_SDK_REVISION" > "$dir.part/.stamp"
+  mv -T "$dir.part" "$dir"
+}
+
+# The patched frame-generation passes victory-gpu swaps in for AMD's
+# (VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE).
+fsr3_framegen() {
+  local dxc=$deps/dxc-linux/bin/dxc stamp_file=$deps/fsr4/fg-passes.stamp
+  local stamp="${DXC_LINUX[1]} $FSR3_SDK_REVISION $(cat "$root"/patches/fsr3-*.patch "$root"/tools/*fsr3* | sha256sum)"
+  if [ "$(cat "$stamp_file" 2>/dev/null)" = "$stamp" ]; then return; fi
+  if [ ! -x "$dxc" ] || [ "$(cat "$deps/dxc-linux/.stamp" 2>/dev/null)" != "${DXC_LINUX[1]}" ]; then
+    fetch "${DXC_LINUX[@]}" "$deps/dxc-linux.tar.gz"
+    rm -rf "$deps/dxc-linux"
+    mkdir -p "$deps/dxc-linux"
+    tar -xzf "$deps/dxc-linux.tar.gz" -C "$deps/dxc-linux"
+    rm "$deps/dxc-linux.tar.gz"
+    echo "${DXC_LINUX[1]}" > "$deps/dxc-linux/.stamp"
+  fi
+  fsr3_sdk
+  echo "building the patched fsr 3 frame-generation passes"
+  LD_LIBRARY_PATH=$deps/dxc-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} logged fsr3-framegen \
+    "$root/tools/build-fsr3-framegen.sh" "$dxc" "$deps/fidelityfx-sdk" "$deps/fsr4"
+  echo "$stamp" > "$stamp_file"
 }
 
 mkdir -p "$deps"

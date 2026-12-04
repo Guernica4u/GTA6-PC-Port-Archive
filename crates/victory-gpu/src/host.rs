@@ -821,6 +821,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // Also before anything is made with it, and after the recorder, which
+        // then keeps it (`VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE`).
+        crate::framegen::edge::install(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
