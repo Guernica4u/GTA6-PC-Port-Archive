@@ -6,14 +6,17 @@
 //! 0) and the scene as an HDR10 plane (colour space 12); the queue shows the
 //! scene under the interface, and the composer blends them in PQ.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-use super::{Host, HostList, host, transition};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow};
+
+use super::{Host, HostList, transition};
 
 /// Whether HDR presentation is asked for (read once): `VICTORY_HDR` (`1`
 /// on, `0` off), else what the menu saved (`hdr`), else off.
@@ -59,40 +62,120 @@ pub(crate) fn set_plane_color_space(color_space: Option<u32>) {
     PLANE_COLOR_SPACE.store(color_space.unwrap_or(u32::MAX), Ordering::Relaxed);
 }
 
+/// The window the picture is shown in (0: none yet): HDR goes by the display
+/// it is on.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn set_window(hwnd: HWND) {
+    WINDOW.store(hwnd.0 as usize, Ordering::Relaxed);
+}
+
+/// The display the window is on, else (no window yet) the primary display.
+fn window_monitor() -> HMONITOR {
+    let hwnd = HWND(WINDOW.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    // SAFETY: plain queries; a window that is gone gives the primary display.
+    unsafe {
+        if hwnd.is_invalid() {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+        }
+    }
+}
+
+/// What the window's display says about HDR, as last asked (`None` before
+/// the first time); kept up to date by [`watch_display`].
+static DISPLAY: std::sync::Mutex<Option<Option<[f32; 3]>>> = std::sync::Mutex::new(None);
+
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `VICTORY_HDR=1` and Windows HDR is on for the display
+/// `VICTORY_HDR=1` and Windows HDR is on for the display the window is on
 /// (`IDXGIOutput6::GetDesc1`), with fallbacks and an optional
-/// `VICTORY_HDR_MAX_NITS` override.
+/// `VICTORY_HDR_MAX_NITS` override. Asked here the first time; after that a
+/// thread of its own sees Windows HDR switched or the window moved to
+/// another display ([`watch_display`]), and this reads what it found.
 pub(crate) fn hdr_display_info() -> Option<[f32; 3]> {
-    static INFO: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
-    *INFO.get_or_init(|| {
-        if !hdr_enabled() {
-            return None;
-        }
-        let Some(d) = output_desc() else {
-            tracing::warn!("HDR: the display could not be asked about HDR; the game renders SDR");
-            return None;
-        };
-        tracing::info!(
+    if !hdr_enabled() {
+        return None;
+    }
+    let mut display = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(info) = *display {
+        return info;
+    }
+    // SAFETY: a plain factory for asking about displays.
+    let info = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+        .ok()
+        .and_then(|factory| display_info(&factory, window_monitor()));
+    *display = Some(info);
+    drop(display);
+    watch_display(info);
+    info
+}
+
+/// [`hdr_display_info`] from `factory`'s outputs, for the display `monitor`.
+fn display_info(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<[f32; 3]> {
+    let Some(d) = output_desc(factory, monitor) else {
+        tracing::warn!("HDR: the display could not be asked about HDR; the game renders SDR");
+        return None;
+    };
+    tracing::info!(
+        color_space = d.ColorSpace.0,
+        min_nits = d.MinLuminance,
+        max_nits = d.MaxLuminance,
+        max_full_nits = d.MaxFullFrameLuminance,
+        on_window = d.Monitor == monitor,
+        "HDR display output queried via DXGI"
+    );
+    if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+        tracing::warn!(
             color_space = d.ColorSpace.0,
-            min_nits = d.MinLuminance,
-            max_nits = d.MaxLuminance,
-            max_full_nits = d.MaxFullFrameLuminance,
-            "HDR display output queried via DXGI"
+            "HDR: the display is not in HDR (turn on HDR in Windows for it); the game renders SDR"
         );
-        if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            tracing::warn!(
-                color_space = d.ColorSpace.0,
-                "HDR: the display is not in HDR (turn on HDR in Windows for it); the game renders SDR"
-            );
-            return None;
+        return None;
+    }
+    let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .map(|n| n.clamp(200.0, 10_000.0));
+    Some(luminance([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance], override_max))
+}
+
+/// Starts, once, a thread that looks every second whether Windows HDR was
+/// switched or the display changed (the factory is no longer current: DXGI
+/// keeps what it first saw of the outputs) or the window moved to another
+/// display, and then asks again ([`display_info`]). `first` is what was found
+/// before it. Each look is a flag and a window query; the frame never waits.
+fn watch_display(first: Option<[f32; 3]>) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let watched = std::thread::Builder::new().name("hdr display watch".into()).spawn(move || {
+        let mut info = first;
+        let mut seen: Option<(IDXGIFactory1, usize)> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let monitor = window_monitor();
+            if let Some((factory, on)) = &seen
+                // SAFETY: our own factory.
+                && unsafe { factory.IsCurrent() }.as_bool()
+                && *on == monitor.0 as usize
+            {
+                continue;
+            }
+            // SAFETY: as in `hdr_display_info`.
+            let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { continue };
+            let found = display_info(&factory, monitor);
+            if found != info {
+                tracing::info!(before = ?info, now = ?found, "HDR: the display changed (Windows HDR switched or the window moved)");
+                info = found;
+                *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+            }
+            seen = Some((factory, monitor.0 as usize));
         }
-        let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
-        Some(luminance([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance], override_max))
-    })
+    });
+    if let Err(e) = watched {
+        tracing::warn!(error = %e, "HDR: no thread to watch the display; a change in Windows applies on the next start");
+    }
 }
 
 /// The swap chain refused HDR10 (PQ) once this run.
@@ -118,22 +201,14 @@ fn luminance([min, max, max_full]: [f32; 3], override_max: Option<f32>) -> [f32;
     [min, max, max_full]
 }
 
-/// The first output's DXGI description: of the card we run on, or before
-/// there is one, of the first card. A card with no display of its own (the
-/// monitor on the CPU's graphics while the card draws, or a laptop's hybrid
-/// graphics) asks the displays of every card, one in HDR first
-/// ([`pick_output`]).
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+/// The DXGI description of the display `monitor` (the window's), among the
+/// outputs of every card: the monitor may be on the CPU's graphics while the
+/// card draws, or on a laptop's other card. Where none is it, the first in
+/// HDR, else the first ([`pick_output`]).
+fn output_desc(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC1> {
+    let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
     unsafe {
-        let own = host().and_then(|h| h.adapter.as_ref()).map(|adapter| adapter.EnumOutputs(0));
-        if let Some(Ok(output)) = &own
-            && let Some(d) = desc1(output)
-        {
-            return Some(d);
-        }
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut all = Vec::new();
         for a in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(a) else { break };
             for o in 0.. {
@@ -141,12 +216,9 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
                 all.extend(desc1(&output));
             }
         }
-        let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
-        if own.is_some() {
-            tracing::info!(displays = all.len(), "HDR: the card we draw on has no display of its own; asked the displays of every card");
-        }
-        Some(all[picked])
     }
+    let picked = pick_output(&all, |d| d.Monitor == monitor, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    Some(all[picked])
 }
 
 /// `IDXGIOutput6::GetDesc1` of an output.
@@ -155,9 +227,10 @@ fn desc1(output: &IDXGIOutput) -> Option<DXGI_OUTPUT_DESC1> {
     unsafe { output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok() }
 }
 
-/// Which of the displays to go by: the first in HDR, else the first.
-fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+/// Which of the displays to go by: the window's, else the first in HDR,
+/// else the first.
+fn pick_output<T>(all: &[T], on_window: impl Fn(&T) -> bool, hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter().position(on_window).or_else(|| all.iter().position(hdr)).or((!all.is_empty()).then_some(0))
 }
 
 /// What the display can do and does about HDR, for the overlay.
@@ -173,7 +246,7 @@ pub(crate) enum DisplayHdr {
     Unknown,
 }
 
-/// What the first output's display can do and does about HDR: Windows'
+/// What the window's display can do and does about HDR: Windows'
 /// advanced colour state of the display (`DisplayConfigGetDeviceInfo`, live,
 /// where DXGI's colour space keeps what it was when it was first asked), and
 /// its peak from DXGI. What was last found: Windows is asked on a thread of
@@ -200,7 +273,9 @@ pub(crate) fn display_hdr() -> DisplayHdr {
 
 fn ask_display_hdr() -> DisplayHdr {
     use windows::Win32::Devices::Display::*;
-    let Some(desc) = output_desc() else { return DisplayHdr::Unknown };
+    // SAFETY: a plain factory for asking about displays.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return DisplayHdr::Unknown };
+    let Some(desc) = output_desc(&factory, window_monitor()) else { return DisplayHdr::Unknown };
     let name = |n: &[u16]| n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())].to_vec();
     let wanted = name(&desc.DeviceName);
     let (mut paths, mut modes) = (0u32, 0u32);
@@ -366,6 +441,9 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color: &mut SwapCol
         want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
         Ordering::Relaxed,
     );
+    if want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+        PQ_REFUSED.store(false, Ordering::Relaxed);
+    }
     tracing::info!(color_space = want.0, format = format.0, support, frame, "swap chain color space set");
     *color = SwapColor { set: want, refused: None };
 }
@@ -505,7 +583,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn the_overlay_is_blended_in_linear_light_on_the_card() {
-        let Some(host) = host() else {
+        let Some(host) = crate::host::host() else {
             eprintln!("skipping the HDR overlay readback: no D3D12 device");
             return;
         };
@@ -552,10 +630,13 @@ mod tests {
     }
 
     #[test]
-    fn a_display_in_hdr_is_picked_before_the_first() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    fn the_windows_display_is_picked_then_one_in_hdr_then_the_first() {
+        // (Whether on the window's display, whether in HDR.)
+        let pick = |all: &[(bool, bool)]| pick_output(all, |d| d.0, |d| d.1);
+        assert_eq!(pick(&[(false, true), (true, false)]), Some(1));
+        assert_eq!(pick(&[(false, false), (false, true), (false, true)]), Some(1));
+        assert_eq!(pick(&[(false, false), (false, false)]), Some(0));
+        assert_eq!(pick(&[]), None);
     }
 
     #[test]
