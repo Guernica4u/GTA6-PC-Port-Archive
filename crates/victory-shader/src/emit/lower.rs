@@ -382,6 +382,53 @@ fn lower_mode(
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+/// Recover a single wave's fixed allocation before any control flow or
+/// export. SSA identifies the M0 write actually read by the request.
+fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
+    let entry = p.blocks.first()?;
+    if threads > if p.wave64 { 64 } else { 32 } || !entry.preds.is_empty() {
+        return None;
+    }
+    let allocation = |i: &Inst| {
+        matches!(i.name(), "s_sendmsg" | "s_sendmsghalt")
+            && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+    };
+    let mut requests = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| allocation(i));
+    let request = requests.next()?;
+    if requests.next().is_some()
+        || request.name() != "s_sendmsg"
+        || request.fields != (Fields::Sopp { imm: GS_ALLOC_REQ })
+    {
+        return None;
+    }
+    let at = entry.insts.iter().position(|i| std::ptr::eq(i, request))?;
+    let prefix = &entry.insts[..at];
+    if prefix.iter().any(|i| {
+        i.name() == "exp" || i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some()
+    }) {
+        return None;
+    }
+    let m0 = Reg::S(crate::ir::M0);
+    let value = request.read(m0)?;
+    let def = prefix.iter().find(|i| i.write(m0) == Some(value))?;
+    let (Fields::Sop { src, .. }, "s_mov_b32") = (&def.fields, def.name()) else {
+        return None;
+    };
+    let packed = match src.as_slice() {
+        [Operand::Literal(value)] => *value,
+        [Operand::Const(code)] => crate::resource::inline(*code)?,
+        _ => return None,
+    };
+    let vertices = packed & 0xfff;
+    let primitives = packed >> 12;
+    (vertices != 0 && primitives != 0).then_some((vertices, primitives))
+}
+
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -7251,14 +7298,8 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Mesh: the counts and the primitives no lane exports. The console's
-    /// counts come from one lane's allocation request, which DXIL cannot
-    /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    /// Mesh: set the counts once at uniform entry, before every output
+    /// write. Keep the declared maxima for allocations we cannot prove.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -7286,6 +7327,16 @@ impl<'a> Lower<'a> {
             if !fits(mesh) && false {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
+            self.s.mesh = Some(mesh);
+        }
+        if let Some((vertices, primitives)) = fixed_mesh_counts(self.x.p, threads)
+            && vertices <= mesh.max_vertices.min(threads)
+            && primitives <= mesh.max_primitives
+        {
+            // These declarations also bound the export guards and the
+            // connectivity checks. Use the same limits everywhere.
+            mesh.max_vertices = vertices;
+            mesh.max_primitives = primitives;
             self.s.mesh = Some(mesh);
         }
         let e = self.s.entry;

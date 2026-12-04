@@ -2653,6 +2653,14 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_with_prefix(prim, reach, &[])
+    }
+
+    fn triangle_mesh_with_prefix(
+        prim: u32,
+        reach: f32,
+        prefix: &[u32],
+    ) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2693,7 +2701,11 @@ mod tests {
                 topology: 2,
                 lds_bytes: 0,
             }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            code: prefix
+                .iter()
+                .chain(&words)
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
         };
         let position = SigElement {
             name: "SV_Position".into(),
@@ -2715,6 +2727,25 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    fn mesh_metadata_uses_proven_allocation_and_preserves_fallback_limits() {
+        for (prefix, expected) in [
+            (&[0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (3, 1)),
+            (&[0xBEFC_03FF, 0x1003, 0xBF90_0009, 0xBF90_0009][..], (32, 32)),
+            (&[0xBEFC_03FF, 0x1021, 0xBF90_0009][..], (32, 32)),
+            (&[0xBEFC_0383, 0xBF90_0009][..], (32, 32)),
+            (&[0xBEFC_0300, 0xBF90_0009][..], (32, 32)),
+            (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
+            (&[][..], (32, 32)),
+        ] {
+            let shader = triangle_mesh_with_prefix(TRIANGLE, 4.0, prefix).unwrap();
+            let container = Container::parse(&shader.dxil).unwrap();
+            let psv = container.part(FourCC::PSV0).unwrap().data;
+            let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
+            assert_eq!((read(16), read(18)), expected, "{prefix:x?}");
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
