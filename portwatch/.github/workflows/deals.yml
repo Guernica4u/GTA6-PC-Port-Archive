@@ -1,7 +1,7 @@
 name: Deal prices
 
-# Refreshes data/deals.json, the prices on the sponsor placements (assets/js/sponsor.js), from instant-gaming.com.
-# sponsor.js hides any price older than 24 hours, so a few late or failed runs only hide prices, never show stale ones.
+# Refreshes data/deals.json, the prices on the sponsored placements (renderSponsor in assets/js/app.js), from instant-gaming.com.
+# The page hides any price older than 24 hours, so a few late or failed runs only hide prices, never show stale ones.
 on:
   schedule:
     - cron: '41 */3 * * *' # every 3 hours, at 00:41, 03:41, 06:41 … UTC

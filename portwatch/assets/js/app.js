@@ -71,14 +71,253 @@ const savedRunsOn = (() => {
 })();
 const state = { data: null, lab: [], sort: 'score', rt: '', ...savedRunsOn };
 
-// The sponsor placements (sponsor.js) load on their own, after the translations: if a blocker or a network error
-// stops the file, or it throws, the rest of the page carries on without them. A static import would take the
-// whole page down with it. The deploy stamps only static imports, so this reuses app.js's own ?v= stamp; that
-// keeps sponsor.js's import of i18n.js on the same URL, and so on the same, already-loaded translations.
-function loadSponsor() {
-  import(`./sponsor.js${new URL(import.meta.url).search}`)
-    .then((m) => m.renderSponsor({ t, getLang, locale }))
-    .catch((err) => console.warn('Sponsor placements skipped:', err));
+// ---------- Sponsored placements: Instant Gaming ----------
+// The GTA VI deal under the hero's answer and the deals banner between News and the Watchlist. Every link carries
+// the affiliate code and rel="sponsored", and every placement is labelled Sponsored. Kept apart from the race, the
+// scores and the news.
+//
+// Both are built here, in the page's own script, and every class name they use is made up afresh on each page load
+// (spName): no fixed id, class or file names them. Their styles are SPONSOR_CSS, with each `__name` swapped for that
+// load's class name. main() runs renderSponsor without waiting on it, and a failure in it only leaves them out.
+//
+// Prices come from data/deals.json, which scripts/update-deals.mjs refreshes every few hours
+// (.github/workflows/deals.yml); that script reads the products from the `path:` entries below. Each price shows only
+// for PRICE_TTL_MS after it was checked, then that product falls back to "Get the key", so the page never shows a
+// stale price. Never put an API key or other secret here or in deals.json.
+const IG = 'https://www.instant-gaming.com';
+const IG_REF = 'gamer-053645e'; // affiliate code (?igr=)
+// Instant Gaming's store for each site language. It redirects the English product slugs and keeps ?igr=.
+const IG_STORE = { en: 'en', 'pt-BR': 'br', es: 'es' };
+const PRICE_TTL_MS = 24 * 3600e3;
+const PRICE_WAIT_MS = 4000; // past this, the placements render without prices instead of waiting on deals.json
+const IG_CDN = 'https://gaming-cdn.com/images/products';
+
+const IG_PRODUCTS = {
+  xbox: { path: '15505-buy-grand-theft-auto-vi-xbox-series-x-s-microsoft-store/', name: 'Grand Theft Auto VI', plat: 'Xbox Series X|S', short: 'Xbox Series X|S',
+    img: `${IG_CDN}/15505/380x218/grand-theft-auto-vi-xbox-series-x-s-microsoft-store-cover.jpg` },
+  ps5: { path: '15506-buy-grand-theft-auto-vi-playstation-5-playstation-store/', name: 'Grand Theft Auto VI', plat: 'PlayStation 5', short: 'PS5',
+    img: `${IG_CDN}/15506/380x218/grand-theft-auto-vi-playstation-5-playstation-store-cover.jpg` },
+  ultimate: { path: '23073-buy-grand-theft-auto-vi-ultimate-edition-xbox-series-x-s-microsoft-store/', name: 'GTA VI Ultimate Edition', plat: 'Xbox Series X|S',
+    img: `${IG_CDN}/23073/380x218/grand-theft-auto-vi-ultimate-edition-xbox-series-x-s-microsoft-store-cover.jpg` },
+  gtav: { path: '4211-buy-grand-theft-auto-v-enhanced-pc-rockstar/', name: 'GTA V Enhanced', plat: 'PC · Rockstar',
+    img: `${IG_CDN}/4211/380x218/grand-theft-auto-v-enhanced-pc-rockstar-cover.jpg` },
+  rdr2: { path: '5653-buy-red-dead-redemption-2-ultimate-edition-ultimate-edition-pc-game-rockstar/', name: 'RDR2 Ultimate Edition', plat: 'PC · Rockstar',
+    img: `${IG_CDN}/5653/380x218/red-dead-redemption-2-ultimate-edition-ultimate-edition-pc-game-rockstar-cover.jpg` },
+};
+
+// The prices start loading with the page: { [Instant Gaming product id]: { price, off } }, fresh ones only.
+const igPrices = fetch(`data/deals.json?ts=${Math.floor(Date.now() / 6e4)}`, { cache: 'no-cache', signal: AbortSignal.timeout?.(PRICE_WAIT_MS) })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((d) => Object.fromEntries(Object.entries(d?.prices || {})
+    .filter(([, p]) => Date.now() - Date.parse(p.checked) < PRICE_TTL_MS && Number(p.price) > 0)))
+  .catch(() => ({}));
+
+// This page load's class name for `key`: a letter from b to z, then six random letters or digits.
+const spNames = {};
+function spName(key) {
+  if (!spNames[key]) {
+    const bytes = crypto.getRandomValues(new Uint8Array(7));
+    let name = String.fromCharCode(98 + (bytes[0] % 25));
+    for (const b of bytes.subarray(1)) name += (b % 36).toString(36);
+    spNames[key] = name;
+  }
+  return spNames[key];
+}
+
+// Instant Gaming's brand orange is #ff5400. The hero deal sits on the hero photo and the banner is a dark "night"
+// card in both themes, so both use fixed light-on-dark colours.
+const SPONSOR_CSS = `
+.__head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+.__ad { padding: 2px 8px; border: 1px solid rgba(255, 255, 255, .42); border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: rgba(255, 255, 255, .88); }
+.__logo { display: block; width: auto; height: 30px; }
+.__off { padding: 3px 7px; border-radius: 8px; background: #170b30; color: #ffd27a; font-size: 12.5px; font-weight: 800; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.__deal {
+  max-width: 560px;
+  margin: 26px 0 0;
+  padding: 14px 14px 14px 18px;
+  border-radius: 22px;
+  background: linear-gradient(135deg, rgba(255, 84, 0, .26), rgba(255, 255, 255, .09) 60%);
+  border: 1px solid rgba(255, 255, 255, .26);
+  backdrop-filter: blur(18px) saturate(1.3);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  box-shadow: 0 20px 60px rgba(10, 6, 30, .35);
+  animation: rise .6s ease both;
+}
+.__pitch { margin: 0 0 12px; font-size: 15px; line-height: 1.45; color: rgba(255, 255, 255, .88); }
+.__pitch b { color: #fff; font-weight: 800; }
+.__buy { display: flex; flex-wrap: wrap; gap: 10px; }
+.__btn {
+  position: relative; isolation: isolate; overflow: hidden;
+  flex: 1 1 210px; min-width: 0;
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 10px 9px 16px;
+  border-radius: 15px;
+  color: #fff; text-decoration: none;
+  background: linear-gradient(135deg, #ff7a2a, #ff5400 55%, #e64200);
+  box-shadow: 0 8px 24px rgba(255, 84, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .3);
+  transition: transform .15s, box-shadow .15s, filter .15s;
+}
+.__btn::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, .4) 50%, transparent 65%); transform: translateX(-100%); animation: __shine 6s ease-in-out 1.5s infinite; }
+.__btn + .__btn::after { animation-delay: 1.8s; }
+@keyframes __shine { 0%, 60% { transform: translateX(-100%); } 85%, 100% { transform: translateX(100%); } }
+.__btn:hover { transform: translateY(-2px); filter: brightness(1.06); box-shadow: 0 12px 32px rgba(255, 84, 0, .62), inset 0 1px 0 rgba(255, 255, 255, .3); }
+.__btn:active { transform: none; }
+.__btn:focus-visible, .__tile:focus-visible, .__all:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+.__btnText { display: grid; min-width: 0; margin-right: auto; line-height: 1.15; }
+.__btnText small { overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; opacity: .92; }
+.__btnText b { font-family: var(--display); font-size: 20px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.__go { display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 50%; background: rgba(255, 255, 255, .2); }
+.__go svg, .__all svg, .__cta svg { width: 16px; height: 16px; transition: transform .15s; }
+.__btn:hover .__go svg, .__all:hover svg, .__tile:hover .__cta svg { transform: translateX(2px); }
+@media (max-width: 520px) {
+  .__deal { margin-top: 20px; padding: 13px 12px 12px 14px; border-radius: 20px; }
+  .__pitch { font-size: 14.5px; }
+  .__btn { flex-basis: 100%; }
+}
+
+.__banner {
+  position: relative; isolation: isolate; overflow: hidden;
+  padding: 30px 32px 28px;
+  border-radius: 28px;
+  color: #fff;
+  background:
+    radial-gradient(70% 90% at 100% 0%, rgba(255, 84, 0, .42), transparent 62%),
+    radial-gradient(60% 90% at 0% 100%, rgba(122, 92, 255, .38), transparent 62%),
+    linear-gradient(160deg, #26124d 0%, #160b2e 55%, #0e0a1d 100%);
+  box-shadow: var(--shadow-lg);
+}
+.__sun {
+  position: absolute; z-index: -1; right: -70px; top: -150px;
+  width: 340px; height: 340px; border-radius: 50%;
+  background: linear-gradient(#fff1b0, #ffb05c 55%, #ff3d7f);
+  opacity: .42;
+  -webkit-mask-image: linear-gradient(#000 0 56%, transparent 56% 59%, #000 59% 68%, transparent 68% 72%, #000 72% 80%, transparent 80% 85%, #000 85%);
+  mask-image: linear-gradient(#000 0 56%, transparent 56% 59%, #000 59% 68%, transparent 68% 72%, #000 72% 80%, transparent 80% 85%, #000 85%);
+}
+.__banner .__logo { height: 38px; }
+.__bannerHead { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 18px 32px; margin: 0 0 24px; }
+.__title {
+  margin: 10px 0 8px;
+  font-size: clamp(28px, 3.6vw, 44px); font-weight: 900; line-height: 1.02; letter-spacing: -.035em;
+  background: linear-gradient(90deg, #fff 0%, #ffe2a8 55%, #ff8a5c 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  padding-bottom: .08em;
+}
+.__sub { max-width: 58ch; margin: 0; font-size: 15.5px; color: rgba(255, 255, 255, .8); }
+.__all {
+  flex: none; display: inline-flex; align-items: center; gap: 8px;
+  padding: 13px 18px 13px 22px; border-radius: 999px;
+  background: linear-gradient(135deg, #ff7a2a, #ff5400 55%, #e64200);
+  color: #fff; font-weight: 800; text-decoration: none;
+  box-shadow: 0 10px 28px rgba(255, 84, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .3);
+  transition: transform .15s, box-shadow .15s;
+}
+.__all:hover { transform: translateY(-2px); box-shadow: 0 14px 34px rgba(255, 84, 0, .65), inset 0 1px 0 rgba(255, 255, 255, .3); }
+.__groups { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 18px; }
+.__groupLabel { margin: 0 0 10px; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: rgba(255, 255, 255, .68); }
+.__tiles { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; }
+.__tile {
+  display: flex; flex-direction: column; min-width: 0;
+  border-radius: 16px; overflow: hidden;
+  background: rgba(255, 255, 255, .07);
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: #fff; text-decoration: none;
+  transition: transform .18s, border-color .18s, background .18s, box-shadow .18s;
+}
+.__tile:hover { transform: translateY(-4px); border-color: rgba(255, 122, 42, .85); background: rgba(255, 255, 255, .1); box-shadow: 0 14px 34px rgba(255, 84, 0, .3); }
+.__cover { position: relative; display: block; aspect-ratio: 380 / 218; overflow: hidden; background: linear-gradient(135deg, #4b2386, #e0337f 60%, #ff7a4d); }
+.__cover img { width: 100%; height: 100%; object-fit: cover; transition: transform .4s ease; }
+.__tile:hover .__cover img { transform: scale(1.05); }
+.__cover .__off { position: absolute; left: 8px; top: 8px; background: #ff5400; color: #fff; box-shadow: 0 4px 12px rgba(0, 0, 0, .35); }
+.__tileBody { display: grid; gap: 1px; padding: 10px 12px 12px; }
+.__plat { font-size: 11.5px; font-weight: 700; letter-spacing: .02em; color: rgba(255, 255, 255, .62); }
+.__name { overflow: hidden; font-size: 14px; font-weight: 700; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.__price { font-family: var(--display); font-size: 19px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.__cta { display: inline-flex; align-items: center; gap: 4px; padding: 5px 9px 5px 12px; border-radius: 999px; background: #ff5400; font-size: 12.5px; font-weight: 800; }
+.__cta svg { width: 14px; height: 14px; }
+@media (max-width: 1000px) { .__groups { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 760px) {
+  .__banner { padding: 24px 18px 20px; border-radius: 22px; }
+  .__sun { right: -140px; top: -190px; opacity: .26; }
+  .__banner .__logo { height: 32px; }
+  .__all { width: 100%; justify-content: center; }
+  .__tiles { grid-auto-columns: minmax(190px, 68%); overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; margin: 0 -18px; padding: 0 18px 4px; scroll-padding: 0 18px; }
+  .__tiles::-webkit-scrollbar { display: none; }
+  .__tile { scroll-snap-align: start; }
+  .__tile:hover { transform: none; }
+}
+`;
+
+async function renderSponsor() {
+  const lede = $('.hero-copy .lede');
+  const news = $('#news');
+  if (!lede && !news) return;
+  const prices = await igPrices;
+  const k = spName;
+  const priceOf = (p) => prices[p.path.split('-')[0]];
+  const igUrl = (path = '') => `${IG}/${IG_STORE[getLang()] || 'en'}/${path}?igr=${IG_REF}`;
+  const offChip = (d) => (Number(d?.off) > 0 ? `<span class="${k('off')}">-${Math.round(d.off)}%</span>` : '');
+  const money = (n) => new Intl.NumberFormat(locale(), { style: 'currency', currency: 'EUR' }).format(n);
+  const linkAttrs = (href, label) => `href="${esc(href)}" target="_blank" rel="sponsored noopener"${label ? ` aria-label="${esc(label)}"` : ''}`;
+  const arrow = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const head = `<p class="${k('head')}"><img class="${k('logo')}" src="assets/img/instant-gaming-logo.svg" alt="Instant Gaming" width="1218" height="348">` +
+    `<span class="${k('ad')}">${esc(t('ig.sponsored'))}</span></p>`;
+
+  const style = document.createElement('style');
+  style.textContent = SPONSOR_CSS.replace(/__([a-zA-Z]+)/g, (_, key) => k(key));
+  document.head.append(style);
+
+  // Hero deal: GTA VI on console, right under the answer.
+  if (lede) {
+    const btn = (p) => {
+      const d = priceOf(p);
+      return `<a class="${k('btn')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+        `<span class="${k('btnText')}"><small>${esc(p.short)}</small><b>${d ? esc(money(d.price)) : esc(t('ig.getKey'))}</b></span>` +
+        offChip(d) +
+        `<span class="${k('go')}">${arrow}</span></a>`;
+    };
+    const deal = document.createElement('aside');
+    deal.className = k('deal');
+    deal.setAttribute('aria-label', t('ig.aria'));
+    deal.innerHTML = head +
+      `<p class="${k('pitch')}"><b>${esc(t('ig.dealLead'))}</b> ${esc(t('ig.dealText'))}</p>` +
+      `<div class="${k('buy')}">${btn(IG_PRODUCTS.xbox)}${btn(IG_PRODUCTS.ps5)}</div>`;
+    lede.after(deal);
+  }
+
+  // Deals banner: its own section after News, apart from the race and the news.
+  if (news) {
+    const tile = (p) => {
+      const d = priceOf(p);
+      return `<a class="${k('tile')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+        `<span class="${k('cover')}"><img src="${esc(p.img)}" alt="" width="380" height="218" loading="lazy" decoding="async" referrerpolicy="no-referrer">` +
+        offChip(d) + '</span>' +
+        `<span class="${k('tileBody')}"><span class="${k('plat')}">${esc(p.plat)}</span><b class="${k('name')}">${esc(p.name)}</b>` +
+        `<span class="${k('row')}"><span class="${k('price')}">${d ? esc(money(d.price)) : ''}</span><span class="${k('cta')}">${esc(t('ig.buy'))}${arrow}</span></span></span></a>`;
+    };
+    const group = (label, products) => `<div><p class="${k('groupLabel')}">${esc(label)}</p>` +
+      `<div class="${k('tiles')}">${products.map(tile).join('')}</div></div>`;
+    const banner = document.createElement('section');
+    banner.className = 'wrap section';
+    banner.setAttribute('aria-label', t('ig.aria'));
+    banner.innerHTML =
+      `<div class="${k('banner')}">` +
+        `<div class="${k('sun')}" aria-hidden="true"></div>` +
+        `<div class="${k('bannerHead')}">` +
+          `<div>${head}<h2 class="${k('title')}">${esc(t('ig.bannerTitle'))}</h2><p class="${k('sub')}">${esc(t('ig.bannerText'))}</p></div>` +
+          `<a class="${k('all')}" ${linkAttrs(igUrl('l/gta6'))}>${esc(t('ig.allDeals'))}${arrow}</a>` +
+        '</div>' +
+        `<div class="${k('groups')}">` +
+          group(t('ig.consoleGroup'), [IG_PRODUCTS.xbox, IG_PRODUCTS.ps5, IG_PRODUCTS.ultimate]) +
+          group(t('ig.pcGroup'), [IG_PRODUCTS.gtav, IG_PRODUCTS.rdr2]) +
+        '</div>' +
+      '</div>';
+    // A cover the CDN can't serve leaves the tile's gradient instead of a broken image.
+    for (const img of banner.querySelectorAll(`.${k('cover')} img`)) img.addEventListener('error', () => img.remove(), { once: true });
+    news.after(banner);
+  }
 }
 
 async function main() {
@@ -95,7 +334,7 @@ async function main() {
     community,
     initI18n(),
   ]);
-  loadSponsor();
+  renderSponsor().catch((err) => console.warn('Sponsor placements skipped:', err));
   const data = await res.json();
   state.data = data;
   for (const e of data.efforts) Object.assign(e, { _s: scoreEffort(e) });
