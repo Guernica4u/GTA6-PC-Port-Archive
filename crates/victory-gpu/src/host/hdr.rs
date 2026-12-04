@@ -8,11 +8,12 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-use super::host;
+use super::{Host, HostList, host, transition};
 
 /// Whether HDR presentation is asked for (read once): `VICTORY_HDR` (`1`
 /// on, `0` off), else what the menu saved (`hdr`), else off.
@@ -369,9 +370,186 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color: &mut SwapCol
     *color = SwapColor { set: want, refused: None };
 }
 
+/// The overlay on an HDR10 back buffer, blended in linear light as the
+/// title's interface is ([`crate::compose`]): drawn into a texture of its
+/// own, then composed over a copy of the back buffer.
+#[derive(Default)]
+pub(super) struct Overlay {
+    size: (u32, u32),
+    ui: Option<ID3D12Resource>,
+    scene: Option<ID3D12Resource>,
+    composer: Option<crate::compose::Composer>,
+    failed: bool,
+}
+
+const OVERLAY_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+impl Overlay {
+    /// Draws the overlay onto `back` (HDR10, of `size`, in the copy
+    /// destination state and left in it), in `list` of presenter slot
+    /// `slot`. `draw` records the overlay onto a texture (of that format, in
+    /// that state and left in it, cleared first) and says whether anything
+    /// was drawn. False where this cannot be done: the overlay is then to be
+    /// drawn onto `back` as it is.
+    pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &HostList,
+        back: &ID3D12Resource,
+        size: (u32, u32),
+        draw: impl FnOnce(&ID3D12Resource, DXGI_FORMAT, D3D12_RESOURCE_STATES) -> bool,
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        if let Err(e) = self.make(host, size) {
+            tracing::warn!(error = %e, "HDR: the overlay's textures not made; it is drawn onto the picture as it is");
+            self.failed = true;
+            return false;
+        }
+        let (Some(ui), Some(scene), Some(composer)) = (&self.ui, &self.scene, self.composer.as_mut()) else {
+            return false;
+        };
+        list.keep(ui);
+        list.keep(scene);
+        if !draw(ui, OVERLAY_FORMAT, READ) {
+            return true;
+        }
+        let l = &list.list;
+        // SAFETY: an open list; `back` is in the copy destination state, our
+        // textures in READ, and each goes back to it.
+        unsafe {
+            l.ResourceBarrier(&[
+                transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(scene, READ, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            l.CopyResource(scene, back);
+            l.ResourceBarrier(&[
+                transition(scene, D3D12_RESOURCE_STATE_COPY_DEST, READ),
+                transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            ]);
+        }
+        let composed =
+            composer.record(host, slot, l, [(scene, DXGI_FORMAT_R10G10B10A2_UNORM), (ui, OVERLAY_FORMAT)], back, size);
+        // SAFETY: as above.
+        unsafe {
+            l.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        if let Err(e) = composed {
+            tracing::warn!(error = %e, "HDR: the overlay not composed; it is drawn onto the picture as it is from now on");
+            self.failed = true;
+        }
+        true
+    }
+
+    /// The textures for `size` and the composer, made where missing.
+    fn make(&mut self, host: &Host, size: (u32, u32)) -> windows::core::Result<()> {
+        if self.size != size {
+            (self.ui, self.scene, self.size) = (None, None, size);
+        }
+        if self.ui.is_none() {
+            self.ui = Some(texture(host, size, OVERLAY_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?);
+        }
+        if self.scene.is_none() {
+            self.scene = Some(texture(host, size, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_NONE)?);
+        }
+        if self.composer.is_none() {
+            self.composer = Some(crate::compose::Composer::new(host, DXGI_FORMAT_R10G10B10A2_UNORM)?);
+        }
+        Ok(())
+    }
+}
+
+/// A texture of ours of that size and format, in READ.
+fn texture(
+    host: &Host,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a valid device and texture description; the out pointer is ours.
+    unsafe {
+        host.device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            READ,
+            None,
+            &mut made,
+        )?;
+    }
+    made.ok_or_else(windows::core::Error::empty)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A half transparent black overlay over paper white on an HDR10 back
+    /// buffer halves the light (about 101 nits, code 521), where a blend of
+    /// the PQ signal would halve the code (297).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_overlay_is_blended_in_linear_light_on_the_card() {
+        let Some(host) = host() else {
+            eprintln!("skipping the HDR overlay readback: no D3D12 device");
+            return;
+        };
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let back = texture(host, (2, 1), format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).unwrap();
+        let list = host.new_list().unwrap();
+        let cmds = &list.list;
+        let white = 594.0 / 1023.0;
+        // SAFETY: an open list and our own textures in the states named.
+        unsafe {
+            cmds.ResourceBarrier(&[transition(&back, READ, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            cmds.ClearRenderTargetView(host.rtv(Some(&back), None), &[white, white, white, 1.0], None);
+            cmds.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        HDR_ACTIVE.store(true, Ordering::Relaxed);
+        let mut overlay = Overlay::default();
+        let drawn = overlay.draw(host, 0, &list, &back, (2, 1), |ui, _, held| {
+            // SAFETY: as above.
+            unsafe {
+                cmds.ResourceBarrier(&[transition(ui, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                cmds.ClearRenderTargetView(host.rtv(Some(ui), None), &[0.0, 0.0, 0.0, 0.5], None);
+                cmds.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]);
+            }
+            true
+        });
+        HDR_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(drawn);
+        // SAFETY: as above; the readback buffer is mapped after the list ran.
+        unsafe {
+            cmds.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let (buffer, footprint) = crate::capture::read_back(&host.device, cmds, &back).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let word = mapped.cast::<u8>().add(footprint.Offset as usize).cast::<u32>().read_unaligned();
+            buffer.Unmap(0, None);
+            let expected = (pq_encode(203.0 / 2.0) * 1023.0).round() as u32;
+            for channel in [word & 1023, (word >> 10) & 1023, (word >> 20) & 1023] {
+                assert!(channel.abs_diff(expected) <= 2, "channel {channel}, expected about {expected} ({word:#x})");
+            }
+        }
+    }
 
     #[test]
     fn a_display_in_hdr_is_picked_before_the_first() {
