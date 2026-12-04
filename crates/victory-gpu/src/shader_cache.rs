@@ -494,6 +494,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::hdr_clamp_on() {
             bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
         }
+        // LDS bounds checking (`VICTORY_LDS_BOUNDS=0`), only when disabled so
+        // default cache keys stay unchanged while `=0` never collides.
+        if !victory_shader::emit::lds_bounds_on() {
+            bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
