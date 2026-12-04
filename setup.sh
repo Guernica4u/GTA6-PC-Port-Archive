@@ -170,6 +170,10 @@ step_mesa() {
     echo "$tarball_sum" > "$src_dir/.tarball-sum"
   fi
 
+  # The build directory lives inside the tree; keep it out of the history the
+  # commit below makes (a kill between init and commit must not sweep it in).
+  printf '/build/\n' > "$src_dir/.gitignore"
+
   if [ ! -d "$src_dir/.git" ]; then
     git -C "$src_dir" init -q
     git -C "$src_dir" add -A
@@ -180,6 +184,11 @@ step_mesa() {
   fi
 
   if [ "$(cat "$src_dir/.git/um-stamp" 2>/dev/null)" != "$stamp" ]; then
+    # Don't silently drop edits the patch does not carry: keep them with tools/patch.sh.
+    if ! git -C "$src_dir" diff --quiet; then
+      echo "deps/mesa has changes the patch does not: keep them with tools/patch.sh mesa"
+      exit 1
+    fi
     # Back to the source as extracted, then the patches of this checkout.
     git -C "$src_dir" reset -q --hard
     git -C "$src_dir" apply --index "$root/patches/mesa.patch"
