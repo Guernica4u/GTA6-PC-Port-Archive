@@ -1255,7 +1255,8 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
                         ui.label(RichText::new(format!("{fps:.0}")).size(26.0).strong().monospace().color(fps_color(fps)));
                         ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
                     });
-                    let sub = real.unwrap_or_else(|| format!("1% {:.0} · {}p", stats.low1_fps, stats.size.1));
+                    let hdr = if crate::host::hdr::hdr_active() { " · HDR" } else { "" };
+                    let sub = real.unwrap_or_else(|| format!("1% {:.0} · {}p{hdr}", stats.low1_fps, stats.size.1));
                     ui.label(RichText::new(sub).size(10.0).monospace().color(DIM));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -2049,16 +2050,43 @@ fn entry_row_by_name(ui: &mut egui::Ui, state: &mut MenuState, name: &str, subti
 // Tab 1: Display (Framerate Cap Dropdown, Upscaler, Frame Gen, Live PostFX)
 // ============================================================================
 
+/// What the display does about HDR, for the HDR row.
+fn display_hdr_text(display: crate::host::hdr::DisplayHdr) -> (String, Color32) {
+    use crate::host::hdr::DisplayHdr;
+    match display {
+        DisplayHdr::On(nits) => (format!("Windows HDR on · {nits} nits"), TEAL),
+        DisplayHdr::Off => ("Windows HDR is off for this display".to_owned(), AMBER),
+        DisplayHdr::Unable => ("This display cannot show HDR".to_owned(), DIM),
+        DisplayHdr::Unknown => ("Needs Windows HDR on for the display".to_owned(), DIM),
+    }
+}
+
+/// What this run shows: HDR10 with the peak the game was told, or why not.
+fn hdr_summary(active: bool, asked: bool, peak: Option<f32>, display: crate::host::hdr::DisplayHdr) -> (String, Color32) {
+    use crate::host::hdr::DisplayHdr;
+    match (active, asked, display) {
+        (true, _, _) => match peak {
+            Some(nits) => (format!("HDR10 · {nits:.0} nits"), TEAL),
+            None => ("HDR10".to_owned(), TEAL),
+        },
+        (false, false, _) => ("Off".to_owned(), DIM),
+        (false, true, DisplayHdr::Off) => ("Off · Windows HDR off".to_owned(), AMBER),
+        (false, true, DisplayHdr::Unable) => ("Off · no HDR display".to_owned(), AMBER),
+        (false, true, _) => ("Off · SDR picture".to_owned(), AMBER),
+    }
+}
+
 /// The HDR output switch for the next start (saved as `hdr`).
 fn hdr_row(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     let was = *state.hdr_next.get_or_insert_with(|| super::saved("hdr").is_some_and(|v| v.trim() == "1"));
     let mut on = was;
+    let (display, display_color) = display_hdr_text(crate::host::hdr::display_hdr());
     let active = glass_row(
         ui,
         state,
         "display.hdr",
         "HDR output",
-        Some(("Needs Windows HDR on for the display", DIM)),
+        Some((&display, display_color)),
         Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
         on,
         |ui| {
@@ -2237,6 +2265,13 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             ui.spacing_mut().item_spacing.y = 3.0;
             kv(ui, "Output", format!("{}×{}  ·  {} draws", stats.size.0, stats.size.1, stats.draws), TEXT);
             kv(ui, "Upscaler", active_upscaler, if dlss_active { TEAL } else { TEXT });
+            let (hdr, hdr_color) = hdr_summary(
+                crate::host::hdr::hdr_active(),
+                crate::host::hdr::hdr_enabled(),
+                crate::host::hdr::hdr_display_info().map(|[_, max, _]| max),
+                crate::host::hdr::display_hdr(),
+            );
+            kv(ui, "HDR", hdr, hdr_color);
             if let Some(g) = stats.generation {
                 let presented = if g.measured { format!("{:.0}", g.presented_fps) } else { format!("~{:.0}", g.presented_fps) };
                 kv(ui, "Frame gen", format!("{presented} fps ({:.0} real)", g.real_fps), TEAL);
@@ -6631,6 +6666,18 @@ fn ui_key(ctx: &egui::Context, key: Key) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_hdr_rows_say_what_is_shown_and_why_not() {
+        use crate::host::hdr::DisplayHdr::*;
+        assert_eq!(hdr_summary(true, true, Some(999.6), On(1000)).0, "HDR10 · 1000 nits");
+        assert_eq!(hdr_summary(false, false, None, On(1000)).0, "Off");
+        assert_eq!(hdr_summary(false, true, None, Off).0, "Off · Windows HDR off");
+        assert_eq!(hdr_summary(false, true, None, Unable).0, "Off · no HDR display");
+        assert_eq!(hdr_summary(false, true, Some(1000.0), On(1000)).0, "Off · SDR picture");
+        assert_eq!(display_hdr_text(On(800)).0, "Windows HDR on · 800 nits");
+        assert_eq!(display_hdr_text(Off).1, AMBER);
+    }
 
     /// A plausible frame's numbers for pictures of the overlay.
     pub(crate) fn sample_stats() -> Stats {
