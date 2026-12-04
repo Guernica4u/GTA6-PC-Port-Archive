@@ -17,6 +17,8 @@ choices or the accepted range.
 | `VICTORY_FULLSCREEN` | unset | 0, 1 | `1`: borderless fullscreen |
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
+| `VICTORY_ASPECT` | unset | 2560x1080, 3440x1440, 5120x1440, or a ratio such as 2.39 | Ultrawide: the camera is widened to this shape inside the 16:9 picture, which the screen or compositor then has to stretch (for example `gamescope -S stretch`). The interface is stretched with it, and the title still culls for 16:9, so things can be missing at the far edges |
+| `VICTORY_FOV` | unset | 0.5 to 2.0 | Field of view, as a factor on what the camera sees (1.25 is a quarter more each way). Applies to every 16:9 perspective camera; the title still culls for its own field |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
 
 ### Upscaling and frame generation

@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod aspect;
 #[cfg(windows)]
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]

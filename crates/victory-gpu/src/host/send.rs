@@ -225,6 +225,13 @@ pub(super) fn take(
             }
         }
     };
+    // VICTORY_ASPECT (crate::aspect): the title's 16:9 projections in what is about to go up are widened first.
+    if crate::aspect::on() {
+        for &(src, _, len) in moves.iter().filter(|m| m.0 != 0 && m.2 != 0) {
+            // SAFETY: the copies' own sources, which the copies below read whole.
+            crate::aspect::tune(unsafe { std::slice::from_raw_parts_mut(src as *mut u8, len) });
+        }
+    }
     crate::jobs::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);

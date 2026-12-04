@@ -40,6 +40,18 @@ VICTORY_FULLSCREEN_RES=
 # label: Black bars on wide screens
 VICTORY_PILLARBOX=
 
+# Ultrawide: the camera widened to this shape inside the 16:9 picture, which the
+# screen or compositor then stretches (gamescope -S stretch). The interface is
+# stretched too.
+# choices: 2560x1080|3440x1440|5120x1440
+# label: Ultrawide camera
+VICTORY_ASPECT=
+
+# Field of view, as a factor on what the camera sees (1.0: the game's own).
+# choices: 0.8|0.9|1.1|1.15|1.25|1.5
+# label: Field of view
+VICTORY_FOV=
+
 # FSR 4 to the output size (needs ./setup.sh fsr4).
 # choices: quality|balanced|performance
 # label: FSR 4 upscaling
