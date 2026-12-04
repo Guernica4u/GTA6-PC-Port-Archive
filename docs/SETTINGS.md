@@ -140,6 +140,7 @@ Listed in the menu under Performance.
 | `VICTORY_KEEP_HOST_BUFFERS=1` | Host lists' and preludes' command allocators are kept instead of made anew every 60 s, and idle host lists are not let go for age, while the card's memory is within its budget: the driver's command memory (command and upload blocks, in the card's memory) stays at the largest a list recorded instead of being freed and grown back block by block, each free an unmap whose page-table update waits for all queued work. Off by default; the per-second "host command allocators a second" line counts what is made and let go |
 | `VICTORY_SHADER_OPT=191` | Shader optimization pass bitmask: `63` (default established passes), `127` (+wide 4-dword loads), `191` (+`DOM_LOADS` cross-block raw SRV load reuse), `255` (all). Changes the shader cache key, so shaders are prepared again once after a change |
 | `VICTORY_NATIVE_COMPUTE=1` | Enables native `0x218` compute pipelines listed in `config/native-compute.txt` instead of skipping them. Experimental |
+| `VICTORY_NATIVE_GRAPHICS=1` | Enables native `0x1c8` graphics pipeline variants cached by target format, depth, sample count and topology. Experimental |
 
 ### Runtime-only settings
 

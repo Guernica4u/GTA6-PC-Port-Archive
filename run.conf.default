@@ -351,6 +351,11 @@ VICTORY_SHADER_OPT=63
 # label: Native compute pipelines
 VICTORY_NATIVE_COMPUTE=
 
+# Native 0x1c8 graphics pipeline variants cached by target format, depth,
+# sample count and topology. Experimental.
+# label: Native graphics pipelines
+VICTORY_NATIVE_GRAPHICS=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
