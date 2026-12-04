@@ -18,7 +18,7 @@ pub(crate) const SOURCE: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-cbuffer Output : register(b0) { uint pq; float paper_white; };
+cbuffer Output : register(b0) { uint mode; float paper_white; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -43,6 +43,21 @@ static const float3x3 BT709_TO_BT2020 = {
     0.0690973, 0.9195404, 0.0113623,
     0.0163914, 0.0880133, 0.8955953,
 };
+static const float3x3 BT2020_TO_BT709 = {
+    1.6604910, -0.5876411, -0.0728499,
+    -0.1245505, 1.1328999, -0.0083494,
+    -0.0181508, -0.1005789, 1.1187297,
+};
+// An HDR10 scene as SDR (gamma 2.2, BT.709): paper white at 1, linear up to
+// a knee and rolled off above it, by the largest channel to keep the hue.
+float3 sdr_from_pq(float3 n) {
+    float3 l = max(mul(BT2020_TO_BT709, pq_to_linear(n)) * (10000.0 / paper_white), 0);
+    float m = max(l.r, max(l.g, l.b));
+    static const float KNEE = 0.75;
+    float x = (m - KNEE) / (1 - KNEE);
+    float t = m <= KNEE ? m : KNEE + (1 - KNEE) * x / (1 + x);
+    return pow(saturate(m > 0 ? l * (t / m) : 0), 1.0 / 2.2);
+}
 // An HDR10 scene with the SDR interface (gamma 2.2, BT.709, premultiplied)
 // over it at paper white, blended in linear light.
 float4 ps_pq(float4 s, float4 o) {
@@ -56,8 +71,11 @@ float4 ps_pq(float4 s, float4 o) {
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    if (pq != 0) {
+    if (mode == 1) {
         return ps_pq(s, o);
+    }
+    if (mode == 2) {
+        s.rgb = sdr_from_pq(s.rgb);
     }
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
@@ -213,8 +231,7 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
-            let pq = self.format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr::hdr_active();
-            let constants = [u32::from(pq), crate::host::hdr::paper_white().to_bits()];
+            let constants = [crate::host::hdr::compose_mode(self.format), crate::host::hdr::paper_white().to_bits()];
             list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,

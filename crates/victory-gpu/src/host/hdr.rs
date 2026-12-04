@@ -290,36 +290,62 @@ pub(crate) fn composed_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-/// The colour space a new swap chain is in (SDR), and no HDR shown until one
-/// is set on it.
-pub(super) fn new_swap_chain() -> DXGI_COLOR_SPACE_TYPE {
-    HDR_ACTIVE.store(false, Ordering::Relaxed);
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+/// The composer's output mode for a back buffer of `format`: 1 for HDR10
+/// (PQ), 2 for a PQ scene on an output that does not show HDR (tone mapped
+/// to SDR), else 0.
+pub(crate) fn compose_mode(format: DXGI_FORMAT) -> u32 {
+    let scene_pq = PLANE_COLOR_SPACE.load(Ordering::Relaxed) == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32;
+    match (hdr_active(), format == DXGI_FORMAT_R10G10B10A2_UNORM, scene_pq) {
+        (true, true, _) => 1,
+        (false, _, true) => 2,
+        _ => 0,
+    }
 }
 
-/// Sets the colour space of `swap_chain` (of `format`, now in `color_space`)
-/// for the scene plane last presented, when it differs.
-pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color_space: &mut DXGI_COLOR_SPACE_TYPE, format: DXGI_FORMAT, frame: u64) {
+/// The colour space set on a swap chain, and one it refused (not asked
+/// again until it wants another).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SwapColor {
+    set: DXGI_COLOR_SPACE_TYPE,
+    refused: Option<DXGI_COLOR_SPACE_TYPE>,
+}
+
+/// The colour space a new swap chain is in (SDR), and no HDR shown until one
+/// is set on it.
+pub(super) fn new_swap_chain() -> SwapColor {
+    HDR_ACTIVE.store(false, Ordering::Relaxed);
+    SwapColor { set: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, refused: None }
+}
+
+/// Sets the colour space of `swap_chain` (of `format`, now in `color`) for
+/// the scene plane last presented, when it differs. One the swap chain
+/// cannot present, or refuses, is not asked for again until another is
+/// wanted; the picture stays as it is (a PQ scene composed is tone mapped to
+/// SDR, [`compose_mode`]).
+pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color: &mut SwapColor, format: DXGI_FORMAT, frame: u64) {
     let plane_color_space = Some(PLANE_COLOR_SPACE.load(Ordering::Relaxed)).filter(|&c| c != u32::MAX);
     let want = target_color_space(format, plane_color_space);
-    if *color_space == want {
+    if color.set == want || color.refused == Some(want) {
         return;
     }
     // SAFETY: our live swap chain.
     let support = unsafe { swap_chain.CheckColorSpaceSupport(want) }.unwrap_or(0);
-    // SAFETY: as above.
-    if let Err(e) = unsafe { swap_chain.SetColorSpace1(want) } {
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                error = %e,
-                color_space = want.0,
-                format = format.0,
-                support,
-                frame,
-                "swap chain color space not set (asked again each present, said once)"
-            );
-        }
+    let refused = if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 {
+        Some("the swap chain cannot present it".to_owned())
+    } else {
+        // SAFETY: as above.
+        unsafe { swap_chain.SetColorSpace1(want) }.err().map(|e| e.to_string())
+    };
+    if let Some(why) = refused {
+        tracing::warn!(
+            why,
+            color_space = want.0,
+            format = format.0,
+            support,
+            frame,
+            "swap chain color space not set; not asked again until another is wanted"
+        );
+        color.refused = Some(want);
         return;
     }
     HDR_ACTIVE.store(
@@ -327,7 +353,7 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color_space: &mut D
         Ordering::Relaxed,
     );
     tracing::info!(color_space = want.0, format = format.0, support, frame, "swap chain color space set");
-    *color_space = want;
+    *color = SwapColor { set: want, refused: None };
 }
 
 #[cfg(test)]
@@ -395,6 +421,13 @@ mod tests {
         [0.0163914, 0.0880133, 0.8955953],
     ];
 
+    /// Linear BT.2020 to linear BT.709, the inverse of [`P709_TO_P2020`].
+    const P2020_TO_P709: [[f64; 3]; 3] = [
+        [1.6604910, -0.5876411, -0.0728499],
+        [-0.1245505, 1.1328999, -0.0083494],
+        [-0.0181508, -0.1005789, 1.1187297],
+    ];
+
     /// SMPTE ST 2084 inverse EOTF: nits (0 to 10000) to the 0 to 1 PQ signal.
     fn pq_encode(nits: f64) -> f64 {
         let y = if nits.is_finite() { nits.clamp(0.0, 10000.0) / 10000.0 } else { 0.0 };
@@ -455,12 +488,22 @@ mod tests {
             }
             assert!((P709_TO_P2020[r].iter().sum::<f64>() - 1.0).abs() < 1e-6, "white stays white");
         }
+        let down = mul(&inverse(&to_xyz(&XY_709)), &to_xyz(&XY_2020));
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((down[r][c] - P2020_TO_P709[r][c]).abs() < 5e-7, "down [{r}][{c}]");
+            }
+        }
     }
 
     /// The shaders carry the matrix's seven digits and the curve's constants.
     #[test]
     fn the_shaders_carry_the_same_numbers() {
         let rows = P709_TO_P2020.map(|row| row.map(|v| format!("{v:.7}")).join(", "));
+        let down = P2020_TO_P709.map(|row| row.map(|v| format!("{v:.7}")).join(", "));
+        for row in &down {
+            assert!(crate::compose::SOURCE.contains(row.as_str()), "compose lost the matrix row {row}");
+        }
         for (name, source) in [("compose", crate::compose::SOURCE), ("overlay", crate::overlay::paint::SOURCE)] {
             for row in &rows {
                 assert!(source.contains(row.as_str()), "{name} lost the matrix row {row}");
