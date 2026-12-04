@@ -1137,14 +1137,32 @@ struct Owned {
 struct Inputs {
     /// The pieces its copied vertices and indices lie in.
     leases: Vec<Lease>,
-    /// Decoded meshlet index buffers its geometries name.
+    /// Decoded meshlet index buffers its geometries name. Never read: held
+    /// so that the addresses in `geoms` name live buffers for as long as
+    /// the descriptions are kept (hence the `allow`).
     #[allow(dead_code)]
     kept: Vec<ID3D12Resource>,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
 }
 
-// SAFETY: D3D12 resources are free-threaded; the descriptions are plain
-// numbers.
+// SAFETY: an `Inputs` does cross threads, and is shared between them. It is
+// made whole on the thread recording the build's list
+// (`HwRtManager::execute_blas_batch`), put in an `Arc` and never changed
+// after; the `Arc` goes with the list's step into the ledger
+// (`PreparedBlas`, `ReadyBlas`, `Placed`), where the submitting thread reads
+// it at a card point (`HwRtManager::demote_one`) while a list or an older
+// entry may hold another reference. What is done with it there, and why
+// each is sound from any thread:
+// - `geoms` is read only, and holds plain numbers (GPU addresses, counts,
+//   formats): no pointer of ours;
+// - of `leases` only each buffer's reference is cloned, and `kept` is not
+//   touched: `ID3D12Resource` is free-threaded (the D3D12 objects take calls
+//   from any thread, and their reference counts are interlocked);
+// - the last `Arc` dropped drops the references, and each `Lease` gives its
+//   buffer back to its pool under the pool's mutex (`Lease::drop`), on
+//   whichever thread that is.
+// Nothing in it is changed through a shared reference, so being `Sync` asks
+// no more than being `Send`.
 unsafe impl Send for Inputs {}
 // SAFETY: as above.
 unsafe impl Sync for Inputs {}
