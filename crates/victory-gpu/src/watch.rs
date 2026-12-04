@@ -1856,8 +1856,8 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
-    /// Covers the whole range without enumerating its set bits.
-    fn covers(&self, first: usize, last: usize) -> bool {
+    /// Covers the whole range, including an empty range, without enumerating set bits.
+    fn covers_or_empty(&self, first: usize, last: usize) -> bool {
         // Guard writers may also hold the shared lock. Keep the same word
         // load order as the range iterator before the separate BESIDE check.
         first == last
@@ -2105,7 +2105,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.covers(first, last) && !BESIDE.any(first, last) {
+            if g.clean.covers_or_empty(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
