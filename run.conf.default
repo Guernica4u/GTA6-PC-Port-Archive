@@ -165,11 +165,12 @@ VICTORY_ITER_TIER=
 
 # What to do when the shadow or culling pass that writes an in-place indirect
 # execution's triple-buffered records comes after the batch clamp (tree
-# shadows flickering every 3 or 4 frames): changed reopens the clamp only for
-# an argument copy a shader wrote; dispatch clamps every dispatch alone (more
-# costly); all: every kind alone; 0: batch every kind again.
-# choices: changed|dispatch|all|0
-VICTORY_IN_PLACE_ALONE=changed
+# shadows flickering every 3 or 4 frames): shadow clamps the title's
+# ray-traced shadow and trace dispatches alone; changed reopens the clamp only
+# for an argument copy a shader wrote; dispatch clamps every dispatch alone
+# (more costly); all: every kind alone; 0: batch every kind again.
+# choices: shadow|changed|dispatch|all|0
+VICTORY_IN_PLACE_ALONE=shadow
 
 # Dust and particles indoors: their light volume is held to this multiple of
 # the light around, so they are not lit by the open sky through the walls

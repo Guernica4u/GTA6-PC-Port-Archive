@@ -382,9 +382,10 @@ struct Window {
 const WINDOW_MOST: u64 = 64;
 
 /// Which in-place indirect executions are clamped alone, outside any batch
-/// (`VICTORY_IN_PLACE_ALONE`): `changed` by default, which keeps batching but
-/// reopens a batch whose argument copy shaders wrote; `dispatch` for every
-/// dispatch alone, `all` for every kind, `0`/`none` to batch them again.
+/// (`VICTORY_IN_PLACE_ALONE`): `shadow` by default, the title's ray-traced
+/// shadow and trace dispatches; `changed` keeps batching but reopens a batch
+/// whose argument copy shaders wrote; `dispatch` for every dispatch alone,
+/// `all` for every kind, `0`/`none` to batch them again.
 ///
 /// A batch's clamp is recorded where the batch opens, before the commands
 /// between it and the execution that reads the record. That is fine for a
@@ -393,16 +394,15 @@ const WINDOW_MOST: u64 = 64;
 /// recorded between the two writes the record the execution should read, so
 /// the execution gets an earlier frame's record or none. With triple-buffered
 /// argument buffers this repeats every third or fourth frame, which is the
-/// shadow flicker of #287. Alone, the execution gets a clamp of its own right
-/// before it, after a wait for every earlier shader write; `changed` keeps
-/// the batch until a shader writes its argument copy, then does the same.
+/// shadow flicker of #287. The title's ray-traced shadow passes are the ones
+/// that show it, and they run only every third or fourth frame.
 fn in_place_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let set = std::env::var("VICTORY_IN_PLACE_ALONE").ok();
         let mode = alone_mode(set.as_deref());
         tracing::info!(
-            kinds = ["none", "dispatches", "all", "changed"][usize::from(mode)],
+            kinds = ["none", "dispatches", "all", "changed", "shadow"][usize::from(mode)],
             "in-place indirect executions clamped alone (VICTORY_IN_PLACE_ALONE)"
         );
         mode
@@ -410,44 +410,69 @@ fn in_place_mode() -> u8 {
 }
 
 /// [`in_place_mode`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 only
-/// after a shader writes the argument copy (the default).
+/// after a shader writes the argument copy, 4 the ray-traced shadow and trace
+/// dispatches (the default).
 fn alone_mode(value: Option<&str>) -> u8 {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("all") => 2,
         Some("dispatch") => 1,
+        Some("changed") => 3,
         Some("0" | "off" | "none") => 0,
-        // Unset, `changed`, or anything else: reopen only a batch whose
-        // argument copy shaders wrote.
-        _ => 3,
+        // Unset, `shadow`, or anything else: the ray-traced shadow and trace
+        // dispatches alone.
+        _ => 4,
     }
 }
 
+/// The shaders of the title's ray-traced shadow and trace passes (1.0.2.1),
+/// by the first 16 hex digits of their hashes. They are the in-place
+/// dispatches whose records a later pass writes before the batch clamp runs.
+const RT_TRACE_SHADERS: [&str; 5] = [
+    "0873f80dd84a3c5c",
+    "e8c962358d862e3f",
+    "afeea48bbb9913ad",
+    "a1b20bc47e3c9597",
+    "17829ac71aab4e8d",
+];
+
+fn is_rt_trace(hash: &str) -> bool {
+    RT_TRACE_SHADERS.contains(&hash)
+}
+
 /// Whether `kind` is clamped alone under `mode`; PC kind 2 is a dispatch.
-fn alone_for(mode: u8, kind: u32) -> bool {
-    mode == 2 || (mode == 1 && kind == 2)
+fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
+    mode == 2
+        || (mode == 1 && kind == 2)
+        || (mode == 4 && kind == 2 && hash.is_some_and(is_rt_trace))
 }
 
 #[cfg(test)]
 #[test]
 fn in_place_dispatches_are_clamped_alone_unless_asked_otherwise() {
-    assert_eq!(alone_mode(None), 3);
+    assert_eq!(alone_mode(None), 4);
     assert_eq!(alone_mode(Some("dispatch")), 1);
     assert_eq!(alone_mode(Some(" all ")), 2);
     assert_eq!(alone_mode(Some("changed")), 3);
+    assert_eq!(alone_mode(Some("shadow")), 4);
     assert_eq!(alone_mode(Some("0")), 0);
     assert_eq!(alone_mode(Some("none")), 0);
     // A dispatch's records are the ones a culling or shadow pass writes;
     // draws and mesh dispatches keep sharing a batch unless `all` asks.
-    assert!(alone_for(1, 2));
-    assert!(!alone_for(1, 0));
-    assert!(!alone_for(1, 10));
-    assert!(alone_for(2, 0));
-    assert!(alone_for(2, 10));
-    assert!(!alone_for(0, 2));
+    assert!(alone_for(1, 2, None));
+    assert!(!alone_for(1, 0, None));
+    assert!(!alone_for(1, 10, None));
+    assert!(alone_for(2, 0, None));
+    assert!(alone_for(2, 10, None));
+    assert!(!alone_for(0, 2, None));
     // `changed` never clamps alone: it checks the argument copy's writes.
-    assert!(!alone_for(3, 0));
-    assert!(!alone_for(3, 2));
-    assert!(!alone_for(3, 10));
+    assert!(!alone_for(3, 0, None));
+    assert!(!alone_for(3, 2, None));
+    assert!(!alone_for(3, 10, None));
+    // `shadow` takes only the title's ray-traced shadow and trace dispatches.
+    assert!(alone_for(4, 2, Some("a1b20bc47e3c9597")));
+    assert!(alone_for(4, 2, Some("0873f80dd84a3c5c")));
+    assert!(!alone_for(4, 2, Some("0000000000000000")));
+    assert!(!alone_for(4, 0, Some("a1b20bc47e3c9597")));
 }
 
 /// Since the last line: indirect executions with arguments in place, those
@@ -5813,7 +5838,8 @@ impl State {
         // with a wait for that write. Else a batch that a shader writing
         // buffers was recorded after is not used: a new one is opened here.
         let mode = in_place_mode();
-        let alone = ordered && alone_for(mode, kind);
+        let hash = p.stages.first().map(|s| s.shader.hash.as_str());
+        let alone = ordered && alone_for(mode, kind, hash);
         let check_writes = ordered && mode == 3;
         if ordered {
             self.window = None;
@@ -5982,8 +6008,7 @@ impl State {
             kind == DISPATCH,
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
-        );
-        unsafe {
+        );        unsafe {
             list.list.ExecuteIndirect(
                 &signature,
                 max,
