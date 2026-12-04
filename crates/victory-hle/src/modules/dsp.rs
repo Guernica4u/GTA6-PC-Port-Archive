@@ -34,7 +34,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -187,13 +187,14 @@ pub(crate) struct Stream {
 }
 
 /// What a stream shares with the DSP thread ([`dsp_thread`]): the status
-/// block the title polls (where activation told it), the convolution for
-/// the shapes [`conv`] knows, and how many of its commands that thread has
-/// yet to finish.
+/// block the title polls (where activation told it), and the convolution
+/// for the shapes [`conv`] knows (`convolves`). Deactivation takes the
+/// convolution out under its lock, so a command the thread runs after that
+/// writes nothing into the title's buffers.
 pub(crate) struct Shared {
     status: UnsafeCell<Status>,
-    conv: Option<Mutex<conv::Convolver>>,
-    pending: AtomicU32,
+    convolves: bool,
+    conv: Mutex<Option<conv::Convolver>>,
 }
 
 // SAFETY: the status block is only written through `volatile` stores (by
@@ -220,7 +221,8 @@ impl Shared {
 }
 
 /// A convolution command for the DSP thread: its input copied at
-/// submission, its output the title's buffer.
+/// submission (not-finite samples as silence), its output the title's
+/// buffer (or none: the block still enters the convolution).
 struct Job {
     shared: Arc<Shared>,
     input: Option<Box<[f32]>>,
@@ -231,19 +233,27 @@ struct Job {
 }
 
 // SAFETY: `output` is the title's block for this command, which it reads
-// only once the command is complete, and deactivation waits for it.
+// only once the command is complete; it is written under the stream's
+// convolution lock, which deactivation takes before the stream goes.
 unsafe impl Send for Job {}
 
 impl Job {
     fn run(self) {
-        if let Some(conv) = &self.shared.conv {
-            let mut conv = conv.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: see `Job`'s `Send`.
-            let output = unsafe { std::slice::from_raw_parts_mut(self.output, self.samples) };
-            conv.run(self.input.as_deref(), self.gains[0], output, self.gains[1]);
+        {
+            let mut conv = self.shared.conv.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(conv) = conv.as_mut() {
+                let mut scratch = Vec::new();
+                let output: &mut [f32] = if self.output.is_null() {
+                    scratch.resize(self.samples, 0.0);
+                    &mut scratch
+                } else {
+                    // SAFETY: see `Job`'s `Send`.
+                    unsafe { std::slice::from_raw_parts_mut(self.output, self.samples) }
+                };
+                conv.run(self.input.as_deref(), self.gains[0], output, self.gains[1]);
+            }
         }
         self.shared.complete(self.ticket);
-        self.shared.pending.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -456,6 +466,18 @@ pub(crate) extern "system" fn XDspActivate(
     let conv = (kind == CONVOLUTION && channels == 1 && frames as usize == conv::N && reverb_on())
         .then(|| conv::Convolver::new(response))
         .flatten();
+    if let Some(c) = &conv
+        && let Some(what) = c.unlike_the_layout()
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                ir_floats,
+                what,
+                "audio DSP: a response not as the layout reads them"
+            );
+        });
+    }
     tracing::debug!(
         kind,
         options,
@@ -487,8 +509,8 @@ pub(crate) extern "system" fn XDspActivate(
                 reserved: 0,
                 result: S_OK,
             }),
-            conv: conv.map(Mutex::new),
-            pending: AtomicU32::new(0),
+            convolves: conv.is_some(),
+            conv: Mutex::new(conv),
         }),
     });
     // SAFETY: checked non-null.
@@ -505,24 +527,23 @@ pub(crate) extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // Its commands still on the DSP thread write the title's buffers: wait
-    // for them (each is well under a millisecond).
-    let began = std::time::Instant::now();
-    while stream.shared.pending.load(Ordering::Acquire) > 0 {
-        if began.elapsed() > std::time::Duration::from_millis(500) {
-            tracing::warn!("audio DSP: a stream deactivated with commands still running");
-            break;
-        }
-        std::thread::yield_now();
-    }
+    // A command of its own the DSP thread runs from now on writes nothing:
+    // the title may free or reuse its buffers (one running now finishes
+    // first, well under a millisecond).
+    stream
+        .shared
+        .conv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
 
-/// `VICTORY_DSP_REVERB=0`: convolutions are not computed (speaker filters
-/// pass, rooms are dry), as before they were.
+/// `VICTORY_DSP_REVERB=0`: convolutions are not computed; speaker filters,
+/// by their shape, pass their input through louder and rooms are dry.
 fn reverb_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -592,12 +613,18 @@ pub(crate) extern "system" fn XDspSubmitCommand(
         unsafe { ticket.write(next) };
     }
     let samples = (stream.frames * stream.channels) as usize;
-    if shared.conv.is_some() && !command.output.is_null() {
+    // Every command of a convolving stream goes to the DSP thread, so its
+    // tickets complete in order.
+    if shared.convolves {
         let gains = command.gains;
         note_gains(gains);
         // SAFETY: the title's input buffer holds one block of the stream.
-        let input = (!command.input.is_null())
-            .then(|| unsafe { std::slice::from_raw_parts(command.input, samples) }.into());
+        let input = (!command.input.is_null()).then(|| {
+            unsafe { std::slice::from_raw_parts(command.input, samples) }
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .collect()
+        });
         let job = Job {
             shared: shared.clone(),
             input,
@@ -606,7 +633,6 @@ pub(crate) extern "system" fn XDspSubmitCommand(
             gains,
             ticket: next,
         };
-        shared.pending.fetch_add(1, Ordering::AcqRel);
         match dsp_thread() {
             Some(thread) => {
                 if let Err(e) = thread.send(job) {
@@ -723,6 +749,8 @@ pub(crate) mod conv {
         im: Vec<f32>,
         acc_re: Vec<f32>,
         acc_im: Vec<f32>,
+        /// What of the response is not as the layout reads them, if any.
+        unlike: Option<&'static str>,
     }
 
     impl Convolver {
@@ -737,10 +765,13 @@ pub(crate) mod conv {
             if parts == 0 || !blocks.iter().all(|v| v.is_finite()) {
                 return None;
             }
+            let h_re: Vec<f32> = blocks.iter().step_by(2).copied().collect();
+            let h_im: Vec<f32> = blocks.iter().skip(1).step_by(2).copied().collect();
+            let unlike = unlike_the_layout(&h_re, &h_im, parts);
             Some(Convolver {
                 parts,
-                h_re: blocks.iter().step_by(2).copied().collect(),
-                h_im: blocks.iter().skip(1).step_by(2).copied().collect(),
+                h_re,
+                h_im,
                 x_re: vec![0.0; parts * N],
                 x_im: vec![0.0; parts * N],
                 x_live: vec![false; parts],
@@ -750,7 +781,14 @@ pub(crate) mod conv {
                 im: vec![0.0; M],
                 acc_re: vec![0.0; N],
                 acc_im: vec![0.0; N],
+                unlike,
             })
+        }
+
+        /// What of the response is not as the layout reads them: none of the
+        /// title's responses so far (all 27 of one play).
+        pub(crate) fn unlike_the_layout(&self) -> Option<&'static str> {
+            self.unlike
         }
 
         /// One block: `input` (none is silence) times `gain_in`, convolved,
@@ -827,6 +865,29 @@ pub(crate) mod conv {
                 *o = r * scale;
             }
         }
+    }
+
+    /// Checks two things the layout counts on: bin 0 has no imaginary part
+    /// (a packed real transform would keep the Nyquist bin there), and the
+    /// first half of block 0 is silent (else it would act as a pre-echo
+    /// within the block, and the output would not be the same at every
+    /// time).
+    fn unlike_the_layout(h_re: &[f32], h_im: &[f32], parts: usize) -> Option<&'static str> {
+        if (0..parts).any(|k| h_im[k * N] != 0.0) {
+            return Some("bin 0 has an imaginary part (a packed Nyquist bin?)");
+        }
+        let (mut re, mut im) = (vec![0f32; M], vec![0f32; M]);
+        re[0] = h_re[0];
+        for b in 1..N {
+            re[b] = h_re[b];
+            im[b] = h_im[b];
+            re[M - b] = h_re[b];
+            im[M - b] = -h_im[b];
+        }
+        fft().run(&mut re, &mut im, true);
+        let energy = |r: &[f32]| r.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+        let (first, all) = (energy(&re[..N]), energy(&re));
+        (all > 0.0 && first > all / 100.0).then_some("the first half of block 0 is not silent")
     }
 
     #[cfg(test)]
@@ -1018,6 +1079,118 @@ pub(crate) mod conv {
             println!("{} blocks: {us:.1} µs a block of 21.3 ms", c.parts);
         }
 
+        /// A command with no output still goes through the DSP thread, so
+        /// tickets complete in order, and its block still counts; samples
+        /// that are not finite come in as silence; deactivation takes the
+        /// convolution away from commands that follow.
+        #[test]
+        fn commands_complete_in_order_and_survive_bad_input() {
+            use super::super::*;
+            let mut base = vec![0u8; 0x10_0000];
+            let mut dsp = std::ptr::null_mut();
+            assert_eq!(
+                XDspConnectWithMaximumStreamLimit(
+                    base.as_mut_ptr().cast(),
+                    0x10_0000,
+                    24,
+                    0x80,
+                    1,
+                    &mut dsp
+                ),
+                S_OK
+            );
+            let ir = laid_out(&[1.0, 1.0]);
+            let desc = StreamDesc {
+                kind: CONVOLUTION,
+                options: 0,
+                frames: N as u32,
+                channels: 1,
+                ir_floats: ir.len() as u32,
+                ir: ir.as_ptr(),
+            };
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            let mut x = vec![0.25f32; 3 * N];
+            x[N + 5] = f32::NAN;
+            x[N + 6] = f32::INFINITY;
+            let mut y = vec![9f32; 3 * N];
+            let mut tickets = Vec::new();
+            for b in 0..3 {
+                let command = Command {
+                    gains: [1.0, 1.0],
+                    input: x[b * N..].as_ptr(),
+                    // The middle block's output is not asked for.
+                    output: if b == 1 {
+                        std::ptr::null_mut()
+                    } else {
+                        y[b * N..].as_mut_ptr()
+                    },
+                    reserved: 0,
+                };
+                let mut ticket = 0;
+                assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+                tickets.push(ticket);
+            }
+            let began = std::time::Instant::now();
+            let mut seen = 0;
+            loop {
+                // SAFETY: the stream's status block.
+                let done = unsafe { std::ptr::read_volatile(&raw const (*status).completed) };
+                assert!(done >= seen, "completed went back from {seen} to {done}");
+                seen = done;
+                if done == tickets[2] {
+                    break;
+                }
+                assert!(began.elapsed().as_secs() < 5, "never completed");
+                std::thread::yield_now();
+            }
+            assert!(
+                y[N..2 * N].iter().all(|&v| v == 9.0),
+                "an output not asked for was written"
+            );
+            // The block after the one with no output sees its last sample.
+            assert!((y[2 * N] - 0.5).abs() < 1e-4, "{}", y[2 * N]);
+            assert!(y.iter().all(|v| v.is_finite()));
+            assert_eq!(XDspDeactivate(stream), S_OK);
+            assert_eq!(XDspDisconnect(dsp), S_OK);
+        }
+
+        /// A response as the layout reads them says nothing; one with sound in
+        /// the first half of block 0, or an imaginary bin 0, says what.
+        #[test]
+        fn a_response_unlike_the_layout_is_named() {
+            let h: Vec<f32> = (0..3000)
+                .map(|i| ((i & !1) as f32 / -700.0).exp())
+                .collect();
+            assert_eq!(
+                Convolver::new(&laid_out(&h)).unwrap().unlike_the_layout(),
+                None
+            );
+            // Block 0 as the spectrum of its whole window: sound in its first half.
+            let mut early = laid_out(&h);
+            let (mut re, mut im) = (vec![0f32; M], vec![0f32; M]);
+            re[..N].fill(0.5);
+            fft().run(&mut re, &mut im, false);
+            for b in 0..N {
+                early[2 * b] = re[b];
+                early[2 * b + 1] = im[b];
+            }
+            assert!(
+                Convolver::new(&early)
+                    .unwrap()
+                    .unlike_the_layout()
+                    .is_some()
+            );
+            let mut packed = laid_out(&h);
+            packed[1] = 0.25;
+            assert!(
+                Convolver::new(&packed)
+                    .unwrap()
+                    .unlike_the_layout()
+                    .is_some()
+            );
+        }
+
         #[test]
         fn no_response_or_one_not_finite_is_refused() {
             assert!(Convolver::new(&[]).is_none());
@@ -1107,7 +1280,8 @@ mod tests {
         );
         // One block whose energy is all early: a speaker filter, which passes.
         let ir = vec![0.25f32; 0x800];
-        // Stereo convolution with option 2, as the title asks for.
+        // A stereo convolution with option 2: not computed (the title's are
+        // mono, 1024 frames), so the speaker rule applies.
         let desc = StreamDesc {
             kind: CONVOLUTION,
             options: 2,
