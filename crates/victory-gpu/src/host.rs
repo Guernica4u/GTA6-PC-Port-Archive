@@ -326,13 +326,47 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Cadence in ms between slices of an already-open time-sliced texture sweep
+/// (`VICTORY_SWEEP_BUDGET_MS`): 50 ms under VRAM pressure, 200 ms otherwise.
+fn sweep_lap_cadence_ms(emergency: bool) -> u64 {
+    if emergency { 50 } else { 200 }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 fn sweep() {
     // The in-place probe and census, if asked for.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
+    if crate::resource::lap_open() {
+        // Keep once-a-second non-texture maintenance running on schedule while
+        // a multi-slice texture sweep lap is open.
+        let last = LAST.load(Ordering::Relaxed);
+        if now >= last + 1000
+            && LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::check();
+            crate::pool::room(host().and_then(|h| h.video_memory()));
+            crate::pipeline::trim_library();
+            crate::shadow::let_go_idle();
+            crate::texture::let_go_idle();
+        }
+        let lap_spaced = sweep_lap_cadence_ms(crate::resource::vram_emergency());
+        let lap_at = LAP_AT.load(Ordering::Relaxed);
+        if now >= lap_at + lap_spaced
+            && LAP_AT
+                .compare_exchange(lap_at, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::resource::let_go_idle();
+        }
+        return;
+    }
     let last = LAST.load(Ordering::Relaxed);
     if now < last + 1000
         || LAST
@@ -348,6 +382,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    if crate::resource::lap_open() {
+        LAP_AT.store(now, Ordering::Relaxed);
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -987,6 +1024,12 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sweep_lap_cadence_speeds_up_on_emergency() {
+        assert_eq!(super::sweep_lap_cadence_ms(false), 200);
+        assert_eq!(super::sweep_lap_cadence_ms(true), 50);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]

@@ -63,8 +63,12 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
+| `VICTORY_RESIDENCY_BUDGET_MS` | unset | 0.2 to 50.0 | Wall-time cap in ms for the per-run prepare+place loop of each page residency pass (before the final kernel kick; runs at least one run per pass for forward progress). Off by default |
+| `VICTORY_RESIDENCY_HYSTERESIS` | unset | 0, 1 | Tracks per-pool CPU re-touch rate and throttles speculative watch/seen promotions on non-write-combined pools above 50% CPU touch-back (after 64 samples; counters halve every 128 busy ticks when >=256 or throttled so pools can recover). Off by default |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
+| `VICTORY_POOL_MOVE_MB` | `128` | 8 to 4096 | Rate limit in MiB/s for `VICTORY_POOL_MOVE=1` texture block draining |
+| `VICTORY_SWEEP_BUDGET_MS` | unset | 0.1 to 50.0 | Wall-time cap in ms per idle texture sweep slice; spreads gather, retirement, and pool-move work across submissions (candidate sorting runs once between gather and retirement; open laps continue every 200 ms, or 50 ms under VRAM pressure, while once-a-second non-texture maintenance continues on schedule and `keep.room` restarts on the next sweep once a lap completes). Off by default |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
