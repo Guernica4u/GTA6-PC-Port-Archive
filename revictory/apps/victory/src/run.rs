@@ -291,6 +291,15 @@ pub fn run(
         save_profile,
         saves_dir.display()
     );
+    // Last run's saves kept before this one touches them: a launch is the
+    // only moment the layer knows a session is about to start.
+    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
+        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+        }
+    }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
@@ -369,7 +378,10 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe {
+            victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
+            victory_loader::watchdog::apply_asked(image.base(), size, &hash);
+        }
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
     // VICTORY_RECOMP_RING / VICTORY_RECOMP_READBACK): replaces hot

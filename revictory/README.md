@@ -1,8 +1,6 @@
-# ReVIctory
-
-A native Windows compatibility layer for running Xbox Series titles on PC from files
-you supply yourself — built for **high-framerate AMD RDNA 3/4 performance and visual
-accuracy**, with **auto-detected NVIDIA RTX (Wave32) support** in active development.
+<p align="center">
+  <img src=".github/assets/hero.svg" alt="ReVIctory — Native Windows x64 Compatibility Layer" width="880" />
+</p>
 
 > **Legal notice & asset policy:** This repository contains **no copyrighted game
 > files, proprietary code, encryption keys, assets, or DRM circumvention tools**.
@@ -105,9 +103,9 @@ accuracy**, with **auto-detected NVIDIA RTX (Wave32) support** in active develop
    - **Windows 10:** Accept the automatic Agility SDK 1.621.0 prompt if shown.
    - **Pagefile < 32 GB:** Click the Home pagefile banner if you want the launcher to
      configure a 32 GB+ pagefile for you.
-4. **Warm the cache:** Click **WARM FIRST** (or **Translate** → **Warm Used** in
-   *Game & Tools*). This pre-translates shaders into the packed cache and compiles used
-   pipelines in persistent worker processes.
+4. **Warm the cache:** Click **WARM FIRST** on the **Play** hub (or **Translate Shaders**
+   → **Warm Used** under **Settings → Game & Cache**). This pre-translates shaders into
+   the packed cache and compiles used pipelines in persistent worker processes.
 5. **Click PLAY:** GPU vendor (AMD/NVIDIA) and VRAM tier defaults are applied
    automatically.
 
@@ -133,33 +131,49 @@ running.
 
 ## The launcher
 
-Running `victory.exe` with no arguments opens the **Tactical Slate** launcher (`v0.5.0`),
-which stays in sync with `scripts\play.ps1` (enforced by a unit test). Use `Q`/`E` to
-switch tabs, `Enter` to play, and `Esc` to return Home or close.
+<p align="center">
+  <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.5.0 Layout" width="880" />
+</p>
 
-- **Single standalone executable:** Both AMD FidelityFX 2.4.0 and NVIDIA Streamline
-  2.14.1 DLLs are zlib-compressed inside `victory.exe` and verified via BLAKE3 on extract.
-- **Auto hardware detection:** Automatically detects AMD vs NVIDIA GPUs (click the
-  top-right GPU pill on multi-GPU systems to switch `VICTORY_D3D12_ADAPTER`), hides
-  NVIDIA-only DLSS options on AMD, and defaults **≤ 8 GB VRAM GPUs to Series S**.
-- **Built-in environment helpers:** Automatic **Windows 10 D3D12 Agility SDK 1.621.0**
-  detection & one-click installer, plus **Windows Pagefile** detection (`REG_MULTI_SZ`,
-  `REG_SZ`, `REG_EXPAND_SZ`) and guided/automatic 32 GB+ setup.
-- **Warm cache gate:** Shows **WARM FIRST** until shaders are translated and used
-  pipelines are warmed, with an embedded progress bar and Cancel support.
+Running `victory.exe` with no arguments opens the frameless **Tactical Slate** launcher
+(`v0.5.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
+with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), `Enter`
+(launch), and `Esc` (return to Play or close).
 
-| Tab | What is in it |
-|---|---|
-| **Home** | Active launch profile summary, detected GPU & VRAM tier, NVIDIA WIP notice (on NVIDIA GPUs), and low-pagefile warning pill |
-| **Graphics** | Output resolution & **Hor+ Ultrawide**, upscaler profile (**Native AA**, **Quality**, **Balanced**, **Performance**, **Ultra Performance**), upscaler engine (**AMD FSR 4**, **AMD FSR 3.1**, **NVIDIA DLSS** on NVIDIA), frame generation (**FSR 4**, **FSR 3.1**, **DLSS FG 2x/3x/4x + Reflex** on NVIDIA), frame cap, **Series X / Series S** profile, borderless fullscreen, ray tracing, and **PC High quality preset** |
-| **Performance** | Fast renderer, streaming limits, software page table, logging, **Extra GPU optimizations**, **In-place memory** (`ID3D12Device13`), **Worker threads**, **Safe settings**, **Restore defaults**, and custom semicolon-separated `VICTORY_*` overrides |
-| **Save Profiles** | Create, switch, rename, and isolate local save profiles (also switchable in-game via the Account Picker) |
-| **Game & Tools** | Title executable picker, auto translate-and-warm toggle, **Skip starting intro**, **Translate** / **Warm Used** / **Warm All**, **Open logs folder**, and **Pagefile setup** helper |
+- **Top command bar:** Displays `v0.5.0`, the 3 primary tabs (**Play**, **Settings**,
+  **Profiles**), and a clickable **GPU selector pill** that auto-detects AMD vs NVIDIA,
+  hides NVIDIA-only DLSS options on AMD, defaults **≤ 8 GB VRAM GPUs to Series S**, and
+  switches `VICTORY_D3D12_ADAPTER` on multi-GPU systems.
+- **Play (Hero Hub):** Full-bleed stage with a 4-column telemetry strip (**Active Save
+  Profile** + quick manage, **Display & Upscaler** summary, **System Health** for pagefile
+  & cache status, and an embedded progress bar with Cancel) above the **WARM FIRST / PLAY**
+  action bar.
+- **Settings (4-page left rail + inline contextual help + shared bottom launch dock):**
+  - **Display & Output:** Output resolution presets (`720p` → `5K2K`, `16:10`, `21:9`,
+    `32:9`, `Native`), Hor+ Ultrawide toggle, frame cap (`30`/`40`/`60`/Uncapped),
+    borderless fullscreen, Series X / Series S profile, and a live 4-column **Active
+    Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `Shader Cache`).
+  - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
+    `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
+    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x/3x/4x` on NVIDIA), ray
+    tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
+  - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
+    advanced toggles (fast renderer, streaming limits, software page table, extra GPU
+    optimizations, in-place memory `ID3D12Device13`, logging), live **Windows Pagefile**
+    health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
+    **Launch Overrides**.
+  - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
+    auto-prepare toggles, live **Translated Shaders** & **Used Pipelines** cards,
+    **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
+- **Profiles:** Create, switch, rename, and delete isolated local save profiles (also
+  switchable in-game via the Account Picker).
+- **Standalone & zero-setup helpers:** Embeds zlib-compressed AMD FidelityFX 2.4.0 and
+  NVIDIA Streamline 2.14.1 DLLs (BLAKE3-verified on extract) and automatically probes
+  **Windows 10 D3D12 Agility SDK 1.621.0** on startup/launch with a one-click installer.
 
-Shared settings (upscaler profile/version, frame generation, frame cap) persist in
-`%LOCALAPPDATA%\revictory\overlay.txt`; launcher-specific preferences persist in
-`%LOCALAPPDATA%\revictory\launcher.txt`. Inherited `VICTORY_*` environment variables are
-cleared before launch to match `play.ps1`.
+Shared settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`, launcher preferences in
+`%LOCALAPPDATA%\revictory\launcher.txt`, and inherited `VICTORY_*` variables are cleared
+before launch to match `play.ps1`.
 
 ---
 
@@ -266,6 +280,10 @@ Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
 
 ## Upscaling and frame generation (AMD FSR & NVIDIA DLSS)
 
+<p align="center">
+  <img src=".github/assets/upscaling.svg" alt="Upscaling and Frame Generation Matrix" width="880" />
+</p>
+
 Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 2.14.1**
 (DLSS Super Resolution / DLAA + DLSS Frame Generation + Reflex) are bundled inside
 `victory.exe` and extracted to `%LOCALAPPDATA%\revictory\` on first use (override with
@@ -282,14 +300,6 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
 ```
 
-| Profile | Series X render → output (4K) | Series S render → output (1080p) |
-|---|---|---|
-| `native` | 3840×2160 → 3840×2160 *(FSR Native AA / DLAA)* | 1920×1080 → 1920×1080 *(FSR Native AA / DLAA)* |
-| `quality` | 2560×1440 → 3840×2160 | 1280×720 → 1920×1080 |
-| `balanced` | 2258×1270 → 3840×2160 | 1129×635 → 1920×1080 |
-| `performance` | 1920×1080 → 3840×2160 | 960×540 → 1920×1080 |
-| `ultra-performance` | 1280×720 → 3840×2160 | 640×360 → 1920×1080 |
-
 - **HUD-less frame generation (`VICTORY_FRAMEGEN_HUDLESS`, on by default):** Keeps text
   and the minimap out of interpolation. In **Series S** mode, the UI sits on a separate
   overlay plane, so both FidelityFX and DLSS frame generation use the base display plane
@@ -303,6 +313,10 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 ---
 
 ## Streaming & graphics memory
+
+<p align="center">
+  <img src=".github/assets/memory-tiers.svg" alt="VRAM Residency Tiers and Memory Architecture" width="880" />
+</p>
 
 - **Software page table (default):** Tracks the title's 64 KiB page remaps in user space
   and maps pages lazily on touch instead of paying up to 2 ms per Windows virtual-memory
@@ -366,6 +380,10 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 ---
 
 ## How it works
+
+<p align="center">
+  <img src=".github/assets/architecture.svg" alt="ReVIctory Architecture Pipeline" width="880" />
+</p>
 
 ReVIctory loads the title's executable directly into a Windows x64 process, answers its
 console OS/runtime calls, and translates its graphics and shaders to native PC Direct3D 12:

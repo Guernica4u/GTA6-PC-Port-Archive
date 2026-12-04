@@ -823,7 +823,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 60_000);
+        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 180_000);
         // Past it: the longest idle ones, enough to come down.
         assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
@@ -834,7 +834,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 20_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 120_000);
         assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
         assert_eq!(super::ram_idle_for(None, true), 10_000);
         let gib = 1024 * 1024 * 1024;

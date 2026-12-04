@@ -3309,10 +3309,6 @@ pub(crate) fn let_go_idle() {
     title_census();
     if title && !empties_only {
         shrink_held(most);
-    } else if crate::vram::title_frees()
-        && memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 70)
-    {
-        shrink_held(64 << 20);
     }
     let mut by_age: Vec<(usize, Option<u64>)> = Vec::new();
     let mut as_backed: std::collections::HashMap<usize, crate::vram::Backing> = std::collections::HashMap::new();
@@ -3427,42 +3423,14 @@ pub(crate) fn let_go_idle() {
         let filled = fills(&r.desc);
         let written = crate::texture::host_wrote(at);
         if !filled || written {
-            // Reclaim idle placed targets/UAVs whose title backing pages are
-            // completely unmapped and held by nothing (no slot, no list).
-            if r.host.placed.load(Relaxed)
-                && crate::host::long_ago(used, 30_000, IDLE_FRAMES)
-                && !r.data().is_null()
-                && crate::texture::mapped_bytes(r.data().cast_const(), 64 << 10) == 0
-            {
-                let gone = {
-                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = made.as_ref().is_some_and(|(host, _)| {
-                        std::sync::Arc::strong_count(host) == 1
-                            && crate::host::references(&host.texture) == 1
-                            && crate::host::long_ago(r.host.used.load(Relaxed), 30_000, IDLE_FRAMES)
-                    });
-                    if idle {
-                        crate::texture::unstage(at as This);
-                        made.take()
-                    } else {
-                        None
-                    }
-                };
-                if let Some((host, _)) = gone {
-                    went += 1;
-                    bytes += host.bytes;
-                    given += host.bytes;
-                    crate::host::retire(host);
-                }
-            }
             return true;
         }
         let age_due = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
         // Even below the 85% VRAM line (where `idle_ms` is minutes), reclaim
         // textures whose title memory is completely unmapped (`Backing::Gone`)
-        // once idle >= 5 s: the title already freed them, they can never be
+        // once idle >= 15 s: the title already freed them, they can never be
         // rendered again, and they count 1:1 against both VRAM and OS commit.
-        let check_gone = !age_due && !drain && crate::vram::title_frees() && crate::host::long_ago(used, 5_000, IDLE_FRAMES);
+        let check_gone = !age_due && !drain && crate::vram::title_frees() && crate::host::long_ago(used, 15_000, IDLE_FRAMES);
         if !age_due && !check_gone {
             return true;
         }
@@ -3474,7 +3442,7 @@ pub(crate) fn let_go_idle() {
                     && if age_due {
                         crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     } else {
-                        crate::host::long_ago(r.host.used.load(Relaxed), 5_000, IDLE_FRAMES)
+                        crate::host::long_ago(r.host.used.load(Relaxed), 15_000, IDLE_FRAMES)
                             && title_backing(r, host) == crate::vram::Backing::Gone
                     }
             });

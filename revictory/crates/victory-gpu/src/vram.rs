@@ -97,9 +97,8 @@ fn lines() -> (u64, u64) {
     });
     if target.is_none() && room.is_none() && gap_on() {
         return match crate::host::dedicated_vram_mb() {
-            1..=8192 => (78, 86),
-            8193..=12288 => (80, 88),
-            12289..=16896 => (75, 85),
+            1..=8192 => (80, 88),
+            8193..=12288 => (82, 90),
             _ => lines_for(None, None, true),
         };
     }
@@ -1095,9 +1094,9 @@ mod tests {
     #[test]
     fn under_the_line_the_rule_of_before_with_only_usable_room_free() {
         // 10,000 MB of 15,000: under 90 %; with 3,000 usable, 7,000 by the
-        // rule of before: under 85 %, kept sixty seconds.
+        // rule of before: under 85 %, kept three minutes.
         let p = plan(15_000 * MB, 10_000 * MB, 3_000 * MB, 0, 0, 90);
-        assert_eq!(p, Plan { idle_ms: 60_000, most: u64::MAX, drain: false, empties_only: false });
+        assert_eq!(p, Plan { idle_ms: 180_000, most: u64::MAX, drain: false, empties_only: false });
         // Holes in sparse blocks are not usable: 13,000 is past 85 % of
         // 15,000, under the line of 13,500.
         let p = plan(15_000 * MB, 13_000 * MB, 0, 0, 0, 90);

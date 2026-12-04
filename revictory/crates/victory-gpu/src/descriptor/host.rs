@@ -4016,7 +4016,7 @@ impl HostHeap {
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         const AWAY_MS: u64 = 3000;
-        const AWAY_PRESSURED_MS: u64 = 1000;
+        const AWAY_PRESSURED_MS: u64 = 1500;
         static WAIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let explicit = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok())
@@ -4845,14 +4845,6 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` as it is before its view is made: a null
-    /// view of the kind it held, or the gray stand-in ([`waits_gray`]). Under
-    /// its lock ([`Made`]).
-    /// Unmakes title slots whose `kept` buffer resource pointer lies in
-    /// `targets` (idle loose window buffers). Safe for concurrent draws:
-    /// `unmake` writes a null descriptor and retires the old COM reference so
-    /// in-flight GPU work finishes before drop, and any future draw remakes the
-    /// slot transparently via `mirror`.
     /// Title buffer slot `index`'s backing memory is completely unmapped
     /// (`mapped_bytes == 0`): unmake the slot immediately so `HostHeap::kept`
     /// releases its loose window buffer reference via `retire_resource`.
@@ -4870,25 +4862,6 @@ impl HostHeap {
             return true;
         }
         false
-    }
-
-    pub(crate) fn unpin_buffers(&self, targets: &std::collections::HashSet<usize>) -> usize {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        let n = (self.count as usize).min(self.kept.len());
-        let mut unmade = 0usize;
-        for slot in 0..n {
-            let raw = self.kept[slot].load(Relaxed) as usize;
-            if raw == 0 || !targets.contains(&raw) {
-                continue;
-            }
-            let idx = slot as u32;
-            let _made = self.made.lock(idx);
-            if self.kept[slot].load(Acquire) as usize == raw {
-                self.unmake(idx);
-                unmade += 1;
-            }
-        }
-        unmade
     }
 
     fn unmake(&self, index: u32) {

@@ -52,12 +52,13 @@ pub(crate) fn block() -> u64 {
     *SIZE.get_or_init(|| block_for(std::env::var("VICTORY_POOL_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok())))
 }
 
-/// [`block`] for a setting in MiB: 16, 32 or 64, 16 by default (less
-/// fragmentation than 32/64 MiB blocks).
+/// [`block`] for a setting in MiB: 16, 32 or 64, 32 by default (balances
+/// fragmentation against sparse-block repack churn on 16+ GB cards; 8–12 GB
+/// cards can override with `VICTORY_POOL_BLOCK_MB=16`).
 fn block_for(mb: Option<u64>) -> u64 {
     match mb {
         Some(mb @ (16 | 32 | 64)) => mb << 20,
-        _ => 16 << 20,
+        _ => 32 << 20,
     }
 }
 
@@ -209,10 +210,11 @@ fn tight(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, len: u64) -> u64 {
     if info.SizeInBytes == u64::MAX || info.Alignment != small.Alignment { 0 } else { info.SizeInBytes }
 }
 
-/// Milliseconds until a piece given back is used again (COM drop already waits
-/// for `host::retire` + `bury_lag`, so 500 ms is plenty of extra safety margin
-/// without pinning hundreds of MB of staging/texture blocks).
-const REST: u64 = 500;
+/// Milliseconds until a piece given back is used again. (It was three
+/// frames, a tenth of a second while the title shows a loading screen at 30
+/// a second, with up to 18 submissions in the air; keeping 2.5 s prevents
+/// placed-resource VRAM aliasing corruption under stalls or bindless reads.)
+const REST: u64 = 2500;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -223,7 +225,7 @@ pub(crate) const fn on() -> bool {
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
-/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
+/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 6;
 /// 0: none, and new blocks are used at once, as before).
 ///
 /// A page fault of lists already on the card, in a texture made the same
@@ -237,7 +239,7 @@ pub(crate) const fn on() -> bool {
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *AHEAD.get_or_init(|| {
-        let default = if matches!(crate::host::dedicated_vram_mb(), 1..=8192) { 0 } else { 2 };
+        let default = if matches!(crate::host::dedicated_vram_mb(), 1..=8192) { 0 } else { 6 };
         std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
     })
 }
@@ -1549,12 +1551,12 @@ mod tests {
 
     #[test]
     fn the_block_size_is_one_of_three() {
-        assert_eq!(block_for(None), 16 << 20);
+        assert_eq!(block_for(None), 32 << 20);
         assert_eq!(block_for(Some(32)), 32 << 20);
         assert_eq!(block_for(Some(16)), 16 << 20);
         assert_eq!(block_for(Some(64)), 64 << 20);
-        assert_eq!(block_for(Some(48)), 16 << 20);
-        assert_eq!(block_for(Some(8)), 16 << 20);
+        assert_eq!(block_for(Some(48)), 32 << 20);
+        assert_eq!(block_for(Some(8)), 32 << 20);
         assert_eq!(spare_kept(BLOCK), SPARE_KEPT);
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
         // The room kept as spares is bounded by `spare_kept(size)` (128 MiB).

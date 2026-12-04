@@ -68,6 +68,8 @@ pub use tls::{image_tls_index, is_redirected_load, is_tls_load, redirect_code, s
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
+pub mod watchdog;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

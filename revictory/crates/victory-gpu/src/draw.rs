@@ -1607,12 +1607,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             return None;
         }
         let handle = heap.handle(index)?;
-        // If the buffer's title memory was unmapped by the title's streamer,
-        // unmake the descriptor slot and drop it from `BufferSweep.ranges` so
-        // dead multi-GB loose windows are not kept pinned and refreshed forever.
+        // If the buffer's title memory was unmapped by the title's streamer
+        // (and is not GPU-only reserved memory), unmake the descriptor slot
+        // and drop it from `BufferSweep.ranges` so dead multi-GB loose windows
+        // are not kept pinned and refreshed forever.
         if let Some(peek) = crate::descriptor::view(handle)
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&peek)
             && len > 0
+            && !crate::watch::gpu_only(address as usize, (address + len) as usize)
             && crate::texture::mapped_bytes(address as *const u8, len.min(256 << 10) as usize) == 0
             && (len <= (256 << 10) || crate::texture::mapped_bytes(address as *const u8, len as usize) == 0)
         {

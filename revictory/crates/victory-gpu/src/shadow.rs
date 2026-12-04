@@ -4073,22 +4073,22 @@ fn trimmed(start: u64, len: u64, low: u64, end: u64, unsized_ask: bool) -> [u64;
 
 /// With more than this many bytes of windows, those unused for
 /// [`window_idle_s`] go.
-pub(crate) const WINDOWS_MANY: u64 = 1024 << 20;
+pub(crate) const WINDOWS_MANY: u64 = 3072 << 20;
 
 /// How long a window must have been unused to go while there are more than
-/// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`, 15;
+/// [`WINDOWS_MANY`] bytes of them, in seconds (`VICTORY_WINDOW_IDLE_S`, 60;
 /// 0: by free memory alone).
 pub(crate) fn window_idle_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 8 } else { 15 };
+        let default = if crate::residency::limited_host_ram() { 25 } else { 60 };
         std::env::var("VICTORY_WINDOW_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
     })
 }
 
-const WINDOWS_A_TURN: usize = 128;
-const WINDOWS_TURN_MS: u64 = 1_000;
-const RETAKEN_MOST: usize = 16;
+const WINDOWS_A_TURN: usize = 32;
+const WINDOWS_TURN_MS: u64 = 2_000;
+const RETAKEN_MOST: usize = 8;
 
 /// The windows [`window_idle_s`] let go, when each did (ms), and when such
 /// were asked for again lately; until when none goes.
@@ -4298,47 +4298,6 @@ pub(crate) fn let_go_idle() {
     );
     if vram_idle.is_some() {
         flush_caches(5_000);
-    }
-    // Unpin stale descriptor-heap slots (`HostHeap::kept`) holding idle loose
-    // windows that no list or bindless pass has touched recently: `unmake`
-    // writes a null descriptor and retires the old resource safely, allowing
-    // the next sweep to free multi-GB dead window buffers.
-    if loose_bytes > WINDOWS_MANY || vram_idle.is_some() {
-        static UNPIN_AT: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let last = UNPIN_AT.load(Ordering::Relaxed);
-        if now >= last + 3_000 && UNPIN_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            let unpin_ms = idle_ms.max(15_000);
-            let targets: std::collections::HashSet<usize> = {
-                use windows::core::Interface;
-                let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-                let mut set = std::collections::HashSet::new();
-                for (key, s) in map.iter() {
-                    if !own_key(key, s) {
-                        continue;
-                    }
-                    let wait = if s.mapped || s.card.is_some() {
-                        vram_idle.map_or(unpin_ms, |v| unpin_ms.min(v.max(10_000)))
-                    } else {
-                        unpin_ms
-                    };
-                    if !crate::host::long_ago(s.used.load(Ordering::Relaxed), wait, IDLE_FRAMES) {
-                        continue;
-                    }
-                    let keys = if window_reuse() { keys_of(&map, s).len() } else { 1 };
-                    if Arc::strong_count(s) == keys && crate::host::references(&s.buffer) > 1 {
-                        set.insert(s.buffer.as_raw() as usize);
-                        if set.len() >= 256 {
-                            break;
-                        }
-                    }
-                }
-                set
-            };
-            if !targets.is_empty() {
-                crate::descriptor::unpin_idle_buffers(&targets);
-            }
-        }
     }
     // First check under a shared read lock whether any window is even
     // eligible to be let go; in steady state none is, so avoiding
@@ -8834,15 +8793,15 @@ mod window_tests {
         assert_eq!(window_idle_ms(300_000, 8_368 << 20, 0), 300_000);
         // A turn at a time; what comes back stops it for a minute.
         let mut ruled = super::Ruled::default();
-        assert!(ruled.turn(1_000) && !ruled.turn(1_999) && ruled.turn(2_000));
-        ruled.gone.extend((0..35).map(|i| ((i, 1), 2_000)));
-        assert!(!ruled.made((99, 1), 3_000), "never let go");
-        assert!((0..16).all(|i| ruled.made((i, 1), 3_000)));
-        assert!(!ruled.made((0, 1), 3_000), "once");
-        assert!(ruled.turn(4_000), "sixteen are borne");
-        assert!(ruled.made((16, 1), 13_001) && ruled.turn(14_000), "those of ten seconds ago do not count");
-        assert!((17..33).all(|i| ruled.made((i, 1), 13_002)));
-        assert!(!ruled.turn(73_001) && ruled.turn(73_002));
+        assert!(ruled.turn(1_000) && !ruled.turn(2_999) && ruled.turn(3_000));
+        ruled.gone.extend((0..20).map(|i| ((i, 1), 3_000)));
+        assert!(!ruled.made((99, 1), 4_000), "never let go");
+        assert!((0..8).all(|i| ruled.made((i, 1), 4_000)));
+        assert!(!ruled.made((0, 1), 4_000), "once");
+        assert!(ruled.turn(5_000), "eight are borne");
+        assert!(ruled.made((8, 1), 14_001) && ruled.turn(15_000), "those of ten seconds ago do not count");
+        assert!((9..17).all(|i| ruled.made((i, 1), 14_002)));
+        assert!(!ruled.turn(74_001) && ruled.turn(74_002));
     }
 
     /// A tail runs from the ask's page to the end of its 4 MiB cell, and an
