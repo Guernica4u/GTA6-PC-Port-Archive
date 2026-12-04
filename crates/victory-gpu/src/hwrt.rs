@@ -2506,14 +2506,14 @@ fn packed_extent(header: u64) -> Option<u64> {
     (version == 6 && nodes > 0 && len <= EXTENT_MOST).then_some(len)
 }
 
-/// Whether what a size slot holds can be the compacted size of a structure
-/// whose source has `source` bytes: not nothing, not past any structure's,
-/// and no more than the source's where those are known (compacting does not
-/// grow one; a slot the title has used again for another structure may hold
-/// anything).
-#[cfg(test)]
-fn copy_size_trusted(size: u64, source: Extent) -> bool {
-    size != 0 && size <= EXTENT_MOST && (!source.exact || size <= source.bytes)
+/// Whether `size` can be the bytes of a structure that has `most` at most:
+/// not nothing, not past any structure's, and no more than `most` where
+/// that is known. `most` is what the title's builder said a build of that
+/// shape needs at most, or the bytes of a copy's source (a copy does not
+/// grow one). `VICTORY_HW_RT_REUSE` judges no write whose header says more
+/// ([`reuse_step`]): bytes holding something else by then may say anything.
+fn size_trusted(size: u64, most: Extent) -> bool {
+    size != 0 && size <= EXTENT_MOST && (!most.exact || size <= most.bytes)
 }
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`.
@@ -4574,8 +4574,12 @@ fn reuse_on() -> bool {
 /// dropped as they landed (a later write's header landed first); 11 older
 /// ones found that no longer stood (nothing dropped), 12 writes over their
 /// own copy's source (not judged); 13 us in the step, 14 its longest (us),
-/// 15 copies asked of a source dropped here (a failure).
-static REUSE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// 15 copies asked of a source dropped here (a failure); 16 extents past
+/// what their write can have at most (not judged: [`size_trusted`]), 17
+/// extents that had such a most to be held against, 18 headers landed
+/// after a later write's at their address was noted (not noted, nothing
+/// dropped for them).
+static REUSE: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// The header of one BLAS write, copied back by its list: `wrote` is set
 /// by the list's step ([`HwRtManager::heads_step`]) when the write stands
@@ -4585,6 +4589,9 @@ struct HeadTicket {
     serial: u64,
     /// A copy's source (0: none).
     src: u64,
+    /// The most bytes the title's builder said a build of this shape needs
+    /// ([`TITLE_SIZES`]; 0: not known, a rehydrate, or a copy).
+    most: u64,
     slot: Slot,
     wrote: AtomicU64,
 }
@@ -4601,7 +4608,13 @@ impl Drop for HeadHold {
             && let Some(mgr) = manager()
         {
             let header = mgr.size_at(t.slot.0);
-            mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).push(HeadBack { va: t.va, wrote, src: t.src, header });
+            mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).push(HeadBack {
+                va: t.va,
+                wrote,
+                src: t.src,
+                most: t.most,
+                header,
+            });
         }
     }
 }
@@ -4612,6 +4625,7 @@ struct HeadBack {
     va: u64,
     wrote: u64,
     src: u64,
+    most: u64,
     header: u64,
 }
 
@@ -4631,6 +4645,10 @@ struct Landed {
     own: bool,
     /// It shares bytes with its own copy's source (not judged).
     source: bool,
+    /// A later write's header at its own address was noted before: it is
+    /// not noted, and nothing is told (no noted write shares a byte with
+    /// the later one's, so none was found before it).
+    late: bool,
 }
 
 /// The bytes of the writes whose headers landed, by address: no two share a
@@ -4658,6 +4676,7 @@ impl Reuse {
             if a == va {
                 if s.wrote > wrote {
                     // (Its header landed after a later write's there.)
+                    out.late = true;
                     return out;
                 }
             } else if a == src {
@@ -4723,8 +4742,20 @@ pub(crate) fn reuse_step() {
                 continue;
             };
             count(6, 1);
+            // The most it can have: a copy's source's bytes, where its
+            // header was noted; a build's, what the title's builder said.
+            let most = match h.src {
+                0 => (h.most != 0).then_some(h.most),
+                src => book.spans.get(&src).map(|s| s.bytes),
+            };
+            count(17, u64::from(most.is_some()));
+            if !size_trusted(bytes, Extent::of(most)) {
+                count(16, 1);
+                continue;
+            }
             let landed = book.landed(h.va, bytes, h.wrote, h.src);
             count(12, u64::from(landed.source));
+            count(18, u64::from(landed.late));
             let mut victims = landed.older;
             if landed.own {
                 victims.push((h.va, h.wrote));
@@ -4766,11 +4797,13 @@ pub(crate) fn reuse_step() {
 }
 
 /// The report's line of [`REUSE`].
-fn reuse_line(r: &[u64; 16], spans: usize, waiting: usize, first_missing: Option<u64>) -> String {
+fn reuse_line(r: &[u64; 19], spans: usize, waiting: usize, first_missing: Option<u64>) -> String {
     format!(
         "hardware RT title bytes written again (VICTORY_HW_RT_REUSE; since the start): headers asked for after a \
          write {} (no copy of title memory there {}, no slot {}), landed {} (of a write no longer at its address {}, \
-         no structure's header {}), extents known {} (noted now {spans}, waiting for a card point {waiting}). \
+         no structure's header {}), extents known {} (noted now {spans}, waiting for a card point {waiting}), of \
+         them held against the most their write can have {} and past it, not judged, {}; landed after a later \
+         write's at their address {}. \
          Structures the title wrote another over, dropped: {} ({} MB of host structures), of them as their own \
          header landed {}; older ones no longer standing {}; writes over their own source (not judged) {}. CHECK \
          (must be 0): copies asked of a source dropped here {}, updates asked of one dropped here (built in full) \
@@ -4783,6 +4816,9 @@ fn reuse_line(r: &[u64; 16], spans: usize, waiting: usize, first_missing: Option
         r[4],
         r[5],
         r[6],
+        r[17],
+        r[16],
+        r[18],
         r[7],
         r[8] >> 20,
         r[10],
@@ -6105,7 +6141,7 @@ pub(crate) fn report_line(frames: f64) {
             (book.spans.len(), (missing != 0).then(|| book.dropped.get(&first).copied().unwrap_or(0)))
         };
         let waiting = mgr.heads.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let r: [u64; 16] = std::array::from_fn(|i| REUSE[i].load(Ordering::Relaxed));
+        let r: [u64; 19] = std::array::from_fn(|i| REUSE[i].load(Ordering::Relaxed));
         tracing::info!("{}", reuse_line(&r, spans, waiting, was_dropped));
     }
     let line = format!(
@@ -7137,13 +7173,14 @@ impl HwRtManager {
     }
 
     /// `VICTORY_HW_RT_REUSE`, right after the commands of BLAS `writes`
-    /// (console address, host structure's serial, a copy's source or 0) in
+    /// (console address, host structure's serial, a copy's source or 0, the
+    /// most bytes a build has or 0) in
     /// `list`: the 8 bytes at each address, as the title's builder left
     /// them at this place in the card's order, copied into a slot read
     /// back. The tickets, held by the list; its step tells each its write
     /// ([`HwRtManager::heads_step`]). A write with no copy of title memory
     /// at its address or no slot gets none (counted: it is never judged).
-    fn head_tickets(&self, list: &HostList, writes: &[(u64, u64, u64)]) -> Vec<Arc<HeadTicket>> {
+    fn head_tickets(&self, list: &HostList, writes: &[(u64, u64, u64, u64)]) -> Vec<Arc<HeadTicket>> {
         if !reuse_on() || writes.is_empty() {
             return Vec::new();
         }
@@ -7151,7 +7188,7 @@ impl HwRtManager {
         let mut tickets = Vec::with_capacity(writes.len());
         // SAFETY: an open list (the copies wait for the builder's writes).
         unsafe { l.ResourceBarrier(&[uav_barrier()]) };
-        for &(va, serial, src) in writes {
+        for &(va, serial, src, most) in writes {
             REUSE[0].fetch_add(1, Ordering::Relaxed);
             let Some(shadow) = crate::shadow::find(va, 8) else {
                 REUSE[1].fetch_add(1, Ordering::Relaxed);
@@ -7167,7 +7204,7 @@ impl HwRtManager {
             // SAFETY: an open list; the copy of title memory and the
             // readback page live and kept on it, 8 bytes inside both.
             unsafe { l.CopyBufferRegion(&readback, off, &shadow.buffer, shadow.offset(va), 8) };
-            let ticket = Arc::new(HeadTicket { va, serial, src, slot, wrote: AtomicU64::new(0) });
+            let ticket = Arc::new(HeadTicket { va, serial, src, most, slot, wrote: AtomicU64::new(0) });
             list.hold(Box::new(HeadHold(ticket.clone())));
             tickets.push(ticket);
         }
@@ -8502,10 +8539,24 @@ impl HwRtManager {
         if !events.is_empty() {
             // (`VICTORY_HW_RT_REUSE`: the header of each structure written,
             // as the title's builder left it here.)
-            let writes: Vec<(u64, u64, u64)> = events
+            // (With the most bytes the title's builder said each build
+            // needs, where it was asked: a header saying more is not
+            // believed.)
+            let most = |va: u64| -> u64 {
+                if !reuse_on() {
+                    return 0;
+                }
+                let Some(b) = builds.iter().map(|p| &p.req).find(|b| b.dest_va == va && !b.is_tlas && !b.is_rehydrate)
+                else {
+                    return 0;
+                };
+                let key = size_key(1, b.flags, b.num_descs, &b.geometries);
+                TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
+            };
+            let writes: Vec<(u64, u64, u64, u64)> = events
                 .iter()
                 .filter_map(|e| match e {
-                    Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0)),
+                    Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0, most(*va))),
                     _ => None,
                 })
                 .collect();
@@ -9238,7 +9289,7 @@ impl HwRtManager {
         // (`VICTORY_HW_RT_REUSE`: the header of the copy, as the title's
         // builder left it here.)
         let heads =
-            if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va)]) } else { Vec::new() };
+            if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va, 0)]) } else { Vec::new() };
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
             if let Some(mgr) = manager() {
@@ -12044,17 +12095,17 @@ mod tests {
         assert_eq!(named_after(10_000, 10_001 + NAMED_GRACE_MS), Some(true));
     }
 
-    /// The compacted size of a copy is taken from its source's slot only
-    /// when the slot can hold one; the slot is the build's request for that
-    /// size.
+    /// A size is believed only when it can be one: not nothing, not past
+    /// any structure's, not past the most its write can have where that is
+    /// known. The compacted-size slot is the build's request for that size.
     #[test]
-    fn a_copy_s_size_is_its_source_s_slot_s_when_that_can_be_one() {
-        assert!(copy_size_trusted(0x400, exact(0x1000)));
-        assert!(copy_size_trusted(0x1000, exact(0x1000)));
-        assert!(!copy_size_trusted(0x1001, exact(0x1000)), "compacting does not grow one");
-        assert!(copy_size_trusted(0x1001, FLOOR), "the source's bytes not known: no bound from them");
-        assert!(!copy_size_trusted(0, FLOOR));
-        assert!(!copy_size_trusted(EXTENT_MOST + 1, FLOOR));
+    fn a_size_past_the_most_its_write_can_have_is_not_believed() {
+        assert!(size_trusted(0x400, exact(0x1000)));
+        assert!(size_trusted(0x1000, exact(0x1000)));
+        assert!(!size_trusted(0x1001, exact(0x1000)), "compacting does not grow one");
+        assert!(size_trusted(0x1001, FLOOR), "the source's bytes not known: no bound from them");
+        assert!(!size_trusted(0, FLOOR));
+        assert!(!size_trusted(EXTENT_MOST + 1, FLOOR));
         let request = |dest_buffer, info_type| XboxPostbuildDesc { dest_buffer, info_type, _pad: 0 };
         assert_eq!(compacted_slot(&[]), 0);
         assert_eq!(compacted_slot(&[request(0x50, 3), request(0x60, 0), request(0x70, 0)]), 0x60);
@@ -12186,7 +12237,7 @@ mod tests {
         assert_eq!(book.spans.len(), 3);
         // Over the end of the first and the start of the third.
         let landed = book.landed(0x13c0, 0x80, 4, 0);
-        assert_eq!(landed, Landed { older: vec![(0x1000, 1), (0x1400, 3)], own: false, source: false });
+        assert_eq!(landed, Landed { older: vec![(0x1000, 1), (0x1400, 3)], ..Landed::default() });
         assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x13c0, 0x2000]);
         assert_eq!(book.spans[&0x13c0], Span { bytes: 0x80, wrote: 4 });
     }
@@ -12198,7 +12249,7 @@ mod tests {
         let mut book = Reuse::default();
         book.landed(0x13c0, 0x80, 4, 0);
         let landed = book.landed(0x1300, 0x100, 2, 0);
-        assert_eq!(landed, Landed { older: vec![], own: true, source: false });
+        assert_eq!(landed, Landed { own: true, ..Landed::default() });
         assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x13c0]);
         // One ending where the later one starts shares no byte with it.
         assert_eq!(book.landed(0x1300, 0xc0, 3, 0), Landed::default());
@@ -12213,10 +12264,16 @@ mod tests {
         book.landed(0x2000, 0x400, 2, 0);
         assert_eq!(book.landed(0x2000, 0x800, 5, 0), Landed::default());
         assert_eq!(book.spans[&0x2000], Span { bytes: 0x800, wrote: 5 });
-        assert_eq!(book.landed(0x2000, 0x40, 3, 0), Landed::default());
+        assert_eq!(book.landed(0x2000, 0x40, 3, 0), Landed { late: true, ..Landed::default() });
         assert_eq!(book.spans[&0x2000], Span { bytes: 0x800, wrote: 5 });
+        // (Nothing noted can reach into the later one's bytes from below,
+        // so a late one has no older ones to tell: one that would is not
+        // noted itself.)
+        assert_eq!(book.landed(0x1f00, 0x140, 1, 0), Landed { own: true, ..Landed::default() });
+        assert_eq!(book.landed(0x2000, 0x40, 4, 0), Landed { late: true, ..Landed::default() });
+        assert_eq!(book.spans.keys().copied().collect::<Vec<_>>(), [0x2000]);
         let landed = book.landed(0x2700, 0x200, 6, 0x2000);
-        assert_eq!(landed, Landed { older: vec![], own: false, source: true });
+        assert_eq!(landed, Landed { source: true, ..Landed::default() });
         assert_eq!(book.spans.len(), 2);
         // Freed title memory: nothing noted there.
         book.forget(0x2000, 0x2700);
