@@ -82,10 +82,4 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
-# Maximum optimization for compute-heavy workloads (GPU translation,
-# residency, shader translation). Builds slower than `release` but runs
-# faster: `cargo build --profile perf -p victory`.
-[profile.perf]
-inherits = "release"
-lto = "fat"
-codegen-units = 1
+
