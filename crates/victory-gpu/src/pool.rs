@@ -15,7 +15,7 @@
 //! host texture goes (an object of ours the texture holds says so), a
 //! staging buffer's when the last list that recorded its copy is reset.
 //!
-//! Through with it is said by the clock ([`REST`]: staging buffers, and a
+//! Through with it is said by the clock ([`REST`] for staging buffers and a
 //! card that is not running), and for a texture's piece by the fence: every
 //! submission that may still read it finished [`FENCE_LAG`] submissions ago
 //! ([`Pool::by_fence`]). By the clock alone, a texture let go to give its
@@ -95,7 +95,7 @@ fn spares(memory: Option<[u64; 4]>) -> usize {
 const REST: u64 = 5000;
 
 /// Shorter quarantine for [`STAGING`] pieces. A staging piece comes back
-/// with the last list that names it, which has finished by then, so the
+/// with the last list that names it (which has usually finished by then), so the
 /// clock alone only has to cover lists recorded but not yet sent: 250 ms
 /// lets upload-heap blocks be reused and retired sooner during streaming
 /// bursts, where 5 s would hold the GTT.
