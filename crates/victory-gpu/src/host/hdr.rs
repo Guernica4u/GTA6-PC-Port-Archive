@@ -14,9 +14,18 @@ use windows::core::Interface;
 
 use super::host;
 
-/// Whether HDR presentation is asked for (`VICTORY_HDR=1`).
+/// Whether HDR presentation is asked for (read once): `VICTORY_HDR` (`1`
+/// on, `0` off), else what the menu saved (`hdr`), else off.
 pub(crate) fn hdr_enabled() -> bool {
-    crate::switch::on("VICTORY_HDR")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| asked(std::env::var("VICTORY_HDR").ok().as_deref(), crate::overlay::saved("hdr").as_deref()))
+}
+
+fn asked(variable: Option<&str>, saved: Option<&str>) -> bool {
+    match variable.map(str::trim) {
+        Some(v) if !v.is_empty() => v != "0",
+        _ => saved.is_some_and(|v| v.trim() == "1"),
+    }
 }
 
 /// The swap chain shows an HDR colour space (PQ or scRGB).
@@ -238,6 +247,16 @@ mod tests {
         assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
         assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
         assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    }
+
+    #[test]
+    fn the_variable_goes_before_what_the_menu_saved() {
+        assert!(asked(Some("1"), None));
+        assert!(!asked(Some("0"), Some("1")));
+        assert!(asked(None, Some("1")));
+        assert!(asked(Some(""), Some("1")));
+        assert!(!asked(None, Some("0")));
+        assert!(!asked(None, None));
     }
 
     #[test]

@@ -438,6 +438,8 @@ pub(crate) struct MenuState {
     /// `quality`, `balanced`, `performance`) and version (`3`, `4`), read
     /// from the saved settings once.
     pub(crate) fsr_next: Option<(String, String)>,
+    /// HDR output for the next start, read from the saved settings once.
+    pub(crate) hdr_next: Option<bool>,
     /// Optional filter on the Dev tab's launch variables list.
     pub(crate) env_filter: String,
     /// Last hovered or clicked item key on the active tab.
@@ -491,6 +493,7 @@ impl Default for MenuState {
             title_edits: Vec::new(),
             content_height: 0.0,
             fsr_next: None,
+            hdr_next: None,
             env_filter: String::new(),
             selected_key: String::new(),
             selected_tab: Tab::default(),
@@ -2046,6 +2049,36 @@ fn entry_row_by_name(ui: &mut egui::Ui, state: &mut MenuState, name: &str, subti
 // Tab 1: Display (Framerate Cap Dropdown, Upscaler, Frame Gen, Live PostFX)
 // ============================================================================
 
+/// The HDR output switch for the next start (saved as `hdr`).
+fn hdr_row(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    let was = *state.hdr_next.get_or_insert_with(|| super::saved("hdr").is_some_and(|v| v.trim() == "1"));
+    let mut on = was;
+    let active = glass_row(
+        ui,
+        state,
+        "display.hdr",
+        "HDR output",
+        Some(("Needs Windows HDR on for the display", DIM)),
+        Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
+        on,
+        |ui| {
+            vice_toggle(ui, &mut on);
+        },
+    );
+    if active {
+        *inspector = InspectorInfo {
+            title: "HDR Output".to_owned(),
+            body: "Presents the game in HDR10 on the next launch when Windows HDR is on for the display. The game's interface and this overlay are shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits).".to_owned(),
+            reset_entry: None,
+        };
+    }
+    if on != was {
+        super::save("hdr", if on { "1" } else { "0" });
+        tracing::info!(on, "menu: HDR output for the next start");
+        state.hdr_next = Some(on);
+    }
+}
+
 fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspector: &mut InspectorInfo) {
     let dlss_active = crate::dlss::dlss_ready();
     let active_upscaler = super::upscaler().unwrap_or_else(|| {
@@ -2184,6 +2217,8 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         tracing::info!("menu: FSR for the next start = {} (version {})", picked.0, picked.1);
         state.fsr_next = Some(picked);
     }
+
+    hdr_row(ui, state, inspector);
 
     section_label(ui, "Post-Processing");
     for e in crate::live::entries().iter().filter(|e| e.group == "Post-processing") {
