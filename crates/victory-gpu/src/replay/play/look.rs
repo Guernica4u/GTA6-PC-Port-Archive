@@ -214,6 +214,11 @@ pub fn flow(
                         line(&format!("{here}:{n} {c:?} pso {pso} {name}"));
                         if !compute {
                             line(&format!("  targets {targets}"));
+                            if let Some(p) = pipelines.get(&pso) {
+                                for text in state_lines(&p.parts) {
+                                    line(&text);
+                                }
+                            }
                         }
                         for ((graphics, param), (text, values)) in &binds {
                             if *graphics == compute {
@@ -250,6 +255,157 @@ pub fn flow(
         }
     }
     Ok(())
+}
+
+/// A graphics pipeline's blending, sample mask, rasterizer state, and depth
+/// and stencil, as they were given to the device (the numbers are D3D12's).
+/// A part that is shorter than its kind's structure is left out.
+fn state_lines(parts: &[wire::Part]) -> Vec<String> {
+    fn read<T: Copy>(data: &[u8]) -> Option<T> {
+        // SAFETY: the length is checked; the types read are plain D3D12
+        // structures of numbers, which any bytes are a value of.
+        (data.len() >= size_of::<T>())
+            .then(|| unsafe { data.as_ptr().cast::<T>().read_unaligned() })
+    }
+    /// What `D3D12_RASTERIZER_DESC1` and `D3D12_RASTERIZER_DESC2` start with.
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct RasterizerStart {
+        fill: i32,
+        cull: i32,
+        ccw: i32,
+        bias: f32,
+        clamp: f32,
+        slope: f32,
+        clip: i32,
+    }
+    fn face(f: &D3D12_DEPTH_STENCILOP_DESC) -> [i32; 4] {
+        [
+            f.StencilFailOp.0,
+            f.StencilDepthFailOp.0,
+            f.StencilPassOp.0,
+            f.StencilFunc.0,
+        ]
+    }
+    fn face_1(f: &D3D12_DEPTH_STENCILOP_DESC1) -> String {
+        format!(
+            "{:?} read {:#x} write {:#x}",
+            [
+                f.StencilFailOp.0,
+                f.StencilDepthFailOp.0,
+                f.StencilPassOp.0,
+                f.StencilFunc.0,
+            ],
+            f.StencilReadMask,
+            f.StencilWriteMask
+        )
+    }
+    let rasterizer = |fill: i32, cull: i32, ccw: bool, bias: String, clip: bool| {
+        format!("  rasterizer fill {fill} cull {cull} ccw {ccw} bias {bias} clip {clip}")
+    };
+    let mut lines = Vec::new();
+    for part in parts {
+        let wire::Part::Plain { kind, data } = part else {
+            continue;
+        };
+        let data = &data.0[..];
+        match *kind {
+            8 => {
+                let Some(b) = read::<D3D12_BLEND_DESC>(data) else {
+                    continue;
+                };
+                lines.push(format!(
+                    "  blend alpha-to-coverage {} independent {}",
+                    b.AlphaToCoverageEnable.as_bool(),
+                    b.IndependentBlendEnable.as_bool()
+                ));
+                for (i, t) in b.RenderTarget.iter().enumerate() {
+                    if t.BlendEnable.as_bool()
+                        || t.LogicOpEnable.as_bool()
+                        || t.RenderTargetWriteMask != 15
+                    {
+                        lines.push(format!(
+                            "    rt{i} blend {} colour {}*src {} {}*dst, alpha {}*src {} {}*dst, logic {} {}, mask {:#x}",
+                            t.BlendEnable.as_bool(),
+                            t.SrcBlend.0,
+                            t.BlendOp.0,
+                            t.DestBlend.0,
+                            t.SrcBlendAlpha.0,
+                            t.BlendOpAlpha.0,
+                            t.DestBlendAlpha.0,
+                            t.LogicOpEnable.as_bool(),
+                            t.LogicOp.0,
+                            t.RenderTargetWriteMask
+                        ));
+                    }
+                }
+            }
+            9 => {
+                if let Some(m) = read::<u32>(data) {
+                    lines.push(format!("  sample mask {m:#x}"));
+                }
+            }
+            10 => {
+                if let Some(r) = read::<D3D12_RASTERIZER_DESC>(data) {
+                    lines.push(rasterizer(
+                        r.FillMode.0,
+                        r.CullMode.0,
+                        r.FrontCounterClockwise.as_bool(),
+                        format!(
+                            "{} {} {}",
+                            r.DepthBias, r.DepthBiasClamp, r.SlopeScaledDepthBias
+                        ),
+                        r.DepthClipEnable.as_bool(),
+                    ));
+                }
+            }
+            // The later forms start alike, with the first one's fields in its
+            // order and the bias as a float; they differ after these.
+            27 | 28 => {
+                if let Some(r) = read::<RasterizerStart>(data) {
+                    lines.push(rasterizer(
+                        r.fill,
+                        r.cull,
+                        r.ccw != 0,
+                        format!("{} {} {}", r.bias, r.clamp, r.slope),
+                        r.clip != 0,
+                    ));
+                }
+            }
+            // The second form starts with the first one's fields.
+            11 | 21 => {
+                if let Some(d) = read::<D3D12_DEPTH_STENCIL_DESC>(data) {
+                    lines.push(format!(
+                        "  depth {} write {} func {} stencil {} read {:#x} write {:#x} front {:?} back {:?}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        d.StencilReadMask,
+                        d.StencilWriteMask,
+                        face(&d.FrontFace),
+                        face(&d.BackFace)
+                    ));
+                }
+            }
+            // The third has the masks with each face.
+            26 => {
+                if let Some(d) = read::<D3D12_DEPTH_STENCIL_DESC2>(data) {
+                    lines.push(format!(
+                        "  depth {} write {} func {} stencil {} front {} back {}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        face_1(&d.FrontFace),
+                        face_1(&d.BackFace)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 fn half(b: &[u8]) -> f32 {
@@ -536,5 +692,122 @@ mod tests {
             [0.0, 1.0, 0.0, 0.0]
         );
         assert!(texel(54, &[1, 0x7c])[0].is_nan());
+    }
+
+    fn plain<T>(kind: i32, value: &T) -> wire::Part {
+        // SAFETY: a value's own bytes, as the recorder's `plain` takes them.
+        let bytes =
+            unsafe { std::slice::from_raw_parts((&raw const *value).cast::<u8>(), size_of::<T>()) };
+        wire::Part::Plain {
+            kind,
+            data: wire::Blob(bytes.to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_pipelines_state_is_named() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 15;
+        blend.RenderTarget[1] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: 7,
+            ..Default::default()
+        };
+        for t in &mut blend.RenderTarget[2..] {
+            t.RenderTargetWriteMask = 15;
+        }
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            FrontCounterClockwise: true.into(),
+            DepthBias: -4,
+            SlopeScaledDepthBias: 1.5,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let op = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            StencilEnable: true.into(),
+            StencilReadMask: 0xff,
+            StencilWriteMask: 0x0f,
+            FrontFace: op,
+            BackFace: op,
+        };
+        let parts = [
+            wire::Part::Root { root: 3 },
+            plain(8, &blend),
+            plain(9, &0xffff_fff0u32),
+            plain(10, &rasterizer),
+            plain(11, &depth),
+            // Too short for its kind: left out.
+            plain(10, &0u32),
+            plain(16, &40u32),
+        ];
+        assert_eq!(
+            state_lines(&parts),
+            [
+                "  blend alpha-to-coverage false independent false",
+                "    rt1 blend true colour 5*src 1 6*dst, alpha 2*src 1 1*dst, logic false 0, mask 0x7",
+                "  sample mask 0xfffffff0",
+                "  rasterizer fill 3 cull 3 ccw true bias -4 0 1.5 clip true",
+                "  depth true write 0 func 7 stencil true read 0xff write 0xf front [1, 1, 3, 8] back [1, 1, 3, 8]",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_later_forms_of_a_pipelines_state_are_named() {
+        let rasterizer = D3D12_RASTERIZER_DESC2 {
+            FillMode: D3D12_FILL_MODE_WIREFRAME,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthBias: 0.25,
+            DepthBiasClamp: 2.0,
+            ..Default::default()
+        };
+        let op = D3D12_DEPTH_STENCILOP_DESC1 {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_ZERO,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_EQUAL,
+            StencilReadMask: 0x80,
+            StencilWriteMask: 0,
+        };
+        let depth = D3D12_DEPTH_STENCIL_DESC2 {
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+            StencilEnable: true.into(),
+            FrontFace: op,
+            BackFace: op,
+            ..Default::default()
+        };
+        let first = D3D12_RASTERIZER_DESC1 {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_FRONT,
+            FrontCounterClockwise: true.into(),
+            SlopeScaledDepthBias: -1.0,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state_lines(&[plain(27, &first), plain(28, &rasterizer), plain(26, &depth)]),
+            [
+                "  rasterizer fill 3 cull 2 ccw true bias 0 0 -1 clip true",
+                "  rasterizer fill 2 cull 1 ccw false bias 0.25 2 0 clip false",
+                "  depth false write 0 func 2 stencil true front [1, 2, 1, 3] read 0x80 write 0x0 back [1, 2, 1, 3] read 0x80 write 0x0",
+            ]
+        );
     }
 }

@@ -108,3 +108,21 @@ victory replay compare-xbox capture-1 xbox-frames --out comparison
   `replay --pixel` to follow a final copy back to an intermediate texture.
   Writes of identical values are not observable.
 - Image comparison works from the PNGs even when GPU replay is unavailable.
+
+### What a recorded frame's draws have bound
+
+```sh
+victory replay capture-1 --flow 3..7 --flow-draws
+```
+
+- `--flow <lists>` reads the capture alone (no GPU is needed) and names, for
+  each dispatch of those lists, the pipeline, the root arguments and what lies
+  in the heap slots its constants lead to. `--flow-draws` adds the draws, with
+  their targets.
+- Each draw is followed by its pipeline's state as it was given to the device:
+  blending (per target where it is on or the write mask is not 15), sample
+  mask, rasterizer state, and depth and stencil. The numbers are D3D12's own
+  (`D3D12_BLEND`, `D3D12_COMPARISON_FUNC`, `D3D12_STENCIL_OP`, ...).
+- Two draws that should look alike and do not can be compared line by line:
+  a missing blend, another depth function or a cull mode shows here before
+  the shaders have to be read.
