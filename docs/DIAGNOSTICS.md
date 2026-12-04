@@ -85,6 +85,23 @@ frame time.
 The arena update prelude batches independent page updates by default.
 Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
 
+### What a capture holds of a buffer
+
+```sh
+victory replay capture-1 --bytes 412 --bytes 97:1f0:40
+```
+
+- `--bytes <resource>[:<at>:<bytes>]` reads the capture's files alone (no GPU
+  is needed). The resource is a buffer's number as `--flow` and `--listing`
+  name it; `at` and `bytes` are hexadecimal, 0 and 80 if left out.
+- It writes the buffer's contents at the frame's start and what the CPU had
+  changed in it by each submission. Each piece comes with how many of its
+  dwords are not zero, and the dwords of the window asked for as hex and as
+  floats (48 at most).
+- Use it to tell a buffer the title never filled from one whose bytes were
+  lost on the way: constants that are zero in the capture were zero before
+  the replay or the host touched them.
+
 ### Compare an Xbox frame with a VIctory recording
 
 Compare a completed `VICTORY_RECORD` capture with Xbox frame PNGs:

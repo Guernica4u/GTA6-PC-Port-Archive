@@ -153,6 +153,12 @@ pub(crate) struct Replay {
     /// Only write what the dispatches of these lists have bound (`3..7`).
     #[arg(long)]
     flow: Option<String>,
+    /// Only write what the capture holds of these buffers, read from its
+    /// files: `<resource>[:<at>:<bytes>]` (repeatable; the resource's number
+    /// as --flow names it, `at` and `bytes` hexadecimal, 0 and 80 if left
+    /// out).
+    #[arg(long)]
+    bytes: Vec<String>,
     /// With --flow: draws too.
     #[arg(long)]
     flow_draws: bool,
@@ -255,6 +261,20 @@ fn range(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// `<resource>[:<at>:<bytes>]`, the last two hexadecimal: 0 and 0x80 if left
+/// out.
+fn buffer_window(text: &str) -> Option<(u32, u64, u64)> {
+    let hex = |p: &str| u64::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok();
+    let mut parts = text.split(':');
+    let res = parts.next()?.trim().parse().ok()?;
+    let window = match (parts.next(), parts.next(), parts.next()) {
+        (None, ..) => (0, 0x80),
+        (Some(at), Some(bytes), None) => (hex(at)?, hex(bytes)?),
+        _ => return None,
+    };
+    Some((res, window.0, window.1))
+}
+
 /// Two numbers with `by` between them.
 fn pair(text: &str, by: char) -> Option<(u32, u32)> {
     let (a, b) = text.split_once(by)?;
@@ -284,6 +304,15 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&folder, lists, &mut |line| println!("{line}"));
+    }
+    if !r.bytes.is_empty() {
+        let mut what = Vec::new();
+        for text in &r.bytes {
+            what.push(buffer_window(text).with_context(|| {
+                format!("--bytes {text}: not <resource> or <resource>:<at>:<bytes>")
+            })?);
+        }
+        return play::look::bytes(&folder, &what, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
@@ -567,6 +596,17 @@ fn retranslate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_buffers_window_is_read() {
+        use super::buffer_window;
+        assert_eq!(buffer_window("12"), Some((12, 0, 0x80)));
+        assert_eq!(buffer_window("12:40:100"), Some((12, 0x40, 0x100)));
+        assert_eq!(buffer_window(" 7 : 0x1f0 : 0x8 "), Some((7, 0x1f0, 8)));
+        for bad in ["", "x", "12:40", "12:40:", "12:g:8", "12:40:8:1", "0x12"] {
+            assert_eq!(buffer_window(bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn xbox_comparison_and_legacy_pixel_replay_have_distinct_arguments() {
         use clap::Parser;
