@@ -1027,7 +1027,19 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        let state = read32(action + 0x158);
+
+        // if in menu, use bit 3 to allow input on override save menu and certain storyline menus, otherwise use old detection logic
+        let eligible = if in_menu_now(base) {
+            state & (2 | 8) != 0
+        } else {
+            state & 2 != 0
+        };
+
+        if !eligible
+            || read32(action + 4) == 0
+            || read(action + 8) == 0
+        {
             continue;
         }
         let entry = read(read(action + 8));
