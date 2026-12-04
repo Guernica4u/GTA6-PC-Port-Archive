@@ -176,8 +176,10 @@ fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
 /// 0 requests kept, 1 builds skipped, 2 updates skipped, 3 top-level builds
 /// skipped, 4 rehydrates skipped, 5 copies kept, 6 copies skipped,
 /// 7 requests lost, 8 builder dispatches dropped (since the last line),
-/// 9 calls the title's export was given in more than one part.
-static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// 9 calls the title's export was given in more than one part,
+/// 10 dispatches that read title memory by address with the switch on
+/// ([`walked`]).
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
@@ -260,8 +262,9 @@ pub(crate) fn report(frames: f64) {
     let real = with(|l| l.real.len());
     tracing::info!(
         "lean builder: requests kept {} (they ask a size), skipped builds {} / updates {} / top-level {} / \
-         rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), calls given in parts {}, real \
-         structures {real}; per frame {dropped:.0} builder dispatches dropped",
+         rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), dispatches that read title memory \
+         by address {} (a picture loss if not 0), calls given in parts {}, real structures {real}; per frame \
+         {dropped:.0} builder dispatches dropped",
         c(0),
         c(1),
         c(2),
@@ -270,14 +273,18 @@ pub(crate) fn report(frames: f64) {
         c(5),
         c(6),
         c(7),
+        c(10),
         c(9),
     );
 }
 
-/// Dispatches that read title memory by address while the switch is on:
-/// a program that walks structures the builder no longer makes.
-pub(crate) fn walked(per_frame: f64) {
-    if on() && per_frame > 0.0 {
+/// `dispatches` read title memory by address over `frames` frames while the
+/// switch is on: a program that walks structures the builder no longer
+/// makes. Counted for the report line as well as said.
+pub(crate) fn walked(dispatches: u64, frames: f64) {
+    if on() && dispatches > 0 {
+        count(10, dispatches);
+        let per_frame = dispatches as f64 / frames.max(1.0);
         tracing::error!(
             per_frame,
             "lean builder: dispatches read title memory by address (a program not lifted walks structures the \
