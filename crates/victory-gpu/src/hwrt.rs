@@ -7923,6 +7923,9 @@ mod tests {
     #[test]
     fn structures_are_cut_from_blocks_by_how_long_they_live() {
         use crate::pool::Lived;
+        // (Without `VICTORY_HW_RT_PACK`, whatever the environment the tests
+        // run in says: `lived` reads the switch.)
+        let lived = |origin| lived_when(origin, false);
         assert_eq!(lived(Origin::Built), Some(Lived::Short));
         assert_eq!(lived(Origin::Rehydrated), Some(Lived::Short));
         for origin in [Origin::Updatable, Origin::Copied, Origin::Compacted] {
