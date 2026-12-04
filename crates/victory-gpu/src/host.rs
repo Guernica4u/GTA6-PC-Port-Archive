@@ -5231,34 +5231,40 @@ impl HostList {
         }
     }
 
-    /// As [`HostList::move_copy`], using a barrier-supplied before hint when
-    /// this copy has not yet been touched in the current command list.
-    pub(crate) fn barrier_move(
+    /// Validates and applies a batch of resource-scoped texture barrier state
+    /// transitions/UAVs atomically under the `states` lock.
+    ///
+    /// Returns `false` (without mutating `states`) if any copy is untracked in
+    /// this list, rejects the before/after state under `legal_for`, or has a
+    /// current tracked state different from `expected_before`. Never invents a
+    /// vacant state entry from a guest `before_hint`.
+    pub(crate) fn try_barrier_copies(
         &self,
-        copy: std::sync::Arc<crate::resource::HostTexture>,
-        before_hint: u32,
-        wanted: u32,
-    ) -> (u32, u32) {
-        let flags = copy.flags();
-        let before_hint = legal_for(flags, before_hint);
-        let wanted = legal_for(flags, wanted);
+        ops: &[(&std::sync::Arc<crate::resource::HostTexture>, u32, u32)],
+    ) -> bool {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((before_hint, wanted, copy));
-                if before_hint != wanted {
-                    self.changed_something();
-                }
-                (before_hint, wanted)
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
-                    self.changed_something();
-                }
-                (before, wanted)
+        for &(copy, expected_before, wanted) in ops {
+            let flags = copy.flags();
+            let current = states
+                .get(&(std::sync::Arc::as_ptr(copy) as usize))
+                .map(|entry| entry.1);
+            if !barrier_state_matches(flags, current, expected_before, wanted) {
+                return false;
             }
         }
+        let mut changed = false;
+        for &(copy, _, wanted) in ops {
+            if let Some(entry) = states.get_mut(&(std::sync::Arc::as_ptr(copy) as usize))
+                && entry.1 != wanted
+            {
+                entry.1 = wanted;
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed_something();
+        }
+        true
     }
 
     /// The host texture of title texture `resource` and the state this
@@ -9355,6 +9361,10 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .iter()
         .filter(|&&(flag, deny, _)| (flags & flag != 0) == deny)
         .fold(state, |s, &(_, _, bits)| s & !bits)
+}
+
+pub(crate) fn barrier_state_matches(flags: u32, current: Option<u32>, before: u32, after: u32) -> bool {
+    current == Some(before) && legal_for(flags, before) == before && legal_for(flags, after) == after
 }
 
 /// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice

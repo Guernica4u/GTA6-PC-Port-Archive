@@ -68,6 +68,17 @@ const _: () = {
             == std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource)
     );
     assert!(
+        std::mem::offset_of!(TextureRaw, subresources)
+            == std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Subresources)
+    );
+    assert!(std::mem::offset_of!(D3D12_BARRIER_SUBRESOURCE_RANGE, IndexOrFirstMipLevel) == 0);
+    assert!(std::mem::offset_of!(D3D12_BARRIER_SUBRESOURCE_RANGE, NumMipLevels) == 4);
+    assert!(
+        std::mem::offset_of!(TextureRaw, flags)
+            == std::mem::offset_of!(D3D12_TEXTURE_BARRIER, Flags)
+    );
+    assert!(D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 == 1);
+    assert!(
         std::mem::offset_of!(BufferRaw, resource)
             == std::mem::offset_of!(D3D12_BUFFER_BARRIER, pResource)
     );
@@ -190,6 +201,10 @@ impl Asked {
         self.0 & UNNAMED == 0
     }
 
+    pub(crate) fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
     pub(crate) fn merge(self, other: Asked) -> Asked {
         Asked(self.0 | other.0)
     }
@@ -210,6 +225,18 @@ pub(crate) struct TextureWait {
 const _: () = assert!(size_of::<TextureWait>() == 32 && align_of::<TextureWait>() == 8);
 
 impl TextureWait {
+    pub(crate) fn scoped_states(self) -> Option<(u32, u32)> {
+        if self.resource == 0
+            || [self.sync_before, self.sync_after]
+                .into_iter()
+                .any(|sync| sync == 0 || sync & !SUPPORTED_SYNCS != 0)
+        {
+            return None;
+        }
+        let (before, after) = (self.before_state()?, self.after_state()?);
+        matches!((before, after), (0x8, 0x8 | 0xC0)).then_some((before, after))
+    }
+
     pub(crate) fn asked(self) -> Asked {
         Asked(waited(
             TEXTURE,
@@ -222,11 +249,11 @@ impl TextureWait {
         ))
     }
 
-    pub(crate) fn before_state(self) -> u32 {
+    pub(crate) fn before_state(self) -> Option<u32> {
         barrier_state(self.layout_before, self.access_before)
     }
 
-    pub(crate) fn after_state(self) -> u32 {
+    pub(crate) fn after_state(self) -> Option<u32> {
         barrier_state(self.layout_after, self.access_after)
     }
 }
@@ -236,6 +263,97 @@ pub(crate) struct Plan {
     pub(crate) all_stages: u8,
     pub(crate) textures: Vec<TextureWait>,
     pub(crate) buffer_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScopeFallback {
+    GlobalDependency,
+    Empty,
+    Disabled,
+    Legacy,
+    Unsupported,
+    Unresolved,
+    Duplicate,
+}
+
+pub(crate) struct Scoped<T> {
+    pub(crate) copy: T,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+    pub(crate) action: TextureAction,
+}
+
+/// Shared preflight for direct and thin calls. The caller supplies live host
+/// copies and validates the whole batch against tracked state before emission.
+pub(crate) fn scope_textures<T>(
+    asked: Asked,
+    textures: &[TextureWait],
+    enabled: bool,
+    precise: bool,
+    mut resolve: impl FnMut(u64) -> Option<(usize, u32, T)>,
+) -> Result<Vec<Scoped<T>>, ScopeFallback> {
+    if !asked.is_none() {
+        return Err(ScopeFallback::GlobalDependency);
+    }
+    if textures.is_empty() {
+        return Err(ScopeFallback::Empty);
+    }
+    if !enabled {
+        return Err(ScopeFallback::Disabled);
+    }
+    if !precise {
+        return Err(ScopeFallback::Legacy);
+    }
+    let mut resolved = Vec::with_capacity(textures.len());
+    let mut keys = Vec::new();
+    for &tw in textures {
+        let (before, after) = tw.scoped_states().ok_or(ScopeFallback::Unsupported)?;
+        let (key, flags, copy) = resolve(tw.resource).ok_or(ScopeFallback::Unresolved)?;
+        let action = classify_normal_texture(flags, before, after);
+        if matches!(action, TextureAction::FallbackGlobal) {
+            return Err(ScopeFallback::Unsupported);
+        }
+        if textures.len() > 1 {
+            keys.push(key);
+        }
+        resolved.push(Scoped {
+            copy,
+            before,
+            after,
+            action,
+        });
+    }
+    keys.sort_unstable();
+    if keys.windows(2).any(|w| w[0] == w[1]) {
+        return Err(ScopeFallback::Duplicate);
+    }
+    Ok(resolved)
+}
+
+fn eligible_texture_wait(raw: &TextureRaw, waited_stages: u8) -> bool {
+    if waited_stages == 0 || (waited_stages & UNNAMED) != 0 {
+        return false;
+    }
+    if raw.resource.is_null() || raw.flags != 0 {
+        return false;
+    }
+    // Whole-resource barriers only: IndexOrFirstMipLevel == u32::MAX, NumMipLevels == 0.
+    if raw.subresources[0] != u32::MAX || raw.subresources[1] != 0 {
+        return false;
+    }
+    if raw.scope.sync_before == 0 || (raw.scope.sync_before & !SUPPORTED_SYNCS) != 0 {
+        return false;
+    }
+    if raw.scope.sync_after == 0 || (raw.scope.sync_after & !SUPPORTED_SYNCS) != 0 {
+        return false;
+    }
+    matches!(
+        (
+            barrier_state(raw.layout_before, raw.scope.access_before),
+            barrier_state(raw.layout_after, raw.scope.access_after),
+        ),
+        (Some(0x8), Some(0x8 | 0xC0))
+    )
 }
 
 impl Plan {
@@ -300,9 +418,7 @@ impl Plan {
                         } else {
                             w & SHADERS
                         };
-                        if raw.resource.is_null() {
-                            global |= w;
-                        } else {
+                        if eligible_texture_wait(&raw, w) {
                             textures.push(TextureWait {
                                 resource: raw.resource as usize as u64,
                                 sync_before: raw.scope.sync_before,
@@ -312,6 +428,8 @@ impl Plan {
                                 layout_before: raw.layout_before,
                                 layout_after: raw.layout_after,
                             });
+                        } else {
+                            global |= w;
                         }
                     }
                 }
@@ -355,94 +473,36 @@ impl Plan {
             buffer_count,
         }
     }
+
+    pub(crate) fn fallback_asked(&self) -> Asked {
+        self.textures
+            .iter()
+            .fold(self.global, |asked, tw| asked.merge(tw.asked()))
+    }
 }
 
-/// Maps an enhanced barrier `(layout, access)` pair into legacy host `D3D12_RESOURCE_STATES`
-/// bits (before texture-flag legality masking).
-pub(crate) fn barrier_state(layout: u32, access: u32) -> u32 {
-    const COMMON: u32 = 0;
-    const GENERIC_READ: u32 = 1;
-    const RENDER_TARGET: u32 = 2;
+/// Maps an explicitly supported enhanced barrier `(layout, access)` pair into
+/// legacy host `D3D12_RESOURCE_STATES` bits, returning `None` for unsupported,
+/// ambiguous, `DISCARD`, `UNDEFINED`, or unknown combinations.
+pub(crate) fn barrier_state(layout: u32, access: u32) -> Option<u32> {
     const UNORDERED_ACCESS: u32 = 3;
-    const DEPTH_STENCIL_WRITE: u32 = 4;
-    const DEPTH_STENCIL_READ: u32 = 5;
     const SHADER_RESOURCE: u32 = 6;
-    const COPY_SOURCE: u32 = 7;
-    const COPY_DEST: u32 = 8;
-    const RESOLVE_SOURCE: u32 = 9;
-    const RESOLVE_DEST: u32 = 10;
-    const SHADING_RATE_SOURCE: u32 = 11;
-    const DIRECT_COMMON: u32 = 18;
-    const DIRECT_GENERIC_READ: u32 = 19;
     const DIRECT_UNORDERED_ACCESS: u32 = 20;
     const DIRECT_SHADER_RESOURCE: u32 = 21;
-    const DIRECT_COPY_SOURCE: u32 = 22;
-    const DIRECT_COPY_DEST: u32 = 23;
-    const COMPUTE_COMMON: u32 = 24;
-    const COMPUTE_GENERIC_READ: u32 = 25;
     const COMPUTE_UNORDERED_ACCESS: u32 = 26;
     const COMPUTE_SHADER_RESOURCE: u32 = 27;
-    const COMPUTE_COPY_SOURCE: u32 = 28;
-    const COMPUTE_COPY_DEST: u32 = 29;
+    const ACC_UNORDERED: u32 = 0x10;
+    const ACC_SHADER_RESOURCE: u32 = 0x80;
 
-    let _ = (COMMON, DIRECT_COMMON, COMPUTE_COMMON);
-
-    match layout {
-        RENDER_TARGET => 0x4,
-        UNORDERED_ACCESS | DIRECT_UNORDERED_ACCESS | COMPUTE_UNORDERED_ACCESS => 0x8,
-        DEPTH_STENCIL_WRITE => 0x10,
-        DEPTH_STENCIL_READ => 0x20,
-        SHADER_RESOURCE
-        | DIRECT_SHADER_RESOURCE
-        | COMPUTE_SHADER_RESOURCE
-        | GENERIC_READ
-        | DIRECT_GENERIC_READ
-        | COMPUTE_GENERIC_READ => 0xC0,
-        COPY_SOURCE | DIRECT_COPY_SOURCE | COMPUTE_COPY_SOURCE => 0x800,
-        COPY_DEST | DIRECT_COPY_DEST | COMPUTE_COPY_DEST => 0x400,
-        RESOLVE_SOURCE => 0x2000,
-        RESOLVE_DEST => 0x1000,
-        SHADING_RATE_SOURCE => 0x100_0000,
-        // COMMON (0, 24, 30), UNDEFINED (u32::MAX), or unmapped layout: derive from access.
-        _ => {
-            const ACC_RENDER_TARGET: u32 = 0x8;
-            const ACC_UNORDERED: u32 = 0x10;
-            const ACC_DEPTH_WRITE: u32 = 0x20;
-            const ACC_DEPTH_READ: u32 = 0x40;
-            const ACC_SHADER_RESOURCE: u32 = 0x80;
-            const ACC_COPY_DEST: u32 = 0x400;
-            const ACC_COPY_SOURCE: u32 = 0x800;
-            const ACC_RESOLVE_DEST: u32 = 0x1000;
-            const ACC_RESOLVE_SOURCE: u32 = 0x2000;
-            const ACC_SHADING_RATE: u32 = 0x1_0000;
-            const NO_ACCESS: u32 = 0x8000_0000;
-            if access == NO_ACCESS {
-                return 0;
-            }
-            if access & ACC_UNORDERED != 0 {
-                0x8
-            } else if access & ACC_RENDER_TARGET != 0 {
-                0x4
-            } else if access & ACC_DEPTH_WRITE != 0 {
-                0x10
-            } else if access & ACC_DEPTH_READ != 0 {
-                0x20
-            } else if access & ACC_SHADER_RESOURCE != 0 {
-                0xC0
-            } else if access & ACC_COPY_DEST != 0 {
-                0x400
-            } else if access & ACC_COPY_SOURCE != 0 {
-                0x800
-            } else if access & ACC_RESOLVE_DEST != 0 {
-                0x1000
-            } else if access & ACC_RESOLVE_SOURCE != 0 {
-                0x2000
-            } else if access & ACC_SHADING_RATE != 0 {
-                0x100_0000
-            } else {
-                0
-            }
+    match (layout, access) {
+        (UNORDERED_ACCESS | DIRECT_UNORDERED_ACCESS | COMPUTE_UNORDERED_ACCESS, ACC_UNORDERED) => {
+            Some(0x8)
         }
+        (
+            SHADER_RESOURCE | DIRECT_SHADER_RESOURCE | COMPUTE_SHADER_RESOURCE,
+            ACC_SHADER_RESOURCE,
+        ) => Some(0xC0),
+        _ => None,
     }
 }
 
@@ -457,22 +517,28 @@ pub(crate) enum TextureAction {
 pub(crate) fn classify_normal_texture(flags: u32, before: u32, after: u32) -> TextureAction {
     const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
     const UNORDERED_STATE: u32 = 0x8;
-    if before != after {
+    const SHADER_RESOURCE_STATE: u32 = 0xC0;
+    if before == UNORDERED_STATE && after == SHADER_RESOURCE_STATE {
         TextureAction::Transition(before, after)
-    } else if before == UNORDERED_STATE && (flags & ALLOW_UNORDERED_ACCESS) != 0 {
+    } else if before == UNORDERED_STATE
+        && after == UNORDERED_STATE
+        && (flags & ALLOW_UNORDERED_ACCESS) != 0
+    {
         TextureAction::Uav
     } else {
         TextureAction::FallbackGlobal
     }
 }
 
+const DRAWING: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
+const COMPUTING: u32 = 0x80 | 0x800;
+const SHADING: u32 = 0x1000 | 0x2000;
+const SUPPORTED_SYNCS: u32 = DRAWING | COMPUTING | SHADING;
+
 fn waited(kind: u32, scope: Scope) -> u8 {
     const NONE: u32 = 0;
     const NO_ACCESS: u32 = 0x8000_0000;
     const UNORDERED: u32 = 0x10;
-    const DRAWING: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
-    const COMPUTING: u32 = 0x80 | 0x800;
-    const SHADING: u32 = 0x1000 | 0x2000;
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
     if scope.sync_before == NONE || scope.access_before == NO_ACCESS {
         return 0;
@@ -489,7 +555,7 @@ fn waited(kind: u32, scope: Scope) -> u8 {
             return 0;
         }
     }
-    if scope.sync_before & !(DRAWING | COMPUTING | SHADING) != 0 {
+    if scope.sync_before & !SUPPORTED_SYNCS != 0 {
         return SHADERS | UNNAMED;
     }
     let mut stages = 0;
@@ -575,15 +641,13 @@ pub(crate) enum Count {
     GroupsTextureScoped,
     TextureTransitions,
     TextureUavs,
-    TextureTwins,
-    TextureSkippedUnmade,
     TextureFallbacks,
     BufferGlobals,
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
-static COUNTS: [std::sync::atomic::AtomicU64; 15] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+static COUNTS: [std::sync::atomic::AtomicU64; 13] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn count(what: Count) {
@@ -646,13 +710,11 @@ pub(crate) fn line(frames: f64) {
     );
     if texture_barriers_on() || c[8..].iter().any(|&v| v > 0.0) {
         tracing::info!(
-            "texture barriers per frame: {:.0} transitions, {:.0} resource UAVs, {:.0} depth twins, {:.0} unmade skipped, {:.0} fallbacks; {:.0} buffer global barriers",
+            "texture barriers per frame: {:.0} transitions, {:.0} resource UAVs, {:.0} fallbacks; {:.0} buffer global barriers",
             c[9],
             c[10],
             c[11],
-            c[12],
-            c[13],
-            c[14]
+            c[12]
         );
     }
     let mut seen: Vec<_> = SEEN
@@ -701,11 +763,15 @@ mod tests {
 
     const SYNC_COMPUTE: u32 = 0x80;
     const SYNC_PIXEL: u32 = 0x4;
+    const SYNC_COPY: u32 = 0x200;
+    const SYNC_ALL: u32 = 0x1;
+    const SYNC_SPLIT: u32 = 0x8000_0000;
     const ACC_UNORDERED: u32 = 0x10;
     const ACC_SHADER_RESOURCE: u32 = 0x80;
     const ACC_COPY_SOURCE: u32 = 0x800;
     const ACC_NO_ACCESS: u32 = 0x8000_0000;
     const LAYOUT_COMMON: u32 = 0;
+    const LAYOUT_GENERIC_READ: u32 = 1;
     const LAYOUT_RENDER_TARGET: u32 = 2;
     const LAYOUT_UNORDERED_ACCESS: u32 = 3;
     const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -734,7 +800,7 @@ mod tests {
             layout_before,
             layout_after,
             resource: resource as usize as *const core::ffi::c_void,
-            subresources: [0; 6],
+            subresources: [u32::MAX, 0, 0, 0, 0, 0],
             flags: 0,
             _pad: 0,
         }
@@ -807,12 +873,13 @@ mod tests {
         }];
         let plan = unsafe { Plan::of(1, groups_tex_only.as_ptr().cast()) };
         assert_eq!(plan.global, Asked::NONE);
+        assert!(plan.global.is_none());
         assert_eq!(plan.all_stages, COMPUTE);
         assert_eq!(plan.buffer_count, 0);
         assert_eq!(plan.textures.len(), 1);
         assert_eq!(plan.textures[0].resource, 0x1111_0000);
-        assert_eq!(plan.textures[0].before_state(), 0x8);
-        assert_eq!(plan.textures[0].after_state(), 0xC0);
+        assert_eq!(plan.textures[0].before_state(), Some(0x8));
+        assert_eq!(plan.textures[0].after_state(), Some(0xC0));
 
         // Mixed group with texture + buffer + null-resource texture barrier.
         let mixed_groups = [
@@ -847,30 +914,172 @@ mod tests {
     }
 
     #[test]
-    fn barrier_state_maps_all_enhanced_layouts_and_access_fallbacks() {
-        assert_eq!(barrier_state(LAYOUT_RENDER_TARGET, ACC_NO_ACCESS), 0x4);
-        assert_eq!(barrier_state(LAYOUT_UNORDERED_ACCESS, ACC_NO_ACCESS), 0x8);
+    fn plan_rejects_ineligible_texture_barriers_into_global_asked() {
+        let mut subresource = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        subresource.subresources = [0, 1, 0, 0, 0, 0];
+
+        let mut discard = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        discard.flags = 1;
+
+        let split_before = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE | SYNC_SPLIT,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let split_after_none = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            0,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let unsupported_after_sync = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_COPY,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let unnamed_before = make_texture_raw(
+            0x1111_0000,
+            SYNC_ALL,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let ambiguous_access = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_PIXEL,
+            ACC_UNORDERED | ACC_SHADER_RESOURCE,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let undefined_layout = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED,
+            LAYOUT_SHADER_RESOURCE,
+        );
+        let unsupported_layout = make_texture_raw(
+            0x1111_0000,
+            SYNC_COMPUTE,
+            SYNC_PIXEL,
+            ACC_UNORDERED,
+            ACC_SHADER_RESOURCE,
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+        );
+
+        let rejected = [
+            subresource,
+            discard,
+            split_before,
+            split_after_none,
+            unsupported_after_sync,
+            unnamed_before,
+            ambiguous_access,
+            undefined_layout,
+            unsupported_layout,
+        ];
+        for (i, raw) in rejected.iter().enumerate() {
+            let expected_asked = unsafe {
+                let g = [Group {
+                    kind: TEXTURE,
+                    count: 1,
+                    barriers: (raw as *const TextureRaw).cast(),
+                }];
+                Asked::of(1, g.as_ptr().cast())
+            };
+            let g = [Group {
+                kind: TEXTURE,
+                count: 1,
+                barriers: (raw as *const TextureRaw).cast(),
+            }];
+            let plan = unsafe { Plan::of(1, g.as_ptr().cast()) };
+            assert!(plan.textures.is_empty(), "case {i} must be rejected");
+            assert_eq!(
+                plan.global, expected_asked,
+                "case {i} must merge into Asked"
+            );
+        }
+    }
+
+    #[test]
+    fn barrier_state_whitelist_requires_matching_supported_pairs() {
+        assert_eq!(
+            barrier_state(LAYOUT_UNORDERED_ACCESS, ACC_UNORDERED),
+            Some(0x8)
+        );
+        assert_eq!(barrier_state(20, ACC_UNORDERED), Some(0x8));
+        assert_eq!(barrier_state(26, ACC_UNORDERED), Some(0x8));
+        assert_eq!(
+            barrier_state(LAYOUT_SHADER_RESOURCE, ACC_SHADER_RESOURCE),
+            Some(0xC0)
+        );
+        assert_eq!(barrier_state(21, ACC_SHADER_RESOURCE), Some(0xC0));
+        assert_eq!(barrier_state(27, ACC_SHADER_RESOURCE), Some(0xC0));
+
+        // Unsupported layouts, mismatched pairs, and ambiguous/no-access masks return None.
+        assert_eq!(barrier_state(LAYOUT_RENDER_TARGET, ACC_NO_ACCESS), None);
         assert_eq!(
             barrier_state(LAYOUT_DEPTH_STENCIL_WRITE, ACC_NO_ACCESS),
-            0x10
+            None
         );
         assert_eq!(
             barrier_state(LAYOUT_DEPTH_STENCIL_READ, ACC_NO_ACCESS),
-            0x20
+            None
         );
-        assert_eq!(barrier_state(LAYOUT_SHADER_RESOURCE, ACC_NO_ACCESS), 0xC0);
-        assert_eq!(barrier_state(LAYOUT_COPY_SOURCE, ACC_NO_ACCESS), 0x800);
-        assert_eq!(barrier_state(LAYOUT_COPY_DEST, ACC_NO_ACCESS), 0x400);
-        // Queue-specific layouts follow standard layouts (direct 18..=23, compute 24..=29).
-        assert_eq!(barrier_state(20, ACC_NO_ACCESS), 0x8);
-        assert_eq!(barrier_state(21, ACC_NO_ACCESS), 0xC0);
-        assert_eq!(barrier_state(26, ACC_NO_ACCESS), 0x8);
-        assert_eq!(barrier_state(27, ACC_NO_ACCESS), 0xC0);
-        // COMMON/UNDEFINED fall back to Access flags except NO_ACCESS -> COMMON (0).
-        assert_eq!(barrier_state(LAYOUT_COMMON, ACC_UNORDERED), 0x8);
-        assert_eq!(barrier_state(LAYOUT_UNDEFINED, ACC_SHADER_RESOURCE), 0xC0);
-        assert_eq!(barrier_state(LAYOUT_UNDEFINED, ACC_NO_ACCESS), 0);
-        assert_eq!(barrier_state(LAYOUT_COMMON, 0), 0);
+        assert_eq!(barrier_state(LAYOUT_COPY_SOURCE, ACC_COPY_SOURCE), None);
+        assert_eq!(barrier_state(LAYOUT_COPY_DEST, ACC_NO_ACCESS), None);
+        assert_eq!(
+            barrier_state(LAYOUT_GENERIC_READ, ACC_SHADER_RESOURCE),
+            None
+        );
+        assert_eq!(barrier_state(LAYOUT_COMMON, ACC_UNORDERED), None);
+        assert_eq!(barrier_state(LAYOUT_UNDEFINED, ACC_SHADER_RESOURCE), None);
+        assert_eq!(barrier_state(LAYOUT_UNDEFINED, ACC_NO_ACCESS), None);
+        assert_eq!(barrier_state(LAYOUT_COMMON, 0), None);
+        assert_eq!(
+            barrier_state(LAYOUT_UNORDERED_ACCESS, ACC_SHADER_RESOURCE),
+            None
+        );
+        assert_eq!(barrier_state(LAYOUT_SHADER_RESOURCE, ACC_UNORDERED), None);
+        assert_eq!(
+            barrier_state(LAYOUT_UNORDERED_ACCESS, ACC_UNORDERED | ACC_SHADER_RESOURCE),
+            None
+        );
+        assert_eq!(barrier_state(999, ACC_UNORDERED), None);
     }
 
     #[test]
@@ -890,7 +1099,11 @@ mod tests {
             classify_normal_texture(DEPTH_ONLY, 0x8, 0x8),
             TextureAction::FallbackGlobal
         );
-        // Even on a UAV-capable resource, non-UAV matching states (e.g. COMMON/RTV) fall back.
+        // Non-whitelisted pairs fall back.
+        assert_eq!(
+            classify_normal_texture(ALLOW_UAV, 0xC0, 0x8),
+            TextureAction::FallbackGlobal
+        );
         assert_eq!(
             classify_normal_texture(ALLOW_UAV, 0x4, 0x4),
             TextureAction::FallbackGlobal

@@ -1199,7 +1199,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 #[cfg(windows)]
-pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -1738,14 +1738,45 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
     made.clone()
 }
 
-/// The host copy and optional colour twin of title texture `this` if already
-/// made, without allocating a host copy on miss.
+/// The full-mip host copy of committed title texture `this` if already made
+/// and without a colour twin, without allocating or updating `used`.
 #[cfg(windows)]
-pub(crate) fn hosted_if_made(this: This) -> Option<Made> {
-    if this.is_null() {
+pub(crate) fn committed_host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !is_barrier_candidate_texture(this) {
         return None;
     }
-    hosted(this, false)
+    let r = resource(this);
+    if r.host.refused.load(Relaxed) {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (copy, twin) = made.as_ref()?;
+    if twin.is_some() || copy.base != 0 {
+        return None;
+    }
+    Some(copy.clone())
+}
+
+/// Retains committed title texture `this` if eligible for resource-scoped
+/// host texture barriers (without allocating or updating `used`).
+#[cfg(windows)]
+pub(crate) fn retain_committed_texture(this: This) -> Option<Placed> {
+    is_barrier_candidate_texture(this).then(|| Placed::retain(this))
+}
+
+#[cfg(windows)]
+fn is_barrier_candidate_texture(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !is_resource(this) {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER
+        && r.desc.flags & 6 != 6
+        && matches!(r.backing, Backing::Committed(_))
+        && !r.host.placed.load(Relaxed)
+        && !r.host.refused.load(Relaxed)
 }
 
 /// The host copy of title texture `this` if it is made, without making it

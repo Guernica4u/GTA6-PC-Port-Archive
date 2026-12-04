@@ -2289,146 +2289,125 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 }
 
 pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
-    groups_planned(this, count, asked, asked.stages(), &[], 0);
-}
-
-pub(crate) fn groups_planned(
-    this: This,
-    count: u32,
-    mut asked: crate::waits::Asked,
-    all_stages: u8,
-    textures: &[crate::waits::TextureWait],
-    buffer_count: u32,
-) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            D3D12_RESOURCE_STATES as State, ID3D12Resource,
-        };
-        use windows::core::Interface;
-        let mut host_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(textures.len());
-        let mut uav_seen: Vec<usize> = Vec::new();
-        let mut push_uav = |tex: &ID3D12Resource, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
-            let key = tex.as_raw() as usize;
-            if !uav_seen.contains(&key) {
-                uav_seen.push(key);
-                barriers.push(crate::host::uav_barrier(Some(tex)));
-                #[cfg(feature = "diagnostics")]
-                crate::waits::count(crate::waits::Count::TextureUavs);
-            }
-        };
-        for &tw in textures {
-            let guest = tw.resource as This;
-            if guest.is_null()
-                || !crate::resource::is_resource(guest)
-                || crate::resource::buffer_bytes(guest).is_some()
-            {
-                asked = asked.merge(tw.asked());
-                #[cfg(feature = "diagnostics")]
-                crate::waits::count(crate::waits::Count::TextureFallbacks);
-                continue;
-            }
-            let made = crate::resource::hosted_if_made(guest).or_else(|| {
-                crate::resource::alias_of(guest).and_then(crate::resource::hosted_if_made)
-            });
-            let Some((copy, twin)) = made else {
-                #[cfg(feature = "diagnostics")]
-                crate::waits::count(crate::waits::Count::TextureSkippedUnmade);
-                continue;
-            };
-            if let Some(twin) = twin {
-                #[cfg(feature = "diagnostics")]
-                crate::waits::count(crate::waits::Count::TextureTwins);
-                const UNORDERED_ACCESS: u32 = 0x8;
-                for twin_copy in [Some(&twin.colour), twin.plane.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    let (b, a) =
-                        list.barrier_move(twin_copy.clone(), UNORDERED_ACCESS, UNORDERED_ACCESS);
-                    if b != a {
-                        host_barriers.push(crate::host::transition(
-                            &twin_copy.texture,
-                            State(b as i32),
-                            State(a as i32),
-                        ));
-                        #[cfg(feature = "diagnostics")]
-                        crate::waits::count(crate::waits::Count::TextureTransitions);
-                    } else {
-                        push_uav(&twin_copy.texture, &mut host_barriers);
-                    }
-                }
-            } else {
-                let (b, a) = list.barrier_move(copy.clone(), tw.before_state(), tw.after_state());
-                match crate::waits::classify_normal_texture(copy.flags(), b, a) {
-                    crate::waits::TextureAction::Transition(b, a) => {
-                        host_barriers.push(crate::host::transition(
-                            &copy.texture,
-                            State(b as i32),
-                            State(a as i32),
-                        ));
-                        #[cfg(feature = "diagnostics")]
-                        crate::waits::count(crate::waits::Count::TextureTransitions);
-                    }
-                    crate::waits::TextureAction::Uav => {
-                        push_uav(&copy.texture, &mut host_barriers);
-                    }
-                    crate::waits::TextureAction::FallbackGlobal => {
-                        asked = asked.merge(tw.asked());
-                        #[cfg(feature = "diagnostics")]
-                        crate::waits::count(crate::waits::Count::TextureFallbacks);
-                    }
-                }
-            }
-        }
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         let precise = if asked.named() {
             list.list.precise()
         } else {
             None
         };
         #[cfg(feature = "diagnostics")]
-        {
-            crate::waits::count_groups(asked, precise.is_some(), !host_barriers.is_empty());
-            crate::waits::add(crate::waits::Count::BufferGlobals, u64::from(buffer_count));
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = buffer_count;
-        let need_global = !(asked.named()
-            && asked.stages() == 0
-            && (precise.is_some() || crate::waits::texture_barriers_on()));
-        if need_global && precise.is_none() {
-            host_barriers.retain(|b| b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV);
-        }
-        if !host_barriers.is_empty() || need_global {
-            let synced_stages = if need_global && precise.is_none() {
-                crate::waits::SHADERS
-            } else {
-                all_stages
-            };
-            with_state(this, |_, state| state.synced(synced_stages));
-        }
-        if !host_barriers.is_empty() {
-            // SAFETY: an open list and live host textures kept alive by `list.states`.
-            unsafe { list.list.barriers(&host_barriers) };
-        }
-        if !need_global {
+        crate::waits::count_groups(asked, precise.is_some(), false);
+        if precise.is_some() && asked.stages() == 0 {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
+                with_state(this, |_, state| state.synced(asked.stages()));
                 unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
             }
             None => {
+                with_state(this, |_, state| state.synced(crate::waits::SHADERS));
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 unsafe { list.list.barriers(&[barrier]) };
             }
         }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, count, asked);
+}
+
+pub(crate) fn groups_planned(
+    this: This,
+    count: u32,
+    asked: crate::waits::Asked,
+    all_stages: u8,
+    textures: &[crate::waits::TextureWait],
+    buffer_count: u32,
+) {
+    #[cfg(windows)]
+    if count > 0 {
+        let fallback = |fallbacks: u64| {
+            #[cfg(feature = "diagnostics")]
+            {
+                if fallbacks > 0 {
+                    crate::waits::add(crate::waits::Count::TextureFallbacks, fallbacks);
+                }
+                if buffer_count > 0 {
+                    crate::waits::add(
+                        crate::waits::Count::BufferGlobals,
+                        u64::from(buffer_count),
+                    );
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (fallbacks, buffer_count);
+            let full_asked = textures.iter().fold(asked, |a, tw| a.merge(tw.asked()));
+            groups_asked(this, count, full_asked);
+        };
+
+        // Gate 1: only elide the global barrier when every dependency in the call is an
+        // eligible texture barrier, the host list supports precise enhanced barriers,
+        // and the opt-in switch is enabled.
+        if !asked.is_none() || textures.is_empty() || !crate::waits::texture_barriers_on() {
+            fallback(textures.len() as u64);
+            return;
+        }
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        if list.list.precise().is_none() {
+            fallback(textures.len() as u64);
+            return;
+        }
+
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES as State,
+        };
+        let Ok(resolved) = crate::waits::scope_textures(asked, textures, true, true, |guest| {
+            let copy = crate::resource::committed_host_copy(guest as This)?;
+            Some((Arc::as_ptr(&copy) as usize, copy.flags(), copy))
+        }) else {
+            fallback(textures.len() as u64);
+            return;
+        };
+        let ops: Vec<(&Arc<crate::resource::HostTexture>, u32, u32)> = resolved
+            .iter()
+            .map(|op| (&op.copy, op.before, op.after))
+            .collect();
+        if !list.try_barrier_copies(&ops) {
+            fallback(textures.len() as u64);
+            return;
+        }
+
+        let mut host_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(resolved.len());
+        for op in &resolved {
+            if op.action == crate::waits::TextureAction::Uav {
+                host_barriers.push(crate::host::uav_barrier(Some(&op.copy.texture)));
+                #[cfg(feature = "diagnostics")]
+                crate::waits::count(crate::waits::Count::TextureUavs);
+            } else {
+                host_barriers.push(crate::host::transition(
+                    &op.copy.texture,
+                    State(op.before as i32),
+                    State(op.after as i32),
+                ));
+                #[cfg(feature = "diagnostics")]
+                crate::waits::count(crate::waits::Count::TextureTransitions);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::waits::count_groups(asked, true, true);
+        with_state(this, |_, state| state.synced(all_stages));
+        // SAFETY: an open list and live host textures kept alive by `list.states`.
+        unsafe { list.list.barriers(&host_barriers) };
     }
     #[cfg(not(windows))]
     let _ = (this, count, asked, all_stages, textures, buffer_count);

@@ -194,6 +194,9 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Guest resources named by queued texture barriers, retained until this
+    /// recording completes, is abandoned, or resets.
+    retained: std::collections::HashMap<u64, crate::resource::Placed>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
@@ -250,7 +253,17 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = crate::clock::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(
+                back,
+                &chunk,
+                || self.abandoned.load(Acquire),
+                |textures| {
+                    let inner = held(&self.inner);
+                    textures
+                        .iter()
+                        .all(|tw| inner.retained.contains_key(&tw.resource))
+                },
+            );
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -258,10 +271,12 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let retained = std::mem::take(&mut inner.retained);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
                 give_back(kept);
+                drop(retained);
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
             }
@@ -631,35 +646,154 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
     if crate::waits::texture_barriers_on() {
         let plan = unsafe { crate::waits::Plan::of(count, groups) };
-        if plan.textures.is_empty() {
-            front(this).put(
+        if plan.global.is_none() && !plan.textures.is_empty() {
+            let mut retained = Vec::with_capacity(plan.textures.len());
+            for &tw in &plan.textures {
+                if let Some(placed) = crate::resource::retain_committed_texture(tw.resource as This)
+                {
+                    retained.push(placed);
+                } else {
+                    retained.clear();
+                    break;
+                }
+            }
+            if retained.len() == plan.textures.len() {
+                if let Some(recording) = &front.recording {
+                    held(&recording.inner)
+                        .retained
+                        .extend(retained.into_iter().map(|r| (r.this() as u64, r)));
+                }
+                front.put_with(
+                    BARRIER_GROUPS,
+                    &[
+                        u64::from(count),
+                        plan.global.word(),
+                        u64::from(plan.all_stages),
+                        plan.textures.len() as u64,
+                        u64::from(plan.buffer_count),
+                    ],
+                    &[bytes_of(plan.textures.as_ptr(), plan.textures.len())],
+                );
+                return;
+            }
+        }
+        let fallback_asked = plan.fallback_asked();
+        if plan.buffer_count > 0 {
+            front.put(
                 BARRIER_GROUPS,
                 &[
                     u64::from(count),
-                    plan.global.word(),
+                    fallback_asked.word(),
                     u64::from(plan.all_stages),
                     0,
                     u64::from(plan.buffer_count),
                 ],
             );
         } else {
-            front(this).put_with(
-                BARRIER_GROUPS,
-                &[
-                    u64::from(count),
-                    plan.global.word(),
-                    u64::from(plan.all_stages),
-                    plan.textures.len() as u64,
-                    u64::from(plan.buffer_count),
-                ],
-                &[bytes_of(plan.textures.as_ptr(), plan.textures.len())],
-            );
+            front.put(BARRIER_GROUPS, &[u64::from(count), fallback_asked.word()]);
         }
     } else {
         let asked = unsafe { crate::waits::Asked::of(count, groups) };
-        front(this).put(BARRIER_GROUPS, &[u64::from(count), asked.word()]);
+        front.put(BARRIER_GROUPS, &[u64::from(count), asked.word()]);
+    }
+}
+
+const TEXTURE_WAIT_WORDS: usize = size_of::<crate::waits::TextureWait>() / size_of::<u64>();
+const _: () = assert!(size_of::<crate::waits::TextureWait>().is_multiple_of(size_of::<u64>()));
+
+#[derive(Debug, PartialEq, Eq)]
+enum DecodedBarrierGroups<'a> {
+    Asked {
+        count: u32,
+        asked: crate::waits::Asked,
+    },
+    Planned {
+        count: u32,
+        asked: crate::waits::Asked,
+        all_stages: u8,
+        textures: &'a [crate::waits::TextureWait],
+        buffer_count: u32,
+    },
+}
+
+fn decode_barrier_groups(w: &[u64]) -> DecodedBarrierGroups<'_> {
+    let fallback = || DecodedBarrierGroups::Asked {
+        count: w
+            .first()
+            .and_then(|&c| u32::try_from(c).ok())
+            .unwrap_or(1)
+            .max(1),
+        asked: crate::waits::Asked::ALL,
+    };
+    let Some(count) = w.first().and_then(|&c| u32::try_from(c).ok()) else {
+        return fallback();
+    };
+    if w.len() == 2 {
+        let asked = crate::waits::Asked::from_word(w[1]);
+        if asked.word() != w[1] {
+            return fallback();
+        }
+        return DecodedBarrierGroups::Asked { count, asked };
+    }
+    if w.len() < 5 || count == 0 {
+        return fallback();
+    }
+    let asked = crate::waits::Asked::from_word(w[1]);
+    let Ok(buffer_count) = u32::try_from(w[4]) else {
+        return fallback();
+    };
+    if asked.word() != w[1] || w[2] & !u64::from(crate::waits::SHADERS) != 0 {
+        return fallback();
+    }
+    let Ok(tex_count) = usize::try_from(w[3]) else {
+        return fallback();
+    };
+    let Some(words_needed) = tex_count.checked_mul(TEXTURE_WAIT_WORDS) else {
+        return fallback();
+    };
+    let Some(expected_len) = 5usize.checked_add(words_needed) else {
+        return fallback();
+    };
+    if w.len() != expected_len || (tex_count != 0 && (!asked.is_none() || buffer_count != 0)) {
+        return fallback();
+    }
+    let textures = if tex_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `w.len() == 5 + tex_count * TEXTURE_WAIT_WORDS` guarantees
+        // `tex_count` `TextureWait`s fit within `w[5..]`, and `[u64]` is
+        // 8-byte aligned (`align_of::<TextureWait>() == 8`).
+        unsafe {
+            std::slice::from_raw_parts(
+                w[5..].as_ptr().cast::<crate::waits::TextureWait>(),
+                tex_count,
+            )
+        }
+    };
+    if !textures.is_empty() {
+        let mut stages = 0;
+        for tex in textures {
+            if tex.scoped_states().is_none() {
+                return fallback();
+            }
+            stages |= tex.asked().stages();
+        }
+        if u64::from(stages) != w[2] {
+            return fallback();
+        }
+    }
+    DecodedBarrierGroups::Planned {
+        count,
+        asked,
+        all_stages: w[2] as u8,
+        textures,
+        buffer_count,
     }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -864,7 +998,12 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(
+    list: This,
+    stream: &[u64],
+    left: impl Fn() -> bool,
+    retained: impl Fn(&[crate::waits::TextureWait]) -> bool,
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -906,42 +1045,31 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => {
-                if w.len() <= 2 {
-                    super::groups_asked(
-                        list,
-                        n as u32,
-                        w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
-                            crate::waits::Asked::from_word(word)
-                        }),
-                    );
-                } else {
-                    let asked = w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
-                        crate::waits::Asked::from_word(word)
-                    });
-                    let all_stages = w.get(2).map_or(crate::waits::SHADERS, |&s| s as u8);
-                    let tex_count = w.get(3).map_or(0, |&c| c as usize);
-                    let buffer_count = w.get(4).map_or(0, |&c| c as u32);
-                    let words_needed =
-                        tex_count.saturating_mul(size_of::<crate::waits::TextureWait>() / 8);
-                    let textures: &[crate::waits::TextureWait] =
-                        if tex_count == 0 || w.len() < 5 + words_needed {
-                            &[]
-                        } else {
-                            let ptr = at::<crate::waits::TextureWait>(w, 5, tex_count);
-                            // SAFETY: `put_with` stored `tex_count` `TextureWait`s (8-byte aligned) at word 5.
-                            unsafe { std::slice::from_raw_parts(ptr, tex_count) }
-                        };
-                    super::groups_planned(
-                        list,
-                        n as u32,
-                        asked,
-                        all_stages,
-                        textures,
-                        buffer_count,
-                    );
+            BARRIER_GROUPS => match decode_barrier_groups(w) {
+                DecodedBarrierGroups::Asked { count, asked } => {
+                    super::groups_asked(list, count, asked);
                 }
-            }
+                DecodedBarrierGroups::Planned {
+                    count,
+                    asked,
+                    all_stages,
+                    textures,
+                    buffer_count,
+                } => {
+                    if textures.is_empty() || retained(textures) {
+                        super::groups_planned(
+                            list,
+                            count,
+                            asked,
+                            all_stages,
+                            textures,
+                            buffer_count,
+                        );
+                    } else {
+                        super::groups_asked(list, count, crate::waits::Asked::ALL);
+                    }
+                }
+            },
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1208,14 +1336,84 @@ mod tests {
         let len = (s[0] >> 16) as usize;
         assert_eq!(s[0] & 0xffff, BARRIER_GROUPS);
         let w = &s[1..1 + len];
-        assert_eq!(w[0], 1);
-        assert_eq!(w[1], crate::waits::Asked::NONE.word());
-        assert_eq!(w[2], u64::from(crate::waits::COMPUTE));
-        assert_eq!(w[3], 2);
-        assert_eq!(w[4], 0);
-        let tex_count = w[3] as usize;
-        let ptr = at::<crate::waits::TextureWait>(w, 5, tex_count);
-        let decoded = unsafe { std::slice::from_raw_parts(ptr, tex_count) };
-        assert_eq!(decoded, &tws);
+        assert_eq!(
+            decode_barrier_groups(w),
+            DecodedBarrierGroups::Planned {
+                count: 1,
+                asked: crate::waits::Asked::NONE,
+                all_stages: crate::waits::COMPUTE,
+                textures: &tws,
+                buffer_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn decode_barrier_groups_falls_back_on_malformed_or_overflowed_records() {
+        // Compact 2-word record preserves asked and count (including 0-count).
+        assert_eq!(
+            decode_barrier_groups(&[0, 0]),
+            DecodedBarrierGroups::Asked {
+                count: 0,
+                asked: crate::waits::Asked::NONE,
+            }
+        );
+
+        // Truncated records (< 2 or 3..=4 words) fall back to Asked::ALL with count >= 1.
+        for bad in [&[][..], &[0], &[1, 0, 1], &[2, 0, 1, 1]] {
+            assert_eq!(
+                decode_barrier_groups(bad),
+                DecodedBarrierGroups::Asked {
+                    count: bad.first().map_or(1, |&c| (c as u32).max(1)),
+                    asked: crate::waits::Asked::ALL,
+                }
+            );
+        }
+
+        for bad in [&[u64::MAX, 0][..], &[1, u64::MAX], &[1, 0, 0, 0, u64::MAX]] {
+            assert_eq!(
+                decode_barrier_groups(bad),
+                DecodedBarrierGroups::Asked {
+                    count: 1,
+                    asked: crate::waits::Asked::ALL,
+                }
+            );
+        }
+
+        // Extended header whose TextureWait payload is truncated must NOT yield &[] + Asked::NONE.
+        let truncated_payload = [1, crate::waits::Asked::NONE.word(), 1, 1, 0, 11, 22];
+        assert_eq!(
+            decode_barrier_groups(&truncated_payload),
+            DecodedBarrierGroups::Asked {
+                count: 1,
+                asked: crate::waits::Asked::ALL,
+            }
+        );
+
+        // tex_count overflowing checked_mul or u32/usize bounds must fall back to Asked::ALL.
+        let overflow_count = [
+            3,
+            crate::waits::Asked::NONE.word(),
+            1,
+            (usize::MAX / 4 + 1) as u64,
+            0,
+        ];
+        assert_eq!(
+            decode_barrier_groups(&overflow_count),
+            DecodedBarrierGroups::Asked {
+                count: 3,
+                asked: crate::waits::Asked::ALL,
+            }
+        );
+
+        // Trailing unexpected words must fall back conservatively.
+        let trailing_garbage = [1, crate::waits::Asked::NONE.word(), 1, 0, 0, 999];
+        assert_eq!(
+            decode_barrier_groups(&trailing_garbage),
+            DecodedBarrierGroups::Asked {
+                count: 1,
+                asked: crate::waits::Asked::ALL,
+            }
+        );
     }
 }
