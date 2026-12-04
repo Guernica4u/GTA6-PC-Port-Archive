@@ -38,10 +38,12 @@ mod image_buf;
 mod lds_gs;
 mod memory;
 mod operands;
+mod scrub;
 mod salu;
 mod settings;
 mod wave_plan;
 
+pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,
     nvidia_mode, parse_nvidia_mode, set_host_max_wave, set_host_native_fp16, set_host_nvidia,

@@ -483,6 +483,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
             bytes.extend_from_slice(mode.as_bytes());
         }
+        // Pixel colour output / image-store NaN scrubbing (`VICTORY_NAN_SCRUB`),
+        // only when enabled so existing caches keep their key.
+        if let Some(scrub) = victory_shader::emit::nan_scrub_key() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=");
+            bytes.extend_from_slice(scrub.as_bytes());
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
