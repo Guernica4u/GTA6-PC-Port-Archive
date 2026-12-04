@@ -5,7 +5,9 @@
 //! again only once its last frame has finished on the card). Each mesh gets
 //! the scissor of its clip rectangle; colours are premultiplied sRGB and are
 //! blended as they are (gamma space, as egui expects), and turned to linear
-//! light for a floating-point target, or to PQ for an HDR10 target.
+//! light for a floating-point target, or to PQ for an HDR10 target (frame
+//! generation's overlay textures; on the back buffer the overlay goes through
+//! `crate::host::hdr::Overlay`).
 
 use std::collections::HashMap;
 

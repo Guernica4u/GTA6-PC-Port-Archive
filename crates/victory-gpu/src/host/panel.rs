@@ -286,6 +286,8 @@ pub(super) struct Panel {
     generation: Option<ui::Generation>,
     /// The frame recording's mark drawn (`crate::flashrec`).
     mark: Option<String>,
+    /// The overlay on an HDR10 back buffer ([`super::hdr::Overlay`]).
+    hdr_overlay: super::hdr::Overlay,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -348,6 +350,7 @@ impl Panel {
             actions: Vec::new(),
             generation: None,
             mark: None,
+            hdr_overlay: super::hdr::Overlay::default(),
         }
     }
 
@@ -645,6 +648,16 @@ impl Panel {
         size: (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        if format == DXGI_FORMAT_R10G10B10A2_UNORM && super::hdr::hdr_active() {
+            let mut hdr = std::mem::take(&mut self.hdr_overlay);
+            let drawn = hdr.draw(host, slot, list, back, size, |ui, ui_format, held| {
+                self.draw_onto(host, slot, list, ui, size, ui_format, held, true)
+            });
+            self.hdr_overlay = hdr;
+            if drawn {
+                return;
+            }
+        }
         self.draw_onto(host, slot, list, back, size, format, D3D12_RESOURCE_STATE_COPY_DEST, false);
     }
 
