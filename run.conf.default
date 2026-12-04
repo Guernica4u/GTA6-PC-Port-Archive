@@ -257,6 +257,10 @@ VICTORY_PLACED_COPIED=
 # Keep individual GPU-written mips through deferred uploads.
 VICTORY_KEEP_GPU_WRITTEN=
 
+# Experimental: share a per-frame budget for background texture streaming.
+# label: Frame-budgeted texture streaming
+VICTORY_TEXTURE_STREAM_FRAME=
+
 # House window glass: stop the stripes that blink every other frame.
 VICTORY_GLASS_DITHER_OFF=
 
