@@ -58,6 +58,7 @@ choices or the accepted range.
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
+| `VICTORY_MESH_OPT` | `0` | 0, 1, 2, 3 | Mesh experiments. `1` reduces proven fixed output counts and static DXIL limits. `2` skips initialization when a primitive export is guaranteed to write every declared index. `3` enables both. Each mode has a distinct translation cache key. |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |

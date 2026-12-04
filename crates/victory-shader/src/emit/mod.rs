@@ -130,8 +130,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, mesh_optimization_mask, quad_guard_on,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
@@ -2642,6 +2642,9 @@ mod tests {
     const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
     /// The culling bit.
     const CULL: u32 = 1 << 31;
+    const FIXED_MESH_ALLOCATION: [u32; 3] = [0xBEFC_03FF, 0x1003, 0xBF90_0009];
+    const MESH_VARIANTS: [(bool, bool); 4] =
+        [(false, false), (true, false), (false, true), (true, true)];
 
     /// A one-wave (32-lane) triangle mesh program whose lanes all export
     /// primitive `prim` and, as vertex `lane`, the position
@@ -2740,7 +2743,9 @@ mod tests {
             (&[0xBF82_0000, 0xBEFC_03FF, 0x1003, 0xBF90_0009][..], (32, 32)),
             (&[][..], (32, 32)),
         ] {
-            let shader = triangle_mesh_with_prefix(TRIANGLE, 4.0, prefix).unwrap();
+            let shader = super::lower::with_mesh_optimizations(true, true, || {
+                triangle_mesh_with_prefix(TRIANGLE, 4.0, prefix).unwrap()
+            });
             let container = Container::parse(&shader.dxil).unwrap();
             let psv = container.part(FourCC::PSV0).unwrap().data;
             let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
@@ -2749,19 +2754,71 @@ mod tests {
     }
 
     #[test]
+    fn mesh_metadata_tracks_count_optimization_independently() {
+        for (counts, init) in MESH_VARIANTS {
+            let shader = super::lower::with_mesh_optimizations(counts, init, || {
+                triangle_mesh_with_prefix(TRIANGLE, 4.0, &FIXED_MESH_ALLOCATION).unwrap()
+            });
+            let container = Container::parse(&shader.dxil).unwrap();
+            let psv = container.part(FourCC::PSV0).unwrap().data;
+            let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
+            assert_eq!((read(16), read(18)), if counts { (3, 1) } else { (32, 32) });
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU-only translation benchmark; run in release with --nocapture"]
+    fn mesh_translation_variants() {
+        use std::{hint::black_box, time::Instant};
+
+        const REPS: usize = 2000;
+        const ROUNDS: usize = 8;
+        let mut results = [[0.0; ROUNDS]; 4];
+        let mut sizes = [0; 4];
+        for round in 0..ROUNDS {
+            for step in 0..4 {
+                // Rotate positions and reverse order so none consistently runs first or last.
+                let i = (round / 2 + if round % 2 == 0 { step } else { 3 - step }) % 4;
+                let (counts, init) = MESH_VARIANTS[i];
+                super::lower::with_mesh_optimizations(counts, init, || {
+                    let translate = || {
+                        triangle_mesh_with_prefix(black_box(TRIANGLE), 4.0, &FIXED_MESH_ALLOCATION)
+                            .unwrap()
+                    };
+                    sizes[i] = translate().dxil.len();
+                    let started = Instant::now();
+                    for _ in 0..REPS {
+                        black_box(translate());
+                    }
+                    results[i][round] = started.elapsed().as_secs_f64() * 1e6 / REPS as f64;
+                });
+            }
+        }
+        for (i, samples) in results.iter_mut().enumerate() {
+            samples.sort_by(f64::total_cmp);
+            let median = (samples[ROUNDS / 2 - 1] + samples[ROUNDS / 2]) * 0.5;
+            println!("counts={}, skip_init={}: {median:.2} us/translation, {} DXIL container bytes, samples {samples:.2?}",
+                MESH_VARIANTS[i].0, MESH_VARIANTS[i].1, sizes[i]);
+        }
+    }
+
+    #[test]
     fn mesh_skips_initial_indices_only_when_every_primitive_is_written() {
-        let allocation = [0xBEFC_03FF, 0x1003, 0xBF90_0009];
+        let allocation = FIXED_MESH_ALLOCATION;
         let export = [0x7E12_02FF, TRIANGLE, 0xF800_0941, 0x0000_0009];
         let mask = [
             0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x7DA2_0280, // v_cmpx_lt_u32 exec_lo, 0, v1
         ];
-        for (prefix, before_export, body, calls) in [
-            (&allocation[..], &[][..], &export[..], 1),
-            (&allocation[..], &[0xBF82_0000][..], &export[..], 2), // jump
-            (&allocation[..], &mask[..], &export[..], 2),
-            (&allocation[..], &[][..], &[][..], 1), // no export
-            (&[][..], &[][..], &export[..], 2),
+        for (prefix, before_export, body, (counts, init), calls) in [
+            (&allocation[..], &[][..], &export[..], (false, false), 2),
+            (&allocation[..], &[][..], &export[..], (true, false), 2),
+            (&allocation[..], &[][..], &export[..], (false, true), 1),
+            (&allocation[..], &[][..], &export[..], (true, true), 1),
+            (&allocation[..], &[0xBF82_0000][..], &export[..], (true, true), 2), // jump
+            (&allocation[..], &mask[..], &export[..], (true, true), 2),
+            (&allocation[..], &[][..], &[][..], (true, true), 1), // no export
+            (&[][..], &[][..], &export[..], (true, true), 2),
         ] {
             let native = NativeProgram {
                 stage: HwStage::Ms,
@@ -2790,18 +2847,20 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let lowered = super::lower::lower(&super::lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: vec![],
-                outputs: vec![],
-                prims: vec![],
-                mesh_stride: 1,
-            })
-            .unwrap();
+            let lowered = super::lower::with_mesh_optimizations(counts, init, || {
+                super::lower::lower(&super::lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 1,
+                })
+                .unwrap()
+            });
             assert_eq!(lowered.mesh_index_calls, calls, "{before_export:x?}");
         }
     }
@@ -2867,12 +2926,17 @@ mod tests {
                 eprintln!("no mesh shaders on the {label} device; skipped");
                 continue;
             }
-            for (prim, culled) in [
+            for ((prim, culled), (counts, init)) in [
                 (TRIANGLE, false),
                 (TRIANGLE | EDGE_FLAGS, false),
                 (TRIANGLE | EDGE_FLAGS | CULL, true),
-            ] {
-                let ms = triangle_mesh(prim).unwrap();
+            ]
+            .into_iter()
+            .flat_map(|case| MESH_VARIANTS.map(|mode| (case, mode)))
+            {
+                let ms = super::lower::with_mesh_optimizations(counts, init, || {
+                    triangle_mesh_with_prefix(prim, 4.0, &FIXED_MESH_ALLOCATION).unwrap()
+                });
                 let root = host
                     .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
                     .unwrap();

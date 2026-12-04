@@ -385,6 +385,35 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+#[cfg(test)]
+thread_local! {
+    static MESH_OPTIMIZATIONS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_mesh_optimizations<T>(counts: bool, init: bool, f: impl FnOnce() -> T) -> T {
+    let previous = MESH_OPTIMIZATIONS.replace(Some(u32::from(counts) | (u32::from(init) << 1)));
+    let output = f();
+    MESH_OPTIMIZATIONS.set(previous);
+    output
+}
+
+/// Mesh experiments: bit 0 reduces proven fixed counts, bit 1 skips redundant index writes.
+/// Off by default pending native validation.
+pub fn mesh_optimization_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = MESH_OPTIMIZATIONS.get() {
+        return mask;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        crate::envs::var_os("VICTORY_MESH_OPT")
+            .and_then(|v| v.to_str()?.parse().ok())
+            .filter(|&v| v <= 3)
+            .unwrap_or(0)
+    })
+}
+
 /// Recover a single wave's fixed allocation before any control flow or
 /// export. SSA identifies the M0 write actually read by the request.
 fn fixed_mesh_counts(p: &Program, threads: u32) -> Option<(u32, u32)> {
@@ -7333,10 +7362,15 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
-        let allocation = fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
-            vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
-        });
-        if let Some((vertices, primitives)) = allocation {
+        let mode = mesh_optimization_mask();
+        let allocation = if mode == 0 {
+            None
+        } else {
+            fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
+                vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
+            })
+        };
+        if mode & 1 != 0 && let Some((vertices, primitives)) = allocation {
             // These declarations also bound the export guards and the
             // connectivity checks. Use the same limits everywhere.
             mesh.max_vertices = vertices;
@@ -7346,7 +7380,8 @@ impl<'a> Lower<'a> {
         // A straight-line shader with an unmasked primitive export writes
         // every allocated index when each has a lane. No output can observe
         // the degenerate indices the prologue would write first.
-        let all_primitives_written = allocation.is_some()
+        let all_primitives_written = mode & 2 != 0
+            && allocation.is_some()
             && mesh.max_primitives <= threads
             && matches!(self.x.st.exits.as_slice(), [LaneExit::End])
             && self.x.io.exports.iter().any(|e| {
