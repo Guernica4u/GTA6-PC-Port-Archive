@@ -149,6 +149,91 @@ fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
     all.iter().position(hdr).or((!all.is_empty()).then_some(0))
 }
 
+/// What the display can do and does about HDR, for the overlay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DisplayHdr {
+    /// Windows HDR is on for it; its peak in nits.
+    On(u32),
+    /// It can do HDR, but HDR is off in Windows.
+    Off,
+    /// It cannot do HDR.
+    Unable,
+    /// Windows did not say.
+    Unknown,
+}
+
+/// What the first output's display can do and does about HDR: Windows'
+/// advanced colour state of the display (`DisplayConfigGetDeviceInfo`, live,
+/// where DXGI's colour space keeps what it was when it was first asked), and
+/// its peak from DXGI. Asked again at most every 2 seconds, so a change in
+/// Windows shows while the menu is open.
+pub(crate) fn display_hdr() -> DisplayHdr {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, DisplayHdr)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, state)) = *last
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return state;
+    }
+    let state = ask_display_hdr();
+    *last = Some((std::time::Instant::now(), state));
+    state
+}
+
+fn ask_display_hdr() -> DisplayHdr {
+    use windows::Win32::Devices::Display::*;
+    let Some(desc) = output_desc() else { return DisplayHdr::Unknown };
+    let name = |n: &[u16]| n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())].to_vec();
+    let wanted = name(&desc.DeviceName);
+    let (mut paths, mut modes) = (0u32, 0u32);
+    // SAFETY: counts into our own integers.
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.is_err() {
+        return DisplayHdr::Unknown;
+    }
+    let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+    let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+    // SAFETY: arrays of the sizes asked for, and their lengths.
+    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) }.is_err() {
+        return DisplayHdr::Unknown;
+    }
+    for p in &path[..paths as usize] {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        source.header.adapterId = p.sourceInfo.adapterId;
+        source.header.id = p.sourceInfo.id;
+        // SAFETY: a request of its own size.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 || name(&source.viewGdiDeviceName) != wanted {
+            continue;
+        }
+        let mut colour = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        colour.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        colour.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+        colour.header.adapterId = p.targetInfo.adapterId;
+        colour.header.id = p.targetInfo.id;
+        // SAFETY: as above.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut colour.header) } != 0 {
+            return DisplayHdr::Unknown;
+        }
+        // SAFETY: the union's only member.
+        let bits = unsafe { colour.Anonymous.Anonymous._bitfield };
+        return advanced_colour(bits, desc.MaxLuminance);
+    }
+    DisplayHdr::Unknown
+}
+
+/// [`DisplayHdr`] from the advanced colour bits: bit 0 supported, 1
+/// enabled, 2 wide colour enforced (Windows' colour management on an SDR
+/// display, not HDR).
+fn advanced_colour(bits: u32, peak: f32) -> DisplayHdr {
+    let (supported, enabled, wide_only) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+    match (supported, enabled && !wide_only) {
+        (_, true) => DisplayHdr::On(peak.max(0.0).round() as u32),
+        (true, false) => DisplayHdr::Off,
+        (false, false) => DisplayHdr::Unable,
+    }
+}
+
 /// The colour space for a swap chain of `format` showing a plane in
 /// `plane_color_space`: HDR10 (PQ, BT.2020) or scRGB only with
 /// `VICTORY_HDR=1` on a display in HDR.
@@ -247,6 +332,15 @@ mod tests {
         assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
         assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
         assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    }
+
+    #[test]
+    fn windows_advanced_colour_bits_say_what_the_display_does() {
+        assert_eq!(advanced_colour(0b011, 999.6), DisplayHdr::On(1000));
+        assert_eq!(advanced_colour(0b001, 1000.0), DisplayHdr::Off);
+        assert_eq!(advanced_colour(0b111, 1000.0), DisplayHdr::Off);
+        assert_eq!(advanced_colour(0b110, 1000.0), DisplayHdr::Unable);
+        assert_eq!(advanced_colour(0, 1000.0), DisplayHdr::Unable);
     }
 
     #[test]
