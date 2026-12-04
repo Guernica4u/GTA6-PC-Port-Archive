@@ -89,6 +89,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    #[cfg(test)]
+    pub mesh_index_calls: usize,
     /// The outputs the module stores, by the test evaluator (`Module::eval_stores`), or why it
     /// could not run the module.
     #[cfg(test)]
@@ -3571,6 +3573,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            mesh_index_calls: self.s.m.test_call_count("dx.op.emitIndices"),
             #[cfg(test)]
             stores: self.s.m.eval_stores(),
             #[cfg(test)]
@@ -7329,16 +7333,27 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
-        if let Some((vertices, primitives)) = fixed_mesh_counts(self.x.p, threads)
-            && vertices <= mesh.max_vertices.min(threads)
-            && primitives <= mesh.max_primitives
-        {
+        let allocation = fixed_mesh_counts(self.x.p, threads).filter(|&(vertices, primitives)| {
+            vertices <= mesh.max_vertices.min(threads) && primitives <= mesh.max_primitives
+        });
+        if let Some((vertices, primitives)) = allocation {
             // These declarations also bound the export guards and the
             // connectivity checks. Use the same limits everywhere.
             mesh.max_vertices = vertices;
             mesh.max_primitives = primitives;
             self.s.mesh = Some(mesh);
         }
+        // A straight-line shader with an unmasked primitive export writes
+        // every allocated index when each has a lane. No output can observe
+        // the degenerate indices the prologue would write first.
+        let all_primitives_written = allocation.is_some()
+            && mesh.max_primitives <= threads
+            && matches!(self.x.st.exits.as_slice(), [LaneExit::End])
+            && self.x.io.exports.iter().any(|e| {
+                e.target == Target::Primitive
+                    && e.values[0].is_some()
+                    && self.x.st.guards[e.site.0][e.site.1].is_none()
+            });
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -7347,6 +7362,9 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if all_primitives_written {
+            return Ok(());
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those

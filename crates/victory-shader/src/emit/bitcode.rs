@@ -180,6 +180,16 @@ pub(crate) enum Term {
 
 #[cfg(test)]
 impl Module {
+    pub(crate) fn test_call_count(&self, name: &str) -> usize {
+        let Some(&function) = self.func_ids.get(name) else {
+            return 0;
+        };
+        self.insts
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::Call(id, _) if id == function))
+            .count()
+    }
+
     pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
         let V::Inst(i) = call else { return None };
         let Op::Call(_, args) = &self.insts[i as usize].op else {

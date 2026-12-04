@@ -2748,6 +2748,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mesh_skips_initial_indices_only_when_every_primitive_is_written() {
+        let allocation = [0xBEFC_03FF, 0x1003, 0xBF90_0009];
+        let export = [0x7E12_02FF, TRIANGLE, 0xF800_0941, 0x0000_0009];
+        let mask = [
+            0xD765_0001, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x7DA2_0280, // v_cmpx_lt_u32 exec_lo, 0, v1
+        ];
+        for (prefix, before_export, body, calls) in [
+            (&allocation[..], &[][..], &export[..], 1),
+            (&allocation[..], &[0xBF82_0000][..], &export[..], 2), // jump
+            (&allocation[..], &mask[..], &export[..], 2),
+            (&allocation[..], &[][..], &[][..], 1), // no export
+            (&[][..], &[][..], &export[..], 2),
+        ] {
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 10,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: vec![],
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 32,
+                    max_primitives: 32,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: prefix
+                    .iter()
+                    .chain(before_export)
+                    .chain(body)
+                    .chain(&[0xBF81_0000])
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let lowered = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 1,
+            })
+            .unwrap();
+            assert_eq!(lowered.mesh_index_calls, calls, "{before_export:x?}");
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
