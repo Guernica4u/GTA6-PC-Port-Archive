@@ -357,6 +357,12 @@ VICTORY_HW_RT_REFIT=1
 # label: Hardware RT: shared blocks
 VICTORY_HW_RT_ARENA=1
 
+# Hardware ray tracing: updatable structures the title stopped updating are
+# built again compact (much smaller) until it updates them again.
+# Experimental.
+# label: Hardware RT: compact idle structures
+VICTORY_HW_RT_DEMOTE=
+
 # Hardware ray tracing: the title's own structure builder runs only for the
 # builds whose size the title reads back. Experimental; a program left on the
 # software walk then shows a wrong picture (counted in the log).
