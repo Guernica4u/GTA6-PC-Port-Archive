@@ -1497,6 +1497,32 @@ fn short_row_desc(what: What) -> Option<&'static str> {
     })
 }
 
+/// Windows' HDR state of the display the game starts on, asked at most every
+/// 2 seconds (the page is drawn again on each mouse move).
+fn display_hdr() -> victory_hle::DisplayHdr {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, victory_hle::DisplayHdr)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, state)) if at.elapsed() < std::time::Duration::from_secs(2) => state,
+        _ => {
+            let state = victory_hle::display_hdr_now();
+            *last = Some((std::time::Instant::now(), state));
+            state
+        }
+    }
+}
+
+/// Why the HDR switch, on, will not give HDR: Windows HDR off for the
+/// display, or a display that cannot show it.
+fn hdr_warning(set: bool) -> Option<&'static str> {
+    match display_hdr() {
+        _ if !set => None,
+        victory_hle::DisplayHdr::Off => Some("Windows HDR is off for this display: turn it on in Windows display settings."),
+        victory_hle::DisplayHdr::Unable => Some("This display cannot show HDR."),
+        _ => None,
+    }
+}
+
 fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     let [x, y, wide, h] = w.at;
     if hot && on {
@@ -1505,10 +1531,12 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
-    let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
+    let warning = if w.what == What::Hdr { hdr_warning(set) } else { None };
+    let desc = (h >= 50).then(|| warning.or_else(|| short_row_desc(w.what))).flatten();
     if let Some(sub) = desc {
+        let sub_color = if warning.is_some() { DANGER_FG } else if on { DIM } else { FAINT };
         c.text(w.label, [x + 2, y + 7, wide - 120, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, sub_color, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
