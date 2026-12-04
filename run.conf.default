@@ -363,6 +363,11 @@ VICTORY_HW_RT_ARENA=1
 # label: Hardware RT: compact idle structures
 VICTORY_HW_RT_DEMOTE=
 
+# Hardware ray tracing: sparse blocks of long-lived structures are emptied
+# into fuller ones and given back to the card. Experimental.
+# label: Hardware RT: return sparse blocks
+VICTORY_HW_RT_PACK=
+
 # Hardware ray tracing: the title's own structure builder runs only for the
 # builds whose size the title reads back. Experimental; a program left on the
 # software walk then shows a wrong picture (counted in the log).
