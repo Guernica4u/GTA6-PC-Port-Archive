@@ -1853,11 +1853,12 @@ pub(crate) fn targets_room_kept() -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     if crate::vram::releasing() {
-        // Given back once, for good: a target that grew 64 MiB more made
-        // the whole room come back for 20 s, and copies idle 2 s go then.
+        // Given back once, for good but for a headroom that follows the
+        // targets: a target that grew 64 MiB more made the whole room come
+        // back for 20 s, and copies idle 2 s go then.
         static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if GIVEN.load(Relaxed) {
-            return 0;
+            return crate::vram::kept_after(targets, most);
         }
         let world = crate::vram::WORLD_MS.load(Relaxed);
         let world_for = if world == 0 {
@@ -1873,7 +1874,7 @@ pub(crate) fn targets_room_kept() -> u64 {
                     "the room kept for render targets is given back to textures"
                 );
             }
-            return 0;
+            return crate::vram::kept_after(targets, most);
         }
         return most.saturating_sub(targets);
     }

@@ -130,7 +130,21 @@ pub(crate) fn give_back(targets: u64, most: u64, quiet_ms: u64, world_for_ms: u6
     quiet_ms >= SETTLE_MS && (targets >= most / 2 || world_for_ms >= SETTLE_MS)
 }
 
-/// `VICTORY_RESERVE_RELEASE=1`: [`give_back`] decides, once for good.
+/// What stays kept for render targets once [`give_back`] said so: room for
+/// them to grow by this much over what they hold, as they grow, within the
+/// `most` kept before. Series S's targets grew by 190 MB in the two minutes
+/// after the give-back (1,233 to 1,426 MB, play-20261204-130712); Series
+/// X's at 4K grow from 2.3 GB at the first world frame to 2.8 to 3.1 GB two
+/// minutes on, near the whole reserve, which then keeps what is left of it.
+pub(crate) const HEADROOM: u64 = 512 << 20;
+
+/// [`HEADROOM`] over `targets`, within what `most` leaves.
+pub(crate) fn kept_after(targets: u64, most: u64) -> u64 {
+    HEADROOM.min(most.saturating_sub(targets))
+}
+
+/// `VICTORY_RESERVE_RELEASE=1`: once [`give_back`] says so, only
+/// [`kept_after`] is kept from then on.
 pub(crate) fn releasing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_RESERVE_RELEASE"))
@@ -290,6 +304,16 @@ mod tests {
     fn targets_of_half_the_reserve_give_it_back_as_before() {
         assert!(give_back(MOST / 2, MOST, 20_000, 0));
         assert!(!give_back(MOST / 2, MOST, 19_999, 0));
+    }
+
+    #[test]
+    fn once_given_back_a_headroom_follows_the_targets() {
+        // Series S after the give-back: 1,233 MB of targets, then 1,426.
+        assert_eq!(kept_after(1_233 * M, MOST), HEADROOM);
+        assert_eq!(kept_after(1_426 * M, MOST), HEADROOM);
+        // Series X at 4K: targets near the whole reserve keep what is left.
+        assert_eq!(kept_after(2_900 * M, MOST), MOST - 2_900 * M);
+        assert_eq!(kept_after(MOST + G, MOST), 0);
     }
 
     #[test]
