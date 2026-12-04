@@ -584,6 +584,18 @@ pub fn run(
         // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
+    // The title's pad effects on a DualSense or DualShock 4
+    // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
+    // (VICTORY_PAD_EFFECTS_LOG); off without them.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
+        // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
+        // SAFETY: as above.
+        unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
