@@ -351,6 +351,12 @@ VICTORY_HW_RT=
 # label: Hardware RT: refit updates
 VICTORY_HW_RT_REFIT=1
 
+# Hardware ray tracing: 0 gives every bottom-level structure a buffer of its
+# own instead of a piece of a shared block. On by default with hardware ray
+# tracing.
+# label: Hardware RT: shared blocks
+VICTORY_HW_RT_ARENA=1
+
 # Hardware ray tracing: the title's own structure builder runs only for the
 # builds whose size the title reads back. Experimental; a program left on the
 # software walk then shows a wrong picture (counted in the log).
