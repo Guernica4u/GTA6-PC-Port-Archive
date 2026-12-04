@@ -103,18 +103,31 @@ fn one_arena() -> bool {
 fn evict_frames() -> Option<u64> {
     static FRAMES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
-        let n = std::env::var("VICTORY_MEMORY_EVICT_FRAMES").ok()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+        let parsed = std::env::var("VICTORY_MEMORY_EVICT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let n = match parsed {
+            Some(0) => return None,
+            Some(n) => n,
+            None => 300,
+        };
         tracing::info!(frames = n, "title memory by address: pages only read are given back when unnamed that long (VICTORY_MEMORY_EVICT_FRAMES)");
         Some(n)
     })
 }
-/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (2048): [`evict_frames`] gives pages back
-/// only while more than this is held, in pages.
+/// `VICTORY_MEMORY_EVICT_ABOVE_MB` (scaled to GPU VRAM): [`evict_frames`] gives
+/// pages back only while more than this is held, in pages.
 fn evict_above() -> usize {
     static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGES.get_or_init(|| {
+        let default_mb = match crate::host::dedicated_vram_mb() {
+            1..=8192 => 256,
+            8193..=12288 => 768,
+            12289..=16384 => 1024,
+            _ => 2048,
+        };
         let mb = std::env::var("VICTORY_MEMORY_EVICT_ABOVE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        (mb.unwrap_or(2048) << 20) / PAGE as usize
+        (mb.unwrap_or(default_mb) << 20) / PAGE as usize
     })
 }
 /// What is compared at a time.
@@ -1353,9 +1366,9 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         return 0;
     }
     let mut changed = 0;
-    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
-        if t != o {
-            o.copy_from_slice(t);
+    for (&t, o) in title.as_chunks::<4>().0.iter().zip(ours.as_chunks_mut::<4>().0) {
+        if t != *o {
+            *o = t;
             changed += 1;
         }
     }

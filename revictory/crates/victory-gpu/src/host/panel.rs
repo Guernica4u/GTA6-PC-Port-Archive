@@ -25,13 +25,14 @@ use crate::overlay::{self as overlay, input};
 const EVERY: Duration = Duration::from_millis(250);
 
 /// Private committed bytes of the current process.
-fn process_private_bytes() -> u64 {
+/// This process's `(working_set_bytes, private_commit_bytes)`.
+fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// CPU brand name from CPUID (`0x80000002..=0x80000004`), trimmed.
@@ -84,17 +85,16 @@ fn gpu_info(host: &Host) -> (String, Option<u64>) {
 }
 
 /// System RAM: `(used_phys, total_phys, used_commit, total_commit)` in bytes.
-fn system_memory() -> (u64, u64, u64, u64) {
+fn system_memory() -> (u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain sized query.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: as above.
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return (0, 0, 0, 0);
+        return (0, 0, 0);
     }
     (
-        m.ullTotalPhys.saturating_sub(m.ullAvailPhys),
         m.ullTotalPhys,
         m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
         m.ullTotalPageFile,
@@ -566,7 +566,8 @@ impl Panel {
         let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
         let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
-        let (ram_used, ram_total, commit_used, commit_total) = system_memory();
+        let (ram_used, commit) = process_memory();
+        let (ram_total, commit_used, commit_total) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
         let (counts, paths) = crate::pipeline::library_counts();
         let made = [counts[0], counts[1], counts[2]];
@@ -604,7 +605,7 @@ impl Panel {
             let top: Vec<(String, u64)> = sample.largest.into_iter().filter(|&(_, b)| b >= (16 << 20)).take(3).collect();
             Some((total, top))
         });
-        s.commit = process_private_bytes();
+        s.commit = commit;
         (s.ram_used, s.ram_total, s.commit_used, s.commit_total) = (ram_used, ram_total, commit_used, commit_total);
         s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);
         s.texture_uploads = (load(&crate::draw::HEAP_TEXTURES), load(&crate::draw::HEAP_TEXTURE_BYTES));
@@ -852,7 +853,7 @@ impl Panel {
                 tracing::info!(
                     "menu: counters now: {:.1} fps, {:.1} ms a frame (p90 {:.1}, worst {:.0}); card busy {:.0}% ({:.1} ms), submit thread {:.1} ms, \
                      copies {:.1} ms, textures {:.1} ms; translators {:.0} calls in {:.1} ms, {:.1} lists late by {:.1} ms (latest {:.1}); \
-                     video memory {:?} (used, budget), our commit {:.1} GiB, RAM {:.1}/{:.1} GiB; texture queue {:?}; pipelines being made {}, \
+                     video memory {:?} (used, budget), our commit {:.1} GiB, game RAM {:.1}/{:.1} GiB; texture queue {:?}; pipelines being made {}, \
                      made/loaded/early {:?}, shader cache hits/misses {:?}",
                     s.fps,
                     s.frame_ms,

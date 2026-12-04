@@ -263,6 +263,7 @@ pub(crate) struct Stats {
     /// Other processes on the same adapter: `(estimated_total_bytes, top_processes)`.
     pub(crate) vram_others: Option<(u64, Vec<(String, u64)>)>,
     pub(crate) commit: u64,
+    /// Game process physical RAM in use (working set) and total installed RAM.
     pub(crate) ram_used: u64,
     pub(crate) ram_total: u64,
     pub(crate) commit_used: u64,
@@ -422,8 +423,9 @@ impl Default for MenuState {
 }
 
 /// The FSR profiles the menu offers for the next start: saved value, label.
-const FSR_PROFILES: [(&str, &str); 5] = [
-    ("off", "Off (Native)"),
+const FSR_PROFILES: [(&str, &str); 6] = [
+    ("off", "Off (Console)"),
+    ("native", "Native AA · 100%"),
     ("quality", "Quality · 1440p"),
     ("balanced", "Balanced · 1270p"),
     ("performance", "Performance · 1080p"),
@@ -693,29 +695,32 @@ fn glass_row(
         .inner_margin(Margin { left: 10, right: 10, top: 6, bottom: 6 })
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 2.0).max(160.0));
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(label).size(12.0).strong().color(TEXT));
-                        if modified {
-                            let (dot, _) = ui.allocate_exact_size(vec2(4.0, 4.0), Sense::hover());
-                            ui.painter().rect_filled(dot, 0.0, ROSE);
-                        }
-                        if let Some((b_text, b_bg, b_fg)) = badge {
-                            pill_badge(ui, b_text, b_bg, b_fg);
+            egui::Sides::new().spacing(8.0).shrink_left().show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new(label).size(12.0).strong().color(TEXT));
+                            if modified {
+                                let (dot, _) = ui.allocate_exact_size(vec2(4.0, 4.0), Sense::hover());
+                                ui.painter().rect_filled(dot, 0.0, ROSE);
+                            }
+                            if let Some((b_text, b_bg, b_fg)) = badge {
+                                pill_badge(ui, b_text, b_bg, b_fg);
+                            }
+                        });
+                        if let Some((sub, col)) = subtitle {
+                            ui.add(egui::Label::new(RichText::new(sub).size(10.5).color(col)).wrap());
                         }
                     });
-                    if let Some((sub, col)) = subtitle {
-                        ui.label(RichText::new(sub).size(10.5).color(col));
-                    }
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                },
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     control(ui);
-                });
-            });
+                },
+            );
         })
         .response;
     if selected {
@@ -728,13 +733,46 @@ fn glass_row(
     hovered || selected
 }
 
-fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(11.0).color(DIM));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value.into()).size(11.0).monospace().color(color));
+/// Width-safe key/value row: renders on a single line when both fit inside the
+/// current width, and stacks + wraps cleanly otherwise so right-to-left text can
+/// never push `min.x` negative and shift subsequent sections offscreen.
+fn kv_sized(ui: &mut egui::Ui, key: &str, value: impl Into<String>, color: Color32, size: f32, key_mono: bool) {
+    let value = value.into();
+    let key_font = if key_mono { FontId::monospace(size) } else { FontId::proportional(size) };
+    let val_font = FontId::monospace(size);
+    let key_w = ui.painter().layout_no_wrap(key.to_owned(), key_font.clone(), DIM).size().x;
+    let val_w = ui.painter().layout_no_wrap(value.clone(), val_font.clone(), color).size().x;
+    let gap = 10.0;
+    let avail = ui.available_width();
+    let key_rt = if key_mono {
+        RichText::new(key).size(size).monospace().color(DIM)
+    } else {
+        RichText::new(key).size(size).color(DIM)
+    };
+    let val_rt = RichText::new(value).size(size).monospace().color(color);
+
+    if key_w + gap + val_w <= avail {
+        ui.horizontal(|ui| {
+            ui.set_width(avail);
+            ui.label(key_rt);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(val_rt);
+            });
         });
-    });
+    } else {
+        ui.vertical(|ui| {
+            ui.set_width(avail);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(key_rt).wrap());
+            ui.indent(egui::Id::new(("kv_wrap", key)), |ui| {
+                ui.add(egui::Label::new(val_rt).wrap());
+            });
+        });
+    }
+}
+
+fn kv(ui: &mut egui::Ui, key: &str, value: impl Into<String>, color: Color32) {
+    kv_sized(ui, key, value, color, 11.0, false);
 }
 
 fn bar(ui: &mut egui::Ui, share: f64, color: Color32, height: f32) {
@@ -2496,9 +2534,9 @@ fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &
         .default_open(true)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            // Compact 4-KPI strip
+            // Compact 4-KPI strip (account for 16px horizontal padding + 2px stroke per tile).
             let gap = 6.0;
-            let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).max(70.0);
+            let tile_w = ((ui.available_width() - 3.0 * gap) / 4.0).max(40.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let mini = |ui: &mut egui::Ui, val: String, lbl: &str, col: Color32| {
@@ -2508,7 +2546,7 @@ fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &
                         .corner_radius(2.0)
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
-                            ui.set_width((tile_w - 16.0).max(40.0));
+                            ui.set_width((tile_w - 18.0).max(22.0));
                             ui.label(RichText::new(val).size(14.0).strong().color(col));
                             ui.label(RichText::new(lbl).size(9.5).color(DIM));
                         });
@@ -2537,21 +2575,24 @@ fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &
                         stacked_vram_bar(ui, stats.vram_parts, stats.vram_other.unwrap_or(0), budget);
                     }
                     let [rt, tex, buf, bvh] = stats.vram_parts;
-                    ui.label(
-                        RichText::new(format!(
-                            "RT {:.1}G · Tex {:.1}G · Buf {:.1}G · BVH {:.1}G · Other {}G",
-                            gib(rt),
-                            gib(tex),
-                            gib(buf),
-                            gib(bvh),
-                            gib_or(stats.vram_other)
-                        ))
-                        .size(10.0)
-                        .color(DIM),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "RT {:.1}G · Tex {:.1}G · Buf {:.1}G · BVH {:.1}G · Other {}G",
+                                gib(rt),
+                                gib(tex),
+                                gib(buf),
+                                gib(bvh),
+                                gib_or(stats.vram_other)
+                            ))
+                            .size(10.0)
+                            .color(DIM),
+                        )
+                        .wrap(),
                     );
-                    ui.label(RichText::new(capacity).size(10.0).color(FAINT));
+                    ui.add(egui::Label::new(RichText::new(capacity).size(10.0).color(FAINT)).wrap());
                     hairline(ui);
-                    kv(ui, "System RAM", format!("{:.1} / {:.1} GiB", gib(stats.ram_used), gib(stats.ram_total)), TEXT);
+                    kv(ui, "RAM", format!("{:.1} / {:.1} GiB", gib(stats.ram_used), gib(stats.ram_total)), TEXT);
                     kv(ui, "Commit", format!("{:.1} GiB (sys {:.1}/{:.1})", gib(stats.commit), gib(stats.commit_used), gib(stats.commit_total)), DIM);
                 });
 
@@ -2718,12 +2759,7 @@ fn dev_tab(ui: &mut egui::Ui, stats: &Stats, actions: &mut Vec<Action>, state: &
             if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) && !value.to_ascii_lowercase().contains(&needle) {
                 continue;
             }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(name).size(10.0).monospace().color(DIM));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(value).size(10.0).monospace().color(TEXT));
-                });
-            });
+            kv_sized(ui, name, value, TEXT, 10.0, true);
         }
     });
 }
@@ -2779,6 +2815,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
 
             let inner = drawer_rect.shrink2(vec2(14.0, 12.0));
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+            body_ui.set_clip_rect(drawer_rect.intersect(ui.clip_rect()));
             body_ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
 
             // 1. Compact Header: 3px amber mark + ReVIctory brand + live FPS/VRAM readout.
@@ -2825,7 +2862,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                         if resp.clicked() {
                             state.tab = *tab;
                         }
-                        let p = ui.painter();
+                        let p = ui.painter_at(r);
                         if selected {
                             p.rect_filled(r, 0.0, GLASS_PANEL);
                             p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.max), 0.0, ROSE);
@@ -2858,10 +2895,15 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             let scrolled = egui::ScrollArea::vertical()
                 .id_salt(("vice drawer", state.tab as u8))
                 .auto_shrink([false, false])
+                .max_width(inner.width())
                 .min_scrolled_height(scroll_h)
                 .max_height(scroll_h)
                 .show(&mut body_ui, |ui| {
-                    ui.set_width((inner.width() - 10.0).max(160.0));
+                    let scroll_w = ui.available_width().max(160.0);
+                    ui.set_width(scroll_w);
+                    ui.set_max_width(scroll_w);
+                    let clip = ui.clip_rect().intersect(Rect::from_x_y_ranges(inner.left()..=inner.right(), ui.clip_rect().y_range()));
+                    ui.set_clip_rect(clip);
                     ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                     match state.tab {
                         Tab::Display => display_tab(ui, stats, state, &mut inspector),
@@ -2879,8 +2921,9 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 state.last_inspector = inspector;
             }
 
-            // 4. Compact Contextual Inspector Card.
+            // 4. Compact Contextual Inspector Card (height-bounded so long descriptions never push footer offscreen).
             let info = &state.last_inspector;
+            let insp_inner_h = (inspector_h - 14.0).max(32.0);
             let insp_resp = egui::Frame::new()
                 .fill(GLASS_WELL)
                 .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
@@ -2888,7 +2931,8 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 .inner_margin(Margin { left: 11, right: 10, top: 6, bottom: 6 })
                 .show(&mut body_ui, |ui| {
                     ui.set_width((inner.width() - 22.0).max(160.0));
-                    ui.set_min_height(inspector_h - 16.0);
+                    ui.set_min_height(insp_inner_h);
+                    ui.set_max_height(insp_inner_h);
                     if info.title.is_empty() {
                         ui.label(RichText::new("Hover any setting for details · Q / E switch tabs").size(10.5).color(FAINT));
                     } else {
@@ -2914,7 +2958,12 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                                 });
                             }
                         });
-                        ui.label(RichText::new(&info.body).size(11.0).color(DIM));
+                        egui::ScrollArea::vertical()
+                            .id_salt("vice inspector body")
+                            .max_height((insp_inner_h - 18.0).max(18.0))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(&info.body).size(11.0).color(DIM)).wrap());
+                            });
                     }
                 })
                 .response;
@@ -3129,8 +3178,8 @@ pub(crate) mod tests {
             vram_parts: [2_900 << 20, 4_100 << 20, 1_300 << 20, 800 << 20],
             vram_other: Some(2_700 << 20),
             vram_others: None,
-            commit: 33 << 30,
-            ram_used: 41 << 30,
+            commit: 31 << 30,
+            ram_used: 21 << 30,
             ram_total: 64 << 30,
             commit_used: 52 << 30,
             commit_total: 80 << 30,
@@ -3279,5 +3328,75 @@ pub(crate) mod tests {
         assert_eq!(fsr_next(Some("balanced"), Some("4")), ("balanced".to_owned(), "4".to_owned()));
         assert_eq!(fsr_next(Some(" performance "), Some("5")), ("performance".to_owned(), "3".to_owned()));
         assert_eq!(fsr_next(Some("ultra"), None), ("off".to_owned(), "3".to_owned()));
+    }
+
+    /// Long streaming feed rows and env paths on the Dev tab must never shift
+    /// subsequent widgets left of the drawer or push the scrollbar past its
+    /// right edge.
+    #[test]
+    fn dev_tab_never_overflows_drawer_bounds() {
+        super::super::feed::publish(
+            "Title streaming (VICTORY_TITLE_STREAM_PROBE)",
+            vec![
+                ("Title frames".into(), "49.2 a second".into()),
+                ("Texture level pool".into(), "2636 MB in use (most 2754, peak 4076) of 6236 MB".into()),
+                (
+                    "Batch ring".into(),
+                    "14.2 begun/s, 14.0 retired/s, at most 3 in flight, 21 MB in flight or reserved".into(),
+                ),
+                (
+                    "Job lists".into(),
+                    "3.2 waiting (most 21), 0.5 issued (most 21), 1.1 to let go, at least 59 free of 64".into(),
+                ),
+                (
+                    "First list".into(),
+                    "due yet held at 0% of looks (0 frames), not due yet at 60%".into(),
+                ),
+            ],
+        );
+
+        let stats = sample_stats();
+        for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+            let mut state = MenuState { tab: Tab::Dev, ..Default::default() };
+            let margin = 14.0_f32;
+            let drawer_w = (w * 0.37_f32).clamp(420.0, 520.0).min((w - 2.0 * margin).max(320.0));
+            let min_x = margin;
+            let max_x = margin + drawer_w;
+
+            // Run 3 passes so ScrollArea content_size stabilizes across frames.
+            let mut last = None;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    let mut actions = Vec::new();
+                    assert!(menu(ctx, &stats, &mut state, false, &mut actions));
+                });
+                last = Some(out);
+            }
+            let out = last.unwrap();
+            let clipped = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(!clipped.is_empty());
+            for cp in &clipped {
+                // Every clip rect of the drawer must remain horizontally within the drawer
+                // (or intersect it without extending past the drawer edges when painting).
+                if let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive {
+                    for v in &mesh.vertices {
+                        // Only check vertices that actually fall inside the primitive's clip rect.
+                        let x = v.pos.x.clamp(cp.clip_rect.min.x, cp.clip_rect.max.x);
+                        assert!(
+                            x >= min_x - 1.5 && x <= max_x + 1.5,
+                            "Dev tab vertex leaked horizontally at {w}x{h}: x={x} (raw {}), clip={:?}, drawer=[{min_x}, {max_x}]",
+                            v.pos.x,
+                            cp.clip_rect
+                        );
+                    }
+                }
+            }
+        }
     }
 }

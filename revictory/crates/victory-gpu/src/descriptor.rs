@@ -133,6 +133,30 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Unmakes title buffer slots in every live shader-visible view heap whose
+/// `kept` resource pointer lies in `targets`, allowing the next sweep to drop
+/// idle loose window buffers once in-flight submissions retire.
+#[cfg(windows)]
+pub(crate) fn unpin_idle_buffers(targets: &std::collections::HashSet<usize>) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut unmade = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // `SHADER_HEAPS` exclusively.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            unmade += host.unpin_buffers(targets);
+        }
+    }
+    unmade
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -2740,6 +2764,7 @@ mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: reserves and commits a single write-watch page with valid Win32 flags.
         let memory = unsafe {
             VirtualAlloc(
                 std::ptr::null(),

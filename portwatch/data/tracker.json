@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-04T19:22:44.005Z",
+  "updated": "2026-12-04T22:03:53.045Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -3570,7 +3570,7 @@
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
         "stars": 164,
-        "pushedAt": "2026-12-04T19:08:10Z"
+        "pushedAt": "2026-12-04T21:56:47Z"
       }
     },
     {
@@ -3760,7 +3760,7 @@
       "kind": "Archive explorer",
       "desc": "OpenIV-style desktop explorer for the RPF9 archives of your own install; views models and catalogs data.",
       "stats": {
-        "stars": 71,
+        "stars": 72,
         "pushedAt": "2026-12-04T01:21:17Z"
       }
     }
@@ -4472,6 +4472,31 @@
       "status": "new"
     },
     {
+      "repo": "MatyEjsr/xcl-ultimate",
+      "name": "xcl-ultimate",
+      "description": "Tuned XCL (Xbox Series X|S -> Windows compatibility layer) fork with ported D3D12.X/recompiler optimizations and release-lto (GPL-3.0-or-later)",
+      "language": "Rust",
+      "stars": 1,
+      "createdAt": "2026-12-04T15:38:13Z",
+      "pushedAt": "2026-12-04T20:30:22Z",
+      "defaultBranch": "main",
+      "sources": [
+        "GitHub search"
+      ],
+      "links": [],
+      "foundAt": "2026-12-04T22:03:53.045Z",
+      "substance": 93,
+      "signals": [
+        "Rust",
+        "28 technical terms",
+        "status table",
+        "tests",
+        "10 commits/7d"
+      ],
+      "kind": "effort",
+      "status": "new"
+    },
+    {
       "repo": "fitgirlrecomp/FitGirl",
       "name": "FitGirl",
       "description": "Independent Xbox Series X|S to PC(Linux) recompilation and compatibility research project focused on reverse engineering, binary analysis, CPU execution, graphics APIs, and runtime compatibility (unrelated to the FitGirl website)",
@@ -4492,31 +4517,6 @@
         "status table",
         "tests",
         "100+ commits/7d"
-      ],
-      "kind": "effort",
-      "status": "new"
-    },
-    {
-      "repo": "reversed-coffee/xcompat",
-      "name": "xcompat",
-      "description": "Xbox Series (Scarlett) compatibility layer / emulator for Windows, focused on native x86-64 execution",
-      "language": "C++",
-      "stars": 6,
-      "createdAt": "2026-11-26T06:29:14Z",
-      "pushedAt": "2026-12-03T13:18:34Z",
-      "defaultBranch": "master",
-      "sources": [
-        "GitHub search"
-      ],
-      "links": [],
-      "foundAt": "2026-12-04T02:33:03.214Z",
-      "substance": 92,
-      "signals": [
-        "C++",
-        "15 technical terms",
-        "status table",
-        "tests",
-        "82 commits/7d"
       ],
       "kind": "effort",
       "status": "new"
@@ -8096,13 +8096,6 @@
       "pushedAt": "2026-11-26T15:21:29Z"
     },
     {
-      "repo": "redlight-06/VIctory-progress",
-      "reason": "thin (substance 26)",
-      "auto": true,
-      "seenAt": "2026-11-26",
-      "pushedAt": "2026-11-26T15:18:08Z"
-    },
-    {
       "repo": "Beluga133/XBOX-4-everyone--presentation-",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -10737,6 +10730,13 @@
       "pushedAt": "2026-12-04T19:22:28Z"
     },
     {
+      "repo": "Mustafa3654/phoenix-nvidia",
+      "reason": "thin (substance 28)",
+      "auto": true,
+      "seenAt": "2026-12-04",
+      "pushedAt": "2026-12-04T21:54:19Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -10745,6 +10745,11 @@
     }
   ],
   "changes": [
+    {
+      "date": "2026-12-04",
+      "kind": "new",
+      "text": "Scout spotted atomicnuke373-stack/Coastline-Emulator (possible effort, substance 62)."
+    },
     {
       "date": "2026-12-04",
       "kind": "new",
@@ -10773,7 +10778,7 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted Bebrik229/VIctory-NVIDIA-Hybrid (possible effort, substance 72)."
+      "text": "Scout spotted Bebrik229/VIctory-NVIDIA-Hybrid (possible effort, substance 71)."
     },
     {
       "date": "2026-12-04",
@@ -10803,6 +10808,11 @@
     {
       "date": "2026-12-04",
       "kind": "new",
+      "text": "Scout spotted NotHGM/save-garage (possible effort, substance 39)."
+    },
+    {
+      "date": "2026-12-04",
+      "kind": "new",
       "text": "Scout spotted Lumice/victory-linux (possible effort, substance 74)."
     },
     {
@@ -10818,17 +10828,7 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted NotHGM/save-garage (possible effort, substance 39)."
-    },
-    {
-      "date": "2026-12-04",
-      "kind": "new",
       "text": "Scout spotted Aseoriy/Grand-Theft-Ase-VI (possible effort, substance 68)."
-    },
-    {
-      "date": "2026-12-04",
-      "kind": "new",
-      "text": "Scout spotted MiguelSilva34/fatality (possible effort, substance 57)."
     },
     {
       "date": "2026-12-04",
@@ -10908,12 +10908,12 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted mehrsamhorizon/IranianLauncher (possible effort, substance 46)."
+      "text": "Scout spotted 0xjohnnydev/macbox-gdk (possible effort, substance 90)."
     },
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted 0xjohnnydev/macbox-gdk (possible effort, substance 90)."
+      "text": "Scout spotted mehrsamhorizon/IranianLauncher (possible effort, substance 46)."
     },
     {
       "date": "2026-12-04",
@@ -10948,22 +10948,22 @@
     {
       "date": "2026-12-04",
       "kind": "new",
+      "text": "Scout spotted whyujjwal/macbox-gdk (possible effort, substance 90)."
+    },
+    {
+      "date": "2026-12-04",
+      "kind": "new",
       "text": "Scout spotted lazamanus13-bit/VIcki (possible effort, substance 57)."
     },
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted whyujjwal/macbox-gdk (possible effort, substance 76)."
+      "text": "Scout spotted PlayGreg6Web/playGreg6web (possible effort, substance 77)."
     },
     {
       "date": "2026-12-04",
       "kind": "new",
       "text": "Scout spotted ajufeng/mandy-copy (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-04",
-      "kind": "new",
-      "text": "Scout spotted PlayGreg6Web/playGreg6web (possible effort, substance 77)."
     },
     {
       "date": "2026-12-04",
@@ -10974,6 +10974,11 @@
       "date": "2026-12-04",
       "kind": "new",
       "text": "Scout spotted Utkar5hM/iron-biscuit (possible effort, substance 90)."
+    },
+    {
+      "date": "2026-12-04",
+      "kind": "new",
+      "text": "Scout spotted ajcorrea/Project-Radhan (possible effort, substance 80)."
     },
     {
       "date": "2026-12-04",
@@ -10998,11 +11003,6 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted ajcorrea/Project-Radhan (possible effort, substance 80)."
-    },
-    {
-      "date": "2026-12-04",
-      "kind": "new",
       "text": "Scout spotted hanpa111/leonida-meshcompute (possible effort, substance 69)."
     },
     {
@@ -11013,7 +11013,7 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted MRSEEO/VIctory-Intel-Arc (possible effort, substance 85)."
+      "text": "Scout spotted MRSEEO/VIctory-Intel-Arc (possible effort, substance 84)."
     },
     {
       "date": "2026-12-04",
@@ -11044,11 +11044,6 @@
       "date": "2026-12-04",
       "kind": "new",
       "text": "Scout spotted blockgameentity/Bloody (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-04",
-      "kind": "new",
-      "text": "Scout spotted Vortr3x/VIctory-Linux (possible effort, substance 83)."
     },
     {
       "date": "2026-12-04",
@@ -11088,7 +11083,7 @@
     {
       "date": "2026-12-04",
       "kind": "new",
-      "text": "Scout spotted SentinelInteractive/SentinelVI (tool, substance 37)."
+      "text": "Scout spotted SentinelInteractive/SentinelVI (tool, substance 35)."
     },
     {
       "date": "2026-12-04",
@@ -11104,6 +11099,11 @@
       "date": "2026-12-04",
       "kind": "new",
       "text": "Scout spotted zocram4cc/victory-linux-perf (possible effort, substance 83)."
+    },
+    {
+      "date": "2026-12-04",
+      "kind": "new",
+      "text": "Scout spotted ImTaneax/VIctory-RTX3050-4gb (possible effort, substance 70)."
     },
     {
       "date": "2026-12-04",
@@ -11299,12 +11299,19 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-04T19:22:44.005Z",
-    "lastSummary": "17 refreshed, 1 READMEs changed, 138 new candidates, 1 flagged.",
-    "lastDmcaCheck": "2026-12-04T19:22:44.005Z",
+    "lastRun": "2026-12-04T22:03:53.045Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 140 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-04T22:03:53.045Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "Take-Two Files DMCA Takedowns Against GTA 6 PC Projects",
+      "outlet": "Wisevoter",
+      "link": "https://news.google.com/rss/articles/CBMid0FVX3lxTE5iZ19iaFJDd3JSQmVyaFJ6UnpVZ2g1TnktRGlCTFNrc3dMRTB3ZkRvRENMaXFQcTNtaXB4OXpYVDNyeV9SclE3YUQ5RGllNVdsV1JsN0J5ZjJBY2g2M3g0a1gxTlpXS2tFeVprNkRxazlibHc2djRN?oc=5",
+      "date": "2026-12-04T21:32:24.000Z",
+      "via": "Google News"
+    },
     {
       "title": "Take-Two Finally Hints at GTA 6 PC Release",
       "outlet": "OpenCritic",
@@ -11317,6 +11324,13 @@
       "outlet": "Sportskeeda",
       "link": "https://news.google.com/rss/articles/CBMipwFBVV95cUxOMTZmb3FYV2RtUlRiMllRWXhzSVJNRS1Mc0s4LXhPdVN6N3R6RGFGNEVqQU1KS0VQVUtVQjZ2OWxPZE5id3BrMk05allOaTVuRWVvMW9ZTVRyVl81WEM0UVl0aG1tTUNQNEllQXhFRTF5VjVwQkxpdGFNdTVUQ05laHRBVHhod3MwVnNnMWNxZUkyTjhaX3JMYmNoMEtfYmlLMHMyZV9uYw?oc=5",
       "date": "2026-12-04T18:47:00.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "The GTA 6 PC Release Date Is Still a Mystery, but Evidence Suggests a 2027 Launch",
+      "outlet": "IGN",
+      "link": "https://news.google.com/rss/articles/CBMiX0FVX3lxTE9OYnllNVU0Rlg5WmM1eFJKeWVoaHMyVDUwbnpCcWVTY19wZjU2bUNaVWpQU0FPeHdhYzk4d0IxNDQxSTZIWGRaTFlyTHkwZ3AtZ204RGR2RnZfZGJnbW93?oc=5",
+      "date": "2026-12-04T18:24:41.000Z",
       "via": "Google News"
     },
     {
@@ -11341,6 +11355,13 @@
       "via": "Google News"
     },
     {
+      "title": "Take-Two’s New GTA 6 Takedown Notices Point to a PC ‘Commercial Release’",
+      "outlet": "TalkEsport",
+      "link": "https://news.google.com/rss/articles/CBMigAFBVV95cUxQSlZDWHdESjRLT1FFNlJFY2ZNdkpZRHJjOUVIQjJYNm5oeWtWd1RqYVlDTXR5dWZfejVrc3Bsb2FTcWFTblN3dHdaclZSTENEWmZvWE8tOHgzM1pEeG5vZE8xTEIwbmV1eGM2eTRqdVQ2TjJNR3lYNk9LLWVMdXhJVA?oc=5",
+      "date": "2026-12-04T17:34:18.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "GTA 6 PC Release Confirmed in Copyright Complaint Against Unofficial Ports",
       "outlet": "PCMag",
       "link": "https://news.google.com/rss/articles/CBMiowFBVV95cUxQU2tHY0xXLWtNd195VHA1OVV2cGI5TkZaNGFBdG1HdlRVQ0czenRPRDk3ZWl1ZFRNWGRqdTdfa1dacHZxNlJBY3dGTEE3TVNqSVM1a1FZU2NLMm40X1hZa18wQmtQQVg0aXJMa093anhlbmowSTZRZV9nd1I1VTY1X0FlX0VtOXNJMVV4NzY2bVotLWNtVU1UOW55YzdyeGxOMjM4?oc=5",
@@ -11355,6 +11376,13 @@
       "via": "Google News"
     },
     {
+      "title": "GTA 6 at 60fps or Even 120fps: Veyra PC Frame Generation Tested",
+      "outlet": "Digital Foundry",
+      "link": "https://news.google.com/rss/articles/CBMipAFBVV95cUxPZHh1TURtZi1aR1BDZVhiT19yM1k2cG5CV2J6bDg4MW0zaDlRbEV5NzdsNi1iQnhoTGdFZk5QSzg5N2twbEZkX1pCbENqbkNYZzUzWWZ6NmszclhQNVY2UDUyU01nTDhzYjhTVXJVR0FHQ0tndm0zeC1DWkxCcFJBNGtlbUV2R1JhR3NjQmc3VGdjMmJLTVBwSUp6OG56YzVxb1lVcA?oc=5",
+      "date": "2026-12-04T16:02:42.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "GTA 6 Online Details Leak Online",
       "outlet": "GameRant",
       "link": "https://news.google.com/rss/articles/CBMib0FVX3lxTFBhdjA4dC1STjdwQ1dHTVJpaGV3amxVTlVMVkE4RWxrb2RXM2VwT0lTRDloRmJCRU5jWHJpUXN6bEtMSnpITGpyZFVZMjQ3MDNMSHdjLUhPVTVaS3JrV0JaZkZWM2RUMmJ4bzVsenNnOA?oc=5",
@@ -11366,13 +11394,6 @@
       "outlet": "MP1st",
       "link": "https://news.google.com/rss/articles/CBMiaEFVX3lxTFAwUU9fNXZDVmFpLVYtUTVhRWxCbHY3TnZuYV83WVB3TFlaTm9id0RwRTlxN2hQN0JLaVdyU3p3MlBOTVE4MDhSTWw4ZVFOQnc2X1J2WHptMHJuZUQ5ODF5UllBc3RVV05R?oc=5",
       "date": "2026-12-04T15:33:08.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 at 60fps or Even 120fps: Veyra PC Frame Generation Tested",
-      "outlet": "Digital Foundry",
-      "link": "https://news.google.com/rss/articles/CBMipAFBVV95cUxPZHh1TURtZi1aR1BDZVhiT19yM1k2cG5CV2J6bDg4MW0zaDlRbEV5NzdsNi1iQnhoTGdFZk5QSzg5N2twbEZkX1pCbENqbkNYZzUzWWZ6NmszclhQNVY2UDUyU01nTDhzYjhTVXJVR0FHQ0tndm0zeC1DWkxCcFJBNGtlbUV2R1JhR3NjQmc3VGdjMmJLTVBwSUp6OG56YzVxb1lVcA?oc=5",
-      "date": "2026-12-04T15:31:00.000Z",
       "via": "Google News"
     },
     {
@@ -11397,13 +11418,6 @@
       "via": "Google News"
     },
     {
-      "title": "Take-Two’s New GTA 6 Takedown Notices Point to a PC ‘Commercial Release’",
-      "outlet": "TalkEsport",
-      "link": "https://news.google.com/rss/articles/CBMigAFBVV95cUxQSlZDWHdESjRLT1FFNlJFY2ZNdkpZRHJjOUVIQjJYNm5oeWtWd1RqYVlDTXR5dWZfejVrc3Bsb2FTcWFTblN3dHdaclZSTENEWmZvWE8tOHgzM1pEeG5vZE8xTEIwbmV1eGM2eTRqdVQ2TjJNR3lYNk9LLWVMdXhJVA?oc=5",
-      "date": "2026-12-04T13:09:55.000Z",
-      "via": "Google News"
-    },
-    {
       "title": "Grand Theft Auto VI PC version mentioned in Take-Two Interactive's DMCA filing",
       "outlet": "GameGPU",
       "link": "https://news.google.com/rss/articles/CBMi5gFBVV95cUxNSllheHNwSzNFaXdEQUFfblBCdHVxRGdMVDA5UWliaGFuZFhIdWp5dFQ4RmY4S0xVNVFZTDktRklld3Jyb0Y4U05scXo1bGJTaWphMWppOHdieG9NVmh5S3dBbC1rd2ZaUUdFRWdBMnYzUlBucEx0Skg1eTQ2RjZnT1RtNTFwYnpVeHVUQzRoUmtpM09kM0JvLW9FZHd5UVhleEVQQldtTXo2bU1ZVWFqb2x3a1ZpcGlpTDNrczRzXzZ3ODY1Zl9wQTlEVGhiX1ppNHJUUUwzcm9PSnVsLUNQWkJSTk1oUQ?oc=5",
@@ -11416,6 +11430,13 @@
       "link": "https://news.google.com/rss/articles/CBMi5gFBVV95cUxNSllheHNwSzNFaXdEQUFfblBCdHVxRGdMVDA5UWliaGFuZFhIdWp5dFQ4RmY4S0xVNVFZTDktRklld3Jyb0Y4U05scXo1bGJTaWphMWppOHdieG9NVmh5S3dBbC1rd2ZaUUdFRWdBMnYzUlBucEx0Skg1eTQ2RjZnT1RtNTFwYnpVeHVUQzRoUmtpM09kM0JvLW9FZHd5UVhleEVQQldtTXo2bU1ZVWFqb2x3a1ZpcGlpTDNrczRzXzZ3ODY1Zl9wQTlEVGhiX1ppNHJUUUwzcm9PSnVsLUNQWkJSTk1oUQ?oc=5",
       "date": "2026-12-04T13:05:11.000Z",
       "via": "Google News"
+    },
+    {
+      "title": "Take-Two issues DCMA to GitHub for unofficial GTA 6 PC port",
+      "outlet": "Android Headlines on MSN",
+      "link": "https://www.msn.com/en-us/gaming/pc-games/take-two-issues-dcma-to-github-for-unofficial-gta-6-pc-port/ar-AA2iSZAN",
+      "date": "2026-12-04T13:03:16.000Z",
+      "via": "Bing News"
     },
     {
       "title": "Will GTA 6 run at 60fps when it releases on PC?",
@@ -11467,6 +11488,13 @@
       "via": "Google News"
     },
     {
+      "title": "GTA 6 PC Release Gets New Take-Two Legal Filing Clue",
+      "outlet": "HOLR Magazine",
+      "link": "https://news.google.com/rss/articles/CBMikwFBVV95cUxNUl9xejZVemRiMkpfR0w2Rm9Bb3Y5LWxNZ0NzQlZYQThJVnFYb3QwQW5CY19tbUJ5U1FSeUtSRF9wTGp6WDFoc3Q2WHlFUXZJV1IwdWREdmFwRjloN0hhaDNXYlAzMlE5Tmhpb2g0eXNQenBzRFI4YUo2Mk1lVGhXQWhsREkwMEtYZmltNExuTmhKQXM?oc=5",
+      "date": "2026-12-04T08:53:34.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "GTA 6 PC Release Confirmed by Take-Two in Copyright Takedown Notices",
       "outlet": "Sports Tiger",
       "link": "https://news.google.com/rss/articles/CBMiqAFBVV95cUxPRksxLWI5VmxCTkZjUUU5VXJkaE5rX080VmpRcUY3R2loMGVHdVhTX3pseXhVaWlmc082NDJEQVBZMnl1Znd3R3o5QkQ3TE9mUWlBTFgxdFdKYnc1SGlkNENsV1Ryb0hNb2lERU9ESWZYb0VwWmkzSVRjbVpKazM5QnJGWGlVZHZfOXN6Z2hmSTNiam1mQlBsU1lUTFhMUkNwNmZrcHZZSE4?oc=5",
@@ -11485,34 +11513,6 @@
       "outlet": "Sportskeeda Tech",
       "link": "https://news.google.com/rss/articles/CBMivAFBVV95cUxPMWlyVWtxc1FtX2h6QnFEVnh0UThyZEFRNmF0UkZvZkxDMUc2NENaUGw5Z2tkd19QTkstZnVvdG85ci1YZ3YxeEo2S19jbTJFV3pfVWcxa1M5V0ZaamJ5Njh5RGZXeEFIZG0zdU43cW43WW5BTldKSHVXVlVsUWVWU05LSklXQmFzQWpnX0otdHBkb09yY19pNEQ3cmp5SE1NeHlHRW9ZYkV6SmFQWFVZc0poWUI1VGNlY0JQRw?oc=5",
       "date": "2026-12-04T07:31:41.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA VI PC Release Gets its Biggest Hint Yet From Take-Two",
-      "outlet": "GLITCHED",
-      "link": "https://news.google.com/rss/articles/CBMijwFBVV95cUxOZjJpOFlYRHcyN0F6M0dIUXNUYnREQkdzeGl5M2tpMGZNcjRLeXZJcTNRTzNXWF9RUWRwbE9aUXRyZnZqWkl0aUJPWW4wTmlDamFNT0tpVVM1Q3piakxrcVNOWUM4THh0WTNmWHVEQVBJdy0ySEVzbHFDdUZzSlEydTd1N3VmMGNlUWlTX3FfUQ?oc=5",
-      "date": "2026-12-04T06:19:20.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC Port faces piracy concerns as modding project founder is reportedly arrested-here's what happened",
-      "outlet": "The Economic Times",
-      "link": "https://economictimes.indiatimes.com/world/us/gta-6-pc-port-faces-piracy-concerns-as-modding-project-founder-is-reportedly-arrested-heres-what-happened/articleshow/136456383.cms",
-      "date": "2026-12-04T05:51:00.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "Take-Two is tracking GTA 6 PC ports by name, and one AMD port just learned the hard way",
-      "outlet": "TweakTown",
-      "link": "https://news.google.com/rss/articles/CBMilgJBVV95cUxNdUlaNW1HYUx6RHYyeGJDYUpNdDVWSlFPV3RPeFliMnF5eGxrYUh4VHRsZE85Z2VUYzBLaVhLeU03TFl1X3RURl9GMVhoc0dNOEpUczhfSVk4SHpFdmJScFcxcFdvbTNfWGQ1YmhfQVZsbXR2d1lweDJHaXJqUXlSc3Jla0dlaWlsQnRrZW4wbHI1QmpKZy1GTVg5QUdVT0tYa2RzNjBLUVBCV21yTXB4aFJueDFmclJkWk5QeHBrY3lzeHdDVy1oNU55R0g2azZ4eTNpZVRMX21Fc2NRUWdDQ093VXltUWNQZnNEcjRLS05rYk5pUTloZWV3cGFpQXpaQ09xZk5VSDI0MG1uVUV4ZG42Xzl1UQ?oc=5",
-      "date": "2026-12-04T05:40:13.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Take-Two DMCA Notices Point to a GTA 6 PC Release",
-      "outlet": "destroy all fanboys!",
-      "link": "https://news.google.com/rss/articles/CBMihgFBVV95cUxOeWlVNWJ4ZWFvbGdvbHFOY2JkV280cms0VW5wLVk0czZuZTRMbHNpbjhQcHFpQW9SVThYN2tEOVlsWmpfRlJhaW9VUXFwbWdWMlJPM0hiSUN2dV95ZEdxczhVaGpDSjNQWkg1amRSdjYtdWstS2dxV0o5QkhwVktWaS1OU2U1Zw?oc=5",
-      "date": "2026-12-04T04:35:25.000Z",
       "via": "Google News"
     }
   ],

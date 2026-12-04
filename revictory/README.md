@@ -1,128 +1,87 @@
 # ReVIctory
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), an independent,
-clean-room compatibility layer that runs an Xbox Series title natively on Windows
-from files you supply yourself. This fork primarily targets AMD RDNA 4 (Radeon RX
-9070 XT) and aims for a **steady 30+ fps** and a correct picture, with
-**work-in-progress NVIDIA RTX (Wave32) support** enabled automatically when an
-NVIDIA GPU is detected.
+A native Windows compatibility layer for running Xbox Series titles on PC from files
+you supply yourself — built for **high-framerate AMD RDNA 3/4 performance and visual
+accuracy**, with **auto-detected NVIDIA RTX (Wave32) support** in active development.
 
 > **Legal notice & asset policy:** This repository contains **no copyrighted game
 > files, proprietary code, encryption keys, assets, or DRM circumvention tools**.
-> You must supply your own lawfully obtained copy of the title. This is an
-> independent interoperability and preservation research project and is not
-> affiliated with, endorsed by, or sponsored by any console manufacturer, game
-> developer, or publisher. All trademarks belong to their respective owners.
+> You must supply your own lawfully obtained copy of the title. ReVIctory is an
+> independent compatibility project and is not affiliated with, endorsed by, or
+> sponsored by any console manufacturer, game developer, or publisher. All
+> trademarks belong to their respective owners.
 
 - [Status](#status)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
-- [The portable scripts](#the-portable-scripts)
+- [PlayStation controllers](#playstation-controllers)
 - [The in-game overlay](#the-in-game-overlay)
 - [Upscaling and frame generation (AMD FSR & NVIDIA DLSS)](#upscaling-and-frame-generation-amd-fsr--nvidia-dlss)
-- [Streaming](#streaming)
-- [Graphics memory](#graphics-memory)
+- [Streaming & graphics memory](#streaming--graphics-memory)
 - [Ray tracing](#ray-tracing)
 - [Logs, profiles, captures and troubleshooting](#logs-profiles-captures-and-troubleshooting)
 - [How it works](#how-it-works)
+- [Repacks and third-party distributions](#repacks-and-third-party-distributions)
 - [Credits](#credits) · [License](#license)
 
 ---
 
 ## Status
 
-*As of 2026-12-04 (Launcher v0.5.0).*
+<p align="center">
+  <img src=".github/assets/status-amd.svg" alt="AMD Primary Target Status" width="880" />
+</p>
 
-### AMD (Primary target)
+<p align="center">
+  <img src=".github/assets/status-nvidia.svg" alt="NVIDIA RTX Work in Progress Status" width="880" />
+</p>
 
-Measured on Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT (16 GB), internal NVMe SSD,
-Series X profile (2560×1440 rendered, 3840×2160 output), default presets (`-Fast`,
-`-Stream`, `-SoftPages`, `-GpuOpt`, `-PcQuality`):
+<p align="center">
+  <img src=".github/assets/status-systems.svg" alt="Working Well and Known Issues" width="880" />
+</p>
 
-| | |
-|---|---|
-| Unlocked frame rate (`VICTORY_FRAME_INTERVAL_MS=0`) | **~47 fps average** (median **47.2 fps**, **33–66 fps** across multi-spot idle + cruise benchmarks; up to **68 fps** in lighter scenes) |
-| Locked frame rate (default 30 fps cap) | **Steady 30 fps** across gameplay and driving; triple-buffered `ALLOW_TEARING` swap chain and Windows 11 EcoQoS opt-out |
-| Frame time & CPU offload | Submit-thread prep averages **~8.6 ms**; Opus audio decoding (`VICTORY_APU_ASYNC`) and reverb convolution (`VICTORY_DSP_ASYNC`) run on dedicated threads; dual-CCD affinity placement and barrier/card-pool optimizations |
-| Stability & anti-flicker | Fixed tree/prop/scene flicker via 16-byte raw-twin alignment, far-depth CPU occlusion stand-in (`VICTORY_OCCLUSION_FAR`), record-time UAV table snapshots (`VICTORY_SNAPSHOT_UAV_TABLES`), zero-width placed cull buffer sizing (`VICTORY_PLACED_BY_VIEW`), DirectStorage upload race guard (`VICTORY_COMING_WAITS`), guarded sample-mask pipeline twins, and indirect-argument clamping (stale water tiles) |
-| Lighting & visuals | Overhauled no-RT stand-in with stencil interior masking, GBuffer normals, night light pop-in fix, BC/grey texture artifact fixes, live-quad shader fallback, and Vignette/DoF toggles |
-| Resolutions & Ultrawide | Custom output sizes (`VICTORY_OUTPUT`), Hor+ ultrawide (`VICTORY_ULTRAWIDE`), screen-space UI scaling for non-4K outputs, and pause-map reticle alignment |
-| Streaming & memory | No freezes; persistent multithreaded pipeline warming, packed shader cache, two-tier PSO library, eased VRAM drain, write-watched big-block allocator, and optional read-only page eviction |
-| Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
-| Upscaling & Frame Gen | AMD FSR 4 (default) or FSR 3.1 upscaling (Quality / Balanced / Performance / Ultra Performance) and frame generation with HUD kept out of interpolation — works in both **Series X (4K)** and **Series S (1080p)** modes |
-| Shaders | Every shader the title uses translates natively (Wave64) |
-| Audio | Offloaded multi-threaded Opus decoding and reverb convolution (music, effects, TV and phone-call speakers) |
-
-### NVIDIA (Work in Progress)
-
-> **Warning:** NVIDIA GPU support is **work in progress** and may have visual bugs,
-> instability, or lower performance than AMD. All NVIDIA-specific workarounds are
-> automatically enabled when an NVIDIA GPU is detected (`VICTORY_NVIDIA=1`) and remain
-> completely off on AMD GPUs.
-
-Measured on NVIDIA GeForce RTX 4070 SUPER (12 GB VRAM), Series X profile, diag build:
-
-| | |
-|---|---|
-| Frame rate | **~20 fps** across gameplay right now (full GPU-timed benchmark pass pending) |
-| Shader compatibility | Wave32 lowering with deadlock-safe 64-lane compute widening (`SafeSingleWave`), Wave32 water volumetric tile rewrite, D3D12-compliant mesh splitting, and an isolated NVIDIA shader cache key (`VICTORY_NVIDIA=4`) |
-| Graphics memory | ~82–84% of Windows' VRAM budget on 12 GB cards (~7.8 / 9.5 GB) via 1536 MiB card buffer cap, ReBAR-backed windows (`VICTORY_CARD_WINDOWS_MB=0`), and zero pre-allocated empty texture blocks (`VICTORY_RIPE_BLOCKS=0`) |
-| Descriptor & readback stability | 256-byte direct CBVs (`VICTORY_TITLE_CBV_ALIGN=all`, 96 ring pages) on 1M-capped descriptor heaps, dedicated dynamic-slot release worker, in-order direct-queue readbacks (`VICTORY_RELAY_COPY=0`), and GPU-read-only / write-combined / non-coherent write-back skipping (`VICTORY_WC_NO_BACK=1`, `VICTORY_NONCOHERENT_NO_BACK=1`) |
-| Upscaling & Frame Gen | Bundled **NVIDIA Streamline 2.14.1** for **DLSS Super Resolution**, **DLSS Frame Generation** (2x on RTX 40+, 3x/4x Multi Frame Gen on RTX 50+) + **NVIDIA Reflex**, plus FSR 3.1 fallback |
-
-**Working well:** streaming without freezes, offloaded multi-threaded Opus and reverb
-audio, car lamps and night lighting, stencil-masked lit interiors and outdoor lighting
-without ray tracing, tree/prop/occlusion stability, custom and ultrawide output
-resolutions with scaled UI, PC FSR/DLSS upscaling and frame generation in both Series X
-and Series S modes, save profiles and the in-game account picker, automatic Windows 10
-D3D12 Agility SDK detection/installation, water/shoreline rendering on Wave32, and the
-intro movie (or skipping just the startup intro with `-SkipIntro`).
-
-**Known issues:**
-
-- **NVIDIA is work in progress:** frame rate is ~20 fps on RTX 4070 SUPER and
-  NVIDIA-specific rendering/stability edge cases are still being resolved.
-- Ray tracing costs about half the frame rate.
-- Some cars and trucks can still lose their painted body at certain angles and look black.
-- Frame generation can leave faint ghosts of moving things at low frame rates.
-- Shaders must be pre-translated and used pipelines warmed before playing (the launcher
-  enforces this automatically).
-- Mouths don't move with speech in cutscenes and conversations (blinks, brows and
-  bodies do); being investigated.
+---
 
 ## Requirements
 
-- Windows 10 or 11, x64, a CPU with AVX2. **On Windows 10** the in-box D3D12 runtime
-  stops at shader model 6.5 and refuses every pipeline (log: `the D3D12 runtime
-  refuses directly indexed descriptor heaps`). The launcher detects this automatically
-  and offers a one-click download/install of the
-  [D3D12 Agility SDK 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0)
-  (or you can manually extract `build\native\bin\x64\D3D12Core.dll` and
-  `d3d12SDKLayers.dll` from the `.nupkg` zip into a `D3D12` folder next to
-  `victory.exe`; `victory.exe` delay-loads `d3d12.dll` and opts into the local SDK
-  when present).
-- A Direct3D 12 GPU with Shader Model 6.6 and Mesh Shaders:
-  - **AMD (Primary):** Radeon RX 9070 XT (16 GB) / RDNA 3 & 4
-  - **NVIDIA (Work in Progress):** RTX 20+ (12 GB+ VRAM recommended; DLSS requires RTX 20+,
-    DLSS Frame Generation requires RTX 40+ with Windows Hardware-Accelerated GPU Scheduling enabled)
-- 32 GB of RAM minimum (**64 GB recommended**)
-- **32 GB+ Windows pagefile** recommended to avoid streaming stutter spikes and
-  out-of-memory crashes (the launcher checks pagefile size and includes a guided/automatic helper)
-- [Rust](https://rustup.rs/) (the toolchain version is pinned in `rust-toolchain.toml`)
-  and the MSVC build tools (Visual Studio Build Tools, "Desktop development with C++")
-- Your own lawfully obtained copy of the title (no game files, keys, or assets are included or provided)
+- **OS & CPU:** Windows 10 or Windows 11 (x64) with an **AVX2**-capable CPU.
+  - **Windows 10 users:** The in-box D3D12 runtime stops at Shader Model 6.5 and rejects
+    directly indexed descriptor heaps. On startup, the launcher detects this automatically
+    and offers a **one-click download and install** of the
+    [D3D12 Agility SDK 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0)
+    into `D3D12\` next to `victory.exe` (`victory.exe` delay-loads `d3d12.dll` via
+    `/DELAYLOAD:d3d12.dll` so Windows 10 uses the local SDK while Windows 11 keeps using
+    the OS in-box runtime).
+- **GPU:** Direct3D 12 with **Shader Model 6.6** and **Mesh Shaders**:
+  - **AMD (Primary):** Radeon RX 9070 XT / RDNA 3 & 4 (16 GB recommended; built-in
+    **8–12 GB VRAM tier scaling**, and GPUs with **≤ 8 GB VRAM automatically default
+    to Series S** mode).
+  - **NVIDIA (Work in Progress):** RTX 20+ (12 GB+ recommended; DLSS Super Resolution /
+    DLAA requires RTX 20+, DLSS Frame Generation requires RTX 40+ for 2x or RTX 50+ for
+    3x/4x Multi Frame Gen with Windows Hardware-Accelerated GPU Scheduling enabled).
+- **System RAM:** 32 GB minimum (**64 GB recommended**; recent memory cuts reduced
+  working set by ~10 GiB and private commit by ~7.5 GiB).
+- **Windows Pagefile:** **32 GB+ recommended** to avoid commit-limit stutter spikes and
+  out-of-memory crashes. The launcher inspects your active and configured pagefile
+  (`REG_MULTI_SZ`, `REG_SZ`, and `REG_EXPAND_SZ`) and offers an automatic setup helper.
+- **Build tools (if building from source):** [Rust](https://rustup.rs/) (version pinned
+  in `rust-toolchain.toml`) and Visual Studio Build Tools (*Desktop development with C++*).
+- **Title files:** Your own lawfully obtained copy of the title (no game files, keys, or
+  assets are included or provided).
+
+---
 
 ## Quick start
 
-> **Before you start.** By following these steps you agree to use only copies of
-> the program that you obtained lawfully, and you confirm that you own or are
-> otherwise authorised to use the copy you point this build at. The project does
-> not help you obtain it and does not support unlawfully obtained copies. If
-> that is not the case, do not continue.
+> **Before you start.** By using this project you confirm that you own or are lawfully
+> authorised to use the copy of the title you point it at. This project does not help you
+> obtain game files and does not support unlawfully obtained copies.
 
-1. **Get the code.**
+### Option A — Standalone Launcher (Recommended)
+
+1. **Clone & configure:**
 
    ```powershell
    git clone https://github.com/ReTerryDavis/ReVIctory
@@ -130,32 +89,29 @@ intro movie (or skipping just the startup intro with `-SkipIntro`).
    copy victory.example.toml victory.toml
    ```
 
-   Edit `victory.toml` and set `[paths].game_dir` to your title folder (the folder that
-   holds your title's executable); steps 3 and 4 read the shaders from there.
-   Everything the runtime writes goes to `%LOCALAPPDATA%\revictory` unless you set
-   `cache_dir` or `data_dir` (keep them **outside** this folder).
+   Set `[paths].game_dir` in `victory.toml` to your title folder (where the title's
+   executable lives). All caches, logs, and saves are written outside the repo under
+   `%LOCALAPPDATA%\revictory` by default.
 
-2. **Build** (several minutes the first time, two or three after):
+2. **Build the release executable:**
 
    ```powershell
    cargo build --locked --release -p victory
    ```
 
-3. **Put `target\release\victory.exe` into the game's folder and start it.** Without
-   arguments it opens [the launcher](#the-launcher), which needs nothing else next to
-   it: the game is found there, and both AMD FidelityFX 2.4.0 and NVIDIA Streamline 2.14.1
-   DLLs are embedded inside the executable.
+3. **Launch `victory.exe`:** Drop `target\release\victory.exe` into your title folder
+   and double-click it (no sidecar DLLs needed — AMD FidelityFX 2.4.0 and NVIDIA
+   Streamline 2.14.1 are compressed inside the binary).
+   - **Windows 10:** Accept the automatic Agility SDK 1.621.0 prompt if shown.
+   - **Pagefile < 32 GB:** Click the Home pagefile banner if you want the launcher to
+     configure a 32 GB+ pagefile for you.
+4. **Warm the cache:** Click **WARM FIRST** (or **Translate** → **Warm Used** in
+   *Game & Tools*). This pre-translates shaders into the packed cache and compiles used
+   pipelines in persistent worker processes.
+5. **Click PLAY:** GPU vendor (AMD/NVIDIA) and VRAM tier defaults are applied
+   automatically.
 
-4. **Open Game & Tools and press Translate** (minutes; can be stopped and resumed),
-   **then Warm Used.** The launcher requires shaders to be pre-translated and used
-   pipelines warmed before **Play** unlocks (`WARM FIRST`). "Warm all" compiles every
-   pipeline ever recorded (about an hour the first time).
-
-5. **Press Play.** Your GPU vendor (AMD or NVIDIA) is detected automatically and vendor
-   defaults are applied.
-
-**From the script instead**, with a `diag` build, which logs in detail and is what all
-measurements are made with:
+### Option B — PowerShell Script (`diag` / CLI)
 
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
@@ -164,366 +120,291 @@ cargo build --locked --profile diag -p victory --features diagnostics
 .\scripts\play.ps1 -Exe "C:\path\to\your\title.exe" -Log
 ```
 
-Use your own executable's path; `-Build release` plays the release build. The script
-auto-detects NVIDIA GPUs and enables `-Nvidia` automatically (use `-NoNvidia` to force
-off). The first line printed names the `victory.exe` it runs.
+Use `-Build release` to run the release build from `play.ps1`. Always run from a normal
+non-administrator window so your GPU driver keeps its shader cache in the standard
+location. Re-translate only when the shader translator version changes; re-warm after a
+new build or GPU driver update.
 
-Run either from a normal account window, not as administrator: the driver then keeps
-its shader cache in the usual place.
+**Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
+screen recorders) before playing, and ensure no previous `victory.exe` instance is still
+running.
 
-Translate again only when the shader translator changes (the release notes or a commit
-will say so). Warm again after a new build or a new GPU driver.
-
-**Before playing,** close what holds the graphics card or a lot of memory (browsers
-with many tabs, Discord or its hardware acceleration, AMD Chat, screen recorders):
-Windows gives the game less video memory while they run. Each copy of the game commits
-about 30 GB of memory, so make sure no earlier copy of `victory.exe` is still running.
+---
 
 ## The launcher
 
-`victory.exe` started without arguments opens a frameless launcher window that mirrors
-`scripts\play.ps1` with the exact same settings (a unit test keeps the two in sync).
-Hovering any setting explains it in the right-hand inspector; `Q`/`E` switch tabs,
-`Enter` plays (once cache is warm), `Esc` returns Home or closes.
+Running `victory.exe` with no arguments opens the **Tactical Slate** launcher (`v0.5.0`),
+which stays in sync with `scripts\play.ps1` (enforced by a unit test). Use `Q`/`E` to
+switch tabs, `Enter` to play, and `Esc` to return Home or close.
 
-- **Auto GPU detection:** The top-right GPU pill shows your detected AMD/NVIDIA adapter
-  (click it on multi-GPU PCs to switch `VICTORY_D3D12_ADAPTER`). NVIDIA compatibility
-  settings are enabled automatically for NVIDIA GPUs—no manual toggle is needed—and a
-  work-in-progress warning banner is shown while an NVIDIA GPU is selected. On AMD GPUs,
-  NVIDIA-only DLSS options are hidden automatically.
-- **Windows 10 Agility SDK helper:** On startup and before launching/warming, the launcher
-  probes whether the active D3D12 runtime supports Shader Model 6.6 directly indexed heaps
-  and offers a one-click download and install of Agility SDK 1.621.0 into `D3D12\` next
-  to `victory.exe` (Windows 11 hosts without `D3D12\` keep using the OS in-box runtime via
-  `/DELAYLOAD:d3d12.dll`).
-- **Warm cache gate:** Before shaders are translated and recorded used pipelines are
-  warmed, the hero button shows **WARM FIRST**—clicking it automatically runs Translate
-  and/or Warm Used as needed and unlocks **PLAY** once complete.
-- **Standalone single executable:** Both AMD FidelityFX 2.4.0 and NVIDIA Streamline 2.14.1
-  DLLs are zlib-compressed inside `victory.exe` and extracted with BLAKE3 verification.
+- **Single standalone executable:** Both AMD FidelityFX 2.4.0 and NVIDIA Streamline
+  2.14.1 DLLs are zlib-compressed inside `victory.exe` and verified via BLAKE3 on extract.
+- **Auto hardware detection:** Automatically detects AMD vs NVIDIA GPUs (click the
+  top-right GPU pill on multi-GPU systems to switch `VICTORY_D3D12_ADAPTER`), hides
+  NVIDIA-only DLSS options on AMD, and defaults **≤ 8 GB VRAM GPUs to Series S**.
+- **Built-in environment helpers:** Automatic **Windows 10 D3D12 Agility SDK 1.621.0**
+  detection & one-click installer, plus **Windows Pagefile** detection (`REG_MULTI_SZ`,
+  `REG_SZ`, `REG_EXPAND_SZ`) and guided/automatic 32 GB+ setup.
+- **Warm cache gate:** Shows **WARM FIRST** until shaders are translated and used
+  pipelines are warmed, with an embedded progress bar and Cancel support.
 
 | Tab | What is in it |
 |---|---|
-| **Home** | Current launch profile summary, NVIDIA work-in-progress notice (on NVIDIA GPUs), and low-pagefile warning pill when Windows pagefile is below 32 GB |
-| **Graphics** | Output resolution & **Ultrawide** (`Hor+`), upscaler profile (**Quality**, **Balanced**, **Performance**, **Ultra Performance**), upscaler engine (**AMD FSR 4**, **AMD FSR 3.1**, **NVIDIA DLSS** on NVIDIA), frame generation (**FSR 4**, **FSR 3.1**, **DLSS FG 2x/3x/4x + Reflex** on NVIDIA), frame cap, Xbox **Series X / Series S** profile (with 1080p PC upscaling/FG on Series S), borderless full screen, ray-traced lighting, and **PC High quality preset** |
-| **Performance** | Fast renderer, larger streaming limits, software page table, logging, **Extra GPU optimizations**, **In-place memory** (`ID3D12Device13`), **Worker threads**, **Safe settings**, **Restore defaults**, and semicolon-separated `VICTORY_*` launch overrides |
-| **Save Profiles** | Create, switch, rename, and manage isolated local save profiles (also switchable via the in-game Account Picker) |
-| **Game & Tools** | Title executable browser, **Translate and warm before playing**, **Skip starting intro**, **Translate** / **Warm Used** / **Warm All** (with live embedded progress bar and Cancel), **Open logs folder**, and **Pagefile setup** helper |
+| **Home** | Active launch profile summary, detected GPU & VRAM tier, NVIDIA WIP notice (on NVIDIA GPUs), and low-pagefile warning pill |
+| **Graphics** | Output resolution & **Hor+ Ultrawide**, upscaler profile (**Native AA**, **Quality**, **Balanced**, **Performance**, **Ultra Performance**), upscaler engine (**AMD FSR 4**, **AMD FSR 3.1**, **NVIDIA DLSS** on NVIDIA), frame generation (**FSR 4**, **FSR 3.1**, **DLSS FG 2x/3x/4x + Reflex** on NVIDIA), frame cap, **Series X / Series S** profile, borderless fullscreen, ray tracing, and **PC High quality preset** |
+| **Performance** | Fast renderer, streaming limits, software page table, logging, **Extra GPU optimizations**, **In-place memory** (`ID3D12Device13`), **Worker threads**, **Safe settings**, **Restore defaults**, and custom semicolon-separated `VICTORY_*` overrides |
+| **Save Profiles** | Create, switch, rename, and isolate local save profiles (also switchable in-game via the Account Picker) |
+| **Game & Tools** | Title executable picker, auto translate-and-warm toggle, **Skip starting intro**, **Translate** / **Warm Used** / **Warm All**, **Open logs folder**, and **Pagefile setup** helper |
 
-The window hides while the game runs and comes back with its exit code. The upscaler
-profile/version, frame generation, and frame cap are shared with the in-game `F1` menu
-(`%LOCALAPPDATA%\revictory\overlay.txt`); the rest is saved in
-`%LOCALAPPDATA%\revictory\launcher.txt`. All CLI commands (`victory run`, `shaders`,
-`warm`, `replay`, ...) work as before. Inherited `VICTORY_*` environment variables are
-cleared before launching, matching `play.ps1`.
+Shared settings (upscaler profile/version, frame generation, frame cap) persist in
+`%LOCALAPPDATA%\revictory\overlay.txt`; launcher-specific preferences persist in
+`%LOCALAPPDATA%\revictory\launcher.txt`. Inherited `VICTORY_*` environment variables are
+cleared before launch to match `play.ps1`.
+
+---
 
 ## Script options
 
-`scripts\play.ps1` sets everything the fork is played with. By default it turns on
-`-Fast`, `-Stream`, `-SoftPages`, `-GpuOpt`, `-PcQuality`, auto-detects `-Nvidia` on
-NVIDIA adapters, and caps the title at 30 fps (or whatever the in-game `F1` menu last
-saved).
+`scripts\play.ps1` applies the recommended defaults (`-Fast`, `-Stream`, `-SoftPages`,
+`-GpuOpt`, `-PcQuality`, auto `-Nvidia` on NVIDIA GPUs, and a 30 fps cap unless overridden
+in the `F1` menu).
 
 | Option | What it does |
 |---|---|
-| `-Exe <path>` | The game's executable (needed to play) |
-| `-Log` | Writes the log to `%LOCALAPPDATA%\revictory\logs\play-<time>….log` |
-| `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
-| `-NoSoftPages` | The 2026-11-27 11:55 streaming path instead of the software page table ([Streaming](#streaming)) |
-| `-NoFast`, `-NoStream`, `-NoGpuOpt`, `-NoPcQuality` | Turn off individual optimization/quality presets |
-| `-Nvidia`, `-NoNvidia` | Force NVIDIA Wave32 compatibility overrides on/off (auto-detected by default) |
-| `-RayTracing` | The title's own ray-traced lighting ([Ray tracing](#ray-tracing)) |
-| `-Fsr3 quality\|balanced\|performance` | AMD's PC FSR 3.1 upscaler (also works in `-Console series-s` at 1080p) |
-| `-Fsr4K <profile>` (`-FsrVersion 4\|3`) | AMD FSR 4 by default where supported (falls back to FSR 3.1 otherwise) |
-| `-FrameGen` | With `-Fsr3`/`-Fsr4K`: AMD FSR frame generation (Series X and Series S) |
-| `-Dlss quality\|balanced\|performance` | NVIDIA DLSS Super Resolution via Streamline (RTX 20+) |
-| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x on RTX 40+, 3x/4x Multi Frame Gen on RTX 50+) |
-| `-SkipIntro` | Skips only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
-| `-Console series-x\|series-s` | Console model reported to the game (controls budgets; Series S caps output at 1920×1080 and supports PC FSR/FG) |
-| `-Borderless` | Full-screen window without a frame |
-| `-Build release` | Runs `target\release\victory.exe` instead of `target\diag` |
-| `-Victory <path>` | Runs another `victory.exe` with the same settings (to compare builds) |
-| `-Shaders`, `-Warm`, `-WarmAll` | Prepare shaders and pipelines instead of playing ([Quick start](#quick-start)) |
-| `-StreamLog` | Also logs every streaming request |
-| `-More @{ NAME = 'value' }` | Any other setting. Settings left over in the terminal are cleared, so use this for them. |
+| `-Exe <path>` | Path to the title's executable |
+| `-Build diag\|release` | Choose `target\diag\victory.exe` (default) or `target\release\victory.exe` |
+| `-Log` | Write detailed logs to `%LOCALAPPDATA%\revictory\logs\play-*.log` |
+| `-Safe` | Disable newer fast-path optimizations (first thing to try when troubleshooting) |
+| `-Fsr4K <preset>` | PC FSR upscaler (`native`, `quality`, `balanced`, `performance`, `ultra-performance`); defaults to `-FsrVersion 4` (auto-falls back to FSR 3.1) |
+| `-Fsr3 <preset>` | Force AMD FSR 3.1 explicitly (same presets; works in both Series X and Series S) |
+| `-FrameGen` | Enable AMD FSR frame generation alongside `-Fsr4K` / `-Fsr3` |
+| `-Dlss <preset>` | NVIDIA DLSS Super Resolution / DLAA (`native`, `quality`, `balanced`, `performance`, `ultra-performance`) |
+| `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x/4x MFG RTX 50+) |
+| `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
+| `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
+| `-Borderless` | Borderless fullscreen window |
+| `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
+| `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
+| `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |
+| `-NoFast`, `-NoStream`, `-NoGpuOpt`, `-NoPcQuality` | Disable individual optimization or quality presets |
+| `-Nvidia`, `-NoNvidia` | Force NVIDIA Wave32 compatibility overrides on/off |
+| `-Shaders`, `-Warm`, `-WarmAll` | Pre-translate shaders or warm pipelines instead of playing |
+| `-Victory <path>` | Run a specific `victory.exe` binary with the same settings (A/B comparisons) |
+| `-StreamLog` | Log every streaming request |
+| `-More @{ NAME = 'value' }` | Pass extra `VICTORY_*` overrides cleanly (inherited env vars are cleared) |
 
-Useful settings for `-More`:
+Useful `-More` overrides:
 
 | Setting | What it does |
 |---|---|
-| `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped (`'16.667'` caps at 60); also live in the menu, which keeps it for later runs |
-| `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`). Non-16:9 enables ultrawide automatically |
-| `VICTORY_ULTRAWIDE = '1'` | Forces the Hor+ ultrawide aspect-ratio patch |
-| `VICTORY_FSR_4K = 'ultra-performance'` | Selects PC upscaler preset (`quality`, `balanced`, `performance`, `ultra-performance`, or `0`) |
-| `VICTORY_FRAMEGEN_VERSION = '3'` | Frame generation by FSR 3.1 instead of FSR 4 |
-| `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disables multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
-| `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots (both on by default) |
-| `VICTORY_COMING_WAITS = '0'` | Disables deferring texture uploads whose pages are actively being written by DirectStorage (on by default) |
-| `VICTORY_AMBIENT = '0'` | Turns off the lighting stand-in (the title's own indirect light only) |
-| `VICTORY_REFLECT_STANDIN = '0'` | Turns off the reflection stand-in |
-| `VICTORY_STARTUP_CARD = '1'` | Shows the startup progress card (off by default) |
-| `VICTORY_KBM_GTA = '1'` | PC-style keyboard and mouse on the stand-in pad: `F2` or `` ` `` toggles mouse look. Sensitivity: `VICTORY_MOUSE_SENS`; invert: `VICTORY_MOUSE_INVERT_Y = '1'` |
-| `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Picks a GPU by index or part of its name (multi-GPU PCs) |
-| `VICTORY_SAFE_SINGLE_WAVE = '0'` | Disables NVIDIA Wave32 single-wave64 forward-branch widening (A/B debug) |
-| `VICTORY_GPU_RO_SKIP = '0'` | Disables NVIDIA GPU-read-only UAV write-range clipping (A/B debug) |
-| `VICTORY_WATER_LIGHT = '1'` | Re-enables NVIDIA-skipped water volumetric lighting compute shaders (A/B debug) |
+| `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
+| `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
+| `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
+| `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
+| `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
+| `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
+| `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
+| `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
+| `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
+| `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
+| `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
+| `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
+| `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 
-Every `VICTORY_…` setting is described in a comment where the code reads it.
+---
 
-## The portable scripts
+## PlayStation controllers
 
-`scripts\portable` is the older way without the source code (the launcher in
-`victory.exe` does all of it): put `victory.exe` and the three `victory-*.cmd` files next to the game's executable.
+A **DualSense**, **DualSense Edge**, or **DualShock 4** (USB or Bluetooth) works natively
+without Steam Input or DS4Windows: Sony HID pads fill any slots XInput leaves empty, with
+rumble (`VICTORY_HID_PADS = '0'` disables HID pad polling). Non-Sony HID gamepads can be
+enabled with `VICTORY_HID_GENERIC = '1'` (`VICTORY_PAD_BUTTONS` remaps twelve HID button
+numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 
-| File | Use |
+`-DualSense` (`VICTORY_DUALSENSE = '1'`) adds the PS5 controller features:
+
+- **Adaptive triggers:** Weapon resistance, feedback, vibration, and the R2 throttle notch
+  in vehicles (USB and Bluetooth).
+- **Light bar:** Dynamic light bar colours (USB and Bluetooth).
+- **Haptics:** Routes the `PadHaptics` submix to the DualSense USB audio endpoint
+  (*Speakers (DualSense Wireless Controller)*; USB required).
+- **Rumble curve:** Splits single-strength rumble across the DualSense actuators.
+
+`-DualShock` (`VICTORY_DUALSHOCK = '1'`) enables dynamic light bar colours on a DualShock 4.
+
+| Setting | What it does |
 |---|---|
-| `victory-play.cmd` | Starts the game with the same defaults as `play.ps1`. Add words in any order: `fsr3` (or `fsr4`), `balanced`/`performance`, `framegen`, `borderless`, `raytracing`, `nosoftpages` |
-| `victory-shaders.cmd` | Translates the shaders and makes the pipelines ahead |
-| `victory-settings.cmd` | The settings both use; also where the FSR DLL folder is set |
+| `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics gain in dB (default `8`) |
+| `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`) |
+| `VICTORY_DUALSENSE_RUMBLE = '0'` | Disable rumble output on Sony HID pads |
+| `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Log pad effect events or the haptics audio stream |
 
-Logs go to `victory-logs\` next to the game.
+Hooks byte-check the title before patching and stay off if a build does not match.
+
+---
 
 ## The in-game overlay
 
-**`F3`** shows the HUD: frame rate, frame time (with the p90 and the longest), GPU busy,
-the submit thread's time, graphics memory (amber past the point where new textures stop, so above 93%
-by default), late command lists and, while there are any, pipelines being compiled.
-
-**`F1`** opens the menu; `F1` or `Esc` closes it. While it is open the game gets no input
-and the cursor shows. `Q` and `E` change tabs. The panel at the right describes the
-setting in focus.
+- **`F3`** toggles the live telemetry HUD: FPS, frame time (avg / p90 / max), GPU busy,
+  submit-thread prep time, **game process RAM (working set)**, VRAM usage vs Windows
+  budget, late command lists, and active pipeline compilations.
+- **`F1`** opens/closes the **Tactical Slate** menu (`Q`/`E` switch tabs, `Esc` closes).
+  While open, game input is paused and the right-hand inspector describes the focused item.
 
 | Tab | What is in it |
 |---|---|
-| **Performance** | Frame rate and its history, the frame's steps, command translators, CPU, video memory and RAM, the texture queue, pipelines and caches |
-| **Game Settings** | Upscaling and frame generation, Vignette / Depth of Field toggles, then the game's own quality levels |
-| **Lighting** | The indirect light stand-in, crease shading and indoor reflections. `F6`/`F7` lower or raise the light, `F8` turns crease shading on or off, `F9` goes back to the run's start |
-| **Runtime** | Frame pacing (with 30, 40, 60 fps and uncapped buttons), texture, pipeline and overlay switches, and the run's `VICTORY_…` variables |
-| **Tools** | Save profile / account switcher, write counters or video memory breakdown to the log, save the pipeline library and, in a diag build started with `VICTORY_RECORD`, capture a frame |
-| **Cheats** | Only once turned on, see below |
+| **Performance** | Live FPS history, per-stage frame breakdown, command translators, CPU, GPU VRAM & process RAM, texture queue, pipelines, and caches |
+| **Game Settings** | Upscaling (**Native AA** → **Ultra Performance**) & frame generation, **Vignette** and **Depth of Field** toggles, and the title's own quality knobs (Apply / Force apply / Revert / Restore all) |
+| **Lighting** | No-RT indirect light stand-in, crease shading, and indoor reflections (`F6`/`F7` adjust light, `F8` toggles crease shading, `F9` resets) |
+| **Runtime** | Live frame cap (30 / 40 / 60 / Uncapped), texture, pipeline, and overlay switches, plus active `VICTORY_*` variables |
+| **Tools** | In-game **Save Account Picker**, log counters / VRAM breakdown dump, pipeline library save, and `VICTORY_RECORD` frame capture trigger |
+| **Cheats** | Opt-in story-mode tools (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
 
-**Game Settings.** Change one or more quality levels, then press **Apply**; **Revert**
-drops changes not applied yet and **Restore all** goes back to the run's start. The game
-takes them when its own settings update runs, which in play it may not do for a long
-time: **Force apply** shows while a change waits.
+Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
 
-**Cheats** (story mode). Turn the tab on under Runtime → Overlay & Interface → "Cheats
-tab", or with `VICTORY_CHEATS=1`: heal, god mode, about $100,000, the wanted level,
-vehicle repair, weather, time of day and eight of the game's dormant cheat vehicles
-(numbered: their names are not in its code). Each calls the game's own function, whose
-code is compared first; one that differs is shown as unavailable. God mode refills
-health, so a hit that kills at once still kills. Armour and infinite ammo are not
-offered. *No cheat has been confirmed to work in a logged run yet (2026-11-28).*
-
-Menu choices are saved in `%LOCALAPPDATA%\revictory\overlay.txt`.
+---
 
 ## Upscaling and frame generation (AMD FSR & NVIDIA DLSS)
 
-The game's own upscaler is used by default. Both **AMD FidelityFX (FSR 4 / FSR 3.1)**
-and **NVIDIA Streamline (DLSS Super Resolution + DLSS Frame Generation + Reflex)** can
-replace it and generate interpolated frames with the HUD kept out of interpolation.
-
-**Bundled DLLs:**
-
-- **AMD FidelityFX SDK 2.4.0** (`bin\fidelityfx-2.4.0`, MIT licence):
-  `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, and
-  `amd_fidelityfx_framegeneration_dx12.dll`. Embedded inside `victory.exe` and
-  extracted to `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0` (override via
-  `VICTORY_FIDELITYFX_DIR`, `fidelityfx_dir` in `victory.toml`, or a `fidelityfx\`
-  folder next to `victory.exe`).
-- **NVIDIA Streamline SDK 2.14.1** (`bin\streamline`): `sl.interposer.dll`,
-  `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.pcl.dll`, `sl.reflex.dll`,
-  `nvngx_dlss.dll`, `nvngx_dlssg.dll`. Embedded inside `victory.exe` and extracted to
-  `%LOCALAPPDATA%\revictory\streamline` (override via `VICTORY_STREAMLINE_DIR`,
-  `streamline_dir` in `victory.toml`, or a `streamline\` folder next to `victory.exe`).
-
-**Choose a profile** in the launcher, or with the script:
+Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 2.14.1**
+(DLSS Super Resolution / DLAA + DLSS Frame Generation + Reflex) are bundled inside
+`victory.exe` and extracted to `%LOCALAPPDATA%\revictory\` on first use (override with
+`VICTORY_FIDELITYFX_DIR` / `VICTORY_STREAMLINE_DIR` or `victory.toml`).
 
 ```powershell
-# AMD FSR 4 (default, falls back to FSR 3.1 when unsupported) + Frame Generation
+# AMD FSR 4 (default, falls back to FSR 3.1 if unsupported) + Frame Generation
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr4K quality -FrameGen
 
 # Force AMD FSR 3.1 explicitly (also works with -Console series-s at 1080p)
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
 
-# NVIDIA DLSS Super Resolution + DLSS Frame Generation (2x / 3x / 4x)
+# NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x)
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
 ```
 
 | Profile | Series X render → output (4K) | Series S render → output (1080p) |
 |---|---|---|
+| `native` | 3840×2160 → 3840×2160 *(FSR Native AA / DLAA)* | 1920×1080 → 1920×1080 *(FSR Native AA / DLAA)* |
 | `quality` | 2560×1440 → 3840×2160 | 1280×720 → 1920×1080 |
 | `balanced` | 2258×1270 → 3840×2160 | 1129×635 → 1920×1080 |
 | `performance` | 1920×1080 → 3840×2160 | 960×540 → 1920×1080 |
 | `ultra-performance` | 1280×720 → 3840×2160 | 640×360 → 1920×1080 |
 
-**AMD FSR version:** `-Fsr4K <profile>` defaults to `-FsrVersion 4` (FSR 4.1.2 where supported, falling back to FSR 3.1 otherwise); `-Fsr3` forces FSR 3.1 even on an FSR 4 card. In **Series S** mode, the title puts its UI on a separate overlay plane, so both FidelityFX and DLSS frame generation use the base display plane directly as the HUD-less picture.
+- **HUD-less frame generation (`VICTORY_FRAMEGEN_HUDLESS`, on by default):** Keeps text
+  and the minimap out of interpolation. In **Series S** mode, the UI sits on a separate
+  overlay plane, so both FidelityFX and DLSS frame generation use the base display plane
+  directly as the HUD-less source.
+- **Live changes (`F1`):** Frame generation on/off, FSR 3.1 ↔ 4, and frame cap apply
+  immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
+  effect on the next launch.
+- **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
+  monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
 
-**NVIDIA DLSS & Reflex:** DLSS Super Resolution requires an NVIDIA RTX 20+ GPU. DLSS
-Frame Generation (`-DlssFrameGen`) requires an RTX 40+ GPU (2x) or RTX 50+ GPU (3x/4x
-Multi Frame Generation via `-DlssFgMult`) with Windows Hardware-Accelerated GPU
-Scheduling (HAGS) enabled, and automatically pairs with NVIDIA Reflex.
+---
 
-**What changes while playing** (`F1` → Game Settings, and Runtime for the cap), in a run
-started with the PC upscaler:
+## Streaming & graphics memory
 
-| Setting | Changes |
-|---|---|
-| Frame generation on or off | At once |
-| FSR 3.1 or 4 | At once, with a short hitch; about 350 MB more while both exist |
-| Frame cap | At once, the game's own limiter and time step with it; kept for later runs |
-| Profile, or the upscaler on or off | At the next start: the game sizes its textures by it when it starts |
+- **Software page table (default):** Tracks the title's 64 KiB page remaps in user space
+  and maps pages lazily on touch instead of paying up to 2 ms per Windows virtual-memory
+  call. DirectStorage requests are served oldest batch first, and `VICTORY_COMING_WAITS`
+  (on by default) tracks in-flight and just-completed DirectStorage write spans so texture
+  uploads never sample half-written pages. (`-NoSoftPages` keeps the legacy fallback path.)
+- **32-bit graphics heap guard:** Reserves a zero-commit placeholder stretch below 4 GiB
+  early at startup (`VICTORY_LOW_WINDOW_MB`, default 256 MiB) so the title's 32-bit
+  graphics heap always fits even when drivers or overlays fragment low virtual memory.
+- **VRAM tiers & residency policy:** Adapts residency targets to your GPU's VRAM tier
+  (8–12 GB, 12–16 GB, >16 GB; GPUs with ≤ 8 GB auto-default to Series S), keeps ReBAR
+  mapped windows 5% below the residency sweep line so live bindless textures aren't
+  evicted, repacks half-empty blocks, and uses neutral stand-ins (never stale textures or
+  zeroed occlusion images) while a surface loads.
+- **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
+  ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
+  read-only page eviction.
 
-What the menu saves applies to the next start unless the script names something else
-(`-Fsr3`, `-Fsr4K`). To go back to the game's own upscaler, choose it in the launcher or
-delete the `fsr_` lines in `%LOCALAPPDATA%\revictory\overlay.txt`. The live FSR version
-and cap are new (2026-11-29) and little tested.
-
-**Graphics memory:** about 0.65 GB more was measured with `quality` and frame generation.
-It is counted in the budget by itself. On a 16 GB card, watch the overlay's memory line;
-Windows' budget shrinks while other programs hold the card.
-
-**Frame rate:** a lower profile frees up the card. Where the processor is the limit, as it
-is in most busy places now, the frame rate stays the same.
-
-**Frame generation:**
-
-- Needs `-Fsr3` or `-Fsr4K` (it takes the PC upscaler's depth and motion vectors) and the
-  frame-generation DLL; without the DLL the log names the file and the run only upscales.
-- Made by FSR 4 where the card has it, otherwise by 3.1 (`VICTORY_FRAMEGEN_VERSION=3`:
-  always). `VICTORY_FRAMEGEN_DEBUG=1` shows AMD's debug view.
-- The game's HUD is kept out of interpolation (`VICTORY_FRAMEGEN_HUDLESS`, on), so text
-  and the minimap don't smear.
-- It adds about one frame of latency.
-- For even pacing, cap the game at half the display's refresh, e.g.
-  `-More @{ VICTORY_FRAME_INTERVAL_MS = '16.667' }` on 120 Hz (the default cap is 30).
-- The overlay shows presented frames and, below them, the game's real frames.
-
-## Streaming
-
-Two streaming implementations are built in, chosen once at start:
-
-- **Software page table (default).** On the console the title remaps 64 KiB memory
-  pages while it streams. Doing that with Windows calls cost up to 2 ms per page and
-  caused the freezes. This path keeps the remaps in a table of its own and maps a page
-  only when it is touched, keeping every GPU copy and texture in step with what the
-  pages hold. Streaming requests are also served oldest batch first, which matches the
-  order the title retires them in.
-- **11:55 path (`-NoSoftPages`).** The streaming code of the 2026-11-27 11:55 build,
-  which also streamed well without the table. It is kept as a fallback.
-
-## Graphics memory
-
-The layer keeps a GPU copy of what the title streams in, so the card can fill up. The
-residency policy:
-
-1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
-   that budget changes. The gap is what lets textures load while others are let go.
-2. **Fewer detail levels** for new textures above 89%. Full detail returns once there
-   is room again.
-3. **Small textures are still made** when the card is full, in the gaps of existing
-   texture blocks.
-4. **Idle textures are evicted** before anything is refused, and half-empty texture
-   blocks are repacked so whole blocks can be released.
-5. **A slot never shows another texture's data, nor black.** It shows a neutral gray
-   until its own texture is ready (textures of numbers rather
-   than colors, such as depths and heights, read zero).
-
-Other programs using the GPU (browsers, chat apps) take from the same budget. Closing
-them gives the game more room.
+---
 
 ## Ray tracing
 
-`-RayTracing` turns on the title's own ray-traced lighting, reflections and global
-illumination. The console's acceleration structures are rebuilt and traversed in the
-layer. It currently halves the frame rate.
+- **`-RayTracing`** enables the title's own ray-traced lighting, reflections, and global
+  illumination by rebuilding and traversing console acceleration structures in D3D12
+  (currently ~15 fps on RX 9070 XT; ongoing optimization).
+- **No-RT stand-in (default, `VICTORY_AMBIENT` / `VICTORY_REFLECT_STANDIN`):** Overhauled
+  with stencil-based interior masking (`place_ext` / `gather_ext` / `bound_alpha_ext`),
+  GBuffer normal-aware shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes
+  so outdoor lighting stays untouched while dark interiors and glass reflections remain
+  cleanly lit without ray tracing.
 
-Without it, a stand-in fills in the indirect light and reflections the title would
-trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
-
-- it leaves light alone where the game already got it right, such as outdoor sky light;
-- it fills in where the game's result is missing, such as dark interiors;
-- a few bright lights cannot pump the whole scene.
+---
 
 ## Logs, profiles, captures and troubleshooting
 
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
-| The runtime's crash records | `%LOCALAPPDATA%\revictory\data\<title id>\crashes.log` |
-| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\dumps\` |
-| Menu settings | `%LOCALAPPDATA%\revictory\overlay.txt` |
-| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
+| Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
+| Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
+| Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
-**Something is wrong:**
+**Troubleshooting checklist:**
 
-1. Try `-Safe`.
+1. Try `-Safe` (or **Safe settings** in the launcher).
 2. Try `-NoSoftPages`.
-3. Delete `overlay.txt` to drop saved menu choices.
-4. Keep the log; it names the setting behind most lines.
+3. Delete `%LOCALAPPDATA%\revictory\overlay.txt` to clear saved menu overrides.
+4. Clearing the shader cache is **not** needed — caches are versioned by translator &
+   settings hash automatically.
 
-To mark a glitch and log individual present gaps, start with
-`-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`.
-Press F4 while the game is focused for a `PLAYER_MARK`. Gaps of at least
-150 ms between successful presents produce a `SLOW_PRESENT` line. Both work
-with the HUD hidden.
+**Diagnostics (`diag` build):**
+- **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
+  and press `F4` for a `PLAYER_MARK` (`SLOW_PRESENT` logs gaps ≥ 150 ms).
+- **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
+  trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
+  offline with `victory replay <folder> --pixel x,y`.
+- **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
+- **Stack profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` (keep
+  the matching `victory.pdb`).
 
-Run `scripts\shader-diff.ps1` to find the installed GDK and Windows SDK shader
-compilers, run the differential tests serially, and save the output under
-`target\diagnostics`. Use `-Warp` for the software adapter or `-List` to
-list tests without requiring either compiler.
-
-**Clearing the shader cache is not needed.** Translations are stored per translator
-version and settings, so an old build never picks up a new build's shaders or the
-other way round.
-
-**Frame captures** for the replayer:
-
-1. Delete any old `D:\victory-captures\go`. Clear out old `capture-<n>` folders now, not
-   while the game runs: each run makes its folder at launch and records shaders into it.
-2. Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`.
-3. When the moment is on screen, run `New-Item D:\victory-captures\go` (or press the button
-   in the menu's Tools tab; either way delete `go` before the next launch). The game pauses
-   a few seconds while it writes about 7 GB. In a cutscene it can take about 3 s longer to
-   start (it waits up to 100 frames for one whose lists were all recorded).
-
-`victory replay <folder> --pixel x,y` then traces any pixel back through every draw.
-This found the car-lamp flicker and the black walls.
-
-**Frame recordings** (diag builds), for what shows for a frame only: `F11` starts one and
-`F11` again ends it. It is written to `%LOCALAPPDATA%\revictory\captures` with each frame's
-picture, what ran in it and what happened meanwhile. `VICTORY_REC_GB` sets how much memory
-it may hold (4).
-
-**Profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` samples the
-busiest threads' stacks. Keep `target\diag\victory.pdb` from the same build to read it.
+---
 
 ## How it works
 
-The layer loads the title's executable, answers its system calls (Xbox OS, Xbox Live
-offline, DirectStorage, audio) and translates its graphics:
+ReVIctory loads the title's executable directly into a Windows x64 process, answers its
+console OS/runtime calls, and translates its graphics and shaders to native PC Direct3D 12:
 
-- **Console D3D12.X becomes PC Direct3D 12** (`crates/victory-gpu`). The title's command
-  lists are written down on its own threads and translated by twelve threads of ours.
-  A submit thread joins the title's submissions, copies what the CPU changed in shared
-  memory to the card, and brings back what shaders wrote.
-- **RDNA 2 shaders become DXIL** (`crates/victory-shader`), ahead of time and into a
-  versioned cache.
-- **Load-time patches** (`crates/victory-loader`), each byte-checked against the
-  title's code and switchable: larger constant and streaming rings, the descriptor
-  writes reported to us, the frame-rate setting, the settings menu.
-- **Runtime services** (`crates/victory-hle`): memory and page mapping, DirectStorage,
-  audio DSP, input, saves.
+- **`crates/victory-gpu`** — Console D3D12.X → PC D3D12 backend: multi-threaded thin
+  command-list translation (with opt-in `VICTORY_THIN_SPLIT`), barrier coalescing,
+  small-buffer `card_pool`, VRAM tier residency manager, FidelityFX/Streamline bridges,
+  and the Tactical Slate `F1`/`F3` overlay.
+- **`crates/victory-shader` + `crates/victory-dxil`** — Ahead-of-time RDNA 2 → DXIL
+  compiler supporting native Wave64 (AMD) and Wave32 lowering (NVIDIA), native FP16
+  chains, pure CBV CSE, packed shader caching, and a two-tier PSO library.
+- **`crates/victory-recomp`** — Surgical x86-64 recompilation of 30+ hot title functions
+  (descriptor table binding, vertex stream binding, constant ring allocation, and
+  AVX2/AVX-512 spatial culling).
+- **`crates/victory-loader`** — Byte-checked load-time patches: custom/ultrawide
+  resolutions, UI scaling, ring sizing, frame-rate limiter, settings menu hooks, and
+  DualSense/DualShock 4 adaptive triggers, light bar, and USB haptics.
+- **`crates/victory-hle`** — Runtime services: software page table & `< 4 GiB` heap
+  guard, DirectStorage, multi-threaded Opus & reverb DSP offload, XInput + native Sony
+  HID controllers, offline Xbox Live, and isolated save profiles.
+- **`crates/victory-replay`** — Offline frame capture replayer, divergence analyzer, and
+  pass-editing diagnostics.
+- **`apps/victory`** — Standalone CLI and frameless Win32 launcher with embedded
+  FidelityFX/Streamline DLLs, Windows 10 Agility SDK installer, and pagefile helper.
+
+---
 
 ## Repacks and third-party distributions
 
-This project does not collaborate with, endorse or support groups that
-repackage it with proprietary code, assets, keys or cracks. A package that
-bundles any of those is not this project, and problems caused by one are out of
-scope. Do not ask for, link to or distribute such packages here.
+ReVIctory **does not** create, endorse, link to, or support repacks or third-party
+bundles that distribute copyrighted game files, proprietary assets, encryption keys, or
+cracks. Issues originating from repacked or modified distributions are out of scope.
 
-If you share a build, share this repository's source and let each user supply
-their own copy. Do not put proprietary files in a release archive.
+If you redistribute a build, distribute **only** binaries built from this repository's
+source (alongside its GPL-3.0 licence) and require every user to supply their own
+lawfully obtained title files. Never include game files or proprietary assets in any
+release archive.
+
+---
 
 ## Credits
 
@@ -531,7 +412,7 @@ Built on **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak & contribu
 **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, with fixes and
 improvements adapted from the wider community (full commit attribution is preserved in git history):
 
-- **Upstream & community forks:** [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [myokex/victory-amd](https://github.com/myokex/victory-amd), [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner) (Wave32/NVIDIA fixes), and VIda / VIctory-AMD-UM.
+- **Upstream & community forks:** [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [myokex/victory-amd](https://github.com/myokex/victory-amd), [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [TrustNo1/Darner](https://codefloe.com/TrustNo1/Darner) (Wave32/NVIDIA fixes), [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (DualSense/DS4 effects), and VIda / VIctory-AMD-UM.
 - **Additional contributors & references:** RX 7900 XTX fork, romainhedouin, Spexivus, joroyt, tightfall, Joshua Odom, Geckomacabre, cxy0072019-sketch, and all ReVIctory PR contributors. ([XCL](https://github.com/ivall/xcl) was consulted as a reference only; no code from it is included.)
 
 ## License

@@ -92,7 +92,6 @@ const NVIDIA: Set = &[
     ("VICTORY_TITLE_CBV_ALIGN", "all"),
     ("VICTORY_TITLE_RING_PAGES", "96"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-    ("VICTORY_CARD_BUFFERS_MB", "1536"),
     ("VICTORY_CARD_WINDOWS_MB", "0"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_SYNC_FINE", "1"),
@@ -172,12 +171,13 @@ pub(super) struct Choices {
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 5] = [
+pub(super) const PROFILES: [(&str, &str); 6] = [
     ("off", "Game's own upscaler"),
     ("quality", "Quality (1440p to 4K)"),
     ("balanced", "Balanced (1270p to 4K)"),
     ("performance", "Performance (1080p to 4K)"),
     ("ultra-performance", "Ultra Performance (720p to 4K)"),
+    ("native", "Native (100% Native AA)"),
 ];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
@@ -316,6 +316,28 @@ impl Choices {
             c.apply_vendor_defaults(v);
         }
         c
+    }
+
+    /// Applies VRAM-tier defaults for lower-VRAM GPUs (8–12 GB) so first-time
+    /// users do not launch straight into 4K G-buffers that overflow local VRAM.
+    pub(super) fn apply_vram_defaults(&mut self, vram_mb: u64) {
+        if vram_mb == 0 {
+            return;
+        }
+        if vram_mb <= 8704 {
+            self.series_s = true;
+            self.output = "1920x1080".to_owned();
+            if self.fsr == 0 {
+                self.fsr = 1;
+            }
+            self.ray_tracing = false;
+        } else if vram_mb <= 12800 {
+            self.output = "2560x1440".to_owned();
+            if self.fsr == 0 {
+                self.fsr = 1;
+            }
+            self.ray_tracing = false;
+        }
     }
 
     /// Applies vendor-recommended settings (used both on initial auto-detect
@@ -612,6 +634,8 @@ mod tests {
         .collect();
         ours.insert((DRED.into(), "light".into()));
         ours.insert((DRED.into(), "faults".into()));
+        ours.insert(("VICTORY_DUALSENSE".into(), "1".into()));
+        ours.insert(("VICTORY_DUALSHOCK".into(), "1".into()));
         assert_eq!(ours, script());
     }
 
@@ -664,7 +688,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_TITLE_RING_PAGES"], "96");
         assert!(!nv_env.contains_key("VICTORY_CARD_ALL"));
         assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MIN_KB"], "64");
-        assert_eq!(nv_env["VICTORY_CARD_BUFFERS_MB"], "1536");
+        assert!(!nv_env.contains_key("VICTORY_CARD_BUFFERS_MB"));
         assert_eq!(nv_env["VICTORY_CARD_WINDOWS_MB"], "0");
         assert_eq!(nv_env["VICTORY_RIPE_BLOCKS"], "0");
         assert_eq!(nv_env["VICTORY_SYNC_FINE"], "1");

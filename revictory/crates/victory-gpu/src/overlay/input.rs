@@ -295,16 +295,18 @@ fn mods_async() -> Mods {
 /// True once per unmodified F4 press while the game is foreground.
 pub(crate) fn performance_mark() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: plain key-state queries.
+    // SAFETY: plain key-state query for VK_F4.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F4)) } < 0;
+    // SAFETY: plain key-state query for VK_MENU.
     let pressed = down && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0;
     !DOWN.swap(down, Relaxed) && pressed && foreground().is_some()
 }
 
 fn foreground() -> Option<HWND> {
     let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
+    // SAFETY: plain foreground window query.
     let hwnd = unsafe { GetForegroundWindow() };
+    // SAFETY: `process` is a valid out-pointer; `GetWindowThreadProcessId` handles null `hwnd`.
     unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
     (process == std::process::id() && !hwnd.is_null()).then_some(hwnd)
 }

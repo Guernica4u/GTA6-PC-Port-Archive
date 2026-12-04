@@ -477,6 +477,7 @@ fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, 
         2 => 1.0 / 1.7,
         3 => 0.5,
         4 => 1.0 / 3.0,
+        5 => 1.0,
         _ => return None,
     };
     Some(((w as f32 * scale) as u32, (h as f32 * scale) as u32))
@@ -520,6 +521,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                         (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
                         (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
                         (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
+                        (5, Some((rw, rh))) => format!("Native ({rw}\u{00d7}{rh})"),
                         _ => (*fallback).to_owned(),
                     })
                     .collect();
@@ -1360,6 +1362,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
                 2 => "Balanced",
                 3 => "Performance",
                 4 => "Ultra Performance",
+                5 => "Native",
                 _ => "Performance",
             };
             let fg = if s.choices.framegen {
@@ -2818,16 +2821,15 @@ fn act(window: HWND, what: What) {
         }
         What::Defaults => {
             let cur = chosen(window);
-            let vendor = with(|s| s.gpu.as_ref().map(|g| g.vendor)).flatten();
-            show(
-                window,
-                Choices {
-                    exe: cur.exe,
-                    adapter: cur.adapter,
-                    save_profile: cur.save_profile,
-                    ..Choices::default_for(vendor)
-                },
-            );
+            let (vendor, vram_mb) = with(|s| s.gpu.as_ref().map(|g| (g.vendor, g.vram_mb))).flatten().map_or((None, 0), |(v, m)| (Some(v), m));
+            let mut next = Choices {
+                exe: cur.exe,
+                adapter: cur.adapter,
+                save_profile: cur.save_profile,
+                ..Choices::default_for(vendor)
+            };
+            next.apply_vram_defaults(vram_mb);
+            show(window, next);
             refresh_cache(window);
             return;
         }
