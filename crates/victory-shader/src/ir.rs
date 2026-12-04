@@ -1142,7 +1142,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && phi.value != NONE && !live[phi.value.0 as usize] {
+            if !scalar || deep && (phi.value == NONE || !live[phi.value.0 as usize]) {
                 continue;
             }
             let before: Vec<Value> = join
@@ -1384,12 +1384,12 @@ fn prune_unreachable(blocks: &mut Vec<Block>) {
     for block in blocks.iter_mut() {
         match &mut block.exit {
             Exit::Jump(t) => {
-                debug_assert_ne!(remap[*t], usize::MAX);
+                assert_ne!(remap[*t], usize::MAX, "reachable jump target was pruned");
                 *t = remap[*t];
             }
             Exit::Branch { taken, not_taken } => {
-                debug_assert_ne!(remap[*taken], usize::MAX);
-                debug_assert_ne!(remap[*not_taken], usize::MAX);
+                assert_ne!(remap[*taken], usize::MAX, "reachable taken target was pruned");
+                assert_ne!(remap[*not_taken], usize::MAX, "reachable fallthrough target was pruned");
                 *taken = remap[*taken];
                 *not_taken = remap[*not_taken];
             }
