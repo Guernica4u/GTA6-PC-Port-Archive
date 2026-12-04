@@ -117,7 +117,7 @@ impl Recorder {
             frames: frames.len(),
             average,
             low_1pct: 1.0 / slow,
-            p99_ms: sorted[(sorted.len() * 99).div_ceil(100) - 1] * 1000.0,
+            p99_ms: slow * 1000.0,
             over_200_ms: frames.iter().filter(|&&dt| dt > 0.2).count(),
             lowest,
             highest,
@@ -128,6 +128,18 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p99_and_low_one_percent_use_the_same_frame_at_one_hundred_samples() {
+        let mut r = Recorder::default();
+        (0..98).for_each(|_| r.add(0.01));
+        r.add(0.02);
+        r.add(0.125);
+        let s = r.summary().unwrap();
+        assert_eq!(s.frames, 100);
+        assert_eq!(s.p99_ms, 125.0);
+        assert_eq!(s.low_1pct, 8.0);
+    }
 
     #[test]
     fn hitches_exclude_warmup_and_use_a_strict_threshold() {

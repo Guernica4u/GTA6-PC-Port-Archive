@@ -831,9 +831,6 @@ fn tick(ticks: u64, budget: &mut usize) {
             if what == UP {
                 promoted_hot += n as u64;
             }
-            if what == DOWN_EXCHANGE {
-                count(DOWN_ROOM, n as u64);
-            }
             for index in first..first + n {
                 if card {
                     paged.promoted[index].store(pass_ms, Ordering::Relaxed);
