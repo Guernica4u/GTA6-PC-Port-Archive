@@ -17,6 +17,7 @@ const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
+const HDR: Set = &[("VICTORY_HDR", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
@@ -560,7 +561,7 @@ impl Choices {
         // go before what is chosen here.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
-        set("VICTORY_HDR", if self.hdr { "1" } else { "0" });
+        set("VICTORY_HDR", if self.hdr { HDR[0].1 } else { "0" });
         if !fsr_fg_on {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
@@ -639,7 +640,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
