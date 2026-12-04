@@ -94,8 +94,8 @@ pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
     }
     let succ: Vec<Vec<usize>> = (0..n).map(|b| p.blocks[b].exit.successors()).collect();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for b in 0..n {
-        for &t in &succ[b] {
+    for (b, targets) in succ.iter().enumerate() {
+        for &t in targets {
             preds[t].push(b);
         }
     }

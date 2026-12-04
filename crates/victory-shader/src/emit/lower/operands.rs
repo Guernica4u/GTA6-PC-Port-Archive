@@ -1066,13 +1066,28 @@ impl<'a> Lower<'a> {
             // own answer. Its lanes then leave the loop together and are one
             // wave behind it; a host wave whose lanes are all done goes on
             // while the other half of its console wave still loops, which
-            // changes nothing of theirs.
+            // changes nothing of theirs. "All" is asked as its opposite, the
+            // way the path below asks it, and a thread the console did not
+            // launch says nothing (partial groups).
             let c = self.cur;
             let mine = self.boolean(when, c)?;
+            let mut set = if any {
+                mine
+            } else {
+                let t = self.s.m.bool(true);
+                self.s.m.bin(c, Bin::Xor, mine, t)
+            };
+            if let Some(a) = self.partial_active {
+                set = self.s.m.bin(c, Bin::And, set, a);
+            }
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
-            let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
+            let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
+            if any {
+                return Ok(some);
+            }
+            let zero = self.s.m.bool(false);
+            return Ok(self.s.m.cmp(c, pred::EQ, some, zero));
         }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are

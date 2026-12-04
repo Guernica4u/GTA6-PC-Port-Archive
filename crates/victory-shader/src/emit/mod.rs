@@ -629,6 +629,26 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // `VICTORY_LOOPS_WAVE`: loop exits each host wave decides for itself. The
+    // branches that close or leave a loop are taken by each host wave
+    // together, so the two host waves of a console wave do not part before the
+    // loop's code is done with both. Without it the lanes that leave a loop
+    // early run on as a wave of their own, and a ballot or a first-lane read
+    // behind the loop sees only part of the wave (the water's tile list left
+    // the tiles with local lights dark). Used when it needs no wider waves
+    // than the plain translation, whatever made that translation hard.
+    if loops_wave(native) && st.host_wide.is_empty() {
+        let loops = lower::loop_branches(p, st);
+        if !loops.is_empty()
+            && let Ok((shader, wave)) = structure::structure_wide_host(p, &st.wide, &loops).and_then(|wide| {
+                let res = resource::track(p, &native.layout, native.stage, Some(&wide))?;
+                emit_program(c, native, p, &wide, io, &res)
+            })
+            && no_wider_than(&original, wave)
+        {
+            return Ok(shader);
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -653,26 +673,7 @@ pub fn emit(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // Loop exits each host wave decides for itself (`VICTORY_LOOPS_WAVE`):
-        // the branches that close or leave a loop are taken by each host wave
-        // together, so the two host waves of a console wave do not part before
-        // the loop's code is done with both. Without it the lanes that leave a
-        // loop early run on as a wave of their own, and a ballot or a
-        // first-lane read behind the loop sees only part of the wave (the
-        // water's tile list left the tiles with local lights dark).
-        if loops_wave(native) && st.host_wide.is_empty() {
-            let loops = lower::loop_branches(p, st);
-            if !loops.is_empty() {
-                let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|wide| {
-                    let res = resource::track(p, &native.layout, native.stage, Some(&wide))?;
-                    emit_program(c, native, p, &wide, io, &res)
-                });
-                report("loops wave-wide", &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
-            }
-        }        // Each host wave as a wave of its own (`lower::with_local_waves`),
+        // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
@@ -1042,19 +1043,37 @@ fn safe_single_wave_widen(
 
 /// Which programs get the branches that close or leave their loops taken by
 /// each host wave together (`structure_wide_host`) — `VICTORY_LOOPS_WAVE`:
-/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
-/// - `2`: every compute program;
-/// - `0`: none, as before.
+/// - unset or `0`: none, as before;
+/// - `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `2`: every compute program.
+///
+/// Off by default: it changes the translation of compute programs and has not
+/// been verified in-game on a NVIDIA host of 32-lane waves, where it applies
+/// (on a host of 64-lane waves it changes nothing).
 fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs {
         return false;
     }
     match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
-        Some("0") => false,
+        Some("1") => native.wave64 && lower::host_max_wave() == 32,
         Some("2") => true,
-        _ => native.wave64 && lower::host_max_wave() == 32,
+        _ => false,
     }
 }
+
+/// Whether a [`loops_wave`] retry's wave requirement asks for no wider waves
+/// than the plain translation's (`None` there: it requires none).
+fn no_wider_than(original: &Result<(HostShader, Option<u32>), ShaderError>, wave: Option<u32>) -> bool {
+    match wave {
+        None => true,
+        Some(wave) if wave > lower::host_max_wave() => false,
+        Some(wave) => match original.as_ref() {
+            Ok((_, Some(plain))) => wave <= *plain,
+            _ => true,
+        },
+    }
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
