@@ -69,6 +69,7 @@ pub struct Bools {
 
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type Set<T> = HashSet<T, BuildHasherDefault<Fx>>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
@@ -202,27 +203,34 @@ impl Bools {
 
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        let mut work = BddWork::default();
+        self.vars_into(b, &mut work);
+        work.vars.sort_unstable();
+        work.vars.iter().map(|&v| self.atoms[v as usize]).collect()
     }
 
-    fn vars(&self, b: Bool) -> Vec<u32> {
-        let mut seen: Map<Bool, ()> = Map::default();
-        let mut has: Map<u32, ()> = Map::default();
-        let mut vars = Vec::new();
-        let mut stack = vec![b];
-        while let Some(b) = stack.pop() {
+    fn vars_into(&self, b: Bool, work: &mut BddWork) {
+        work.vars.clear();
+        let node_v = self.nodes[b.0 as usize].0;
+        if node_v == TERMINAL {
+            return;
+        }
+        let g = work.next_seen(self.nodes.len(), self.atoms.len());
+        work.stack.clear();
+        work.stack.push(b);
+        while let Some(b) = work.stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.insert(b, ()).is_some() {
+            if v == TERMINAL || work.seen_nodes[b.0 as usize] == g {
                 continue;
             }
-            if has.insert(v, ()).is_none() {
-                vars.push(v);
+            work.seen_nodes[b.0 as usize] = g;
+            if work.seen_atoms[v as usize] != g {
+                work.seen_atoms[v as usize] = g;
+                work.vars.push(v);
             }
-            stack.extend([lo, hi]);
+            work.stack.push(lo);
+            work.stack.push(hi);
         }
-        vars
     }
 
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
@@ -505,8 +513,21 @@ impl Bools {
     }
 
     /// Whether `a => b` for every variable assignment, allocating no nodes.
+    #[cfg(test)]
     fn implies(&self, a: Bool, b: Bool) -> bool {
-        self.implies_in(a, b, &mut Map::default())
+        let mut work = BddWork::default();
+        self.implies_with(a, b, &mut work)
+    }
+
+    fn implies_with(&self, a: Bool, b: Bool, work: &mut BddWork) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        work.memo_pair.clear();
+        self.implies_in(a, b, &mut work.memo_pair)
     }
 
     fn implies_in(&self, a: Bool, b: Bool, memo: &mut Map<(Bool, Bool), bool>) -> bool {
@@ -528,8 +549,21 @@ impl Bools {
     }
 
     /// Whether `a & b == FALSE` (equivalently `a => !b`), allocating no nodes.
+    #[cfg(test)]
     fn disjoint(&self, a: Bool, b: Bool) -> bool {
-        self.disjoint_in(a, b, &mut Map::default())
+        let mut work = BddWork::default();
+        self.disjoint_with(a, b, &mut work)
+    }
+
+    fn disjoint_with(&self, a: Bool, b: Bool, work: &mut BddWork) -> bool {
+        if a == Bool::FALSE || b == Bool::FALSE {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::TRUE || a == b {
+            return false;
+        }
+        work.memo_pair.clear();
+        self.disjoint_in(a, b, &mut work.memo_pair)
     }
 
     fn disjoint_in(&self, a: Bool, b: Bool, memo: &mut Map<(Bool, Bool), bool>) -> bool {
@@ -647,11 +681,24 @@ impl Bools {
     }
 
     /// Whether some satisfying assignment of `known` sets variable `v` to `val`.
+    #[cfg(test)]
     fn can_be(&self, known: Bool, v: u32, val: bool) -> bool {
-        self.can_be_in(known, v, val, &mut Map::default())
+        let mut work = BddWork::default();
+        self.can_be_with(known, v, val, &mut work)
     }
 
-    fn can_be_in(&self, node: Bool, v: u32, val: bool, seen: &mut Map<Bool, ()>) -> bool {
+    fn can_be_with(&self, node: Bool, v: u32, val: bool, work: &mut BddWork) -> bool {
+        if node == Bool::FALSE {
+            return false;
+        }
+        if node == Bool::TRUE {
+            return true;
+        }
+        let g = work.next_seen(self.nodes.len(), self.atoms.len());
+        self.can_be_in(node, v, val, &mut work.seen_nodes, g)
+    }
+
+    fn can_be_in(&self, node: Bool, v: u32, val: bool, seen_nodes: &mut [u32], g: u32) -> bool {
         if node == Bool::FALSE {
             return false;
         }
@@ -665,14 +712,23 @@ impl Bools {
         if nv == v {
             return (if val { hi } else { lo }) != Bool::FALSE;
         }
-        if seen.insert(node, ()).is_some() {
+        if seen_nodes[node.0 as usize] == g {
             return false;
         }
-        self.can_be_in(lo, v, val, seen) || self.can_be_in(hi, v, val, seen)
+        seen_nodes[node.0 as usize] = g;
+        self.can_be_in(lo, v, val, seen_nodes, g) || self.can_be_in(hi, v, val, seen_nodes, g)
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
+    fn forget_with(&mut self, b: Bool, from: usize, work: &mut BddWork) -> Bool {
+        if self.nodes[b.0 as usize].0 == TERMINAL {
+            return b;
+        }
+        work.memo_node.clear();
+        self.forget(b, from, &mut work.memo_node)
+    }
+
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
         if self.overflow {
             return Bool::FALSE;
@@ -695,6 +751,17 @@ impl Bools {
             memo.insert(b, r);
         }
         r
+    }
+
+    fn restrict_many_with(
+        &mut self,
+        b: Bool,
+        assign: &Map<u32, bool>,
+        max_var: u32,
+        memo: &mut Map<Bool, Bool>,
+    ) -> Bool {
+        memo.clear();
+        self.restrict_many(b, assign, max_var, memo)
     }
 
     fn restrict_many(
@@ -728,49 +795,118 @@ impl Bools {
         r
     }
 
-    fn alone(&mut self, b: Bool) -> Bool {
-        let mut assign = Map::default();
+    fn alone_with(&mut self, b: Bool, work: &mut BddWork) -> Bool {
+        self.vars_into(b, work);
+        work.assign.clear();
         let mut max_var = 0;
-        for v in self.vars(b) {
+        for &v in &work.vars {
             if matches!(self.atoms[v as usize], Atom::Quad(_)) {
-                assign.insert(v, false);
+                work.assign.insert(v, false);
                 max_var = max_var.max(v);
             }
         }
-        if assign.is_empty() {
+        if work.assign.is_empty() {
             return b;
         }
-        self.restrict_many(b, &assign, max_var, &mut Map::default())
+        let assign = std::mem::take(&mut work.assign);
+        let r = self.restrict_many_with(b, &assign, max_var, &mut work.memo_node);
+        work.assign = assign;
+        r
     }
 
     /// `b` simplified under `known`: returns constants immediately when
     /// `known => b` or `known => !b`, otherwise substitutes every atom
     /// forced by `known` in one pass.
+    #[cfg(test)]
     fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        let mut work = BddWork::default();
+        self.given_with(b, known, &mut work)
+    }
+
+    fn given_with(&mut self, b: Bool, known: Bool, work: &mut BddWork) -> Bool {
         if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
             return b;
         }
-        if self.implies(known, b) {
+        if self.implies_with(known, b, work) {
             return Bool::TRUE;
         }
-        if self.disjoint(known, b) {
+        self.given_not_implied(b, known, work)
+    }
+
+    fn given_if_not_implied(&mut self, b: Bool, known: Bool, work: &mut BddWork) -> Option<Bool> {
+        if b == Bool::TRUE || known == Bool::FALSE || b == known {
+            return None;
+        }
+        if b == Bool::FALSE || known == Bool::TRUE {
+            return Some(b);
+        }
+        if self.implies_with(known, b, work) {
+            return None;
+        }
+        Some(self.given_not_implied(b, known, work))
+    }
+
+    fn given_not_implied(&mut self, b: Bool, known: Bool, work: &mut BddWork) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        if self.disjoint_with(known, b, work) {
             return Bool::FALSE;
         }
-        let mut assign = Map::default();
+        self.vars_into(b, work);
+        work.assign.clear();
         let mut max_var = 0;
-        for v in self.vars(b) {
-            if !self.can_be(known, v, false) {
-                assign.insert(v, true);
+        let vars = std::mem::take(&mut work.vars);
+        for &v in &vars {
+            if !self.can_be_with(known, v, false, work) {
+                work.assign.insert(v, true);
                 max_var = max_var.max(v);
-            } else if !self.can_be(known, v, true) {
-                assign.insert(v, false);
+            } else if !self.can_be_with(known, v, true, work) {
+                work.assign.insert(v, false);
                 max_var = max_var.max(v);
             }
         }
-        if assign.is_empty() {
+        work.vars = vars;
+        if work.assign.is_empty() {
             return b;
         }
-        self.restrict_many(b, &assign, max_var, &mut Map::default())
+        let assign = std::mem::take(&mut work.assign);
+        let r = self.restrict_many_with(b, &assign, max_var, &mut work.memo_node);
+        work.assign = assign;
+        r
+    }
+}
+
+/// Reusable scratch buffers for `Bools` queries (`implies`, `disjoint`, `can_be`,
+/// `forget`, `vars_into`, `restrict_many`, `given`).
+#[derive(Default)]
+struct BddWork {
+    memo_pair: Map<(Bool, Bool), bool>,
+    memo_node: Map<Bool, Bool>,
+    assign: Map<u32, bool>,
+    seen_nodes: Vec<u32>,
+    seen_atoms: Vec<u32>,
+    stamp: u32,
+    vars: Vec<u32>,
+    stack: Vec<Bool>,
+}
+
+impl BddWork {
+    #[inline]
+    fn next_seen(&mut self, nodes_len: usize, atoms_len: usize) -> u32 {
+        if nodes_len > self.seen_nodes.len() {
+            self.seen_nodes.resize(nodes_len, 0);
+        }
+        if atoms_len > self.seen_atoms.len() {
+            self.seen_atoms.resize(atoms_len, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen_nodes.fill(0);
+            self.seen_atoms.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
     }
 }
 
@@ -859,15 +995,47 @@ pub(crate) fn structure_wide(
     program: &Program,
     wide: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
-    let helped = if wide.is_empty() {
-        helped(program)?
-    } else {
-        HashSet::new()
-    };
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
-    l.whole = !helped.is_empty();
-    l.helped = helped;
+    let needs_wqm_check = wide.is_empty()
+        && program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
+                && matches!(&i.fields, Fields::Sop { src, .. }
+                    if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+        });
+    if needs_wqm_check {
+        loop {
+            let mut execs = l.masks_in_order();
+            let mut cond = l.paths(&mut execs)?;
+            let (wrong, new_derived) = l.check_joins(&cond);
+            if l.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            let found = if wrong.is_empty() && new_derived.is_empty() {
+                l.helped_now()
+            } else {
+                Vec::new()
+            };
+            if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
+                if l.helped.is_empty() {
+                    if l.b.should_gc() {
+                        l.gc(&mut execs, &mut cond);
+                    }
+                    return l.finish(&execs, &cond);
+                }
+                l.whole = true;
+                l.unresolved.clear();
+                l.derived_phis.clear();
+                l.reset();
+                break;
+            }
+            l.unresolved.extend(wrong);
+            l.derived_phis.extend(new_derived);
+            l.add_helped(&found);
+            l.reset();
+        }
+    } else {
+        l.set_wide(wide);
+    }
     loop {
         let mut execs = l.masks_in_order();
         let mut cond = l.paths(&mut execs)?;
@@ -887,38 +1055,6 @@ pub(crate) fn structure_wide(
     }
 }
 
-fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
-    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
-            && matches!(&i.fields, Fields::Sop { src, .. }
-                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
-    });
-    if !kept {
-        return Ok(HashSet::new());
-    }
-    let mut l = Lanes::new(program)?;
-    loop {
-        let mut execs = l.masks_in_order();
-        let cond = l.paths(&mut execs)?;
-        let (wrong, new_derived) = l.check_joins(&cond);
-        if l.b.overflow {
-            return Err(TOO_LARGE);
-        }
-        let found = if wrong.is_empty() && new_derived.is_empty() {
-            l.helped_now()
-        } else {
-            Vec::new()
-        };
-        if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
-            return Ok(l.helped);
-        }
-        l.unresolved.extend(wrong);
-        l.derived_phis.extend(new_derived);
-        l.helped.extend(found);
-        l.reset();
-    }
-}
-
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
 type Key = (Value, Value);
@@ -930,26 +1066,32 @@ enum HalfTerm {
     Const(u32),
 }
 
+#[derive(Clone, Copy)]
+enum DefLoc {
+    None,
+    Inst(u32, u32),
+    Phi(u32, u32),
+}
+
 struct Lanes<'a> {
     p: &'a Program,
-    within: HashSet<Key>,
+    within: Set<Key>,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
-    /// Immediate dominator per reachable block (`idom[entry] == Some(entry)`).
-    idom: Vec<Option<usize>>,
+    /// Immediate dominator per reachable block (`idom[entry] == entry`, unreachable `usize::MAX`).
+    idom: Vec<usize>,
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
-    /// Block and instruction index writing each value.
-    defs: Map<Value, (usize, usize)>,
-    /// Block and index of each phi value.
-    phis: Map<Value, (usize, usize)>,
+    /// Direct-indexed definition location (instruction or phi) per SSA `Value`.
+    locs: Vec<DefLoc>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: Set<Value>,
     b: Bools,
+    work: BddWork,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
@@ -967,7 +1109,7 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: Set<Value>,
     /// Partner `Key` associated with each `Atom::Phi(id)` so two pairs sharing
     /// one phi dword with different partners never alias the same atom.
     phi_join_keys: Map<Value, Key>,
@@ -978,11 +1120,13 @@ struct Lanes<'a> {
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
     helped: HashSet<usize>,
+    wide_flags: Vec<bool>,
+    helped_flags: Vec<bool>,
     whole: bool,
     runs: Vec<Vec<Bool>>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -1026,34 +1170,63 @@ impl<'a> Lanes<'a> {
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
-        check_reducible(p, &order, &index)?;
+        let idom = crate::ir::idoms(blocks, &order, &index);
+        if let Some(&entry) = order.first() {
+            for &b in &order {
+                for s in blocks[b].exit.successors() {
+                    if index[s] > index[b] {
+                        continue;
+                    }
+                    let mut d = b;
+                    while d != s && d != entry {
+                        d = idom[d];
+                    }
+                    if d != s {
+                        return Err(ShaderError::Unsupported {
+                            offset: blocks[b].offset,
+                            what: "irreducible control flow",
+                        });
+                    }
+                }
+            }
+        }
         let mut incoming = vec![Vec::new(); blocks.len()];
-        let (mut defs, mut phis) = (Map::default(), Map::default());
+        let mut max_val = 0usize;
+        for block in blocks {
+            for phi in &block.phis {
+                max_val = max_val.max(phi.value.0 as usize + 1);
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.writes {
+                    max_val = max_val.max(v.0 as usize + 1);
+                }
+            }
+        }
+        let mut locs = vec![DefLoc::None; max_val];
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
             }
             for (i, phi) in block.phis.iter().enumerate() {
-                phis.insert(phi.value, (b, i));
+                locs[phi.value.0 as usize] = DefLoc::Phi(b as u32, i as u32);
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
-                    defs.insert(v, (b, i));
+                    locs[v.0 as usize] = DefLoc::Inst(b as u32, i as u32);
                 }
             }
         }
-        let idom = compute_idoms(&order, &index, &incoming);
         Ok(Lanes {
             p,
             order,
             index,
             idom,
             incoming,
-            defs,
-            phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            locs,
+            unresolved: Set::default(),
+            derived_phis: Set::default(),
             b: Bools::new(),
+            work: BddWork::default(),
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),
@@ -1061,18 +1234,70 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: Set::default(),
             phi_join_keys: Map::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             wide: HashSet::new(),
             helped: HashSet::new(),
+            wide_flags: vec![false; blocks.len()],
+            helped_flags: vec![false; blocks.len()],
             whole: false,
             runs: vec![Vec::new(); blocks.len()],
-            scc_every: HashSet::new(),
+            scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
-            within: HashSet::new(),
+            within: Set::default(),
         })
+    }
+
+    #[inline]
+    fn set_wide(&mut self, wide: &HashSet<usize>) {
+        self.wide = wide.clone();
+        self.wide_flags.fill(false);
+        for &b in &self.wide {
+            if let Some(slot) = self.wide_flags.get_mut(b) {
+                *slot = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_helped(&mut self, found: &[usize]) {
+        for &b in found {
+            self.helped.insert(b);
+            if let Some(slot) = self.helped_flags.get_mut(b) {
+                *slot = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn def_of(&self, v: Value) -> Option<(usize, usize)> {
+        match self.locs.get(v.0 as usize).copied() {
+            Some(DefLoc::Inst(b, i)) => Some((b as usize, i as usize)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn phi_of(&self, v: Value) -> Option<(usize, usize)> {
+        match self.locs.get(v.0 as usize).copied() {
+            Some(DefLoc::Phi(b, i)) => Some((b as usize, i as usize)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn def_block(&self, v: Value) -> Option<usize> {
+        match self.locs.get(v.0 as usize).copied() {
+            Some(DefLoc::Inst(b, _) | DefLoc::Phi(b, _)) => Some(b as usize),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn has_phi(&self, v: Value) -> bool {
+        matches!(self.locs.get(v.0 as usize), Some(DefLoc::Phi(..)))
     }
 
     fn reset(&mut self) {
@@ -1099,10 +1324,8 @@ impl<'a> Lanes<'a> {
             if b == a {
                 return true;
             }
-            let Some(p) = self.idom[b] else {
-                return false;
-            };
-            if p == b {
+            let p = self.idom[b];
+            if p == usize::MAX || p == b {
                 return false;
             }
             b = p;
@@ -1112,10 +1335,12 @@ impl<'a> Lanes<'a> {
     fn lca_idom(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             while self.index[a] > self.index[b] {
-                a = self.idom[a].expect("reachable dominator");
+                a = self.idom[a];
+                debug_assert_ne!(a, usize::MAX, "reachable dominator");
             }
             while self.index[b] > self.index[a] {
-                b = self.idom[b].expect("reachable dominator");
+                b = self.idom[b];
+                debug_assert_ne!(b, usize::MAX, "reachable dominator");
             }
         }
         a
@@ -1190,17 +1415,34 @@ impl<'a> Lanes<'a> {
             self.first[b] = c;
             // EXEC where known in this block (read or written so far).
             let mut now = None;
+            let mut last_exec: Option<(Key, Bool)> = None;
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                if inst.read(Reg::S(EXEC)).is_some() {
-                    let e = self.exec(inst);
+                if let Some(k) = self.key(|r| inst.read(r), EXEC) {
+                    let e = match last_exec {
+                        Some((lk, le)) if lk == k => le,
+                        _ => {
+                            let e = self.mask(k).0;
+                            last_exec = Some((k, e));
+                            e
+                        }
+                    };
                     execs[b][i] = Some(e);
                     now = Some(e);
-                    self.runs[b].push(e);
+                    if self.runs[b].last() != Some(&e) {
+                        self.runs[b].push(e);
+                    }
                 }
                 self.step(inst, now);
                 if let Some(k) = self.key(|r| inst.write(r), EXEC) {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
-                    self.runs[b].extend(now);
+                    if let Some(e) = now {
+                        last_exec = Some((k, e));
+                        if self.runs[b].last() != Some(&e) {
+                            self.runs[b].push(e);
+                        }
+                    } else {
+                        last_exec = None;
+                    }
                 }
             }
             if let Exit::Branch { .. } = p.blocks[b].exit
@@ -1218,11 +1460,11 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide_flags[q] {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
-        if self.helped.contains(&q) {
+        if self.helped_flags[q] {
             return match (self.when[q], self.wave_any[q]) {
                 (Some(w), Some(false)) if taken => self.b.and(c, w),
                 (Some(w), Some(true)) if !taken => {
@@ -1242,7 +1484,7 @@ impl<'a> Lanes<'a> {
     fn helped_now(&mut self) -> Vec<usize> {
         let mut found = Vec::new();
         for b in 0..self.p.blocks.len() {
-            if self.helped.contains(&b) {
+            if self.helped_flags[b] {
                 continue;
             }
             let (Some(when), Some(any)) = (self.when[b], self.wave_any[b]) else {
@@ -1259,11 +1501,15 @@ impl<'a> Lanes<'a> {
             if self.index[along] <= self.index[b] {
                 continue;
             }
-            let runs = self.runs[along].clone();
-            let kept = runs.iter().any(|&e| {
-                let alone = self.b.alone(e);
-                self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE
-            });
+            let mut kept = false;
+            for idx in 0..self.runs[along].len() {
+                let e = self.runs[along][idx];
+                let alone = self.b.alone_with(e, &mut self.work);
+                if self.b.and(e, apart) != Bool::FALSE && self.b.and(alone, apart) == Bool::FALSE {
+                    kept = true;
+                    break;
+                }
+            }
             if kept {
                 found.push(b);
             }
@@ -1276,20 +1522,22 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived: Set<Value> = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
         while j < self.joins.len() || p < self.phi_joins.len() {
             while j < self.joins.len() {
-                let (block, id, value, was_derived) = (
+                let (block, id, value, was_derived, args_len) = (
                     self.joins[j].block,
                     self.joins[j].id,
                     self.joins[j].value,
                     self.joins[j].derived,
+                    self.joins[j].args.len(),
                 );
                 let mut failed = false;
-                for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
+                for n in 0..args_len {
+                    let a = self.joins[j].args[n];
                     let (q, taken) = self.incoming[block][n];
                     let e = self.edge(cond[q], q, taken);
                     let (m, d) = self.mask(a);
@@ -1301,9 +1549,9 @@ impl<'a> Lanes<'a> {
                         new_derived.push(id);
                     }
                     let holds = if value {
-                        self.b.implies(e, m)
+                        self.b.implies_with(e, m, &mut self.work)
                     } else {
-                        self.b.disjoint(e, m)
+                        self.b.disjoint_with(e, m, &mut self.work)
                     };
                     if !failed && !holds {
                         wrong.push(id);
@@ -1313,8 +1561,13 @@ impl<'a> Lanes<'a> {
                 j += 1;
             }
             while p < self.phi_joins.len() {
-                let (id, was_derived) = (self.phi_joins[p].id, self.phi_joins[p].derived);
-                for a in self.phi_joins[p].args.clone() {
+                let (id, was_derived, args_len) = (
+                    self.phi_joins[p].id,
+                    self.phi_joins[p].derived,
+                    self.phi_joins[p].args.len(),
+                );
+                for n in 0..args_len {
+                    let a = self.phi_joins[p].args[n];
                     let (_, d) = self.mask(a);
                     if !was_derived
                         && d
@@ -1346,13 +1599,14 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
-                    self.b.given(m, e)
+                    self.b.given_with(m, e, &mut self.work)
                 })
                 .collect();
             phi_masks.insert(pj.id, incoming);
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let work = &mut self.work;
         let guards = blocks
             .iter()
             .enumerate()
@@ -1375,7 +1629,7 @@ impl<'a> Lanes<'a> {
                             {
                                 return guard;
                             }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            let guard = b.given_if_not_implied(e, cond[n], work);
                             last_guard = Some((e, guard));
                             guard
                         }
@@ -1391,7 +1645,7 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                    when: b.given_with(self.when[n].unwrap_or(Bool::FALSE), cond[n], work),
                     taken,
                     not_taken,
                 },
@@ -1402,10 +1656,8 @@ impl<'a> Lanes<'a> {
         }
         let (mut active, div_loops) = self.compute_active(&exits);
         let looped = |l: &Self, v: Value| {
-            l.defs
-                .get(&v)
-                .or(l.phis.get(&v))
-                .is_none_or(|&(at, _)| div_loops.iter().any(|body| body[at]))
+            l.def_block(v)
+                .is_none_or(|at| div_loops.iter().any(|body| body[at]))
         };
         for &k in &self.within {
             if let Some(&m) = self.masks.get(&k)
@@ -1424,7 +1676,7 @@ impl<'a> Lanes<'a> {
         // so single-dword lowering refuses what reads it instead of taking the
         // other pair's lanes 32-63. `paired_masks` keeps exact `(lo, hi)` pairs
         // so pair-aware readers (`mask_bits`) still get each pair's exact bits.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), Set::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
@@ -1477,10 +1729,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn born(&self, v: Value) -> usize {
-        match (self.defs.get(&v), self.phis.get(&v)) {
-            (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
-            _ => 0,
-        }
+        self.def_block(v).map_or(0, |b| self.index[b])
     }
 
     fn exec(&mut self, inst: &Inst) -> Bool {
@@ -1518,7 +1767,7 @@ impl<'a> Lanes<'a> {
         }
         self.visiting.push(k);
         let p = self.p;
-        let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
+        let (lo, hi) = (self.def_of(k.0), self.def_of(k.1));
         let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
         let exec_write = |d: Option<(usize, usize)>, v: Value| {
             def(d).is_some_and(|i| {
@@ -1548,7 +1797,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn move_source(&self, mut value: Value) -> Value {
-        while let Some(&(b, i)) = self.defs.get(&value) {
+        while let Some((b, i)) = self.def_of(value) {
             let inst = &self.p.blocks[b].insts[i];
             let [(Reg::S(_), source)] = inst.reads.as_slice() else {
                 break;
@@ -1562,8 +1811,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn same_inst_mask(&mut self, k: Key) -> Option<(Bool, bool)> {
-        let (Some(lo), Some(hi)) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied())
-        else {
+        let (Some(lo), Some(hi)) = (self.def_of(k.0), self.def_of(k.1)) else {
             return None;
         };
         if lo != hi {
@@ -1588,7 +1836,7 @@ impl<'a> Lanes<'a> {
     /// underlying value of a single dword without cancelling XOR trees.
     fn unmov32_plain(&self, mut v: Value) -> Value {
         for _ in 0..32 {
-            let Some(&(b, i)) = self.defs.get(&v) else {
+            let Some((b, i)) = self.def_of(v) else {
                 break;
             };
             let inst = &self.p.blocks[b].insts[i];
@@ -1631,7 +1879,7 @@ impl<'a> Lanes<'a> {
     /// non-negative 32-bit literals (`x >> 31 == 0`) are decoded so inline
     /// float constants (whose high dword is non-zero) are never misread.
     fn xor_operands32(&self, v: Value) -> Option<[HalfTerm; 2]> {
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let is_64 = match inst.name() {
             "s_xor_b32" => false,
@@ -1708,9 +1956,8 @@ impl<'a> Lanes<'a> {
         add(init[1], &mut terms, &mut const_acc);
 
         let rank = |u: Value| -> (usize, usize) {
-            self.defs
-                .get(&u)
-                .map_or((0, 0), |&(b, i)| (self.index[b].saturating_add(1), i))
+            self.def_of(u)
+                .map_or((0, 0), |(b, i)| (self.index[b].saturating_add(1), i))
         };
 
         for _ in 0..32 {
@@ -1868,7 +2115,7 @@ impl<'a> Lanes<'a> {
         if let Some(HalfTerm::Const(c)) = self.xor_cancelled32(v) {
             return Some(c);
         }
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let Fields::Sop { dst, src, imm, .. } = &inst.fields else {
             return None;
@@ -1951,7 +2198,7 @@ impl<'a> Lanes<'a> {
     /// low (`!high`) or high (`high`) dword.
     fn known_half_key(&self, v: Value, high: bool) -> Option<Key> {
         let p = self.p;
-        if let Some(&(b, i)) = self.defs.get(&v) {
+        if let Some((b, i)) = self.def_of(v) {
             let inst = &p.blocks[b].insts[i];
             for &(reg, w) in &inst.writes {
                 if w != v {
@@ -1989,7 +2236,7 @@ impl<'a> Lanes<'a> {
             }
         }
         // Unique tracked phi mask sharing this half.
-        if self.phis.contains_key(&v) {
+        if self.has_phi(v) {
             let mut found = None;
             for &k in self.masks.keys() {
                 if (!high && k.0 == v) || (high && k.1 == v) {
@@ -2025,7 +2272,7 @@ impl<'a> Lanes<'a> {
         if self.known_half_key(v, high).is_some() {
             return true;
         }
-        let Some(&(b, i)) = self.defs.get(&v) else {
+        let Some((b, i)) = self.def_of(v) else {
             return false;
         };
         let inst = &self.p.blocks[b].insts[i];
@@ -2091,7 +2338,7 @@ impl<'a> Lanes<'a> {
         if let Some(k) = self.known_half_key(v, high) {
             return Some((self.masks[&k], true));
         }
-        let &(b, i) = self.defs.get(&v)?;
+        let (b, i) = self.def_of(v)?;
         let inst = &self.p.blocks[b].insts[i];
         let Fields::Sop { dst, src, .. } = &inst.fields else {
             return None;
@@ -2216,26 +2463,26 @@ impl<'a> Lanes<'a> {
 
     fn phi_parts(&self, k: Key) -> Option<(usize, Value, Vec<Key>)> {
         let p = self.p;
-        let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
-        let def_block = |v: Value| {
-            self.defs
-                .get(&v)
-                .map(|&(b, _)| b)
-                .or_else(|| self.phis.get(&v).map(|&(b, _)| b))
-        };
+        let (lo, hi) = (self.phi_of(k.0), self.phi_of(k.1));
         let (block, use_lo, use_hi) = match (lo, hi) {
             (Some((a, _)), Some((b, _))) if a == b => (a, lo, hi),
             (Some((a, _)), Some((b, _))) if self.dominates(a, b) => (b, None, hi),
             (Some((a, _)), Some((b, _))) if self.dominates(b, a) => (a, lo, None),
             (Some(_), Some(_)) => return None,
             (Some((a, _)), None) => {
-                if def_block(k.1).is_some_and(|db| db == a || !self.dominates(db, a)) {
+                if self
+                    .def_block(k.1)
+                    .is_some_and(|db| db == a || !self.dominates(db, a))
+                {
                     return None;
                 }
                 (a, lo, None)
             }
             (None, Some((b, _))) => {
-                if def_block(k.0).is_some_and(|db| db == b || !self.dominates(db, b)) {
+                if self
+                    .def_block(k.0)
+                    .is_some_and(|db| db == b || !self.dominates(db, b))
+                {
                     return None;
                 }
                 (b, None, hi)
@@ -2288,9 +2535,9 @@ impl<'a> Lanes<'a> {
             for value in [true, false] {
                 let holds = forward.iter().all(|&(e, m)| {
                     if value {
-                        self.b.implies(e, m)
+                        self.b.implies_with(e, m, &mut self.work)
                     } else {
-                        self.b.disjoint(e, m)
+                        self.b.disjoint_with(e, m, &mut self.work)
                     }
                 });
                 if holds {
@@ -2511,7 +2758,7 @@ impl<'a> Lanes<'a> {
     /// with EXEC empty. A read inside the loop or behind another way out of it sees a
     /// join of this value, not the value itself.
     fn clear_after_loop(&self, scc: Value) -> bool {
-        let Some(&(b, i)) = self.defs.get(&scc) else {
+        let Some((b, i)) = self.def_of(scc) else {
             return false;
         };
         let block = &self.p.blocks[b];
@@ -2561,7 +2808,7 @@ impl<'a> Lanes<'a> {
                         && code != NULL
                         && let Some(k) = self.key(|r| inst.read(r), code)
                     {
-                        let phi = self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1);
+                        let phi = self.has_phi(k.0) || self.has_phi(k.1);
                         takes_mask |= self.masks.contains_key(&k)
                             || ((phi || self.has_split_mask(k)) && self.mask(k).1);
                     }
@@ -2622,8 +2869,8 @@ impl<'a> Lanes<'a> {
                     && let Some((m, true)) = self.operand(inst, a)
                 {
                     let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
-                    if self.b.implies(m, e)
+                    let own = self.b.given_with(m, e, &mut self.work);
+                    if self.b.implies_with(m, e, &mut self.work)
                         && self
                             .b
                             .support(own)
@@ -2667,10 +2914,7 @@ impl<'a> Lanes<'a> {
                         }
                     } else {
                         let (r0, r1) = (self.unmov32(k.0), self.unmov32(k.1));
-                        if !self.phis.contains_key(&r0)
-                            && !self.phis.contains_key(&r1)
-                            && self.has_split_mask(k)
-                        {
+                        if !self.has_phi(r0) && !self.has_phi(r1) && self.has_split_mask(k) {
                             self.mask(k);
                         } else {
                             self.seen.push(k);
@@ -2788,7 +3032,7 @@ impl<'a> Lanes<'a> {
                     }
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = self.b.forget_with(e, i, &mut self.work);
                     }
                     c = self.b.or(c, e);
                 }
@@ -2898,7 +3142,7 @@ impl<'a> Lanes<'a> {
                 let LaneExit::Branch { when, .. } = *e else {
                     continue;
                 };
-                if self.wide.contains(&d)
+                if self.wide_flags[d]
                     || self
                         .b
                         .support(when)
@@ -2982,10 +3226,11 @@ impl<'a> Lanes<'a> {
                     if div_loops.iter().all(|body| body[cur] == body[b]) {
                         b_doms.push(cur);
                     }
-                    match self.idom[cur] {
-                        Some(p) if p != cur => cur = p,
-                        _ => break,
+                    let p = self.idom[cur];
+                    if p == usize::MAX || p == cur {
+                        break;
                     }
+                    cur = p;
                 }
                 // 2. Either `u` dominates `b`, or some dominator `m` of `b` (after `u`)
                 //    strictly post-dominates `u`.
@@ -3084,7 +3329,7 @@ impl<'a> Lanes<'a> {
         let mut exec_narrow: Map<Key, Vec<(usize, usize)>> = Map::default();
         if has_pdom {
             for &d in &self.order {
-                if self.wide.contains(&d) {
+                if self.wide_flags[d] {
                     continue;
                 }
                 let Some(last) = p.blocks[d].insts.last() else {
@@ -3149,9 +3394,8 @@ impl<'a> Lanes<'a> {
             }
             if let Some((block, id, args)) = self.phi_parts(k) {
                 let is_exec_phi = self
-                    .phis
-                    .get(&id)
-                    .is_some_and(|&(b, i)| p.blocks[b].phis[i].reg == Reg::S(EXEC));
+                    .phi_of(id)
+                    .is_some_and(|(b, i)| p.blocks[b].phis[i].reg == Reg::S(EXEC));
                 if is_exec_phi {
                     owner.insert(k, Owner::Block(block));
                 } else {
@@ -3160,26 +3404,18 @@ impl<'a> Lanes<'a> {
                 }
                 continue;
             }
-            match (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied()) {
+            match (self.def_of(k.0), self.def_of(k.1)) {
                 (Some(a), Some(b)) if a == b => {
                     owner.insert(k, Owner::Empty);
                     inst_keys.entry(a).or_default().push(k);
                 }
-                (None, None) if !self.phis.contains_key(&k.0) && !self.phis.contains_key(&k.1) => {
+                (None, None) if !self.has_phi(k.0) && !self.has_phi(k.1) => {
                     // External input other than entry EXEC: arbitrary bits.
                     owner.insert(k, Owner::Top);
                 }
                 _ if p.wave64 => {
-                    let b0 = self
-                        .defs
-                        .get(&k.0)
-                        .map(|&(b, _)| b)
-                        .or_else(|| self.phis.get(&k.0).map(|&(b, _)| b));
-                    let b1 = self
-                        .defs
-                        .get(&k.1)
-                        .map(|&(b, _)| b)
-                        .or_else(|| self.phis.get(&k.1).map(|&(b, _)| b));
+                    let b0 = self.def_block(k.0);
+                    let b1 = self.def_block(k.1);
                     let def_b = match (b0, b1) {
                         (Some(a), Some(b)) => self.lca_idom(a, b),
                         (Some(a), None) | (None, Some(a)) => a,
@@ -3272,7 +3508,9 @@ impl<'a> Lanes<'a> {
                                 if block == entry {
                                     Owner::Top
                                 } else {
-                                    Owner::Block(self.lca_idom(u, self.idom[block].unwrap()))
+                                    let p = self.idom[block];
+                                    debug_assert_ne!(p, usize::MAX);
+                                    Owner::Block(self.lca_idom(u, p))
                                 }
                             }
                         };
@@ -3518,12 +3756,7 @@ impl<'a> Lanes<'a> {
 
         let mut active = HashSet::new();
         for &k in self.masks.keys() {
-            let def_b = self
-                .defs
-                .get(&k.0)
-                .map(|&(b, _)| b)
-                .or_else(|| self.phis.get(&k.0).map(|&(b, _)| b))
-                .unwrap_or(entry);
+            let def_b = self.def_block(k.0).unwrap_or(entry);
             let o = effective_owner(def_b, k, &owner, &mut lanes_arrive);
             let ok = match o {
                 Owner::Empty => true,
@@ -3538,65 +3771,10 @@ impl<'a> Lanes<'a> {
     }
 }
 
-fn compute_idoms(
-    order: &[usize],
-    index: &[usize],
-    incoming: &[Vec<(usize, bool)>],
-) -> Vec<Option<usize>> {
-    let mut idom = vec![None; index.len()];
-    let Some(&entry) = order.first() else {
-        return idom;
-    };
-    idom[entry] = Some(entry);
-    let intersect = |mut a: usize, mut b: usize, idom: &[Option<usize>]| {
-        while a != b {
-            while index[a] > index[b] {
-                a = idom[a].unwrap();
-            }
-            while index[b] > index[a] {
-                b = idom[b].unwrap();
-            }
-        }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &order[1..] {
-            let mut new_idom = None;
-            for &(p, _) in &incoming[b] {
-                if idom[p].is_some() {
-                    new_idom = Some(match new_idom {
-                        None => p,
-                        Some(d) => intersect(p, d, &idom),
-                    });
-                }
-            }
-            if new_idom != idom[b] {
-                idom[b] = new_idom;
-                changed = true;
-            }
-        }
-    }
-    idom
-}
-
 const TOO_LARGE: ShaderError = ShaderError::Isa {
     offset: 0,
     reason: "lane conditions too large",
 };
-
-/// `ir::build` splits irreducible loops; checked again because everything
-/// here assumes a reducible graph.
-fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), ShaderError> {
-    match crate::ir::irreducible_edge(&p.blocks, order, index) {
-        Some((from, _)) => Err(ShaderError::Unsupported {
-            offset: p.blocks[from].offset,
-            what: "irreducible control flow",
-        }),
-        None => Ok(()),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -4633,5 +4811,58 @@ mod tests {
         let cmp_lo = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
         let out_lo = p.blocks[0].insts[1].write(Reg::S(4)).unwrap();
         assert_ne!(s.masks.get(&out_lo), s.masks.get(&cmp_lo));
+    }
+
+    #[test]
+    fn bdd_work_reuse_and_given_if_not_implied_match_reference() {
+        let mut b = Bools::new();
+        let mut work = BddWork::default();
+        let vars: Vec<Bool> = (0..10u32)
+            .map(|i| b.atom(Atom::Constant(u64::from(i) + 10), i as usize))
+            .collect();
+        let mut pool = vars.clone();
+        pool.extend([Bool::FALSE, Bool::TRUE]);
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = |n: usize| -> usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..80 {
+            let x = pool[next(pool.len())];
+            let y = pool[next(pool.len())];
+            let op = next(4);
+            let node = match op {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            pool.push(node);
+        }
+        for _ in 0..120 {
+            let e = pool[next(pool.len())];
+            let known = pool[next(pool.len())];
+            assert_eq!(b.implies_with(known, e, &mut work), b.implies(known, e));
+            assert_eq!(b.disjoint_with(known, e, &mut work), b.disjoint(known, e));
+            assert_eq!(b.given_with(e, known, &mut work), b.given(e, known));
+            let expected = (!b.implies(known, e)).then(|| b.given(e, known));
+            assert_eq!(b.given_if_not_implied(e, known, &mut work), expected);
+            b.vars_into(e, &mut work);
+            if let Some(&v) = work.vars.first() {
+                assert_eq!(
+                    b.can_be_with(known, v, false, &mut work),
+                    b.can_be(known, v, false)
+                );
+                assert_eq!(
+                    b.can_be_with(known, v, true, &mut work),
+                    b.can_be(known, v, true)
+                );
+            }
+            work.vars.sort_unstable();
+            let got_support: Vec<Atom> = work.vars.iter().map(|&v| b.atoms[v as usize]).collect();
+            assert_eq!(got_support, b.support(e));
+        }
     }
 }
