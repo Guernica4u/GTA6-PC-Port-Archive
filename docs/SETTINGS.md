@@ -44,6 +44,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 |---|---|---|---|
 | `VICTORY_KBM_PC` | unset | 0, 1 | PC-style keyboard and mouse (see [Controls](CONTROLS.md)) |
 | `VICTORY_DUALSENSE` | unset | 0, 1 | DualSense on USB: light bar, adaptive triggers and haptics |
+| `VICTORY_DUALSENSE_ICONS_PATH` | unset | folder | With `VICTORY_DUALSENSE=1`: PlayStation button prompts and controller picture, built with `tools/dualsense-icons.py` ([instructions](DUALSENSE-ICONS.md)). Unset keeps the Xbox icons |
 | `VICTORY_DUALSHOCK` | unset | 0, 1 | DualShock 4 on USB or Bluetooth: light bar colours only |
 | `VICTORY_RUMBLE_GAIN` | `2` | 0.5 to 8 | Controller motor strength |
 | `VICTORY_DUALSENSE_RUMBLE` | unset | 0, 1 | `0`: leaves the motors of either Sony controller alone. The name is historical; it applies to both |

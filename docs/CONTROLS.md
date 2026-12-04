@@ -51,6 +51,11 @@ A connected controller works, as does the keyboard while the window has focus.
 - Light bar and trigger output goes through `/dev/hidrawN`, which **must be
   writable by you** (Steam's udev rules do this).
 - Haptics use channels 3 and 4 of the controller's USB audio device.
+- `VICTORY_DUALSENSE_ICONS_PATH` points at PlayStation button prompts and a
+  DualSense controller picture built from your own copies with
+  [`tools/dualsense-icons.py`](../tools/dualsense-icons.py). See
+  [PlayStation button prompts](DUALSENSE-ICONS.md). Without it the Xbox icons
+  stay.
 - **Haptics need wired USB.** Light bar and triggers over Bluetooth are untested.
 
 ### DualShock 4 (`VICTORY_DUALSHOCK=1`)

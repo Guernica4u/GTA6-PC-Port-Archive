@@ -18,6 +18,8 @@ pub(crate) mod dsp;
 #[cfg(windows)]
 pub(crate) mod dstorage;
 #[cfg(windows)]
+pub(crate) mod dualsense_icons;
+#[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
