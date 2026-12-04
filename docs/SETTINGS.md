@@ -47,6 +47,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_DUALSENSE_RUMBLE` | unset | 0, 1 | `0`: leaves the motors of either Sony controller alone. The name is historical; it applies to both |
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
+| `VICTORY_DSP_REVERB` | unset | 0, 1 | `0`: the audio coprocessor's convolutions (room reverbs, the phone speaker) are not computed: speaker filters pass their input through louder and rooms are dry |
+| `VICTORY_DSP_DUMP` | unset | 0, 1 | `1`: writes each distinct impulse response the title activates to `<data>/dsp-dump` and logs activations, for checking the response layout |
 
 ### Ray tracing, memory and paging
 
