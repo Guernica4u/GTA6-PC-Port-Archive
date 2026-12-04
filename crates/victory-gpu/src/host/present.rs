@@ -82,6 +82,8 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// The colour space set on the swap chain ([`hdr::show_color_space`]).
+    pub(super) color_space: DXGI_COLOR_SPACE_TYPE,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -691,7 +693,7 @@ impl Host {
             ))
         });
         let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            hdr::composed_format(desc.Format)
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -776,6 +778,7 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        p.color_space = hdr::new_swap_chain();
                     }
                     (p.width, p.height, p.format) = (buffer_width, buffer_height, format);
                     if let Some(fg) = p.framegen.as_mut() {
@@ -801,6 +804,7 @@ impl Host {
                 }
             }
         }
+        hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, frame);
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -1240,6 +1244,7 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                color_space: hdr::new_swap_chain(),
             })
         }
     }

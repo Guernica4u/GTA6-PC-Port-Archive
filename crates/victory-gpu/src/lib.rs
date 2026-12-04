@@ -153,6 +153,13 @@ mod texback;
 pub use cores::{title_named_processors, title_names_processors};
 #[cfg(windows)]
 pub use host::on_failure;
+/// Host HDR display luminance `[min, max, max_full_frame]` in nits when `VICTORY_HDR=1`.
+#[cfg(windows)]
+pub use host::hdr::hdr_display_info;
+#[cfg(not(windows))]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    None
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

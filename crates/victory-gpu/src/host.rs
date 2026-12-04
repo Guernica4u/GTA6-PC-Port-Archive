@@ -10046,6 +10046,8 @@ pub(crate) use refresh::*;
 mod present;
 pub(crate) use present::*;
 
+pub(crate) mod hdr;
+
 
 impl Host {
     /// The card's memory as the system accounts it to this process, in
