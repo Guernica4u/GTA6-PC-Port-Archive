@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn the_shaders_carry_the_same_numbers() {
         let rows = P709_TO_P2020.map(|row| row.map(|v| format!("{v:.7}")).join(", "));
-        for (name, source) in [("compose", crate::compose::SOURCE)] {
+        for (name, source) in [("compose", crate::compose::SOURCE), ("overlay", crate::overlay::paint::SOURCE)] {
             for row in &rows {
                 assert!(source.contains(row.as_str()), "{name} lost the matrix row {row}");
             }
