@@ -98,7 +98,11 @@ const REST: u64 = 5000;
 /// with the last list that names it (which has usually finished by then), so the
 /// clock alone only has to cover lists recorded but not yet sent: 250 ms
 /// lets upload-heap blocks be reused and retired sooner during streaming
-/// bursts, where 5 s would hold the GTT.
+/// bursts, where 5 s would hold the GTT. This is only sound because a
+/// [`Staging`] is dropped through [`crate::host::retire`] with its `_piece`
+/// ([`crate::texture::Staging`]), so the last list that names the piece has
+/// finished by the time the block is reused; a path that drops a list before
+/// it finishes would turn 250 ms into a use-after-read.
 const STAGING_REST: u64 = 250;
 
 /// How many submissions must have finished after the newest one that may
