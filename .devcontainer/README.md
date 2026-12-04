@@ -2,7 +2,8 @@
 
 A devcontainer that provides everything `setup.sh` and `build.sh` ask for in
 `docs/BUILD.md`, in the versions the patches need, without installing anything
-on the host. It builds; it does not play.
+on the host. It builds; it can also play, over the host's Wayland socket, if you
+ask it to (see [Playing inside it](#playing-inside-it-over-wayland)).
 
 ## What it is for
 
@@ -45,19 +46,92 @@ has it as soon as the container is done:
 
 Play on the host, as `docs/BUILD.md` describes: `./run.sh play`. The host needs
 `wine` or a Proton (`PROTON`, or the one `env.sh` finds), the card, the display,
-and the kernel's GPU settings, none of which a container can supply.
+and the kernel's GPU settings; the container can supply the first and reach the
+rest through a socket when asked to.
+
+## The Windows target, in one line
+
+`cargo` here builds for `x86_64-pc-windows-msvc` (it is in `containerEnv`), which
+needs a linker, an archiver and a C compiler that can find the MSVC libraries
+from `deps/msvc` — `./setup.sh sdk` puts them there. Three of those variables are
+in `containerEnv`; the fourth, the sysroot, depends on the checkout, so it lives
+in one script:
+
+```sh
+./.devcontainer/env.sh cargo check -p victory-gpu --tests
+./.devcontainer/env.sh cargo clippy -p victory-loader --all-targets
+./.devcontainer/env.sh bash          # a shell that already has it
+```
+
+Skipping it is how a build fails ten minutes in, from a crate's build script,
+with `failed to find tool "ml64.exe"`: clang-cl found no MSVC headers, so cc-rs
+looked for the 64-bit assembler next to a linker it did not have either.
+
+## The caches
+
+Four named volumes outlive the container and are shared by every container built
+from this directory: the cargo registry, cargo's git checkouts, `/target`, and
+`sccache`'s directory. A second worktree, or the same one after a rebuild,
+starts with its dependencies compiled. `RUSTC_WRAPPER=sccache` is in
+`containerEnv`; `RUSTC_WRAPPER= cargo build` chooses to ignore the cache, and
+`sccache --show-stats` says what it saved. `podman volume rm victory-target`
+(or `docker volume rm`) empties one.
 
 ## What it cannot do, and why
 
-- **Playing.** No display, no `wine` (Proton on the host plays), and the driver
-  is loaded by the host's Vulkan loader, not the container's.
+- **Playing without Wayland.** The container gets the compositor's socket, not a
+  display server of its own: an X11 session has no `wayland-0` to hand it, and
+  that is the transport this was tested on. `PLAY_IMAGE`, `PROTON` and the rest
+  of `play.sh` are the whole of the arrangement.
 - **`setup.sh wine`, `prefix`, `fsr4`.** These build a patched wineserver and
   make the prefix the host plays with, and `fsr4` copies Proton's
   `amdxc64.dll`; they belong where the playing happens.
 - **The memory cap.** `build.sh` runs cargo under `systemd-run --user --scope`
   to cap its memory. A container has no user systemd, so
   `.devcontainer/standins/systemd-run` drops the scope's properties and runs the
-  command: same build, same order, no cap.
+  command: same build, same order, no cap. For a play run, `play.sh` puts the cap
+  back where it can be enforced: `--memory` on the container itself.
+
+## Playing inside it, over Wayland
+
+`./.devcontainer/play.sh` runs `./run.sh play` in a container built from this
+Dockerfile, with the host's Wayland socket, `/dev/dri`, `/dev/input` (pads),
+PipeWire's PulseAudio socket and a read-only Proton tree handed to it. The
+driver, the DLLs and the program are the container's; the card, the compositor
+and the input devices are the host's.
+
+Measured on a Wayland session (RX 7900 XTX + RX 6700 XT, Mesa 26.3.1 RADV built
+by `setup.sh mesa`, Proton 11.0 from Steam):
+
+- `vulkaninfo --summary` inside the container enumerates both cards through
+  `deps/mesa-inst`'s `radeon_icd.x86_64.json`;
+- `VK_KHR_wayland_surface` is present and a surface of that type is created on
+  the host's compositor (`Surface type = VK_KHR_wayland_surface`);
+- `Proton 11.0/files/bin/wine --version` answers `wine-11.0` in the container,
+  against this image's glibc, with no Steam Linux Runtime around it.
+
+What that leaves to watch: the memory cap (`PLAY_MEMORY`, default 14 GiB) is the
+container's, not `run.sh`'s `MemoryMax`; sound needs the pulse socket and the
+`libpulse0` this image carries; a controller that is unplugged and replugged goes
+through `/dev/input` because `SDL_JOYSTICK_DISABLE_UDEV=1` is set; and HDR needs
+the compositor's colour management to cross the same socket, which is the part
+least exercised here. Playing on the host stays the supported path — this is the
+same build, with the container in place of a host toolchain.
+
+## Podman, and the render node
+
+Both engines work. Docker's daemon must be up; with rootless podman, `play.sh`
+adds `--userns=keep-id` so files in the checkout stay yours, and the devcontainer
+CLI is told which one to use with `PI_DEVCONTAINER_ENGINE=podman` (or
+`devcontainer up --docker-path podman`).
+
+`mounts` binds `/dev/dri`; the `renderD*` nodes are mode 0666 on a stock setup,
+so no group mapping is needed. If they are not, the failure is
+`vulkaninfo`/`mesa` saying there is no device: add the container user to the
+host's `render` group, or pass `--group-add keep-groups` to podman. On an
+SELinux host the `:z` on each bind mount in `play.sh` relabels what is mounted
+for the container, which is narrower than `runArgs`'s `--security-opt=label=disable`
+(the CLI cannot relabel a single mount).
 
 `.devcontainer/standins/wine` answers `setup.sh`'s `command -v wine` check and
 says the above if a step that really needs Wine is asked for here. Both stand-ins

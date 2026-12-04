@@ -198,7 +198,21 @@ RUN chmod 0755 /usr/local/bin/systemd-run /usr/local/bin/wine \
  && systemd-run --user --scope --collect -q -p MemoryMax=1G -- true \
  && head -1 /usr/local/bin/systemd-run
 
-# 6. Non-root user: setup.sh refuses to run as root (it says why), and the
+# 6. sccache: a compilation cache, because the checkout is big and a dozen
+#    worktrees may build it at once. It is keyed on the compiler's arguments, so
+#    the Windows target's objects are shared between containers; it is a
+#    wrapper, not a dependency, and `RUSTC_WRAPPER=` empties it again.
+ARG SCCACHE_VERSION=0.20.1
+ARG SCCACHE_SHA256=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
+RUN curl -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+ && echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum -c --status \
+ && tar -xzf /tmp/sccache.tar.gz -C /tmp \
+ && install -m 0755 "/tmp/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache \
+ && rm -rf /tmp/sccache.tar.gz "/tmp/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl" \
+ && sccache --version
+
+# 7. Non-root user: setup.sh refuses to run as root (it says why), and the
 #    devcontainer CLI maps this uid onto the host user, which keeps the
 #    bind-mounted checkout writable and the build's files the host user's.
 RUN userdel -r ubuntu 2>/dev/null || true \
@@ -210,3 +224,25 @@ RUN userdel -r ubuntu 2>/dev/null || true \
  && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/${USERNAME} \
  && chmod 0440 /etc/sudoers.d/${USERNAME} \
  && sudo -u ${USERNAME} bash -lc 'id'
+
+# 8. What playing needs, which is not what building needs. Building talks to the
+#    MSVC toolchain; playing runs a Wine from the host's Proton against this
+#    container's Wayland socket, and for that the Steam Linux Runtime would
+#    normally supply the client libraries: xkbcommon for the Wayland driver's
+#    keymap, PulseAudio for mmdevapi, ALSA, freetype and fontconfig for text,
+#    gnutls for the network. They appear in no build and cost little, so they are
+#    one layer; an image built only for building could drop it.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libasound2t64 \
+      libdbus-1-3 \
+      libfontconfig1 \
+      libfreetype6 \
+      libgnutls30 \
+      libpulse0 \
+      libxkbcommon0 \
+ && rm -rf /var/lib/apt/lists/* \
+ && for lib in libpulse.so.0 libxkbcommon.so.0 libfreetype.so.6 libasound.so.2 libfontconfig.so.1; do \
+      ldconfig -p | grep -q "${lib}" || { echo "play runtime: no ${lib}" >&2; exit 1; }; \
+    done \
+ && echo "play runtime: $(ldconfig -p | grep -c 'libpulse\.so') pulse, $(ldconfig -p | grep -c 'libxkbcommon\.so') xkbcommon"

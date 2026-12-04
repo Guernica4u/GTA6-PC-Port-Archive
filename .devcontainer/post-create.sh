@@ -36,6 +36,31 @@ say "Rust ${toolchain} (rust-toolchain.toml)"
 rustup toolchain install "${toolchain}" "${args[@]}" || fail "rustup could not install Rust ${toolchain}"
 rustup default "${toolchain}" >/dev/null
 
+# The feature's pin and the toolchain file are the same number said twice; if a
+# Rust bump changes one of them, this is where it is noticed rather than in a
+# build that behaves like the old compiler.
+pin="$(sed -n 's/^ *"version": "\([0-9][0-9.]*\)",/\1/p' .devcontainer/devcontainer.json | head -1)"
+if [[ -n "${pin}" && "${pin}" != "${toolchain}" ]]; then
+  say "note: devcontainer.json's rust feature pins ${pin}, rust-toolchain.toml says ${toolchain}"
+  say "      the toolchain file wins; change both in the same commit"
+fi
+
+# --- caches ------------------------------------------------------------------
+# The named volumes are mounted over directories the image filled, and a fresh
+# volume starts root-owned, so hand them to this user before cargo writes there.
+for dir in "${CARGO_TARGET_DIR:-/target}" "${SCCACHE_DIR:-${HOME}/.cache/sccache}"; do
+  ${sudo} mkdir -p "${dir}" 2>/dev/null || true
+  ${sudo} chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null || true
+done
+if command -v sccache >/dev/null; then
+  say "sccache: $(sccache --version | head -1) (${SCCACHE_DIR:-${HOME}/.cache/sccache})"
+fi
+
+# Fetching here means the first build is compilation only; a machine without a
+# network still gets an image that builds what it already has.
+say "fetching the crates Cargo.lock names"
+cargo fetch --locked || cargo fetch || say "note: cargo fetch failed (offline?); the build fetches what it needs"
+
 # --- setup.sh's preconditions ------------------------------------------------
 # docs/BUILD.md lists these; the loop is setup.sh's own list, so the container is
 # checked against the project rather than against a guess.
@@ -73,8 +98,11 @@ done
 
 echo
 say "build everything with: ./setup.sh sdk dlls mesa vkd3d victory"
+echo "   then prefix Windows-target cargo commands with ./.devcontainer/env.sh:"
+echo "     ./.devcontainer/env.sh cargo check -p victory-gpu --tests"
 echo "   (wine, prefix, fsr4 and playing itself stay on the host: deps/mesa-inst and"
-echo "    target/ arrive there through the bind mount)"
+echo "    target/ arrive there through the bind mount; ./.devcontainer/play.sh runs a"
+echo "    Wayland play in a container instead, see .devcontainer/README.md)"
 if compgen -G '/dev/dri/renderD*' >/dev/null; then
   say "render nodes: $(ls /dev/dri | tr '\n' ' ')"
 else

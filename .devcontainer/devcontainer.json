@@ -11,17 +11,44 @@
     }
   },
   "remoteUser": "dev",
-  "mounts": ["source=/dev/dri,target=/dev/dri,type=bind"],
+  "mounts": [
+    "source=/dev/dri,target=/dev/dri,type=bind",
+    "source=victory-cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=victory-cargo-git,target=/usr/local/cargo/git,type=volume",
+    "source=victory-sccache,target=/home/dev/.cache/sccache,type=volume",
+    "source=victory-target,target=/target,type=volume"
+  ],
   "runArgs": ["--security-opt=label=disable"],
   "containerEnv": {
-    "XWIN_ACCEPT_LICENSE": "1"
+    "XWIN_ACCEPT_LICENSE": "1",
+    "CARGO_TARGET_DIR": "/target",
+    "CARGO_BUILD_TARGET": "x86_64-pc-windows-msvc",
+    "CARGO_TERM_COLOR": "always",
+    "RUST_BACKTRACE": "1",
+    "RUSTC_WRAPPER": "sccache",
+    "SCCACHE_DIR": "/home/dev/.cache/sccache",
+    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "lld-link",
+    "CC_x86_64_pc_windows_msvc": "clang-cl",
+    "CXX_x86_64_pc_windows_msvc": "clang-cl",
+    "AR_x86_64_pc_windows_msvc": "llvm-lib"
+  },
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb",
+    "storage": "12gb"
   },
   "postCreateCommand": "bash .devcontainer/post-create.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer", "vadimcn.vscode-lldb"],
       "settings": {
-        "rust-analyzer.cargo.target": "x86_64-pc-windows-msvc"
+        "rust-analyzer.cargo.target": "x86_64-pc-windows-msvc",
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.cargo.extraEnv": {
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "lld-link",
+          "CC_x86_64_pc_windows_msvc": "clang-cl",
+          "AR_x86_64_pc_windows_msvc": "llvm-lib"
+        }
       }
     }
   }
