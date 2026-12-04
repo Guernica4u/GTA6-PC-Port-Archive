@@ -842,12 +842,14 @@ const LEASE_IDLE_MS: u64 = 10_000;
 /// lists, or two executions in flight, never share one.
 ///
 /// A request takes the piece of its size given back last, so the pieces in
-/// use stay in use and the others lie; one that has lain [`LEASE_IDLE_MS`]
-/// is let go, and past [`LEASE_SPARE`] the ones that have lain longest.
-/// (Before, the piece just given back went when the spare was full, and
-/// nothing went for lying: in a six minute run 207 MB of the 246 MB spare
-/// was large pieces nobody took, which held the bound while 7,055 smaller
-/// ones were made anew.)
+/// use stay in use and the others lie. With `VICTORY_HW_RT_DEMOTE=1`
+/// ([`LeasePool::aging`]) one that has lain [`LEASE_IDLE_MS`] is let go, and
+/// past [`LEASE_SPARE`] the ones that have lain longest. Without it, as
+/// before that switch: the piece just given back goes when the spare is
+/// full, and nothing goes for lying (in a six minute run 207 MB of the
+/// 246 MB spare was large pieces nobody took, which held the bound while
+/// 7,055 smaller ones were made anew; letting them go was not shown to gain
+/// anything in play by itself, so it is the switch's).
 struct LeasePool<T> {
     /// Size, piece, when it was given back.
     free: Vec<(u64, T, u64)>,
@@ -858,11 +860,15 @@ struct LeasePool<T> {
     /// [`LEASE_IDLE_MS`], 1 their bytes, 2 for [`LEASE_SPARE`], 3 their
     /// bytes (info only).
     gone: [u64; 4],
+    /// Whether spare pieces go for lying, and the oldest first past the
+    /// bound.
+    aged: bool,
 }
 
 impl<T> LeasePool<T> {
-    const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4] }
+    /// A pool whose spare pieces go as `aged` says (see the type).
+    const fn aging(aged: bool) -> Self {
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4], aged }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -882,8 +888,12 @@ impl<T> LeasePool<T> {
     }
 
     /// `piece` (of size `bucket`) given back at `now`. Returns the spare
-    /// pieces to let go ([`LeasePool::trim`]).
+    /// pieces to let go: those [`LeasePool::trim`] takes out, or, in a pool
+    /// that does not age, `piece` itself when the spare is at its most.
     fn give(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
+        if !self.aged && self.free_bytes + bucket > LEASE_SPARE {
+            return vec![piece];
+        }
         self.free_bytes += bucket;
         self.free.push((bucket, piece, now));
         self.trim(now)
@@ -891,8 +901,12 @@ impl<T> LeasePool<T> {
 
     /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`,
     /// then, while there are more than [`LEASE_SPARE`] bytes of them, the
-    /// one given back the longest ago.
+    /// one given back the longest ago. Nothing in a pool that does not age.
     fn trim(&mut self, now: u64) -> Vec<T> {
+        if !self.aged {
+            self.low.see(now, self.free_bytes);
+            return Vec::new();
+        }
         let mut gone = Vec::new();
         let mut i = 0;
         while i < self.free.len() {
@@ -3993,14 +4007,14 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             empty_geometry,
-            leases: Mutex::new(LeasePool::new()),
-            kept_leases: Mutex::new(LeasePool::new()),
+            leases: Mutex::new(LeasePool::aging(demote_on())),
+            kept_leases: Mutex::new(LeasePool::aging(demote_on())),
             empty_tlas,
             one_off: Mutex::new(one_off),
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(LeasePool::new()),
+            tables: Mutex::new(LeasePool::aging(demote_on())),
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
@@ -7401,7 +7415,7 @@ mod tests {
 
     #[test]
     fn a_lease_is_never_handed_out_twice_while_held_and_is_reused_once_given_back() {
-        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
         assert_eq!(LeasePool::<u32>::bucket(1), LEASE_MIN);
         assert_eq!(LeasePool::<u32>::bucket(3 << 20), 4 << 20);
         let b = LeasePool::<u32>::bucket(1 << 20);
@@ -7416,7 +7430,7 @@ mod tests {
     /// one just given back (which the next build takes).
     #[test]
     fn past_the_spare_bound_the_piece_given_back_longest_ago_goes() {
-        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
         let (small, big) = (LeasePool::<u32>::bucket(1 << 20), LEASE_SPARE / 2);
         assert!(pool.give(big, 2, 10).is_empty());
         assert!(pool.give(big, 3, 20).is_empty());
@@ -7427,12 +7441,33 @@ mod tests {
         assert_eq!(pool.free_bytes, 0);
     }
 
+    /// Without `VICTORY_HW_RT_DEMOTE` the spare is as it was before that
+    /// switch: past the bound the piece just given back goes, and nothing
+    /// goes for lying, at a give or at the report's trim.
+    #[test]
+    fn a_pool_that_does_not_age_lets_go_only_the_piece_given_back_past_the_bound() {
+        let mut pool: LeasePool<u32> = LeasePool::aging(false);
+        let (small, big) = (LeasePool::<u32>::bucket(1 << 20), LEASE_SPARE / 2);
+        assert!(pool.give(big, 2, 10).is_empty());
+        assert!(pool.give(big, 3, 20).is_empty());
+        assert_eq!(pool.give(small, 4, 30), [4], "the new one, not the oldest");
+        assert_eq!(pool.free_bytes, 2 * big);
+        // Long after the idle time: still there, for a give and for a trim.
+        let late = 30 + 10 * LEASE_IDLE_MS;
+        assert!(pool.trim(late).is_empty());
+        assert_eq!(pool.take(big, late), Some(3));
+        assert!(pool.give(small, 5, late).is_empty(), "room again: kept");
+        assert_eq!(pool.take(big, late), Some(2), "the one that lay all the while");
+        assert_eq!(pool.take(small, late), Some(5));
+        assert_eq!((pool.free_bytes, pool.gone), (0, [0; 4]));
+    }
+
     /// A piece nobody takes goes after the idle time; one taken and given
     /// back again and again stays, and a request gets the one given back
     /// last.
     #[test]
     fn spare_pieces_nobody_takes_go_and_those_in_use_stay() {
-        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
         let (small, big) = (LeasePool::<u32>::bucket(1), 8u64 << 20);
         assert!(pool.give(big, 1, 0).is_empty());
         assert!(pool.give(small, 2, 0).is_empty());
@@ -7456,7 +7491,7 @@ mod tests {
 
     #[test]
     fn spare_pieces_are_counted_by_size_smallest_first() {
-        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut pool: LeasePool<u32> = LeasePool::aging(true);
         assert_eq!(by_bucket_words(&pool.by_bucket()), "none");
         for (i, bytes) in [32u64 << 20, 4 << 20, 1, 4 << 20, 3 << 20].into_iter().enumerate() {
             assert!(pool.give(LeasePool::<u32>::bucket(bytes), i as u32, 0).is_empty());
@@ -7808,7 +7843,7 @@ mod tests {
         // One pool: eight 32 MiB pieces of scratch come back each frame
         // after the small ones, which are then the ones given back longest
         // ago.
-        let mut one: LeasePool<u32> = LeasePool::new();
+        let mut one: LeasePool<u32> = LeasePool::aging(true);
         let mut gone = 0;
         for frame in 0..4u64 {
             for i in 0..20 {
@@ -7828,7 +7863,7 @@ mod tests {
 
         // Two pools: the same small pieces alone never pass the bound, and
         // each frame takes the ones the frame before gave back.
-        let mut kept: LeasePool<u32> = LeasePool::new();
+        let mut kept: LeasePool<u32> = LeasePool::aging(true);
         let mut made = 0;
         for frame in 0..4u64 {
             let taken: Vec<Option<u32>> = (0..20).map(|_| kept.take(small, frame)).collect();
