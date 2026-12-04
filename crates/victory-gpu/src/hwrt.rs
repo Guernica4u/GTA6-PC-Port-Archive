@@ -6215,15 +6215,16 @@ pub(crate) fn report_line(frames: f64) {
         tracing::info!("{line}");
     }
     let hits = REMAP_DIAG[0].load(Ordering::Relaxed);
-    let misses = REMAP_DIAG[1].load(Ordering::Relaxed);
+    let unmarked_uploads = REMAP_DIAG[1].load(Ordering::Relaxed);
+    let copied_bytes = REMAP_DIAG[2].load(Ordering::Relaxed);
     let ooms = REMAP_DIAG[12].load(Ordering::Relaxed);
     let prior_in_flight = REMAP_DIAG[11].load(Ordering::Relaxed);
-    if hits + misses + ooms + prior_in_flight > 0 {
+    if hits != 0 || copied_bytes != 0 || ooms != 0 || prior_in_flight != 0 {
         let diag_line = format!(
-            "hardware RT remap table: {} snapshot hits, {} misses ({} MB copied), {} upload allocations ({} pool reuses, {} OOMs), {:.1} MB retained (live+cached+spare+retired), {} arg writes ({} skipped, {} waited, {} same-sub conflicts, {} in-flight violations), {} ms in write_table",
+            "hardware RT remap table: {} snapshot hits, {} unmarked uploads ({} MB copied across both paths), {} upload allocations ({} pool reuses, {} OOMs), {:.1} MB retained (live+cached+spare+retired), {} arg writes ({} skipped, {} waited, {} same-sub conflicts, {} in-flight violations), {} ms in write_table",
             hits,
-            misses,
-            REMAP_DIAG[2].load(Ordering::Relaxed) >> 20,
+            unmarked_uploads,
+            copied_bytes >> 20,
             REMAP_DIAG[3].load(Ordering::Relaxed),
             REMAP_DIAG[5].load(Ordering::Relaxed),
             ooms,
