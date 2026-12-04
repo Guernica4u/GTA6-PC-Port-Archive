@@ -439,6 +439,11 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Those of [`Self::wide`] that each host wave decides for itself, from its
+    /// own lanes ([`structure_wide_host`]): the branches that close or leave a
+    /// loop. Two host waves of one console wave may go different ways here; a
+    /// host wave's own lanes go together.
+    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -505,6 +510,34 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     }
 }
 
+/// [`structure_wide`] with the branches of `host` taken together too, but by
+/// each host wave on its own ([`Structured::host_wide`]): the branches that
+/// close or leave a loop, so the two host waves of a console wave do not part
+/// before the loop's code is done with both.
+pub fn structure_wide_host(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program)?;
+    l.wide = wide.union(host).copied().collect();
+    l.host = host.difference(wide).copied().collect();
+    loop {
+        let execs = l.masks_in_order();
+        let cond = l.paths()?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        if wrong.is_empty() && new_derived.is_empty() {
+            return l.finish(&execs, &cond);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.reset();
+    }
+}
+
 /// A lane mask by the values of its low and high dword (both the low one in
 /// wave32).
 type Key = (Value, Value);
@@ -550,6 +583,8 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// See [`Structured::host_wide`].
+    host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -644,6 +679,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
             quad_sources,
@@ -890,6 +926,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: self.host,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
