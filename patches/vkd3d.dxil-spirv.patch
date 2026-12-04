@@ -10,6 +10,229 @@ index 690e7650..508945a3 100644
  	spv::Id texture_sample_pos_lut_id = 0;
  	spv::Id rasterizer_sample_count_id = 0;
  	spv::Id shader_record_buffer_id = 0;
+diff --git a/opcodes/dxil/dxil_buffer.cpp b/opcodes/dxil/dxil_buffer.cpp
+index 4ae32f08..b470fdbd 100644
+--- a/opcodes/dxil/dxil_buffer.cpp
++++ b/opcodes/dxil/dxil_buffer.cpp
+@@ -31,6 +31,44 @@
+ #include "opcodes/converter_impl.hpp"
+ #include "spirv_module.hpp"
+ 
++
++#include <cstdlib>
++#include <cstring>
++
++namespace dxil_spv
++{
++enum class UntypedVecMode
++{
++	Disabled,
++	LoadsOnly,
++	LoadsAndStores,
++};
++
++static UntypedVecMode get_untyped_vec_ssbo_mode()
++{
++	static UntypedVecMode mode = []() {
++		const char *env = std::getenv("VKD3D_UNTYPED_VEC_SSBO");
++		if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0)
++			return UntypedVecMode::Disabled;
++		if (std::strcmp(env, "loads") == 0)
++			return UntypedVecMode::LoadsOnly;
++		return UntypedVecMode::LoadsAndStores;
++	}();
++	return mode;
++}
++
++static spv::Id get_untyped_ssbo_base_struct_type(Converter::Impl &impl, spv::Id elem_type_id, unsigned elem_bytes)
++{
++	auto &builder = impl.builder();
++	spv::Id arr_type = builder.makeRuntimeArray(elem_type_id);
++	builder.addDecoration(arr_type, spv::DecorationArrayStride, elem_bytes);
++	spv::Id block_type_id = impl.get_struct_type({ arr_type }, 0, "UntypedSSBO");
++	builder.addMemberDecoration(block_type_id, 0, spv::DecorationOffset, 0);
++	builder.addDecoration(block_type_id, spv::DecorationBlock);
++	return block_type_id;
++}
++}
++
+ namespace dxil_spv
+ {
+ static bool type_needs_storage_16bit_cast(Converter::Impl &impl, const llvm::Type *element_type)
+@@ -1111,35 +1149,118 @@ bool emit_buffer_load_instruction(Converter::Impl &impl, const llvm::CallInst *i
+ 
+ 		if (ssbo)
+ 		{
+-			spv::Id ptr_type = builder.makePointer(spv::StorageClassStorageBuffer, extracted_id_type);
+-			for (unsigned i = 0; i < (vectorized_load ? 1 : conservative_num_elements); i++)
++			bool did_untyped_vec = false;
++			if (!vectorized_load && get_untyped_vec_ssbo_mode() != UntypedVecMode::Disabled)
+ 			{
+-				if (vectorized_load || is_vector || (access_mask & (1u << i)) != 0)
++				unsigned elem_bytes = raw_width_to_bits(width) / 8;
++				unsigned first_comp = conservative_num_elements;
++				unsigned last_comp = 0;
++				unsigned live_count = 0;
++				if (is_vector)
+ 				{
+-					auto *chain_op = impl.allocate(spv::OpAccessChain, ptr_type);
++					first_comp = 0;
++					last_comp = conservative_num_elements - 1;
++					live_count = conservative_num_elements;
++				}
++				else
++				{
++					for (unsigned i = 0; i < conservative_num_elements; i++)
++					{
++						if ((access_mask & (1u << i)) != 0)
++						{
++							if (first_comp == conservative_num_elements)
++								first_comp = i;
++							last_comp = i;
++							live_count++;
++						}
++					}
++				}
++
++				unsigned span = (live_count > 0) ? (last_comp - first_comp + 1) : 0;
++				if (live_count >= 2 && span >= 2 && span <= 4 && span * elem_bytes <= 16)
++				{
++					builder.addExtension("SPV_KHR_untyped_pointers");
++					builder.addCapability(spv::CapabilityUntypedPointersKHR);
++
++					spv::Id base_struct_type = get_untyped_ssbo_base_struct_type(impl, extracted_id_type, elem_bytes);
++					spv::Id vec_type = builder.makeVectorType(extracted_id_type, span);
++
++					auto *chain_op = impl.allocate(
++						spv::OpUntypedAccessChainKHR,
++						builder.makeUntypedPointer(spv::StorageClassStorageBuffer));
++					chain_op->add_id(base_struct_type);
+ 					chain_op->add_id(image_id);
+ 					chain_op->add_id(builder.makeUintConstant(0));
+-					chain_op->add_id(impl.build_offset(access.index_id, i));
++					chain_op->add_id(impl.build_offset(access.index_id, first_comp));
+ 					impl.add(chain_op);
+ 
+ 					if (meta.non_uniform)
+ 						builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
+ 
+-					auto *load_op = impl.allocate(spv::OpLoad, extracted_id_type);
++					auto *load_op = impl.allocate(spv::OpLoad, vec_type);
+ 					load_op->add_id(chain_op->id);
+-
++					load_op->add_literal(spv::MemoryAccessAlignedMask);
++					load_op->add_literal(elem_bytes);
+ 					add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
+ 					impl.add(load_op, meta.rov);
+-					component_ids[i] = load_op->id;
++
++					if (first_comp == 0 && span == conservative_num_elements)
++					{
++						constructed_id = load_op->id;
++					}
++					else
++					{
++						for (unsigned i = 0; i < conservative_num_elements; i++)
++						{
++							if (i >= first_comp && i <= last_comp && (is_vector || (access_mask & (1u << i)) != 0))
++							{
++								auto *ext = impl.allocate(spv::OpCompositeExtract, extracted_id_type);
++								ext->add_id(load_op->id);
++								ext->add_literal(i - first_comp);
++								impl.add(ext);
++								component_ids[i] = ext->id;
++							}
++							else
++								component_ids[i] = builder.createUndefinedConstant(extracted_id_type);
++						}
++						constructed_id = impl.build_vector(extracted_id_type, component_ids, conservative_num_elements);
++					}
++					did_untyped_vec = true;
+ 				}
+-				else
+-					component_ids[i] = builder.createUndefinedConstant(extracted_id_type);
+ 			}
+ 
+-			if (vectorized_load)
+-				constructed_id = component_ids[0];
+-			else
+-				constructed_id = impl.build_vector(extracted_id_type, component_ids, conservative_num_elements);
++			if (!did_untyped_vec)
++			{
++				spv::Id ptr_type = builder.makePointer(spv::StorageClassStorageBuffer, extracted_id_type);
++				for (unsigned i = 0; i < (vectorized_load ? 1 : conservative_num_elements); i++)
++				{
++					if (vectorized_load || is_vector || (access_mask & (1u << i)) != 0)
++					{
++						auto *chain_op = impl.allocate(spv::OpAccessChain, ptr_type);
++						chain_op->add_id(image_id);
++						chain_op->add_id(builder.makeUintConstant(0));
++						chain_op->add_id(impl.build_offset(access.index_id, i));
++						impl.add(chain_op);
++
++						if (meta.non_uniform)
++							builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
++
++						auto *load_op = impl.allocate(spv::OpLoad, extracted_id_type);
++						load_op->add_id(chain_op->id);
++
++						add_vkmm_access_qualifiers(impl, load_op, meta.vkmm);
++						impl.add(load_op, meta.rov);
++						component_ids[i] = load_op->id;
++					}
++					else
++						component_ids[i] = builder.createUndefinedConstant(extracted_id_type);
++				}
++
++				if (vectorized_load)
++					constructed_id = component_ids[0];
++				else
++					constructed_id = impl.build_vector(extracted_id_type, component_ids, conservative_num_elements);
++			}
+ 		}
+ 		else
+ 		{
+@@ -1774,6 +1895,40 @@ bool emit_buffer_store_instruction(Converter::Impl &impl, const llvm::CallInst *
+ 
+ 			impl.add(store_op, meta.rov);
+ 		}
++		else if (get_untyped_vec_ssbo_mode() == UntypedVecMode::LoadsAndStores &&
++		         vecsize >= 2 && vecsize <= 4 &&
++		         vecsize * (raw_width_to_bits(width) / 8) <= 16)
++		{
++			unsigned elem_bytes = raw_width_to_bits(width) / 8;
++			builder.addExtension("SPV_KHR_untyped_pointers");
++			builder.addCapability(spv::CapabilityUntypedPointersKHR);
++
++			spv::Id elem_type_id = raw_type == RawType::Integer ?
++			                       builder.makeUintType(raw_width_to_bits(width)) :
++			                       builder.makeFloatType(raw_width_to_bits(width));
++			spv::Id base_struct_type = get_untyped_ssbo_base_struct_type(impl, elem_type_id, elem_bytes);
++			spv::Id vector_value_id = impl.build_vector(elem_type_id, store_values, vecsize);
++
++			Operation *chain_op = impl.allocate(
++				spv::OpUntypedAccessChainKHR,
++				builder.makeUntypedPointer(spv::StorageClassStorageBuffer));
++			chain_op->add_id(base_struct_type);
++			chain_op->add_id(image_id);
++			chain_op->add_id(builder.makeUintConstant(0));
++			chain_op->add_id(access.index_id);
++			impl.add(chain_op);
++
++			if (meta.non_uniform)
++				builder.addDecoration(chain_op->id, spv::DecorationNonUniform);
++
++			Operation *store_op = impl.allocate(spv::OpStore);
++			store_op->add_id(chain_op->id);
++			store_op->add_id(vector_value_id);
++			store_op->add_literal(spv::MemoryAccessAlignedMask);
++			store_op->add_literal(elem_bytes);
++			add_vkmm_access_qualifiers(impl, store_op, meta.vkmm);
++			impl.add(store_op, meta.rov);
++		}
+ 		else
+ 		{
+ 			for (unsigned i = 0; i < vecsize; i++)
 diff --git a/opcodes/dxil/dxil_ray_tracing.cpp b/opcodes/dxil/dxil_ray_tracing.cpp
 index bdb2a05e..77c0dec2 100644
 --- a/opcodes/dxil/dxil_ray_tracing.cpp
