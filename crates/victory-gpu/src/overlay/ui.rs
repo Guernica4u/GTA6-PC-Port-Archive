@@ -80,6 +80,7 @@ const TEAL: Color32 = Color32::from_rgb(75, 194, 123);
 const TEAL_SOFT: Color32 = rgba(75, 194, 123, 32);
 const AMBER: Color32 = Color32::from_rgb(240, 178, 58);
 const BAD: Color32 = Color32::from_rgb(217, 76, 87);
+const BAD_SOFT: Color32 = rgba(217, 76, 87, 34);
 const BLUE_ACCENT: Color32 = Color32::from_rgb(111, 168, 232);
 const VIOLET_ACCENT: Color32 = Color32::from_rgb(163, 139, 230);
 
@@ -2061,8 +2062,28 @@ fn display_hdr_text(display: crate::host::hdr::DisplayHdr) -> (String, Color32) 
     }
 }
 
+/// Why HDR is not shown, or will not be on the next start, where the user can
+/// do something about it: HDR asked for (`setting`, the next start's; `asked`,
+/// this run's) but the display has it off in Windows or cannot show it, or
+/// the swap chain refused HDR10 this run.
+fn hdr_warning(setting: bool, asked: bool, refused: bool, display: crate::host::hdr::DisplayHdr) -> Option<&'static str> {
+    use crate::host::hdr::DisplayHdr;
+    match display {
+        _ if asked && refused => Some("The swap chain refused HDR10: the picture is shown in SDR"),
+        DisplayHdr::Off if setting || asked => Some("Windows HDR is off for this display: turn it on in Windows display settings"),
+        DisplayHdr::Unable if setting || asked => Some("This display cannot show HDR"),
+        _ => None,
+    }
+}
+
 /// What this run shows: HDR10 with the peak the game was told, or why not.
-fn hdr_summary(active: bool, asked: bool, peak: Option<f32>, display: crate::host::hdr::DisplayHdr) -> (String, Color32) {
+fn hdr_summary(
+    active: bool,
+    asked: bool,
+    refused: bool,
+    peak: Option<f32>,
+    display: crate::host::hdr::DisplayHdr,
+) -> (String, Color32) {
     use crate::host::hdr::DisplayHdr;
     match (active, asked, display) {
         (true, _, _) => match peak {
@@ -2070,6 +2091,7 @@ fn hdr_summary(active: bool, asked: bool, peak: Option<f32>, display: crate::hos
             None => ("HDR10".to_owned(), TEAL),
         },
         (false, false, _) => ("Off".to_owned(), DIM),
+        _ if refused => ("Off · swap chain refused HDR10".to_owned(), BAD),
         (false, true, DisplayHdr::Off) => ("Off · Windows HDR off".to_owned(), AMBER),
         (false, true, DisplayHdr::Unable) => ("Off · no HDR display".to_owned(), AMBER),
         (false, true, _) => ("Off · SDR picture".to_owned(), AMBER),
@@ -2080,23 +2102,24 @@ fn hdr_summary(active: bool, asked: bool, peak: Option<f32>, display: crate::hos
 fn hdr_row(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     let was = *state.hdr_next.get_or_insert_with(|| super::saved("hdr").is_some_and(|v| v.trim() == "1"));
     let mut on = was;
-    let (display, display_color) = display_hdr_text(crate::host::hdr::display_hdr());
-    let active = glass_row(
-        ui,
-        state,
-        "display.hdr",
-        "HDR output",
-        Some((&display, display_color)),
-        Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
-        on,
-        |ui| {
-            vice_toggle(ui, &mut on);
-        },
-    );
+    let display = crate::host::hdr::display_hdr();
+    let warning = hdr_warning(on, crate::host::hdr::hdr_enabled(), crate::host::hdr::pq_refused(), display);
+    let (subtitle, subtitle_color) = match warning {
+        Some(text) => (text.to_owned(), BAD),
+        None => display_hdr_text(display),
+    };
+    let badge = if warning.is_some() { ("WARNING", BAD_SOFT, BAD) } else { ("NEXT RUN", ROSE_SOFT, ROSE_TEXT) };
+    let active = glass_row(ui, state, "display.hdr", "HDR output", Some((&subtitle, subtitle_color)), Some(badge), on, |ui| {
+        vice_toggle(ui, &mut on);
+    });
     if active {
+        let about = "Presents the game in HDR10 on the next launch when Windows HDR is on for the display the game is on. The game's interface and this overlay are shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits).";
         *inspector = InspectorInfo {
             title: "HDR Output".to_owned(),
-            body: "Presents the game in HDR10 on the next launch when Windows HDR is on for the display. The game's interface and this overlay are shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits).".to_owned(),
+            body: match warning {
+                Some(text) => format!("{text}. {about}"),
+                None => about.to_owned(),
+            },
             reset_entry: None,
         };
     }
@@ -2268,6 +2291,7 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             let (hdr, hdr_color) = hdr_summary(
                 crate::host::hdr::hdr_active(),
                 crate::host::hdr::hdr_enabled(),
+                crate::host::hdr::pq_refused(),
                 crate::host::hdr::hdr_display_info().map(|[_, max, _]| max),
                 crate::host::hdr::display_hdr(),
             );
@@ -6670,11 +6694,17 @@ pub(crate) mod tests {
     #[test]
     fn the_hdr_rows_say_what_is_shown_and_why_not() {
         use crate::host::hdr::DisplayHdr::*;
-        assert_eq!(hdr_summary(true, true, Some(999.6), On(1000)).0, "HDR10 · 1000 nits");
-        assert_eq!(hdr_summary(false, false, None, On(1000)).0, "Off");
-        assert_eq!(hdr_summary(false, true, None, Off).0, "Off · Windows HDR off");
-        assert_eq!(hdr_summary(false, true, None, Unable).0, "Off · no HDR display");
-        assert_eq!(hdr_summary(false, true, Some(1000.0), On(1000)).0, "Off · SDR picture");
+        assert_eq!(hdr_summary(true, true, false, Some(999.6), On(1000)).0, "HDR10 · 1000 nits");
+        assert_eq!(hdr_summary(false, false, false, None, On(1000)).0, "Off");
+        assert_eq!(hdr_summary(false, true, false, None, Off).0, "Off · Windows HDR off");
+        assert_eq!(hdr_summary(false, true, false, None, Unable).0, "Off · no HDR display");
+        assert_eq!(hdr_summary(false, true, false, Some(1000.0), On(1000)).0, "Off · SDR picture");
+        assert_eq!(hdr_summary(false, true, true, Some(1000.0), On(1000)).0, "Off · swap chain refused HDR10");
+        assert!(hdr_warning(true, false, false, Off).unwrap().starts_with("Windows HDR is off"));
+        assert!(hdr_warning(false, true, true, On(1000)).unwrap().starts_with("The swap chain refused"));
+        assert_eq!(hdr_warning(false, false, true, Off), None);
+        assert_eq!(hdr_warning(true, true, false, On(1000)), None);
+        assert_eq!(hdr_warning(true, false, false, Unknown), None);
         assert_eq!(display_hdr_text(On(800)).0, "Windows HDR on · 800 nits");
         assert_eq!(display_hdr_text(Off).1, AMBER);
     }
