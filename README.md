@@ -134,7 +134,7 @@ existing `local/menu.conf` is migrated once, with a backup at
 
 The full reference, including ranges, defaults and diagnostics-only switches, is
 in [docs/SETTINGS.md](docs/SETTINGS.md). `run.conf.default` is the source for
-the menu and descriptions.
+the menu: its sections, names and descriptions.
 
 ## Presets
 
