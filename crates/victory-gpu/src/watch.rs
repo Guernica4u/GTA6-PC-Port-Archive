@@ -1584,6 +1584,37 @@ fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
     }
 }
 
+static ADAPTIVE_READ_AHEAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    // For each recent stream: next fault address and window to use there, most recent first.
+    static READ_AHEAD: std::cell::Cell<[(usize, usize); 4]> =
+        const { std::cell::Cell::new([(usize::MAX, 0); 4]) };
+}
+
+fn fault_run(page: usize) -> usize {
+    if !ADAPTIVE_READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed) {
+        return crate::um::lazy::contiguous(page, 16 * BLOCK);
+    }
+    READ_AHEAD.with(|history| {
+        let mut streams = history.get();
+        let previous = streams.iter().position(|&(next, _)| page == next);
+        let window = previous.map_or(0, |i| streams[i].1);
+        // A new sequential stream requests 1, 1, 2, 4, 8, then up to 16 pages per fault.
+        let run = if window <= 1 {
+            BLOCK
+        } else {
+            crate::um::lazy::contiguous(page, window * BLOCK)
+        };
+        let slot = previous.unwrap_or(streams.len() - 1);
+        streams.copy_within(..slot, 1);
+        streams[0] = (page + run.max(BLOCK), (window * 2).clamp(1, 16));
+        history.set(streams);
+        run
+    })
+}
+
 fn touched(at: usize, rip: usize) -> bool {
     let touch = |at: usize| {
         let (opened, _, made) = open_touched(at, true);
@@ -1598,7 +1629,7 @@ fn touched(at: usize, rip: usize) -> bool {
     }
     crate::um::lazy::touched(rip);
     let page = at / BLOCK * BLOCK;
-    let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
+    let run = fault_run(page);
     let mut ahead = 0;
     for next in (page + BLOCK..page + run).step_by(BLOCK) {
         if crate::um::lazy::pending(next) && !crate::um::residency::watched(next) && touch(next) {
@@ -3081,6 +3112,10 @@ pub(crate) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
+        ADAPTIVE_READ_AHEAD.store(
+            crate::switch::on("VICTORY_ADAPTIVE_READ_AHEAD"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }

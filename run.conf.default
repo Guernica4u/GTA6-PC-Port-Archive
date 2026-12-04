@@ -214,6 +214,10 @@ KEEP_FREE=8192
 # label: Memory paging (RAM and VRAM)
 VICTORY_PAGES=
 
+# Grow CPU read-ahead on sequential faults (unset uses a fixed 16-page window).
+# label: Adaptive CPU read-ahead
+VICTORY_ADAPTIVE_READ_AHEAD=
+
 # Paging interval in ms.
 # choices: 200|400|800
 # label: Paging interval
