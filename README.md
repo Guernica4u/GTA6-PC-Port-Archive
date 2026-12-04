@@ -1,12 +1,12 @@
 # portwatch-vi GitHub export
 
-Issues, pull requests and comments from `4lwayz/portwatch-vi`, exported from the GitHub REST API on 2026-12-03.
+Issues, pull requests and comments from `4lwayz/portwatch-vi`, exported from the GitHub REST API on 2026-12-04.
 
 Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 
 | File | Contents | Items |
 |---|---|---|
-| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 404 |
+| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 405 |
 | `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 83 |
 | `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 349 |
 | `review_comments.jsonl.gz` | inline code-review comments | 0 |
