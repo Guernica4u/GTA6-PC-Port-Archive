@@ -339,6 +339,18 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Shader clean-up pass bitmask: 63 default, 127 +wide loads, 191 +cross-block
+# SRV load reuse (DOM_LOADS), 255 all. Experimental; shaders are prepared again
+# once after a change.
+# choices: 63|127|191|255
+# label: Shader optimization passes
+VICTORY_SHADER_OPT=63
+
+# Native 0x218 compute pipelines from config/native-compute.txt instead of
+# skipping unimplemented 0x218 pipelines. Experimental.
+# label: Native compute pipelines
+VICTORY_NATIVE_COMPUTE=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
