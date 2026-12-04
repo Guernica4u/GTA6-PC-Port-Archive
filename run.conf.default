@@ -49,6 +49,16 @@ VICTORY_FSR_4K=
 # label: FSR 4 for the game's upscaler
 VICTORY_FSR_HOST=
 
+# The title's upscaler: 6 its own, 7 FidelityFX. Series S: 6 unless set.
+# choices: 6|7
+# label: Game's upscaler
+VICTORY_UPSCALER=
+
+# Render scale of the title's own upscaler (Series X; 2/3 when unset).
+# choices: 0.67|0.75|0.8|1.0
+# label: Render scale
+VICTORY_RENDER_SCALE=
+
 # AMD frame generation on top of FSR 4.
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=
@@ -62,6 +72,15 @@ VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 # choices: 3840x2160
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
+
+# The separate 4K HUD at a 1280x720 output too (Series X).
+# label: Separate 4K HUD at 720p
+VICTORY_UI_PLANE_720=
+
+# 0: no separate HUD plane at any size; the HUD is drawn into the scene.
+# choices: 0
+# label: HUD planes
+VICTORY_PLANES=
 
 # HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
 # Decided at start; needs an HDR display shown through gamescope --hdr-enabled
@@ -169,6 +188,12 @@ VICTORY_ITER_TIER=
 # choices: 0|0.5|1|2|4
 # label: Indoor dust lighting
 VICTORY_AMBIENT_ALPHA=1
+
+# Without ray tracing: the most of the sky light shade keeps, as a multiple of
+# the estimate from the screen. At 2.2 shade by day can be nearly black.
+# choices: 2.2|4|8|20
+# label: Light in the shade
+VICTORY_AMBIENT_MOST=2.2
 
 # Guard pixel quad reads from lanes that did not run the block; 2: also the
 # pixel swizzle quad reads.
@@ -344,6 +369,11 @@ VICTORY_BVH_LOOKAHEAD=
 # PC-style keyboard and mouse controls (see Controls in the README).
 # label: PC keyboard and mouse
 VICTORY_KBM_PC=
+
+# Keyboard and mouse through the game's own key bindings (0: off). A
+# controller works either way.
+# label: Mouse and keyboard
+VICTORY_NATIVE_INPUT=
 
 # A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
 # (see Controls in the README).

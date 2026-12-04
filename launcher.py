@@ -24,7 +24,7 @@ CONF = ROOT / "run.conf"
 TITLE = "game_scarlett_master.exe"  # the file of the game folder that run.sh starts
 
 Hardware = namedtuple("Hardware", "gpu gen vram_gb ram_gb threads cpu screen")
-Row = namedtuple("Row", "key label choices help", defaults=[None])
+Row = namedtuple("Row", "key label choices help default", defaults=[None, None])
 Profile = namedtuple("Profile", "auto summary notes")
 
 
@@ -185,16 +185,18 @@ class Conf:
 
 # ---------- settings ----------
 ON_OFF = (("1", "On"), ("0", "Off"))
+# A row's `default` is what a run gets when nothing sets it, as docs/SETTINGS.md and run.conf.default have it (a test holds
+# the three together), and "{auto}" in its help is that default's name. Auto picks its own value only for PICKED.
 ROWS = (
     Row("VICTORY_PRESET", "Preset", tuple((x, x.capitalize()) for x in ("potato", "low", "medium", "high", "ultra")),
         "A base of settings from presets/, under run.conf: what is set here or in run.conf wins over it.\n"
         "Auto: none. Every preset turns on FSR 4 on Series X, so Auto then picks Series X."),
     Row("CONSOLE", "Console profile", (("series-s", "Series S"), ("series-x", "Series X (heavier)")),
         "Series S (what Auto picks for most cards): lighter.\n"
-        "Series X: fuller detail. At 720p, 936p and 1440p it draws the interface too big (issue #24)."),
+        "Series X: fuller detail. At 720p, 936p and 1440p it draws the interface too big (issue #24).", "series-x"),
     Row("VICTORY_OUTPUT", "Output size", (("1280x720", "720p"), ("1664x936", "936p"), ("1920x1080", "1080p"),
                                           ("2560x1440", "1440p"), ("3840x2160", "4K"), ("native", "The profile's own")),
-        "Auto: 1080p on Series S, 4K on Series X with a 4K screen.\nSeries S stops at the start above 1080p."),
+        "Auto: 1080p on Series S, 4K on Series X with a 4K screen.\nSeries S stops at the start above 1080p.", "2560x1440"),
     Row("VICTORY_UPSCALER", "Upscaler", (("6", "The game's own"), ("7", "FidelityFX")),
         "On Series S the game would pick FidelityFX, which leaves the world black here unless FSR 4 serves it: Auto gives it its own."),
     Row("VICTORY_RENDER_SCALE", "Render scale", (("0.67", "67%"), ("0.75", "75%"), ("0.8", "80%"), ("1.0", "100%")),
@@ -204,27 +206,39 @@ ROWS = (
         "Auto: on once a run here has made FSR 4 (the driver offers it to this card), and on RX 9000.\n"
         "The upscaler above has to be on Auto or FidelityFX."),
     Row("VICTORY_FSR_4K", "FSR 4 on Series X", (("0", "Off"), ("performance", "Performance"), ("balanced", "Balanced"),
-                                          ("quality", "Quality")),
-        "After ./setup.sh fsr4. Auto: off. It goes to the output size, which is 4K while that is on Auto."),
+                                                 ("quality", "Quality")),
+        "After ./setup.sh fsr4. Auto: off, unless the preset turns it on. It goes to the output size, which is 4K while that\n"
+        "is on Auto."),
     Row("VICTORY_FRAME_INTERVAL_MS", "Frame limit", (("title", "The game's own"), ("33.333", "30 fps"), ("16.667", "60 fps"),
                                                      ("0", "None")),
-        "Auto: 100 fps. The game's own is 30."),
-    Row("VICTORY_BVH_BUILDER", "Ray tracing", ON_OFF, "Auto: on, as run.sh has it."),
+        "Auto: the game's own, 30 in the world and 60 in its menus."),
+    Row("VICTORY_BVH_BUILDER", "Ray tracing", ON_OFF, "Auto: {auto}, unless the preset turns it off.", "1"),
     Row("VICTORY_BVH_HARDWARE", "Ray tracing on the card", ON_OFF,
         "Auto: the card's own node test where it works. Off: try it if things are black with ray tracing."),
     Row("VICTORY_AMBIENT_MOST", "Light in the shade", (("4", "More (4x)"), ("8", "Much more (8x)"), ("20", "All the sky's (20x)")),
         "Without ray tracing: how much of the game's own sky light the shade keeps, as a multiple of what is estimated\n"
-        "from the screen. Auto: the game's 2.2x, with which shade by day can be nearly black (issue #141).\n"
-        "Higher is brighter; indoors 8 and 20 looked like 2.2. With ray tracing it does nothing."),
+        "from the screen. Auto: {auto}x, the game's own, with which shade by day can be nearly black (issue #141).\n"
+        "Higher is brighter; indoors 8 and 20 looked like 2.2. With ray tracing it does nothing.", "2.2"),
     Row("VICTORY_PAGES", "Move memory to the card", ON_OFF, "Auto: on. Off: the game's memory stays where it starts."),
     Row("VICTORY_FULLSCREEN", "Window", (("0", "Windowed"), ("1", "Full screen (borderless)")),
         "Auto: windowed. Full screen scales the picture to the screen."),
-    Row("VICTORY_PANEL", "F3 overlay at start", (("1", "Full"), ("compact", "Compact"), ("0", "Off")), "Auto: full."),
+    Row("VICTORY_PANEL", "F3 overlay at start", (("full", "Full"), ("compact", "Compact"), ("fps", "Frame rate only"),
+                                                 ("off", "Off")), "Auto: {auto}.", "full"),
     Row("VICTORY_NATIVE_INPUT", "Mouse and keyboard", ON_OFF, "Auto: on. A controller works either way."),
     Row("VICTORY_SKIP_BINK", "Skip movies", (("0", "Off"), ("1", "Logos and intro"), ("all", "Menu backgrounds too")),
         "Auto: off. Cutscenes in the game are not affected."),
     Row("MUTE", "Sound", (("0", "On"), ("1", "Muted"))),
 )
+PICKED = {"CONSOLE", "VICTORY_OUTPUT", "VICTORY_UPSCALER", "VICTORY_FSR_HOST"}
+
+
+def tip(row):
+    """A row's help, with its default's name where it says {auto}."""
+    if not row.help:
+        return ""
+    return row.help.replace("{auto}", dict(row.choices).get(row.default, row.default or ""))
+
+
 HAS_PLACE = {row.key for row in ROWS} | {"GAME"}
 
 
@@ -883,7 +897,7 @@ def window():
                 box = Gtk.DropDown.new_from_strings(["Auto"])
                 box.set_hexpand(True)
                 for widget in (label, box):
-                    widget.set_tooltip_text(f"{row.help}\n({row.key})")
+                    widget.set_tooltip_text(f"{tip(row)}\n({row.key})")
                 box.connect("notify::selected", self.picked, row)
                 grid.attach(label, 0, y, 1, 1)
                 grid.attach(box, 1, y, 2, 1)

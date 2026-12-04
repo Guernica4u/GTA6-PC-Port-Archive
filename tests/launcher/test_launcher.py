@@ -479,6 +479,41 @@ class Auto(unittest.TestCase):
 
 
 class Rows(unittest.TestCase):
+    @staticmethod
+    def documented():
+        """docs/SETTINGS.md's tables: name -> (default, values), as written."""
+        found = {}
+        for line in (REPO / "docs/SETTINGS.md").read_text().splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) >= 4 and re.fullmatch(r"`[A-Z0-9_]+`", cells[0]):
+                found[cells[0].strip("`")] = (cells[1], cells[2])
+        return found
+
+    def test_every_box_is_documented_with_the_default_it_shows(self):
+        """What a box tells of Auto, and what it offers, are those of docs/SETTINGS.md and run.conf.default: when the
+        defaults move there, this fails rather than the window telling of old ones."""
+        docs = self.documented()
+        menu = dict(re.findall(r"(?m)^([A-Z][A-Z0-9_]*)=(.*)$", (REPO / "run.conf.default").read_text()))
+        for row in v.ROWS:
+            with self.subTest(row.key):
+                self.assertTrue(row.key in docs, "not in docs/SETTINGS.md")
+                default, values = docs[row.key]
+                self.assertEqual(None if default == "unset" else default.strip("`"), row.default)
+                self.assertTrue(row.key in menu, "not in run.conf.default")
+                self.assertEqual(menu[row.key].strip() or None, row.default)
+                listed = [x.strip() for x in values.split(",")]
+                if all(re.fullmatch(r"[\w.x-]+", x) for x in listed):
+                    for x, _ in row.choices:
+                        self.assertIn(x, listed)
+
+    def test_what_a_box_says_of_auto_is_its_default(self):
+        for row in v.ROWS:
+            if row.default is not None and row.key not in v.PICKED:
+                with self.subTest(row.key):
+                    self.assertIn("{auto}", row.help or "")
+                    label = dict(row.choices).get(row.default, row.default)
+                    self.assertIn(f"Auto: {label}", v.tip(row))
+
     def test_every_choice_is_one_the_game_takes(self):
         """The names and values are those of this source tree."""
         source = "".join(p.read_text(errors="replace") for d in ("apps", "crates") for p in (REPO / d).rglob("*.rs"))

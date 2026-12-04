@@ -13,21 +13,25 @@ choices or the accepted range.
 | `VICTORY_LOG` | `info` | info, warn, error, off | Log level (stderr and run log). Also accepts a filter such as `victory_gpu=warn,info` |
 | `VICTORY_PRESET` | unset | potato, low, medium, high, ultra | Preset base (see [Presets](../README.md#presets)) |
 | `CONSOLE` | `series-x` | series-x, series-s | Console profile |
-| `VICTORY_OUTPUT` | `2560x1440` | 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160 | Output size. With FSR 4, 3840x2160 unless set. Series S: 1920x1080 unless set; larger sizes stop the title while it starts ([#66](https://github.com/lobomfz/VIctory-xmem/issues/66)) |
+| `VICTORY_OUTPUT` | `2560x1440` | 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, native | Output size; `native`: the profile's own. With FSR 4, 3840x2160 unless set. Series S: 1920x1080 unless set; larger sizes stop the title while it starts ([#66](https://github.com/lobomfz/VIctory-xmem/issues/66)) |
 | `VICTORY_FULLSCREEN` | unset | 0, 1 | `1`: borderless fullscreen |
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
-| `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
+| `VICTORY_FRAME_INTERVAL_MS` | unset | title, 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title; `title` is the same as unset |
 
 ### Upscaling and frame generation
 
 | Setting | Default | Values | Effect |
 |---|---|---|---|
-| `VICTORY_FSR_4K` | unset | quality, balanced, performance | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size. **Requires `CONSOLE=series-x` and `./setup.sh fsr4`** |
+| `VICTORY_FSR_4K` | unset | 0, quality, balanced, performance | `0`: off, also over a preset. Otherwise FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size. **Requires `CONSOLE=series-x` and `./setup.sh fsr4`** |
 | `VICTORY_FSR_HOST` | unset | 0, 1 | FSR 4 for the title's own upscaling at its own sizes, any profile (`CONSOLE=series-s`: 720p to 1080p). **Requires `./setup.sh fsr4`** |
+| `VICTORY_UPSCALER` | unset | 6, 7 | The title's upscaler: `6` its own, `7` FidelityFX. Series S: `6` unless set, as the console's FidelityFX is refused on the host and the scene stays black ([#39](https://github.com/lobomfz/VIctory-xmem/issues/39)); `VICTORY_FSR_HOST=1` serves FidelityFX instead |
+| `VICTORY_RENDER_SCALE` | unset | 0.5 to 1.0 | Render scale of the title's own upscaler, of the output size (Series X); 2/3 when unset. Below 2/3 the largest render size stays at 2/3 |
 | `VICTORY_FIDELITYFX_FRAMEGEN` | unset | 0, 1 | AMD frame generation (FSR 3.1) over FSR 4. An interface presented on its own plane stays sharp; otherwise it is interpolated with the scene |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT` | unset | 0, 1 | With `VICTORY_FIDELITYFX_FRAMEGEN=1`: no AMD proxy swap chain; frames are generated and presented on VIctory's own queue. The real frame is shown about half a frame after the generated one |
 | `VICTORY_UI_PLANE` | unset | 3840x2160 | Separate 4K HUD plane, including with host FSR |
+| `VICTORY_UI_PLANE_720` | unset | 0, 1 | `1`: the separate 4K interface plane at a 1280x720 output too (Series X). At 1920x1080 it is on unless `VICTORY_UI_PLANE=0` |
+| `VICTORY_PLANES` | unset | 0, 1 | `0`: no separate interface plane at any size; the interface is drawn into the scene |
 | `VICTORY_PRESENT_TIMING` | unset | 0, 1 | Logs Present time, successful render presents, generated frames and display timestamps where available |
 | `VICTORY_LATE_FENCE` | unset | 0, 1 | Submits behind in-flight cross-queue fences instead of draining on the CPU. Helps some 1% lows (empirical) |
 | `VICTORY_BAKE_SOURCES_ONLY` | unset | 0, 1 | Prepare a decoration bake's named textures and skip the broad pre-bake queue pass only for a complete recognized binding layout with successful preparation. Experimental. Missing inputs or failed preparation retain the broad pass |
@@ -37,6 +41,7 @@ choices or the accepted range.
 | Setting | Default | Values | Effect |
 |---|---|---|---|
 | `VICTORY_KBM_PC` | unset | 0, 1 | PC-style keyboard and mouse (see [Controls](CONTROLS.md)) |
+| `VICTORY_NATIVE_INPUT` | unset | 0, 1 | Keyboard and mouse through the title's own keyboard bindings, the mouse moving camera, map and menus; `0` turns it off. A controller works either way |
 | `VICTORY_DUALSENSE` | unset | 0, 1 | DualSense on USB: light bar, adaptive triggers and haptics |
 | `VICTORY_DUALSHOCK` | unset | 0, 1 | DualShock 4 on USB or Bluetooth: light bar colours only |
 | `VICTORY_RUMBLE_GAIN` | `2` | 0.5 to 8 | Controller motor strength |
@@ -53,6 +58,7 @@ choices or the accepted range.
 | `VICTORY_BVH_LOOKAHEAD` | `0` | 0, 1 | After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against `0` |
 | `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
+| `VICTORY_AMBIENT_MOST` | `2.2` | 2.2, 4, 8, 20 | Without ray tracing: the most of the title's sky light that shade keeps, as a multiple of the estimate from the screen (any value from 1). At 2.2 shade by day can be nearly black ([#141](https://github.com/lobomfz/VIctory-xmem/issues/141)). No effect with ray tracing |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
@@ -105,7 +111,7 @@ kept.
 
 | Setting | Default | Values | Effect |
 |---|---|---|---|
-| `VICTORY_SKIP_BINK` | unset | 1, all | `1`: skips one-time movies. `all`: also skips looping menu backgrounds, which stay dark |
+| `VICTORY_SKIP_BINK` | unset | 0, 1, all | `1`: skips one-time movies. `all`: also skips looping menu backgrounds, which stay dark |
 | `VICTORY_SKIP_INTRO` | unset | 0, 1 | Skips only the intro movie |
 | `VICTORY_WARM` | unset | 0, 1 | `0`: no pipeline preparation before start |
 | `VICTORY_WARM_JOBS` | unset | 1 to 64 | Pipeline preparation processes. Unset: half the logical processors, at least 1 and at most 16, limited by memory |
@@ -154,4 +160,5 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
+| `VICTORY_AUTO="NAME=value ..."` | What `./launcher.py` picks on Auto for this PC. `run.sh` puts it under the preset, `run.conf` and the command line |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
