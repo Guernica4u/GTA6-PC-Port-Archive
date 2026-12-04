@@ -218,6 +218,27 @@ pub(crate) struct Replay {
     view_limit: u32,
     #[arg(long, default_value_t = 0)]
     raw_views: u32,
+    /// Look for texels of float textures that are not numbers, infinite or
+    /// huge, and that differ between identical runs, and say which commands
+    /// made them: this many runs of each step.
+    #[arg(long, num_args = 0..=1, default_missing_value = "3")]
+    check: Option<u32>,
+    /// With --check: finite values larger than this in magnitude are bad.
+    #[arg(long, default_value_t = 1e4)]
+    check_limit: f32,
+    /// With --check: texels differ between runs by more than this part of
+    /// the larger value.
+    #[arg(long, default_value_t = 0.02)]
+    check_tolerance: f32,
+    /// With --check: where the report goes (default: check.txt in the
+    /// capture).
+    #[arg(long)]
+    check_report: Option<PathBuf>,
+    /// With --check: bad texels are made zero where a texture is first looked
+    /// at, so that what makes them again shows (a frame that takes them over
+    /// from the one before).
+    #[arg(long)]
+    check_clean: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -410,6 +431,17 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         }
         return player.pixel(&options, &pixels, &mut |line| println!("{line}"));
     }
+    if let Some(runs) = r.check {
+        let check = play::check::Check {
+            runs,
+            limit: r.check_limit,
+            tolerance: r.check_tolerance,
+            report: r.check_report.clone(),
+            clean: r.check_clean,
+        };
+        let mut player = play::Player::load(&folder, &options)?;
+        return player.check_texels(&options, &check, &mut |line| println!("{line}"));
+    }
     if r.check_written {
         let mut player = play::Player::load(&folder, &options)?;
         return player.check_written(&mut |line| println!("{line}"));
@@ -567,6 +599,51 @@ fn retranslate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_check_takes_its_runs_or_three() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let Ok(crate::Cli {
+                command: crate::Command::Replay(r),
+            }) = crate::Cli::try_parse_from(
+                ["victory", "replay", "capture"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            else {
+                panic!("{args:?}");
+            };
+            r
+        };
+        let r = parse(&[]);
+        assert_eq!(
+            (r.check, r.check_limit, r.check_tolerance),
+            (None, 1e4, 0.02)
+        );
+        assert!(!r.check_clean && r.check_report.is_none());
+        assert_eq!(parse(&["--check"]).check, Some(3));
+        let r = parse(&[
+            "--check",
+            "5",
+            "--check-limit",
+            "100",
+            "--check-tolerance",
+            "0.5",
+            "--check-clean",
+            "--check-report",
+            "out/check.txt",
+        ]);
+        assert_eq!(
+            (r.check, r.check_limit, r.check_tolerance),
+            (Some(5), 100.0, 0.5)
+        );
+        assert!(r.check_clean);
+        assert_eq!(
+            r.check_report.as_deref(),
+            Some(std::path::Path::new("out/check.txt"))
+        );
+    }
+
     #[test]
     fn xbox_comparison_and_legacy_pixel_replay_have_distinct_arguments() {
         use clap::Parser;

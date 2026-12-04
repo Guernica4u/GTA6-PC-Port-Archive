@@ -205,7 +205,7 @@ struct Textures {
 }
 
 impl Player {
-    fn texture(&self, id: u32) -> Option<&wire::Resource> {
+    pub(super) fn texture(&self, id: u32) -> Option<&wire::Resource> {
         let o = self.objects.get(&id)?;
         let r = &self.frame.resources[o.index];
         (r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 && r.desc.samples[0] <= 1)
@@ -213,7 +213,7 @@ impl Player {
     }
 
     /// What a view of a target is of: subresource, depth slice, size, format.
-    fn seen_by(&self, s: &Slot) -> Option<(u32, u32, (u32, u32), i32)> {
+    pub(super) fn seen_by(&self, s: &Slot) -> Option<(u32, u32, (u32, u32), i32)> {
         let r = self.texture(s.res)?;
         let word = |i: usize| {
             u32::from_le_bytes([
@@ -502,7 +502,7 @@ impl Player {
     }
 
     /// Whether a texture is the one in use of those that share its memory.
-    fn in_use(&self, states: &States, id: u32) -> bool {
+    pub(super) fn in_use(&self, states: &States, id: u32) -> bool {
         self.objects
             .get(&id)
             .is_some_and(|o| !self.frame.resources[o.index].idle || states.used.contains_key(&id))

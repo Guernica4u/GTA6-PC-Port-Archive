@@ -108,3 +108,54 @@ victory replay compare-xbox capture-1 xbox-frames --out comparison
   `replay --pixel` to follow a final copy back to an intermediate texture.
   Writes of identical values are not observable.
 - Image comparison works from the PNGs even when GPU replay is unavailable.
+
+### Find the commands that make bad or unstable texels
+
+```sh
+victory replay capture-1 --check [runs] [--shaders <folder>]
+```
+
+Looks for what a shader that reads undefined values leaves behind: texels of
+float textures that are not numbers, infinite or larger in magnitude than
+`--check-limit` (1e4; a half float's greatest is 65504), and texels that
+differ between runs of the very same frame. It needs a GPU.
+
+- Looked at: render targets, textures shaders write (those in the
+  unordered-access state when a shader runs), and where copies, resolves and
+  clears go.
+- A pass of the replay's counts them on the card from a copy of the texture
+  and keeps a bit for each texel that was bad when it last looked. Only texels
+  that *became* bad count, so what was bad before a command is not laid on it.
+- Three steps, each run `runs` times (3; at least 2):
+  1. after each list, each texture the list may write;
+  2. in the lists where bad texels turned up, or a part of a texture started
+     to differ between runs, after each command that may write it;
+  3. where parts of a texture start to differ (a grid of up to 64 by 64), the
+     box of those parts is copied out and the runs are compared texel by
+     texel: those apart by more than `--check-tolerance` (0.02) of the larger
+     value, or finite in one run and not in another (at most 600 places,
+     1.5 GB).
+- The report names each command that made new bad texels (`<list>:<command>`
+  as in `--listing`; `<list>:end` for a list's end) with the writing shader's
+  hash and, where `containers` beside the capture has it, the program's name;
+  the texture, the counts and where the first one lies. Then where parts start
+  to differ, the textures whose last contents differ, and a summary by shader.
+  It goes to `check.txt` in the capture, or to `--check-report <file>`.
+- A texture with over 1% bad texels before the frame first writes it holds
+  such values on purpose (far depth, misses): what goes there is marked and
+  ranked last.
+- A frame that takes bad texels over from the one before (history, feedback)
+  writes them where they already are. `--check-clean` makes them zero where a
+  texture is first looked at, so the commands that make them again are named.
+- With `--shaders <folder>`, the shaders of `--retranslate`: what this build
+  makes of them.
+
+Not seen: textures of other formats (8- and 10-bit ones, depth), shaders'
+writes to buffers, bad texels where a texel was bad already, a texture's
+subresources past the 16th, differences within the tolerance, and parts that
+differ already when a command makes them differ more. Textures in the
+unordered-access state are taken as written by every shader command of a
+list, so a list with many is slow to look into. The pass and its barriers
+stand between the commands: runs are slower, and a race of the frame's own may
+not show. Where a texture starts to differ, the cause may lie in what an
+earlier command wrote into another one.
