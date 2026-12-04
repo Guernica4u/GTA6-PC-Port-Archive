@@ -48,6 +48,10 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]

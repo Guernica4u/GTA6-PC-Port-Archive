@@ -99,6 +99,11 @@ const SPIN: std::time::Duration = std::time::Duration::from_millis(4);
 /// Bytes of copies to watch before judging whether they earn their keep.
 const JUDGE_AFTER: u64 = 64 << 20;
 
+/// Bytes after which a copy rate below half the processor's is a clear loss.
+/// Smaller than [`JUDGE_AFTER`]: a permanently slow start must not run for a
+/// minute before the larger rule sees it.
+const JUDGE_EARLY: u64 = 8 << 20;
+
 /// Whether reads of the card's memory go by its copies: `VICTORY_CARD_PULL=0`
 /// never (by the processor, as before), `=1` always; unset, only where the
 /// processor reads the card's memory slower than [`FAST_MB_S`].
@@ -130,27 +135,37 @@ fn worth_it(copy_mb_s: u64, cpu_mb_s: u64) -> bool {
     cpu_mb_s == 0 || copy_mb_s.saturating_mul(4) >= cpu_mb_s.saturating_mul(WORTH_IT_QUARTERS)
 }
 
+/// Whether copies seen so far should be turned off. A copy rate below half
+/// the processor's is a clear loss after [`JUDGE_EARLY`]; the larger
+/// [`JUDGE_AFTER`] rule still catches the narrower cases.
+fn verdict(bytes: u64, micros: u64, cpu_mb_s: u64) -> bool {
+    if cpu_mb_s == 0 || cpu_mb_s >= FAST_MB_S || micros == 0 {
+        return false;
+    }
+    let copy_mb_s = bytes / micros; // bytes/us == MB/s
+    if bytes >= JUDGE_EARLY && copy_mb_s.saturating_mul(2) < cpu_mb_s {
+        return true;
+    }
+    bytes >= JUDGE_AFTER && !worth_it(copy_mb_s, cpu_mb_s)
+}
+
 /// Turns copies off for the run once they have moved enough bytes to judge
 /// and are not clearly faster than the processor's reads. This catches a
 /// busy card, as with ray tracing, where copies are no faster than the BAR.
 fn judge_copies() {
     let cpu_mb_s = CARD_READ_MB_S.load(Ordering::Relaxed);
-    if cpu_mb_s == 0 || cpu_mb_s >= FAST_MB_S {
-        return;
-    }
     let bytes = PULLED[0].load(Ordering::Relaxed);
     let micros = PULLED[1].load(Ordering::Relaxed);
-    if bytes < JUDGE_AFTER || micros == 0 {
+    if !verdict(bytes, micros, cpu_mb_s) {
         return;
     }
-    let copy_mb_s = bytes / micros; // bytes/us == MB/s
-    if worth_it(copy_mb_s, cpu_mb_s) {
-        return;
-    }
+    let copy_mb_s = bytes / micros;
     if !OFF.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             copy_mb_s,
             cpu_mb_s,
+            bytes,
+            early = bytes < JUDGE_AFTER,
             "the card's copies of title memory are no faster than the processor's: it reads it from now on"
         );
     }
@@ -286,10 +301,13 @@ impl Reader {
         }
     }
 
-    fn grow(&mut self, host: &crate::host::Host, len: usize) {
+    /// Grows the buffer if `len` needs it. Returns whether the buffer was
+    /// replaced, so the read that paid for the allocation is kept out of the
+    /// early copy-rate verdict.
+    fn grow(&mut self, host: &crate::host::Host, len: usize) -> bool {
         let capacity = len.min(BATCH).next_multiple_of(PIECE);
         if capacity <= self.capacity || !batch_on() {
-            return;
+            return false;
         }
         // Reserve the entire new buffer while the old one is still alive.
         if EXTRA
@@ -299,9 +317,9 @@ impl Reader {
             })
             .is_err()
         {
-            return;
+            return false;
         }
-        let release = if let Some((buffer, data)) = Self::mapped_buffer(host, capacity) {
+        let (release, grew) = if let Some((buffer, data)) = Self::mapped_buffer(host, capacity) {
             let old = self.capacity;
             // The thread completes every submitted copy before reusing its
             // reader. An uncertain submission abandons the reader entirely.
@@ -309,11 +327,12 @@ impl Reader {
             self.data = data;
             self.capacity = capacity;
             self.extra.0 = (capacity - PIECE) as u64;
-            old
+            (old, true)
         } else {
-            capacity
+            (capacity, false)
         };
         EXTRA.fetch_sub(release as u64, Ordering::AcqRel);
+        grew
     }
 
     /// Copies `n` bytes of `mirror` from `offset` into the buffer and waits
@@ -399,6 +418,7 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
         return false;
     };
     let started = crate::clock::Instant::now();
+    let mut setup = false;
     let read = READER.with(|cell| {
         let mut cell = cell.borrow_mut();
         if cell.is_none() {
@@ -407,9 +427,10 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
                 OFF.store(true, Ordering::Relaxed);
                 return false;
             }
+            setup = true;
         }
         let reader = cell.as_mut().expect("a reader was made");
-        reader.grow(host, len);
+        setup |= reader.grow(host, len);
         let outcome = pieces(reader, queue, src, dst, len);
         if outcome == Err(true) {
             // The card may still write this thread's buffer: it is not used,
@@ -425,8 +446,12 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
     if !read {
         return false;
     }
-    PULLED[0].fetch_add(len as u64, Ordering::Relaxed);
-    PULLED[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // The first read, or the one that grows the buffer, pays for allocation;
+    // judging the copy rate on it would make a fast card look slow.
+    if !setup {
+        PULLED[0].fetch_add(len as u64, Ordering::Relaxed);
+        PULLED[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     judge_copies();
     true
 }
@@ -465,6 +490,38 @@ fn pieces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_verdict_turns_off_only_clear_losses() {
+        const MIB: u64 = 1 << 20;
+        let sample = |mib: u64, mbps: u64| (mib * MIB, mib * MIB / mbps);
+
+        // The reporter's numbers: copies at 14-31 MB/s, processor 329 MB/s.
+        for mbps in [14, 31] {
+            let (bytes, micros) = sample(8, mbps);
+            assert!(verdict(bytes, micros, 329), "{mbps} MB/s at 8 MiB");
+        }
+        let (bytes, _) = sample(8, 14);
+        assert!(!verdict(bytes - 1, (bytes - 1) / 14, 329));
+
+        // A card where copies are genuinely faster stays on.
+        for mib in [8, 64] {
+            let (bytes, micros) = sample(mib, 75);
+            assert!(!verdict(bytes, micros, 43), "75 MB/s at {mib} MiB");
+        }
+
+        // The 64 MiB rule still catches the narrower loss.
+        let (bytes, micros) = sample(8, 52);
+        assert!(!verdict(bytes, micros, 43));
+        let (bytes, micros) = sample(64, 52);
+        assert!(verdict(bytes, micros, 43));
+
+        // Unknown or fast processor reads leave the choice alone.
+        let (bytes, micros) = sample(64, 14);
+        assert!(!verdict(bytes, micros, 0));
+        assert!(!verdict(bytes, micros, 1000));
+        assert!(!verdict(bytes, 0, 329));
+    }
 
     #[test]
     fn larger_reads_preserve_the_old_mirror_coverage_and_copy_order() {
