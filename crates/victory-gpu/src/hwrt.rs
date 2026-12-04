@@ -12332,7 +12332,7 @@ mod tests {
         book.look(sent, |_| 0);
         // `a` marked at stamp 2; `b`'s word holds a stamp from before its
         // write (another's, there before); `late` came after the copy back.
-        let visible = book.visible(sent, |i| if i == a { 2 } else if i == b { 2 } else if i == late { 4 } else { 0 });
+        let visible = book.visible(sent, |i| if i == a || i == b { 2 } else if i == late { 4 } else { 0 });
         let at = |va: u64| visible[book.judged.iter().position(|j| j.va == va).unwrap()];
         assert_eq!(visible.len(), book.judged.len());
         assert_eq!((at(NAMED_VA), at(NAMED_VA + 0x100), at(NAMED_VA + 0x200)), (2_000, 0, 0));
