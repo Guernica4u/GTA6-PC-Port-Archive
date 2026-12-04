@@ -160,6 +160,7 @@ struct Host {
     dispatch: Call,
     device: ID3D12Device,
     provider_id: u64,
+    fsr3_1: bool,
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -286,6 +287,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
     let (provider_id, version) = select_version(query, &device)?;
+    let fsr3_1 = version.starts_with("3.1.");
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -297,6 +299,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             _library: library,
             device,
             provider_id,
+            fsr3_1,
         }
     };
     Ok((host, version))
@@ -402,57 +405,78 @@ fn host_state(state: u32) -> Option<u32> {
 const AUTO_EXPOSURE: u32 = 0x20;
 
 /// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
-/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
-/// input out with it and the shade comes out at about half its brightness;
-/// without it, at 1 (or the pre-exposure below), it comes out at 80-90%.
-fn without_auto_exposure() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
+/// exposure. On FSR 3.1 this is the default; on FSR 4.1 it remains opt-in.
+fn without_auto_exposure(fsr3_1: bool) -> bool {
+    static OFF: OnceLock<Option<bool>> = OnceLock::new();
+    let configured = *OFF.get_or_init(|| {
         let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").unwrap_or_default();
         match set.trim() {
             "0" => {
                 tracing::info!("FidelityFX: the upscaler is made without its own exposure");
-                true
+                Some(true)
             }
-            "" | "1" => false,
+            "1" => Some(false),
+            "" => None,
             other => {
                 tracing::warn!(
                     value = other,
-                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: use 0 or 1"
                 );
-                false
+                None
             }
         }
+    });
+    configured.unwrap_or_else(|| {
+        if fsr3_1 {
+            tracing::info!("FidelityFX 3.1: automatic exposure disabled by default");
+        }
+        fsr3_1
     })
 }
 
 /// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
-/// tells the host, in place of the title's (it sends 1). The upscaler divides its
-/// input by it and multiplies its output by it again, so the picture keeps
-/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
-/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
-/// shade as without FSR).
-fn pre_exposure() -> Option<f32> {
-    static PRE: OnceLock<Option<f32>> = OnceLock::new();
-    *PRE.get_or_init(|| {
+/// tells the host in place of the title's. FSR 3.1 defaults to 0.25; FSR 4.1
+/// keeps the title's value unless the user sets this option.
+fn pre_exposure(fsr3_1: bool) -> Option<f32> {
+    #[derive(Clone, Copy)]
+    enum Setting {
+        Unset,
+        Value(f32),
+        Invalid,
+    }
+    static PRE: OnceLock<Setting> = OnceLock::new();
+    match *PRE.get_or_init(|| {
         let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").unwrap_or_default();
         let set = set.trim();
         if set.is_empty() {
-            return None;
+            return Setting::Unset;
         }
         let pre = set
             .parse::<f32>()
             .ok()
             .filter(|pre| pre.is_finite() && *pre > 0.0);
         match pre {
-            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set"),
-            None => tracing::warn!(
+            Some(pre) => {
+                tracing::info!(pre, "FidelityFX: pre-exposure set");
+                Setting::Value(pre)
+            }
+            None => {
+                tracing::warn!(
                 value = set,
                 "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
-            ),
+                );
+                Setting::Invalid
+            }
         }
-        pre
-    })
+    }) {
+        Setting::Unset if fsr3_1 => {
+            static LOGGED: OnceLock<()> = OnceLock::new();
+            LOGGED.get_or_init(|| tracing::info!(pre = 0.25, "FidelityFX 3.1: default pre-exposure"));
+            Some(0.25)
+        }
+        Setting::Unset | Setting::Invalid => None,
+        Setting::Value(pre) => Some(pre),
+    }
 }
 
 extern "C" fn ffxCreateContext(
@@ -478,7 +502,7 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
-    if without_auto_exposure() {
+    if without_auto_exposure(host.fsr3_1) {
         upscale.flags &= !AUTO_EXPOSURE;
     }
     let mut backend = Box::new(Backend {
@@ -774,7 +798,7 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
-    if let Some(pre) = pre_exposure() {
+    if let Some(pre) = pre_exposure(host.fsr3_1) {
         dispatch.settings[3] = pre.to_bits();
     }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
@@ -791,13 +815,13 @@ fn record_dispatch(
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
                 pre_exposure = f32::from_bits(dispatch.settings[3]),
                 flags = format_args!("{:#x}", ctx.creation.description.flags),
-                "FidelityFX 4 recorded the title's temporal dispatch");
+                "FidelityFX recorded the title's temporal dispatch");
         });
     } else {
         once!(
             warn,
             code,
-            "FidelityFX 4 provider rejected the title dispatch"
+            "FidelityFX provider rejected the title dispatch"
         );
     }
     code
