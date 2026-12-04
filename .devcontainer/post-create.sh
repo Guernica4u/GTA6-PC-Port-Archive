@@ -23,7 +23,13 @@ fail() { printf 'DEVCONTAINER: %s\n' "$*" >&2; exit 1; }
 # --- Rust --------------------------------------------------------------------
 # The rust feature installs its toolchain as root; hand the trees to this user
 # so rustup and cargo can write (rust-toolchain.toml then has what it names).
-${sudo} chown -R "$(id -u):$(id -g)" /usr/local/cargo /usr/local/rustup 2>/dev/null || true
+# Avoid recursing into mounted registry/git cache volumes unless non-writable.
+${sudo} chown "$(id -u):$(id -g)" /usr/local/cargo 2>/dev/null || true
+for dir in /usr/local/cargo/bin /usr/local/cargo/registry /usr/local/cargo/git /usr/local/rustup; do
+  if [[ -e "${dir}" && ! -w "${dir}" ]]; then
+    ${sudo} chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null || true
+  fi
+done
 toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 targets="$(sed -n 's/^targets *= *\[\(.*\)\]/\1/p' rust-toolchain.toml | tr -d ' "' | tr ',' ' ')"
 components="$(sed -n 's/^components *= *\[\(.*\)\]/\1/p' rust-toolchain.toml | tr -d ' "' | tr ',' ' ')"
@@ -48,9 +54,9 @@ fi
 # --- caches ------------------------------------------------------------------
 # The named volumes are mounted over directories the image filled, and a fresh
 # volume starts root-owned, so hand them to this user before cargo writes there.
-for dir in "${CARGO_TARGET_DIR:-/target}" "${SCCACHE_DIR:-${HOME}/.cache/sccache}"; do
-  ${sudo} mkdir -p "${dir}" 2>/dev/null || true
-  ${sudo} chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null || true
+for dir in "${SCCACHE_DIR:-${HOME}/.cache/sccache}"; do
+  [[ -d "${dir}" ]] || ${sudo} mkdir -p "${dir}" 2>/dev/null || true
+  [[ -w "${dir}" ]] || ${sudo} chown -R "$(id -u):$(id -g)" "${dir}" 2>/dev/null || true
 done
 if command -v sccache >/dev/null; then
   say "sccache: $(sccache --version | head -1) (${SCCACHE_DIR:-${HOME}/.cache/sccache})"
@@ -90,7 +96,7 @@ say "Mesa's dependencies: libdrm $(pkg-config --modversion libdrm), wayland-prot
 # into) and a user systemd (build.sh and run.sh put work under systemd-run
 # --scope to cap its memory). /usr/local/bin has a stand-in for each; it says so
 # when something that actually needs the real one calls it.
-for stub in systemd-run wine wineserver; do
+for stub in systemd-run wine; do
   if head -3 "/usr/local/bin/${stub}" 2>/dev/null | grep -q 'devcontainer stand-in'; then
     say "${stub}: a stand-in (see /usr/local/bin/${stub}): ${stub} is a run-time tool"
   fi
@@ -100,9 +106,10 @@ echo
 say "build everything with: ./setup.sh sdk dlls mesa vkd3d victory"
 echo "   then prefix Windows-target cargo commands with ./.devcontainer/env.sh:"
 echo "     ./.devcontainer/env.sh cargo check -p victory-gpu --tests"
-echo "   (wine, prefix, fsr4 and playing itself stay on the host: deps/mesa-inst and"
+echo "   (host tools like \`cargo xtask policy\` work directly without env.sh;"
+echo "    wine, prefix, fsr4 and playing itself stay on the host: deps/mesa-inst and"
 echo "    target/ arrive there through the bind mount; ./.devcontainer/play.sh runs a"
-echo "    Wayland play in a container instead, see .devcontainer/README.md)"
+echo "    play session in a container instead, see .devcontainer/README.md)"
 if compgen -G '/dev/dri/renderD*' >/dev/null; then
   say "render nodes: $(ls /dev/dri | tr '\n' ' ')"
 else

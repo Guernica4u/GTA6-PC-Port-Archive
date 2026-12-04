@@ -52,11 +52,13 @@ rest through a socket when asked to.
 
 ## The Windows target, in one line
 
-`cargo` here builds for `x86_64-pc-windows-msvc` (it is in `containerEnv`), which
-needs a linker, an archiver and a C compiler that can find the MSVC libraries
-from `deps/msvc` — `./setup.sh sdk` puts them there. Three of those variables are
-in `containerEnv`; the fourth, the sysroot, depends on the checkout, so it lives
-in one script:
+`cargo` inside the container leaves `CARGO_BUILD_TARGET` unset by default so
+host-target commands (`cargo xtask policy`, `.githooks/pre-commit`, host tests)
+keep working directly. Building for `x86_64-pc-windows-msvc` needs the target,
+a linker (`lld-link`), an archiver (`llvm-lib`), a C compiler (`clang-cl`), and
+the MSVC libraries from `deps/msvc` (`./setup.sh sdk` puts them there). The
+tool overrides are in `containerEnv`; the target and checkout-relative sysroot
+live in one script:
 
 ```sh
 ./.devcontainer/env.sh cargo check -p victory-gpu --tests
@@ -70,28 +72,26 @@ looked for the 64-bit assembler next to a linker it did not have either.
 
 ## The caches
 
-Four named volumes outlive the container and are shared by every container built
-from this directory: the cargo registry, cargo's git checkouts, `/target`, and
-`sccache`'s directory. A second worktree, or the same one after a rebuild,
-starts with its dependencies compiled. `RUSTC_WRAPPER=sccache` is in
-`containerEnv`; `RUSTC_WRAPPER= cargo build` chooses to ignore the cache, and
-`sccache --show-stats` says what it saved. `podman volume rm victory-target`
-(or `docker volume rm`) empties one.
+Three named volumes outlive the container and are shared by every container built
+from this directory: the cargo registry, cargo's git checkouts, and `sccache`'s
+directory. `target/` stays in the bind-mounted checkout so `./setup.sh victory`
+and `./build.sh` write `target/x86_64-pc-windows-msvc/release/victory.exe`
+directly where `./run.sh play` and `play.sh` look for it, while `sccache`
+shares compiled crates across worktrees and container rebuilds.
+`RUSTC_WRAPPER=sccache` is in `containerEnv`; `RUSTC_WRAPPER= cargo build`
+chooses to ignore the cache, and `sccache --show-stats` says what it saved.
+`podman volume rm victory-sccache` (or `docker volume rm`) empties one.
 
 ## What it cannot do, and why
 
-- **Playing without Wayland.** The container gets the compositor's socket, not a
-  display server of its own: an X11 session has no `wayland-0` to hand it, and
-  that is the transport this was tested on. `PLAY_IMAGE`, `PROTON` and the rest
-  of `play.sh` are the whole of the arrangement.
 - **`setup.sh wine`, `prefix`, `fsr4`.** These build a patched wineserver and
   make the prefix the host plays with, and `fsr4` copies Proton's
   `amdxc64.dll`; they belong where the playing happens.
 - **The memory cap.** `build.sh` runs cargo under `systemd-run --user --scope`
   to cap its memory. A container has no user systemd, so
-  `.devcontainer/standins/systemd-run` drops the scope's properties and runs the
-  command: same build, same order, no cap. For a play run, `play.sh` puts the cap
-  back where it can be enforced: `--memory` on the container itself.
+  `.devcontainer/standins/systemd-run.sh` drops the scope's properties and runs
+  the command: same build, same order, no cap. For a play run, `play.sh` puts
+  the cap back where it can be enforced: `--memory` on the container itself.
 
 ## Playing inside it, over Wayland
 
@@ -137,19 +137,21 @@ the host session keeps it outside `$HOME`.
 ## Podman, and the render node
 
 Both engines work. Docker's daemon must be up; with rootless podman, `play.sh`
-adds `--userns=keep-id` so files in the checkout stay yours, and the devcontainer
-CLI is told which one to use with `PI_DEVCONTAINER_ENGINE=podman` (or
+adds `--userns=keep-id:uid=1000,gid=1000` so files in the checkout stay yours
+and map to `dev` even when your host UID differs, and the devcontainer CLI is
+told which one to use with `PI_DEVCONTAINER_ENGINE=podman` (or
 `devcontainer up --docker-path podman`).
 
 `mounts` binds `/dev/dri`; the `renderD*` nodes are mode 0666 on a stock setup,
 so no group mapping is needed. If they are not, the failure is
 `vulkaninfo`/`mesa` saying there is no device: add the container user to the
 host's `render` group, or pass `--group-add keep-groups` to podman. On an
-SELinux host the `:z` on each bind mount in `play.sh` relabels what is mounted
-for the container, which is narrower than `runArgs`'s `--security-opt=label=disable`
-(the CLI cannot relabel a single mount).
+SELinux host both `devcontainer.json` and `play.sh` use
+`--security-opt=label=disable` so the container can access `/dev/dri`, host
+display/audio sockets, and external game dumps without `:z` relabeling host
+files.
 
-`.devcontainer/standins/wine` answers `setup.sh`'s `command -v wine` check and
+`.devcontainer/standins/wine.sh` answers `setup.sh`'s `command -v wine` check and
 says the above if a step that really needs Wine is asked for here. Both stand-ins
 name themselves `devcontainer stand-in` on their first line, so it is always
 visible which one answered.

@@ -15,14 +15,11 @@
     "source=/dev/dri,target=/dev/dri,type=bind",
     "source=victory-cargo-registry,target=/usr/local/cargo/registry,type=volume",
     "source=victory-cargo-git,target=/usr/local/cargo/git,type=volume",
-    "source=victory-sccache,target=/home/dev/.cache/sccache,type=volume",
-    "source=victory-target,target=/target,type=volume"
+    "source=victory-sccache,target=/home/dev/.cache/sccache,type=volume"
   ],
   "runArgs": ["--security-opt=label=disable"],
   "containerEnv": {
     "XWIN_ACCEPT_LICENSE": "1",
-    "CARGO_TARGET_DIR": "/target",
-    "CARGO_BUILD_TARGET": "x86_64-pc-windows-msvc",
     "CARGO_TERM_COLOR": "always",
     "RUST_BACKTRACE": "1",
     "RUSTC_WRAPPER": "sccache",
@@ -46,8 +43,12 @@
         "rust-analyzer.check.command": "clippy",
         "rust-analyzer.cargo.extraEnv": {
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "lld-link",
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS": "-C target-cpu=x86-64-v3 -Clink-arg=/winsysroot:${workspaceFolder}/deps/msvc",
           "CC_x86_64_pc_windows_msvc": "clang-cl",
-          "AR_x86_64_pc_windows_msvc": "llvm-lib"
+          "CXX_x86_64_pc_windows_msvc": "clang-cl",
+          "AR_x86_64_pc_windows_msvc": "llvm-lib",
+          "CFLAGS_x86_64_pc_windows_msvc": "--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link -winsysroot ${workspaceFolder}/deps/msvc",
+          "CXXFLAGS_x86_64_pc_windows_msvc": "--target=x86_64-pc-windows-msvc -Wno-unused-command-line-argument -fuse-ld=lld-link -winsysroot ${workspaceFolder}/deps/msvc"
         }
       }
     }

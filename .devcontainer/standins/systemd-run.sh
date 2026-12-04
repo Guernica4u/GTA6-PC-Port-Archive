@@ -9,9 +9,11 @@
 while [ $# -gt 0 ]; do
     case "$1" in
         --) shift; break ;;
-        -p|--property|--unit|-u) shift 2 ;;
+        -p|--property|--unit|-u)
+            [ $# -ge 2 ] || { echo "systemd-run stand-in: $1 requires an argument" >&2; exit 2; }
+            shift 2
+            ;;
         --user|--scope|--collect|-q|--quiet|--pty|-t) shift ;;
-        --) ;;
         -*) shift ;;
         *) break ;;
     esac
