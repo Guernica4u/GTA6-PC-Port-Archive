@@ -232,17 +232,24 @@ RUN userdel -r ubuntu 2>/dev/null || true \
 #    keymap, PulseAudio for mmdevapi, ALSA, freetype and fontconfig for text,
 #    gnutls for the network. They appear in no build and cost little, so they are
 #    one layer; an image built only for building could drop it.
-RUN apt-get update \
+#
+#    The i386 half is for Proton's 32-bit side: without it wine stops with
+#    `/lib/ld-linux.so.2: could not open` before it prints its own banner.
+RUN dpkg --add-architecture i386 \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
       libasound2t64 \
+      libc6:i386 \
       libdbus-1-3 \
       libfontconfig1 \
       libfreetype6 \
       libgnutls30 \
       libpulse0 \
+      libstdc++6:i386 \
       libxkbcommon0 \
  && rm -rf /var/lib/apt/lists/* \
  && for lib in libpulse.so.0 libxkbcommon.so.0 libfreetype.so.6 libasound.so.2 libfontconfig.so.1; do \
       ldconfig -p | grep -q "${lib}" || { echo "play runtime: no ${lib}" >&2; exit 1; }; \
     done \
- && echo "play runtime: $(ldconfig -p | grep -c 'libpulse\.so') pulse, $(ldconfig -p | grep -c 'libxkbcommon\.so') xkbcommon"
+ && ldconfig -p | grep -q 'ld-linux.so.2' \
+ && echo "play runtime: $(ldconfig -p | grep -c 'libpulse\.so') pulse, $(ldconfig -p | grep -c 'libxkbcommon\.so') xkbcommon, 32-bit loader"

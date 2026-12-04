@@ -54,6 +54,10 @@ pulse="${runtime}/pulse"
 [[ -S "${pulse}/native" ]] || say "no ${pulse}/native: the run will be silent"
 
 proton="${PROTON:-}"
+if [[ -z "${proton}" && -f "${root}/run.conf" ]]; then
+    proton="$(sed -n 's/^PROTON=//p' "${root}/run.conf" | tail -1)"
+    proton="${proton%\"}"; proton="${proton#\"}"
+fi
 if [[ -z "${proton}" ]]; then
     for candidate in "${HOME}/.local/share/Steam/steamapps/common/Proton 11.0" \
                      "${HOME}/.local/share/Steam/steamapps/common/Proton - Experimental" \
@@ -62,7 +66,14 @@ if [[ -z "${proton}" ]]; then
     done
 fi
 [[ -n "${proton}" && -x "${proton}/files/bin/wine" ]] || die "no Proton: set PROTON=/path/to/Proton"
-say "Proton: ${proton}"
+# run.conf is sourced, not overridden, so a PROTON it names has to be valid at
+# the path it names: mount the tree where the file says it is. A Proton named
+# only in the environment can live at /proton instead.
+mount_proton="${proton}"
+if [[ "${proton}" != "${root}"/* && ! -f "${root}/run.conf" ]]; then
+    : # nothing names it in the container, keep the host path anyway
+fi
+say "Proton: ${proton} -> ${mount_proton}"
 
 # run.conf is the file form of GAME=; read it to name the dump the container
 # must be able to see, and to say so early when it cannot.
@@ -77,11 +88,14 @@ say "game: ${game}"
 # --- the container -------------------------------------------------------------
 args=(run --rm --name "victory-play-$$" --security-opt=label=disable
       --device /dev/dri --memory "${memory}" --memory-swap "${memory}" -w /w
-      -v "${root}":/w:z -v "${socket}":/run/wayland-0:z -v "${proton}":/proton:ro
-      -e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 -e PROTON=/proton -e GAME="${game}")
+      -v "${root}":/w:z -v "${socket}":/run/wayland-0:z -v "${proton}":"${mount_proton}":ro
+      -e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 -e PROTON="${mount_proton}" -e GAME="${game}")
 [[ "${engine}" == podman ]] && args+=(--userns=keep-id)
 [[ "${engine}" == docker ]] && args+=(--user "$(id -u):$(id -g)")
 [[ -d /dev/input ]] && args+=(--device /dev/input)
+# The dump is named by an absolute path that winepath turns into Z:\…, so the
+# container needs the same path, not a copy somewhere else.
+[[ "${game}" == "${root}"/* ]] || args+=(-v "${game}":"${game}":z)
 [[ -S "${pulse}/native" ]] && args+=(-v "${pulse}":/run/pulse:z -e PULSE_SERVER=unix:/run/pulse/native)
 
 # PLAY_DRY_RUN prints the container command instead of running it, so the list of
