@@ -2242,6 +2242,15 @@ fn block_fates(
     (fate, back)
 }
 
+#[cfg(windows)]
+fn force_pool_back(enabled: bool, pressure: bool, pending: bool, planned: u64) -> u64 {
+    if enabled && pressure && !pending {
+        planned.max(crate::pool::BLOCK)
+    } else {
+        planned
+    }
+}
+
 /// Whether textures still in use are moved out of the texture blocks the sweep waits out
 /// (`VICTORY_POOL_MOVE=1`, off by default), and how many MiB a second (`VICTORY_POOL_MOVE_MB`, 128).
 /// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
@@ -2449,7 +2458,7 @@ pub(crate) fn let_go_idle() {
     let memory = crate::host::host().and_then(|h| h.video_memory());
     let (blocks, going) = crate::pool::texture_blocks();
     let open = room(memory);
-    let keep = match memory {
+    let mut keep = match memory {
         Some([budget, used, ..]) => {
             let coming_back = going
                 + LEAVING_ALONE.load(Relaxed)
@@ -2477,6 +2486,13 @@ pub(crate) fn let_go_idle() {
             }
         }
     };
+    let force_pressure = crate::pool::force_release()
+        && memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 90);
+    let pending = going != 0 || blocks.iter().flatten().any(|b| b.draining && b.staying() == 0);
+    keep.back = force_pool_back(crate::pool::force_release(), force_pressure, pending, keep.back);
+    if force_pressure && keep.back > 0 && keep.room == u64::MAX {
+        keep.room = 0;
+    }
     let idle_ms = keep.idle_ms;
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
@@ -2515,7 +2531,7 @@ pub(crate) fn let_go_idle() {
                 gone(host, at, 2);
             }
         }
-    } else if !quiet(open && keep.room == 0) {
+    } else if force_pressure || !quiet(open && keep.room == 0) {
         let found: Vec<usize> = {
             let members = sweep_members();
             members
@@ -2610,8 +2626,8 @@ pub(crate) fn let_go_idle() {
         }
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
-        if pool_move_on()
-            && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
+        if (pool_move_on() || force_pressure)
+            && (!open || force_pressure || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
         {
             let waited: Vec<usize> = (0..blocks.len())
                 .filter(|&b| fate[b] == Fate::WaitedOut)
@@ -3996,6 +4012,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn forced_pool_reclaim_respects_pressure_and_pending_retirement() {
+        assert_eq!(super::force_pool_back(true, true, false, 0), crate::pool::BLOCK);
+        assert_eq!(super::force_pool_back(true, false, false, 0), 0);
+        assert_eq!(super::force_pool_back(false, true, false, 0), 0);
+        assert_eq!(super::force_pool_back(true, true, true, 0), 0);
+        assert_eq!(super::force_pool_back(true, true, false, 2 * crate::pool::BLOCK), 2 * crate::pool::BLOCK);
+    }
+
     use super::*;
     use crate::object::slot;
 

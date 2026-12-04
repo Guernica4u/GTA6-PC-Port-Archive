@@ -45,6 +45,11 @@ const STAGING_KEPT: usize = 2;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+pub(crate) fn force_release() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FORCE_RELEASE").is_none_or(|v| v != "0"))
+}
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_WITH_ROOM`] below 80 %, else [`SPARE`].
 /// Always reclaims idle empty blocks once a second, retiring GPU heaps
@@ -643,10 +648,13 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if let Some(b) = block.as_mut().filter(|b| b.free.whole(BLOCK)) {
+                    let force = self.fenced && force_release() && b.draining;
                     b.draining = false;
                     b.leaving = 0;
-                    spare += 1;
-                    if spare > most
+                    if !force {
+                        spare += 1;
+                    }
+                    if (force || spare > most)
                         && let Some(old) = block.take()
                     {
                         dropped.push(old.memory);
@@ -1396,6 +1404,17 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).0.is_none());
         let mut none: Pool<u32> = Pool::new(SPARE, false);
         assert!(none.take(65536, 65536, 0, || None).0.is_none());
+    }
+
+    #[test]
+    fn force_release_draining_block_only_after_its_fence() {
+        let (mut pool, _, pieces) = full(true, 1);
+        pool.blocks[0].as_mut().unwrap().draining = true;
+        for piece in pieces { pool.give_at(piece, 10, 1000); }
+        assert!(pool.reclaim(11, SPARE, true, 1000 + FENCE_LAG - 1).is_empty());
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.reclaim(12, SPARE, true, 1000 + FENCE_LAG), vec![1]);
+        assert_eq!(pool.blocks(), 0);
     }
 
     /// What a pool lets go is given back to the caller, to retire
