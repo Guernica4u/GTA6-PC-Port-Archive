@@ -2463,6 +2463,66 @@ impl HostHeap {
         remade
     }
 
+    /// Rebuilds (`remake == true`) or unmakes (`remake == false`) host slot
+    /// `index` if it is currently made from `key`.
+    pub(crate) fn refresh_slot(&self, index: u32, key: u64, remake: bool) {
+        if self.sampler || key == 0 {
+            return;
+        }
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(key) {
+            return;
+        }
+        if !remake {
+            self.unmake(index);
+            return;
+        }
+        let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+            self.unmake(index);
+            return;
+        };
+        if let Some(kept) = make_descriptor(&view, self.at(index), self.twin(index), true) {
+            self.put(index);
+            self.twin_made(index, twinned(&view));
+            self.keep(index, kept);
+        } else {
+            self.unmake(index);
+        }
+    }
+
+    /// Rebuilds (`remake == true`) or unmakes (`remake == false`) every made
+    /// host slot currently viewing a placed texture starting at `start`.
+    pub(crate) fn refresh_placed_at(&self, start: u64, remake: bool) {
+        if self.sampler {
+            return;
+        }
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.slots_at(start)
+        };
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
+                continue;
+            };
+            if !remake {
+                self.unmake(slot);
+                continue;
+            }
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                self.unmake(slot);
+                continue;
+            };
+            if let Some(kept) = make_descriptor(&view, self.at(slot), self.twin(slot), true) {
+                self.put(slot);
+                self.twin_made(slot, twinned(&view));
+                self.keep(slot, kept);
+            } else {
+                self.unmake(slot);
+            }
+        }
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
@@ -4493,7 +4553,16 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+    fits_view(texture, format, unordered, false)
+}
+
+fn fits_view(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -4529,6 +4598,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if view == 0 {
         return !typeless;
     }
+    // Zero-copy relaxed format casting (`VICTORY_CASTABLE_ALIAS=1`): preserve
+    // the requested castable typed SRV format (e.g. R9G9B9E5_SHAREDEXP on R32_UINT).
+    if castable && !unordered && crate::resource::is_castable_r32_pair(own, view) {
+        return true;
+    }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
@@ -4547,6 +4621,64 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         *format = d.Format;
     }
     true
+}
+
+/// Default full-resource typed SRV description when a castable alias is viewed
+/// without an explicit SRV description (`None`).
+fn default_castable_srv(
+    texture: &ID3D12Resource,
+    format: DXGI_FORMAT,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let mips = u32::from(d.MipLevels);
+    let layers = u32::from(d.DepthOrArraySize);
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if layers > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV {
+                MipLevels: mips,
+                ArraySize: layers,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if layers > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MipLevels: mips,
+                ArraySize: layers,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        _ => return None,
+    }
+    Some(desc)
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -4735,7 +4867,23 @@ fn make_descriptor(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if copy.castable
+                    && let Some(fmt) = crate::resource::view_format(resource)
+                    && crate::resource::is_castable_r32_format(fmt)
+                {
+                    let fmt = DXGI_FORMAT(fmt as i32);
+                    match &mut desc {
+                        Some(d) if d.Format.0 == 0 => d.Format = fmt,
+                        None => desc = default_castable_srv(texture, fmt),
+                        _ => {}
+                    }
+                }
+                if !fits_view(
+                    texture,
+                    desc.as_mut().map(|d| &mut d.Format),
+                    false,
+                    copy.castable,
+                ) {
                     return None;
                 }
                 // A host copy that begins at a later level than the title's

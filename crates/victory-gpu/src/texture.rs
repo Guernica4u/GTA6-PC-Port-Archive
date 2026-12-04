@@ -171,6 +171,13 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // Zero-copy castable alias (`VICTORY_CASTABLE_ALIAS=1`): bind or verify
+    // `placed` against the live castable source under `TARGETS_AT`, detaching
+    // any stale shared binding if the source was replaced or released.
+    let _ = source; // resolved safely under `TARGETS_AT` inside `ensure_castable_alias`
+    if crate::resource::castable_alias_on() && crate::resource::ensure_castable_alias(placed) {
+        return true;
+    }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (
