@@ -202,6 +202,7 @@ enum What {
     Ultrawide,
     Cap,
     Borderless,
+    Hdr,
     Console,
     // Settings -> Upscaling & Quality
     Fsr,
@@ -286,7 +287,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 58] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -315,6 +316,7 @@ const WIDGETS: [Widget; 57] = [
     disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
     disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    disp_row(What::Hdr, Kind::Switch, "HDR output", 396, "HDR10 output when Windows HDR is on for the display. The interface is shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits). Synced with the in-game F1 overlay."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
@@ -747,6 +749,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Framegen => &mut c.framegen,
         What::Ultrawide => &mut c.ultrawide,
         What::Borderless => &mut c.borderless,
+        What::Hdr => &mut c.hdr,
         What::RayTracing => &mut c.ray_tracing,
         What::PcQuality => &mut c.pc_quality,
         What::Fast => &mut c.fast,
@@ -1479,6 +1482,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Ultrawide => "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch.",
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
+        What::Hdr => "HDR10 output; needs Windows HDR on for the display.",
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
         What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
@@ -1710,7 +1714,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean 4-column live output summary strip at bottom of Display pane.
-            let info_box = [260, 424, 856, 118];
+            let info_box = [260, 460, 856, 104];
             c.slate_panel(info_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([info_box[0], info_box[1], 2, info_box[3]], 0xff00_0000 | ACCENT);
             c.text("ACTIVE OUTPUT SUMMARY", [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
