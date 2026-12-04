@@ -575,7 +575,9 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
     let pass = ticks.is_multiple_of(wave());
     let live = LIVE_VRAM.load(Ordering::Relaxed);
     let physical_free = total.saturating_sub(used);
-    let mut free = physical_free;
+    if enabled && baseline_room == 0 {
+        pressure.reset();
+    }
     if pass && baseline_room != 0 && enabled {
         let sample = crate::host::made_host()
             .and_then(|host| host.video_memory())
@@ -586,8 +588,7 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
                 process_usage: usage,
             });
         let (next_room, eff_free) = pressure.update(baseline_room, live, sample);
-        if let Some(ef) = eff_free {
-            free = ef;
+        if eff_free.is_some() {
             tracing::debug!(
                 budget = sample.map_or(0, |s| s.process_budget),
                 usage = sample.map_or(0, |s| s.process_usage),
@@ -598,10 +599,10 @@ fn tick(ticks: u64, budget: &mut usize, pressure: &mut PressureController) {
             );
         }
     }
-    let room = if enabled {
-        pressure.room(baseline_room)
+    let (room, free) = if enabled {
+        (pressure.room(baseline_room), pressure.free(physical_free))
     } else {
-        baseline_room
+        (baseline_room, physical_free)
     };
     COUNTS[FREE_MB].store(free >> 20, Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
