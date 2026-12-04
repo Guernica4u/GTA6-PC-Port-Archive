@@ -26,6 +26,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitattributes",
     ".editorconfig",
     ".victory-root",
+    "Dockerfile",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -244,6 +245,7 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check(".devcontainer/Dockerfile", b"FROM ubuntu:24.04\n").is_empty());
     }
 
     #[test]
