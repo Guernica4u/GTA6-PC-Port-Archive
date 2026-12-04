@@ -238,9 +238,10 @@ fn pick_output<T>(all: &[T], on_window: impl Fn(&T) -> bool, hdr: impl Fn(&T) ->
     all.iter().position(on_window).or_else(|| all.iter().position(hdr)).or((!all.is_empty()).then_some(0))
 }
 
-/// What the display can do and does about HDR, for the overlay.
+/// What the display can do and does about HDR, for the overlay and the
+/// launcher's settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DisplayHdr {
+pub enum DisplayHdr {
     /// Windows HDR is on for it; its peak in nits.
     On(u32),
     /// It can do HDR, but HDR is off in Windows.
@@ -274,6 +275,12 @@ pub(crate) fn display_hdr() -> DisplayHdr {
         }
     }
     state
+}
+
+/// [`display_hdr`] asked now, on the caller's thread: for the launcher's
+/// settings, before the game has a window (the primary display).
+pub fn display_hdr_now() -> DisplayHdr {
+    ask_display_hdr()
 }
 
 fn ask_display_hdr() -> DisplayHdr {

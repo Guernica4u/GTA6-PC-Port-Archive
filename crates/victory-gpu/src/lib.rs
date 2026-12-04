@@ -156,7 +156,7 @@ pub use host::on_failure;
 /// Host HDR display luminance `[min, max, max_full_frame]` in nits when
 /// `VICTORY_HDR=1` and HDR can be shown.
 #[cfg(windows)]
-pub use host::hdr::hdr_mode;
+pub use host::hdr::{DisplayHdr, display_hdr_now, hdr_mode};
 #[cfg(not(windows))]
 pub fn hdr_mode() -> Option<[f32; 3]> {
     None
