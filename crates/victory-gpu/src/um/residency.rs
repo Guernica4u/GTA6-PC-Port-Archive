@@ -791,7 +791,12 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
         }
     }
-    // Let faults enter the participating pools before the kernel kick waits for the move.
+    // Every placement of the pass is told and every view it retired is
+    // marked: the guard goes before the kick. The kick is where the kernel
+    // moves the pages (and waits up to a second for that): under the guard,
+    // every title thread that touched a page for the first time meanwhile
+    // (`lazy::materialize`), any page, waited for the whole move. Now only
+    // a thread that touches a page being moved waits, in the kernel.
     drop(moving);
     if moved != 0 {
         kick();

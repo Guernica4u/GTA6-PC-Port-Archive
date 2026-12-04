@@ -1260,6 +1260,21 @@ pub fn pool_gone(id: u32) {
     });
 }
 
+struct ClosingPool<'a> {
+    state: &'a Mutex<State>,
+    id: usize,
+}
+
+impl Drop for ClosingPool<'_> {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closing
+            .remove(&self.id);
+    }
+}
+
 fn close_pool(state: &Mutex<State>, id: usize, free: impl FnOnce(Pool)) {
     let mut held = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(pool)) = held.pools.get_mut(id) else {
@@ -1275,12 +1290,9 @@ fn close_pool(state: &Mutex<State>, id: usize, free: impl FnOnce(Pool)) {
     // slot while the driver frees the old backing outside the state mutex.
     held.closing.insert(id);
     drop(held);
+    // Keep the reservation until cleanup returns or unwinds.
+    let _closing = ClosingPool { state, id };
     free(pool);
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .closing
-        .remove(&id);
 }
 
 pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
@@ -1396,6 +1408,9 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         }
         pool.views = pool.views + pieces - 1;
         if pool.dead && pool.views == 0 {
+            // The caller holds the state mutex through free_pool, so insert_pool
+            // cannot reuse this ID before cleanup finishes. Only teardown that
+            // drops the mutex needs a reservation in closing.
             let gone = state.pools[id as usize].take();
             let _closed = lazy::pool_closing(id as usize);
             if let Some(pool) = gone {
@@ -1929,6 +1944,19 @@ mod tests {
             assert_ne!(old, new);
         });
         assert_eq!(state.lock().unwrap().insert_pool(test_pool(30)), old);
+    }
+
+    #[test]
+    fn closing_pool_releases_id_when_cleanup_unwinds() {
+        let state = Mutex::new(State::default());
+        let old = state.lock().unwrap().insert_pool(test_pool(10));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            close_pool(&state, old, |_| panic!("simulated cleanup failure"));
+        }));
+        assert!(result.is_err());
+        let mut held = state.lock().unwrap();
+        assert!(!held.closing.contains(&old));
+        assert_eq!(held.insert_pool(test_pool(20)), old);
     }
 
     /// How fast the processor reads the card's memory each way
