@@ -1035,7 +1035,7 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A list holds it from now on, not a structure's inputs.
-    fn to_list(&mut self) {
+    fn give_to_list(&mut self) {
         if std::mem::take(&mut self.kept) && self.buffer.is_some() {
             KEPT_INPUTS[0].fetch_sub(1, Ordering::Relaxed);
             KEPT_INPUTS[1].fetch_sub(self.bucket, Ordering::Relaxed);
@@ -5606,7 +5606,7 @@ impl HwRtManager {
                     inputs = Some(kept_inputs);
                 } else {
                     DEMOTE[13].fetch_add(1, Ordering::Relaxed);
-                    leases.iter_mut().for_each(Lease::to_list);
+                    leases.iter_mut().for_each(Lease::give_to_list);
                     list.hold(Box::new(leases));
                 }
             }
