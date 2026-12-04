@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -151,12 +151,16 @@ struct Shared {
     decoders: Vec<Mutex<Option<OpusDecoder>>>,
     /// Commands queued and not yet run.
     in_flight: AtomicU32,
+    /// Sequence number of the current front slot in `State::results`.
+    front_seq: AtomicU64,
 }
 
 struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<Arc<Slot>>,
+    /// Next monotonic sequence number assigned to a queued slot.
+    next_seq: u64,
     commands: u32,
     dequeued: u32,
 }
@@ -169,7 +173,7 @@ struct Slot {
 
 impl Slot {
     fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.done.load(Ordering::SeqCst)
     }
 }
 
@@ -190,6 +194,7 @@ struct Job {
     shared: Arc<Shared>,
     options: u32,
     stream: usize,
+    seq: u64,
     signal: bool,
     command: Command,
     slot: Arc<Slot>,
@@ -199,13 +204,11 @@ struct Job {
 // which `XApuDisconnect` frees only once no command is in flight.
 unsafe impl Send for Job {}
 
-/// `VICTORY_APU_ASYNC` (on unless `0`); never in unit tests, which drive
-/// the synchronous way unless they ask.
+/// `VICTORY_APU_ASYNC` (on unless `0`).
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on =
-            !cfg!(test) && std::env::var("VICTORY_APU_ASYNC").map_or(true, |v| v.trim() != "0");
+        let on = std::env::var("VICTORY_APU_ASYNC").map_or(true, |v| v.trim() != "0");
         tracing::info!(
             on,
             threads = threads(),
@@ -268,6 +271,7 @@ fn run(job: Job) {
         shared,
         options,
         stream,
+        seq,
         signal,
         command,
         slot,
@@ -308,8 +312,9 @@ fn run(job: Job) {
         }
     }
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
-    slot.done.store(true, Ordering::Release);
-    if signal && shared.event != 0 {
+    slot.done.store(true, Ordering::SeqCst);
+    let is_front = seq == shared.front_seq.load(Ordering::SeqCst);
+    if (signal || is_front) && shared.event != 0 {
         // SAFETY: the connection's event, closed only once nothing is in flight.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
@@ -381,10 +386,12 @@ pub(crate) extern "system" fn XApuConnect(
             event: event as usize,
             decoders: (0..streams).map(|_| Mutex::new(None)).collect(),
             in_flight: AtomicU32::new(0),
+            front_seq: AtomicU64::new(0),
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
             results: VecDeque::new(),
+            next_seq: 0,
             commands: 0,
             dequeued: 0,
         }),
@@ -475,10 +482,13 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         done: AtomicBool::new(false),
         result: Mutex::new(result),
     });
+    let seq = state.next_seq;
+    state.next_seq = state.next_seq.wrapping_add(1);
     let job = Job {
         shared: connection.shared.clone(),
         options: connection.options,
         stream,
+        seq,
         signal: id.options & SIGNAL != 0,
         command,
         slot: slot.clone(),
@@ -570,7 +580,8 @@ pub(crate) extern "system" fn XApuDequeueResult(
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    let mut state = lock(connection);
     // Results go in command order: the oldest one, once it has run.
     if !state.results.front().is_some_and(|s| s.is_done()) {
         return PENDING_RESULTS;
@@ -578,6 +589,7 @@ pub(crate) extern "system" fn XApuDequeueResult(
     let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
+    connection.shared.front_seq.fetch_add(1, Ordering::SeqCst);
     let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
@@ -627,6 +639,36 @@ mod tests {
             sequence: 7,
             options: 0,
             context: 0x1234,
+        }
+    }
+
+    fn dequeue_ready(handle: *mut Connection) -> ApuResult {
+        let started = std::time::Instant::now();
+        loop {
+            let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+            match XApuDequeueResult(handle, result.as_mut_ptr()) {
+                // SAFETY: written by `XApuDequeueResult`.
+                S_OK => return unsafe { result.assume_init() },
+                PENDING_RESULTS => {
+                    assert!(
+                        started.elapsed().as_secs() < 10,
+                        "decoder threads never finished"
+                    );
+                    std::thread::yield_now();
+                }
+                other => panic!("dequeue {other:#x}"),
+            }
+        }
+    }
+
+    fn wait_for_count(handle: *mut Connection, want: u32) {
+        let started = std::time::Instant::now();
+        while XApuGetResultCount(handle, std::ptr::null_mut()) < want {
+            assert!(
+                started.elapsed().as_secs() < 10,
+                "decoder threads never reached {want} ready results"
+            );
+            std::thread::yield_now();
         }
     }
 
@@ -695,17 +737,13 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const process).cast(), &mut total),
             QUEUE_FULL
         );
+        wait_for_count(handle, 2);
         assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 2);
 
-        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let first = unsafe { result.assume_init() };
+        let first = dequeue_ready(handle);
         let (kind, error, context) = (first.id.kind, first.error, first.id.context);
         assert_eq!((kind, error, context), (ACTIVATE, S_OK, 0x1234));
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let decoded = unsafe { result.assume_init() };
+        let decoded = dequeue_ready(handle);
         let (kind, error, frames, length) = (
             decoded.id.kind,
             decoded.error,
@@ -718,6 +756,7 @@ mod tests {
             unsafe { std::slice::from_raw_parts(base.wrapping_add(0x14000).cast::<f32>(), 1920) };
         let energy: f32 = pcm.iter().map(|s| s * s).sum::<f32>() / 1920.0;
         assert!(energy > 0.01, "decoded a tone, energy {energy}");
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
         assert_eq!(
             XApuDequeueResult(handle, result.as_mut_ptr()),
             PENDING_RESULTS
@@ -733,9 +772,7 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const stray).cast(), &mut total),
             S_OK
         );
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let error = unsafe { result.assume_init() }.error;
+        let error = dequeue_ready(handle).error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
@@ -1006,10 +1043,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const bad).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let err = unsafe { res.assume_init() }.error;
+                let err = dequeue_ready(handle).error;
                 assert_eq!(err, E_INVALIDARG, "channels={bad_channels}");
             }
 
@@ -1028,10 +1062,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let err = unsafe { res.assume_init() }.error;
+                let err = dequeue_ready(handle).error;
                 assert_eq!(err, S_OK);
             }
 
@@ -1060,10 +1091,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let decoded = unsafe { res.assume_init() };
+                let decoded = dequeue_ready(handle);
                 let (err, frames, len) = (decoded.error, decoded.frames, decoded.output_length);
                 assert_eq!((err, frames, len), (S_OK, frame_count, frame_count * 8));
             }
@@ -1092,5 +1120,85 @@ mod tests {
             );
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
+    }
+
+    /// Regression test for missed wakeup: job A (front, no SIGNAL) is still
+    /// running on worker 0 when job B (SIGNAL) finishes on worker 1 and wakes
+    /// the auto-reset event. The title polls `XApuDequeueResult` and gets
+    /// `PENDING_RESULTS`; when job A then finishes at the front, the event must
+    /// signal again so a waiting title does not hang.
+    #[test]
+    fn front_completion_signals_event_after_later_signal_job() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        if workers().len() < 2 {
+            return;
+        }
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x1_0000,
+            frames_per_output: 0,
+            options: RESULT_EVENT,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        assert!(!output.result_event.is_null());
+        // SAFETY: just made; force async so workers 0 and 1 run concurrently.
+        unsafe { (*handle).asynchronous = true };
+
+        // Hold stream 0's decoder lock so job A stays in flight while job B
+        // (on stream 1 / worker 1) finishes and signals the auto-reset event.
+        // SAFETY: `handle` is valid until `XApuDisconnect`.
+        let shared = unsafe { (*handle).shared.clone() };
+        let hold = shared.decoders[0].lock().unwrap();
+
+        let job_a = CommandId {
+            options: 0, // no SIGNAL
+            ..id(NOTIFY, 0)
+        };
+        let job_b = CommandId {
+            options: SIGNAL,
+            ..id(NOTIFY, 1)
+        };
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const job_a).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+        assert_eq!(
+            XApuEnqueueCommand(handle, (&raw const job_b).cast(), std::ptr::null_mut()),
+            S_OK
+        );
+
+        // Job B completes on worker 1 and sets the auto-reset event.
+        // SAFETY: `output.result_event` is a valid event handle.
+        assert_eq!(
+            unsafe { WaitForSingleObject(output.result_event, 5000) },
+            WAIT_OBJECT_0
+        );
+        // Front slot (job A) is still blocked, so dequeue returns PENDING_RESULTS.
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(
+            XApuDequeueResult(handle, res.as_mut_ptr()),
+            PENDING_RESULTS
+        );
+
+        // Release job A: completing at the front must signal the event again.
+        drop(hold);
+        // SAFETY: `output.result_event` is a valid event handle.
+        assert_eq!(
+            unsafe { WaitForSingleObject(output.result_event, 5000) },
+            WAIT_OBJECT_0
+        );
+        let a = dequeue_ready(handle);
+        let b = dequeue_ready(handle);
+        assert_eq!((a.id.stream, b.id.stream), (0, 1));
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
