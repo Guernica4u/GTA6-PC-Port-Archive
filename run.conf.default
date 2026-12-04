@@ -114,6 +114,10 @@ VICTORY_PAGE_MOVE_MB=32
 # Adjust the paging budget using migration time and present intervals.
 VICTORY_PAGE_ADAPTIVE=
 
+# Experimental: adapt guest VRAM room using physical and process headroom.
+# label: Adaptive VRAM room
+VICTORY_POOL_PRESSURE_BUDGET=
+
 # Drain occupied texture blocks under VRAM pressure.
 VICTORY_POOL_MOVE=
 
