@@ -98,6 +98,13 @@ args=(run --rm --name "victory-play-$$" --security-opt=label=disable
 [[ "${game}" == "${root}"/* ]] || args+=(-v "${game}":"${game}":z)
 [[ -S "${pulse}/native" ]] && args+=(-v "${pulse}":/run/pulse:z -e PULSE_SERVER=unix:/run/pulse/native)
 
+# `env.sh` points `VK_DRIVER_FILES` at the checkout's patched driver, and that
+# JSON names its library by absolute path, so the driver has to be mounted where
+# the JSON says it is: without it the loader finds no ICD at all and the title
+# never creates its device (it does not fail, it waits).
+[[ -f "${root}/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json" ]] \
+    && args+=(-v "${root}/deps/mesa-inst":"${root}/deps/mesa-inst":ro)
+
 # PLAY_DRY_RUN prints the container command instead of running it, so the list of
 # mounts can be read (and tested) without a display.
 if [[ -n "${PLAY_DRY_RUN:-}" ]]; then

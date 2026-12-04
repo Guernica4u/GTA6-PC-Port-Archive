@@ -41,6 +41,7 @@ has it as soon as the container is done:
 | `deps/msvc` | the Windows SDK and MSVC libraries (`setup.sh sdk`) |
 | `deps/dxgi.dll`, `deps/d3dcompiler_47.dll`, `deps/dxc` | the DLLs (`setup.sh dlls`) |
 | `deps/mesa-inst` | the patched RADV driver, the one `env.sh` points `VK_DRIVER_FILES` at (`setup.sh mesa`) |
+| `deps/mesa-inst`, mounted where `env.sh` names it | the ICD JSON points at the driver by absolute path, so the container needs the same path, not `/w/deps/...` |
 | `deps/vkd3d/build` | vkd3d-proton (`setup.sh vkd3d`) |
 | `target/x86_64-pc-windows-msvc/release/victory.exe` | the program (`setup.sh victory`) |
 
