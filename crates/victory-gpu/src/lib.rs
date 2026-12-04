@@ -128,6 +128,8 @@ mod probe;
 mod records;
 #[cfg(windows)]
 pub mod um;
+#[cfg(windows)]
+mod vram;
 
 #[cfg(windows)]
 pub use host::on_failure;
