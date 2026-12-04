@@ -181,6 +181,11 @@ fn watch_display(first: Option<[f32; 3]>) {
 /// The swap chain refused HDR10 (PQ) once this run.
 static PQ_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the swap chain refused HDR10 (and has not taken it since).
+pub(crate) fn pq_refused() -> bool {
+    PQ_REFUSED.load(Ordering::Relaxed)
+}
+
 /// What the title is told for `XDisplayTryEnableHdrMode`: the display's
 /// luminance ([`hdr_display_info`]) while HDR can be shown, `None` once the
 /// swap chain refused HDR10.
