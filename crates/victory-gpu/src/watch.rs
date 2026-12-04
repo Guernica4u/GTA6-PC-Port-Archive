@@ -1474,7 +1474,12 @@ impl Bits {
         self.all_ordered(first, last, std::sync::atomic::Ordering::Acquire)
     }
 
-    fn all_ordered(&self, first: usize, last: usize, ordering: std::sync::atomic::Ordering) -> bool {
+    fn all_ordered(
+        &self,
+        first: usize,
+        last: usize,
+        ordering: std::sync::atomic::Ordering,
+    ) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1855,7 +1860,10 @@ impl Blocks {
     fn covers(&self, first: usize, last: usize) -> bool {
         // Guard writers may also hold the shared lock. Keep the same word
         // load order as the range iterator before the separate BESIDE check.
-        first == last || self.0.all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
+        first == last
+            || self
+                .0
+                .all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether it was not there.
