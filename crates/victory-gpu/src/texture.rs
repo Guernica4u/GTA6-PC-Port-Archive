@@ -1868,15 +1868,22 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
-            // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
-            });
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            match self.refresh_levels(last, &written, last.asked) {
+                Levels::Done(bytes) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexWatched, bytes as u64);
+                    return bytes;
+                }
+                Levels::Whole => {
+                    with_read(size, |read| {
+                        crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                        self.detile(read);
+                    });
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                    return size;
+                }
+            }
         }
         // View memory has no write-watch, and a texture there was hashed whole
         // at every check: 229 MB and 51 ms a frame in a gameplay view where two
