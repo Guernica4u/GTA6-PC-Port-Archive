@@ -34,6 +34,7 @@ pub(super) use cube::with_view_kinds;
 mod valu;
 
 mod export;
+mod hdr;
 mod image_buf;
 mod lds_gs;
 mod memory;
@@ -43,6 +44,7 @@ mod salu;
 mod settings;
 mod wave_plan;
 
+pub use hdr::hdr_clamp_on;
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,

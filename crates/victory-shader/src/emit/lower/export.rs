@@ -235,7 +235,8 @@ impl<'a> Lower<'a> {
                         None => self.as_float(x),
                     };
                     let f = if self.s.pixel && matches!(e.target, Target::Color(_)) {
-                        self.scrub_nan(f)
+                        let f = self.scrub_nan(f);
+                        self.clamp_hdr(f)
                     } else {
                         f
                     };
