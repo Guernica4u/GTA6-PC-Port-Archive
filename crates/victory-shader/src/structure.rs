@@ -1005,7 +1005,7 @@ pub(crate) fn structure_wide(
     if needs_wqm_check {
         loop {
             let mut execs = l.masks_in_order();
-            let mut cond = l.paths(&mut execs)?;
+            let cond = l.paths(&mut execs)?;
             let (wrong, new_derived) = l.check_joins(&cond);
             if l.b.overflow {
                 return Err(TOO_LARGE);
@@ -1016,16 +1016,12 @@ pub(crate) fn structure_wide(
                 Vec::new()
             };
             if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
-                if l.helped.is_empty() {
-                    if l.b.should_gc() {
-                        l.gc(&mut execs, &mut cond);
-                    }
-                    return l.finish(&execs, &cond);
-                }
-                l.whole = true;
-                l.unresolved.clear();
-                l.derived_phis.clear();
-                l.reset();
+                let helped: Vec<_> = l.helped.iter().copied().collect();
+
+                l = Lanes::new(program)?;
+                l.add_helped(&helped);
+                l.whole = !helped.is_empty();
+
                 break;
             }
             l.unresolved.extend(wrong);
@@ -1417,13 +1413,19 @@ impl<'a> Lanes<'a> {
             let mut now = None;
             let mut last_exec: Option<(Key, Bool)> = None;
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                if let Some(k) = self.key(|r| inst.read(r), EXEC) {
-                    let e = match last_exec {
-                        Some((lk, le)) if lk == k => le,
-                        _ => {
-                            let e = self.mask(k).0;
-                            last_exec = Some((k, e));
-                            e
+                if inst.read(Reg::S(EXEC)).is_some() {
+                    let e = match self.key(|r| inst.read(r), EXEC) {
+                        Some(k) => match last_exec {
+                            Some((lk, le)) if lk == k => le,
+                            _ => {
+                                let e = self.mask(k).0;
+                                last_exec = Some((k, e));
+                                e
+                            }
+                        },
+                        None => {
+                            last_exec = None;
+                            Bool::TRUE
                         }
                     };
                     execs[b][i] = Some(e);
@@ -4864,5 +4866,124 @@ mod tests {
             let got_support: Vec<Atom> = work.vars.iter().map(|&v| b.atoms[v as usize]).collect();
             assert_eq!(got_support, b.support(e));
         }
+    }
+
+    #[test]
+    fn wave64_partial_exec_read_after_non_true_mask_tracks_active() {
+        // Wave64: `s_wqm_b32 s2, exec_lo` reads only the low dword of EXEC
+        // after `v_cmpx` narrowed EXEC to a non-TRUE mask. Reading partial EXEC
+        // has `key(..., EXEC) == None` in wave64 and resets `now` to `Some(TRUE)`
+        // so the subsequent independent mask `s[6:7]` enters `Structured::active`.
+        let words = [
+            0xD4C2_0004,
+            0x0202_0180, // v_cmp_eq_u32_e64 s[4:5], 0, v1
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBE82_097E, // s_wqm_b32 s2, exec_lo
+            0x8886_8004, // s_or_b64 s[6:7], s[4:5], 0
+            S_ENDPGM,
+        ];
+        let p = build(&words, true);
+        let s = structure(&p).unwrap();
+        let out_lo = p.blocks[0].insts[3].write(Reg::S(6)).unwrap();
+        assert!(
+            s.active.contains(&out_lo),
+            "wave64 independent mask after partial exec_lo read must stay active: {:?}",
+            s.active
+        );
+    }
+
+    #[test]
+    fn wave32_and_full_wave64_exec_reads_track_masks_and_guards() {
+        // Wave32: `s_wqm_b32 s2, exec_lo` forms a full key (`exec_lo` == full EXEC),
+        // so it preserves the narrowed `v_cmpx` mask in `s32.masks` rather than `TRUE`.
+        let w32 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBE82_097E, // s_wqm_b32 s2, exec_lo
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            S_ENDPGM,
+        ];
+        let p32 = build(&w32, false);
+        let s32 = structure(&p32).unwrap();
+        let wqm_s2 = p32.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+        assert_ne!(
+            s32.masks.get(&wqm_s2).copied(),
+            Some(Bool::TRUE),
+            "wave32 s_wqm_b32 s2, exec_lo must use full EXEC key, not TRUE"
+        );
+        assert!(s32.masks.contains_key(&wqm_s2));
+        assert!(s32.guards[0][2].is_some() && s32.guards[0][2] == s32.guards[0][3]);
+
+        // Wave64 full EXEC read (`s_and_b64 s[2:3], exec, s[4:5]`): preserves narrowed EXEC.
+        let w64_full = [
+            0xD4C2_0004,
+            0x0202_0180, // v_cmp_eq_u32_e64 s[4:5], 0, v1
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0x8782_047E, // s_and_b64 s[2:3], exec, s[4:5]
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            S_ENDPGM,
+        ];
+        let p64 = build(&w64_full, true);
+        let s64 = structure(&p64).unwrap();
+        let and_lo = p64.blocks[0].insts[2].write(Reg::S(2)).unwrap();
+        assert!(s64.masks.contains_key(&and_lo));
+        assert!(s64.guards[0][3].is_some() && s64.guards[0][3] == s64.guards[0][4]);
+    }
+
+    #[test]
+    fn kept_wqm_with_empty_helped_uses_fresh_bdd_state() {
+        // Program contains `s_wqm_b32 s20, s18` (forcing `needs_wqm_check`) and a branch
+        // with runs inside `along`, so `helped_now()` builds discovery BDD nodes,
+        // yet `helped` remains empty. Structuring must reset to fresh BDD state (`l = Lanes::new`).
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0004, // s_cbranch_scc0 -> skip
+            0xBE94_0912, // s_wqm_b32 s20, s18 (kept, does not alter exec)
+            0x7E0E_0280, // v_mov_b32 v7, 0 (triggers runs[along])
+            0xBF81_0000, // s_endpgm
+            // skip:
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            S_ENDPGM,
+        ];
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        assert!(s.helped.is_empty());
+        // Compare against skipping WQM discovery (`wide` non-empty with sentinel 999):
+        // exact BDD node table length matches fresh structuring without discovery residue.
+        assert_eq!(
+            s.bools.nodes.len(),
+            structure_wide(&p, &HashSet::from([999])).unwrap().bools.nodes.len(),
+            "empty helped WQM path must match fresh BDD node table length"
+        );
+    }
+
+    #[test]
+    fn kept_wqm_with_nonempty_helped_marks_whole_and_helped() {
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0003, // s_cbranch_scc0 -> kill (3 words forward)
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0x060E_0502, // v_add_f32 v7, v2, v2
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0x877E_127E, // s_and_b32 exec_lo, exec_lo, s18
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            S_ENDPGM,
+        ];
+        let p = build(&words, false);
+        let s = structure(&p).unwrap();
+        assert!(
+            s.helped.contains(&0),
+            "branch 0 must be in Structured::helped: {:?}",
+            s.helped
+        );
     }
 }
