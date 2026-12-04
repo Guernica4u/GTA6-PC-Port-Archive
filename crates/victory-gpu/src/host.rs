@@ -4584,7 +4584,9 @@ impl Host {
         let mut pooled = Vec::new();
         // Hardware RT compactions decided at this card point: after every
         // list submitted before, before the first list's steps
-        // (`crate::hwrt::interlude`).
+        // (`crate::hwrt::interlude`). Before them, the structures the title
+        // wrote another over go (`VICTORY_HW_RT_REUSE`).
+        crate::hwrt::reuse_step();
         if let Some(interlude) = hwrt_interlude(&mut pooled) {
             lists.push(Some(interlude));
         }
