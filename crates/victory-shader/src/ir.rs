@@ -249,6 +249,7 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
             what: "a branch to the program entry",
         });
     }
+    prune_unreachable(&mut blocks);
     split_irreducible(&mut blocks)?;
 
     Ok(rename(blocks, wave64, vgprs))
@@ -324,9 +325,10 @@ fn unspill(
             _ => None,
         }
     }
-    if !list
-        .iter()
-        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_none()
+        && !list
+            .iter()
+            .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
     {
         return Vec::new();
     }
@@ -709,6 +711,7 @@ fn unspill(
 
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
+    prune_unreachable(&mut blocks);
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -804,6 +807,7 @@ pub(crate) fn thread_edges(
         blocks.push(copy);
     }
     link(&mut blocks);
+    prune_unreachable(&mut blocks);
     split_irreducible(&mut blocks)?;
     Ok(rename(blocks, p.wave64, p.vgprs))
 }
@@ -964,6 +968,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
         block.phis.clear();
     }
     link(&mut blocks);
+    prune_unreachable(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
 }
@@ -1202,6 +1207,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         block.phis.clear();
     }
     link(&mut blocks);
+    prune_unreachable(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
 }
@@ -1345,6 +1351,52 @@ fn link(blocks: &mut [Block]) {
             blocks[s].preds.push(b);
         }
     }
+}
+
+/// Drops blocks unreachable from entry (`0`), remaps exit targets, preserves
+/// original block order, and recomputes predecessors.
+fn prune_unreachable(blocks: &mut Vec<Block>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let order = reverse_postorder(blocks);
+    if order.len() == blocks.len() {
+        return;
+    }
+    let mut reachable = vec![false; blocks.len()];
+    for b in order {
+        reachable[b] = true;
+    }
+    let mut remap = vec![usize::MAX; blocks.len()];
+    let mut next = 0usize;
+    for (b, &keep) in reachable.iter().enumerate() {
+        if keep {
+            remap[b] = next;
+            next += 1;
+        }
+    }
+    let mut idx = 0usize;
+    blocks.retain(|_| {
+        let keep = reachable[idx];
+        idx += 1;
+        keep
+    });
+    for block in blocks.iter_mut() {
+        match &mut block.exit {
+            Exit::Jump(t) => {
+                debug_assert_ne!(remap[*t], usize::MAX);
+                *t = remap[*t];
+            }
+            Exit::Branch { taken, not_taken } => {
+                debug_assert_ne!(remap[*taken], usize::MAX);
+                debug_assert_ne!(remap[*not_taken], usize::MAX);
+                *taken = remap[*taken];
+                *not_taken = remap[*not_taken];
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+    }
+    link(blocks);
 }
 
 /// An edge to an earlier block in reverse postorder whose target does not
@@ -2597,5 +2649,224 @@ mod tests {
         // Deep without_skips follows the scalar copy-through-phi chain and folds the skip.
         let stripped = without_skips(&p, true).expect("pure scalar-copy skip should fold");
         assert!(matches!(stripped.blocks[0].exit, Exit::Jump(1)));
+    }
+
+    fn assert_valid_ssa(p: &Program) {
+        let order = reverse_postorder(&p.blocks);
+        assert_eq!(
+            order.len(),
+            p.blocks.len(),
+            "unreachable blocks left behind: {order:?} of {}",
+            p.blocks.len()
+        );
+        let mut defined: HashSet<Value> = p.inputs.iter().map(|&(_, v)| v).collect();
+        for &b in &order {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                assert_ne!(phi.value, NONE);
+                assert_eq!(phi.args.len(), block.preds.len());
+                assert!(defined.insert(phi.value));
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.reads {
+                    assert_ne!(v, NONE);
+                }
+                for &(_, v) in &inst.writes {
+                    assert_ne!(v, NONE);
+                    assert!(defined.insert(v));
+                }
+            }
+        }
+        for block in &p.blocks {
+            for phi in &block.phis {
+                for &arg in &phi.args {
+                    assert_ne!(arg, NONE);
+                    assert!(defined.contains(&arg), "dangling phi arg {arg:?}");
+                }
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.reads {
+                    assert!(defined.contains(&v), "dangling read {v:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prune_unreachable_drops_dead_preds_and_stale_ssa_with_and_without_phis() {
+        // Construct a reachable join whose second predecessor became unreachable and holds
+        // out-of-range stale SSA values, exercising both no-phi and with-phi renaming.
+        let base = build_words(
+            &[
+                0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                0xBF85_0001, // s_cbranch_scc1 -> 12
+                0xBE82_0380, // s_mov_b32 s2, 0
+                0x7E00_0202, // 12: v_mov_b32 v0, s2
+                S_ENDPGM,
+            ],
+            false,
+        );
+        assert_eq!(base.blocks.len(), 3);
+
+        // Make block 1 unreachable from entry (`0 -> Jump(2)`), corrupt block 1's SSA reads
+        // with huge out-of-bounds Value IDs, and clear phis like all CFG rewrites do.
+        let mut blocks_no_phi = base.blocks.clone();
+        blocks_no_phi[0].insts.pop();
+        blocks_no_phi[0].exit = Exit::Jump(2);
+        blocks_no_phi[1].insts[0].reads.push((Reg::S(2), Value(999_999)));
+        for b in &mut blocks_no_phi {
+            b.phis.clear();
+        }
+        link(&mut blocks_no_phi);
+        let pruned = rename(blocks_no_phi, false, 256);
+        assert_eq!(pruned.blocks.len(), 2);
+        assert!(pruned.blocks.iter().all(|b| b.phis.is_empty()));
+        assert_valid_ssa(&pruned);
+
+        // Diamond where a third predecessor block is unreachable while both reachable
+        // predecessors still form a real phi at the join.
+        let diamond = build_words(
+            &[
+                0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                0xBF85_0002, // s_cbranch_scc1 -> 16
+                0xBE82_0381, // s_mov_b32 s2, 1
+                0xBF82_0001, // s_branch -> 20
+                0xBE82_0382, // 16: s_mov_b32 s2, 2
+                0x7E00_0202, // 20 (join): v_mov_b32 v0, s2
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let join_idx = diamond.blocks.len() - 1;
+        let mut blocks_with_phi = diamond.blocks.clone();
+        let mut dead = blocks_with_phi[1].clone();
+        dead.offset = 0xDEAD;
+        dead.exit = Exit::Jump(join_idx);
+        dead.insts[0].reads.push((Reg::S(3), Value(888_888)));
+        blocks_with_phi.push(dead);
+        for b in &mut blocks_with_phi {
+            b.phis.clear();
+        }
+        link(&mut blocks_with_phi);
+        let pruned_phi = rename(blocks_with_phi, false, 256);
+        assert_eq!(pruned_phi.blocks.len(), diamond.blocks.len());
+        let join = pruned_phi.blocks.last().unwrap();
+        assert_eq!(join.preds.len(), 2);
+        assert_eq!(join.phis.len(), 1);
+        assert_eq!(join.phis[0].args.len(), 2);
+        assert_valid_ssa(&pruned_phi);
+    }
+
+    #[test]
+    fn without_early_outs_prunes_unreachable_early_exit() {
+        // Entry branches via s_cbranch_execz to a pure s_endpgm block; removing the
+        // early-out must prune that unreachable exit block and re-rename cleanly.
+        let code = [
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0002, // s_cbranch_execz -> +2 dwords (offset 20, early_end)
+            0x7E02_0280, // v_mov_b32 v1, 0
+            S_ENDPGM,    // main end
+            S_ENDPGM,    // early_end (becomes unreachable)
+        ];
+        let p = build_words(&code, true);
+        assert_eq!(p.blocks.len(), 3);
+        let stripped = without_early_outs(&p).expect("early-out should be removed");
+        assert_eq!(stripped.blocks.len(), 2);
+        assert_eq!(stripped.blocks[0].exit, Exit::Jump(1));
+        assert_valid_ssa(&stripped);
+    }
+
+    #[test]
+    fn without_skips_prunes_unreachable_dead_branch_with_stale_values() {
+        // A foldable empty-EXEC skip plus a branch whose target bypasses a dead block
+        // containing an unreachable read keeps valid reachable SSA after pruning.
+        let p = build_words(
+            &[
+                0xBE94_0306, // s_mov_b32 s20, s6
+                0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_0001, // s_cbranch_execz -> +1 dword (join)
+                0xBE86_0385, // s_mov_b32 s6, 5 (scalar changed in skipped body, unread later)
+                0xBF82_0001, // join: s_branch -> after (skips dead block)
+                0xBE87_0381, // dead block: s_mov_b32 s7, 1 (never entered!)
+                0x7E02_0280, // after: v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert!(reverse_postorder(&p.blocks).len() == p.blocks.len());
+        let stripped = without_skips(&p, true).expect("unread scalar skip should fold");
+        assert_valid_ssa(&stripped);
+
+        // Also exercise a foldable skip leaving a valid reachable phi downstream.
+        let p_phi = build_words(
+            &[
+                0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_0001, // s_cbranch_execz -> join (foldable empty-EXEC skip)
+                0xBE86_0385, // s_mov_b32 s6, 5 (unread later)
+                0xBF06_0100, // join: s_cmp_eq_u32 s0, s1
+                0xBF85_0002, // s_cbranch_scc1 -> phi_join
+                0xBE82_0381, // s_mov_b32 s2, 1
+                0xBF82_0001, // s_branch -> phi_join
+                0xBE82_0382, // 16: s_mov_b32 s2, 2
+                0x7E00_0202, // phi_join: v_mov_b32 v0, s2
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let stripped_phi = without_skips(&p_phi, false).expect("skip should fold");
+        assert_valid_ssa(&stripped_phi);
+        assert!(stripped_phi.blocks.iter().any(|b| !b.phis.is_empty()));
+
+        // Also test without_skips removing an early-out (leaving the early-exit block
+        // unreachable inside without_skips itself rather than during initial build).
+        let early_skip = build_words(
+            &[
+                0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_0002, // s_cbranch_execz -> early_end
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+                S_ENDPGM,
+            ],
+            true,
+        );
+        assert_eq!(early_skip.blocks.len(), 3);
+        let folded_early = without_skips(&early_skip, false).expect("early skip should fold");
+        assert_eq!(folded_early.blocks.len(), 2);
+        assert_valid_ssa(&folded_early);
+    }
+
+    #[test]
+    fn thread_edges_prunes_orphaned_join_and_keeps_valid_ssa() {
+        // Diamond 0 -> (1, 2) -> join(3) -> (4, 5): thread both incoming edges past join(3)
+        // to b5, leaving both join(3) and its sole-pred arm b4 unreachable; prune_unreachable
+        // drops both (6 + 2 copies - 2 pruned = 6) and rebuilds valid SSA & preds on b5.
+        let p2 = build_words(
+            &[
+                0xBF06_0100, // b0: s_cmp_eq_u32 s0, s1
+                0xBF85_0002, //     s_cbranch_scc1 -> b2
+                0xBE82_0381, // b1: s_mov_b32 s2, 1
+                0xBF82_0001, //     s_branch -> join (b3)
+                0xBE82_0382, // b2: s_mov_b32 s2, 2
+                0xBF85_0001, // join (b3): s_cbranch_scc1 -> b5
+                0x7E00_0202, // b4: v_mov_b32 v0, s2 (becomes unreachable too)
+                0x7E02_0202, // b5: v_mov_b32 v1, s2
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let join_b = 3usize;
+        assert_eq!(p2.blocks[join_b].preds, [1, 2]);
+        let dest = match p2.blocks[join_b].exit {
+            Exit::Branch { taken, .. } => taken,
+            other => panic!("expected branch at join: {other:?}"),
+        };
+        let threaded = thread_edges(&p2, &[(1, join_b, dest), (2, join_b, dest)]).unwrap();
+        assert_eq!(threaded.blocks.len(), p2.blocks.len());
+        assert!(threaded.blocks.iter().all(|b| b.offset != p2.blocks[4].offset));
+        assert_valid_ssa(&threaded);
     }
 }
