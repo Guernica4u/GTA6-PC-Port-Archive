@@ -25,12 +25,18 @@ use super::{HostShader, TEST_HW_RT, lower, validator};
 use crate::native::HwStage;
 use crate::{io, ir, resource, structure};
 
-/// `TEST_HW_RT` set for the scope (and the host's 32-lane waves).
-struct HwRt(Option<bool>, Option<u32>);
+/// `TEST_HW_RT` set for the scope (and the host's 32-lane waves), with the
+/// lifting as it is by default whatever `VICTORY_HW_RT_LIFT` says in the
+/// environment the tests run in (a test of `=0` sets its own inside).
+struct HwRt(Option<bool>, Option<u32>, Option<bool>);
 
 impl HwRt {
     fn on(on: bool) -> Self {
-        Self(TEST_HW_RT.replace(Some(on)), lower::TEST_HOST_WAVE.replace(Some(32)))
+        Self(
+            TEST_HW_RT.replace(Some(on)),
+            lower::TEST_HOST_WAVE.replace(Some(32)),
+            super::TEST_HW_RT_LIFT.replace(Some(true)),
+        )
     }
 }
 
@@ -38,6 +44,7 @@ impl Drop for HwRt {
     fn drop(&mut self) {
         TEST_HW_RT.set(self.0);
         lower::TEST_HOST_WAVE.set(self.1);
+        super::TEST_HW_RT_LIFT.set(self.2);
     }
 }
 
