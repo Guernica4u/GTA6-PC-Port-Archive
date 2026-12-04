@@ -99,17 +99,53 @@ pub(crate) static PRESSED: AtomicBool = AtomicBool::new(false);
 /// menus and loading screens draw under 500.
 const WORLD_DRAWS: f64 = 2_000.0;
 
-/// When the world was first drawn (`host::now_ms`, at least 1; 0: not yet).
+/// When the world was first drawn since it was last left (`host::now_ms`,
+/// at least 1; 0: not in it).
 pub(crate) static WORLD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Since when the world is not drawn while [`WORLD_MS`] says it was (0: it
+/// is drawn).
+static OUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the room kept for render targets was given back
+/// ([`released`]); taken back when the world is left.
+pub(crate) static GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// Seconds of frames under [`WORLD_DRAWS`] that leave the world: a load
+/// back to a menu, or to another world whose targets are made anew.
+const LEAVE_MS: u64 = 5_000;
 
 fn world_frame(draws: f64) -> bool {
     draws >= WORLD_DRAWS
 }
 
-/// Told each second the draws a frame (`host::Host::frame`).
+/// [`WORLD_MS`] and [`OUT_MS`] after a second of `draws` a frame at `now`,
+/// and whether the world was left then.
+fn in_world(draws: f64, now: u64, world: u64, out: u64) -> (u64, u64, bool) {
+    if world_frame(draws) {
+        return (if world == 0 { now.max(1) } else { world }, 0, false);
+    }
+    if world == 0 {
+        return (0, 0, false);
+    }
+    let out = if out == 0 { now.max(1) } else { out };
+    if now.saturating_sub(out) >= LEAVE_MS {
+        (0, 0, true)
+    } else {
+        (world, out, false)
+    }
+}
+
+/// Told each second the draws a frame (`host::Host::frame`). Leaving the
+/// world takes the room for render targets back: the next world's targets
+/// are made with no room test, as the first's were.
 pub(crate) fn drew(draws: f64) {
-    if world_frame(draws) && WORLD_MS.load(Relaxed) == 0 {
-        WORLD_MS.store(crate::host::now_ms().max(1), Relaxed);
+    let now = crate::host::now_ms();
+    let (world, out, left) = in_world(draws, now, WORLD_MS.load(Relaxed), OUT_MS.load(Relaxed));
+    WORLD_MS.store(world, Relaxed);
+    OUT_MS.store(out, Relaxed);
+    if left && GIVEN.swap(false, Relaxed) {
+        tracing::info!("the world was left: the room for render targets is kept again");
     }
 }
 
@@ -143,8 +179,28 @@ pub(crate) fn kept_after(targets: u64, most: u64) -> u64 {
     HEADROOM.min(most.saturating_sub(targets))
 }
 
-/// `VICTORY_RESERVE_RELEASE=1`: once [`give_back`] says so, only
-/// [`kept_after`] is kept from then on.
+/// With `VICTORY_RESERVE_RELEASE=1`, what is kept for `targets` of the
+/// `most`, and whether the room is given back (`given`: it was). Where the
+/// rule without it gives the room back (half of it held, settled), nothing
+/// is kept, as without it; else once [`give_back`] says so, [`kept_after`]
+/// until the world is left ([`drew`]).
+pub(crate) fn released(
+    targets: u64,
+    most: u64,
+    quiet_ms: u64,
+    world_for_ms: u64,
+    given: bool,
+) -> (u64, bool) {
+    if quiet_ms >= SETTLE_MS && targets >= most / 2 {
+        (0, true)
+    } else if given || give_back(targets, most, quiet_ms, world_for_ms) {
+        (kept_after(targets, most), true)
+    } else {
+        (most.saturating_sub(targets), false)
+    }
+}
+
+/// `VICTORY_RESERVE_RELEASE=1`: [`released`].
 pub(crate) fn releasing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_RESERVE_RELEASE"))
@@ -314,6 +370,58 @@ mod tests {
         // Series X at 4K: targets near the whole reserve keep what is left.
         assert_eq!(kept_after(2_900 * M, MOST), MOST - 2_900 * M);
         assert_eq!(kept_after(MOST + G, MOST), 0);
+    }
+
+    #[test]
+    fn where_the_room_came_back_before_nothing_is_kept() {
+        // Targets at half the reserve or more, settled: 0, as off.
+        assert_eq!(released(1_600 * M, MOST, 20_000, 0, false), (0, true));
+        assert_eq!(released(2_300 * M, MOST, 20_000, 60_000, true), (0, true));
+        // Growing again: the headroom, not the whole room.
+        assert_eq!(
+            released(2_300 * M, MOST, 1_000, 60_000, true),
+            (HEADROOM, true)
+        );
+        // Series S settled in the world: the headroom.
+        assert_eq!(
+            released(1_233 * M, MOST, 20_000, 20_000, false),
+            (HEADROOM, true)
+        );
+        // Not yet: all of it.
+        assert_eq!(
+            released(1_233 * M, MOST, 20_000, 5_000, false),
+            (MOST - 1_233 * M, false)
+        );
+    }
+
+    #[test]
+    fn leaving_the_world_takes_the_room_back() {
+        let (mut world, mut out) = (0, 0);
+        let mut left_at = None;
+        // 30 s of world, then a load: 300 draws a frame.
+        for s in 0..45u64 {
+            let draws = if s < 30 { 8_000.0 } else { 300.0 };
+            let (w, o, left) = in_world(draws, 1_000 + s * 1_000, world, out);
+            (world, out) = (w, o);
+            if left {
+                left_at.get_or_insert(s);
+            }
+        }
+        assert_eq!(left_at, Some(35));
+        assert_eq!(world, 0);
+        // The next world starts its own count.
+        let (w, _, _) = in_world(8_000.0, 50_000, world, out);
+        assert_eq!(w, 50_000);
+    }
+
+    #[test]
+    fn a_few_light_seconds_are_no_leaving() {
+        let (world, out, left) = in_world(300.0, 10_000, 1_000, 0);
+        assert!(!left);
+        let (world, out, left) = in_world(300.0, 13_000, world, out);
+        assert!(!left);
+        let (world, out, left) = in_world(8_000.0, 14_000, world, out);
+        assert_eq!((world, out, left), (1_000, 0, false));
     }
 
     #[test]

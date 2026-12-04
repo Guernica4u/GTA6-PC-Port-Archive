@@ -238,7 +238,8 @@ VICTORY_POOL_MOVE=
 
 # Give the card's room kept for render targets back to texture copies once the
 # world has been drawn for 20 s and the targets stopped growing, keeping 512 MiB
-# over them (off: only once they hold 1.5 GiB, which Series S's never do).
+# over them until the world is left (off: only once they hold 1.5 GiB, which
+# Series S's never do).
 # label: Give back render-target room
 VICTORY_RESERVE_RELEASE=
 

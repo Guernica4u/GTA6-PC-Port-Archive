@@ -66,7 +66,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
-| `VICTORY_RESERVE_RELEASE` | unset | 0, 1 | Give the card's room kept for render targets back to texture copies once the world has been drawn for 20 s and the targets stopped growing, keeping only 512 MiB of room over them from then on. Off: only once they hold 1.5 GiB, which Series S's never do |
+| `VICTORY_RESERVE_RELEASE` | unset | 0, 1 | Give the card's room kept for render targets back to texture copies once the world has been drawn for 20 s and the targets stopped growing, keeping only 512 MiB of room over them until the world is left (5 s under 2,000 draws a frame). Where off gives it all back (targets of 1.5 GiB, settled) it keeps nothing either. Off: only once they hold 1.5 GiB, which Series S's never do |
 | `VICTORY_PAGES_SEEN` | unset | 0, 1 | Also moves pages that were shown but never read hot to the GPU. Off by default because they filled VRAM at 8 MB/s (empirical) |
 | `VICTORY_GPU_GUARD` | unset | 0, 1 | Stop a play run before the card driver's GTT limit on 16 GB APUs, instead of letting the kernel freeze the desktop when it is reached. Off by default; `VICTORY_STEAMDECK=1` is its Steam Deck name |
 | `VICTORY_GPU_GUARD_PERCENT` | `85` | 80, 85, 90 | GTT percentage at which `VICTORY_GPU_GUARD` stops the run |
