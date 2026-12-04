@@ -339,6 +339,16 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Threads that translate recorded command lists, 1 to 32. Unset: up to 10.
+# choices: 2|4|6|8|10|12|16
+# label: List translation threads
+VICTORY_THIN_THREADS=
+
+# Scheduling priority for command-list translation threads.
+# choices: lowest|below|normal|above
+# label: List thread priority
+VICTORY_THIN_PRIORITY=below
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
