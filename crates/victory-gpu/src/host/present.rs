@@ -83,7 +83,7 @@ pub(super) struct Presenter {
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
     /// The colour space set on the swap chain ([`hdr::show_color_space`]).
-    pub(super) color_space: DXGI_COLOR_SPACE_TYPE,
+    pub(super) color_space: hdr::SwapColor,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
