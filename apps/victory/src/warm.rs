@@ -43,17 +43,118 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+fn parse_route_keys(contents: &str) -> Result<HashSet<String>> {
+    let mut keys = HashSet::new();
+    for (lineno, raw) in contents.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let token = trimmed
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid pipeline key on line {}: expected 32 hex chars, got {:?}",
+            lineno + 1,
+            token
+        );
+        keys.insert(token);
+    }
+    Ok(keys)
+}
+
+fn pipeline_in_scope(
+    key: &str,
+    is_compute: bool,
+    used: bool,
+    early: &HashSet<&str>,
+    route: Option<&HashSet<String>>,
+) -> bool {
+    if let Some(route) = route
+        && !route.contains(key)
+    {
+        return false;
+    }
+    if used && !early.contains(key) && !is_compute {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_pipelines<'a>(
+    keys: &[String],
+    compute: &HashSet<usize>,
+    early: &HashSet<&str>,
+    route: Option<&HashSet<String>>,
+    bad: &HashSet<&str>,
+    given_up: &HashSet<&str>,
+    native: Option<&HashSet<String>>,
+    done: &HashSet<(&'a str, &'a str)>,
+    stamp: impl Fn(usize) -> &'a str,
+    again: bool,
+    used: bool,
+    limit: Option<usize>,
+) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            if bad.contains(key) || given_up.contains(key) {
+                return false;
+            }
+            if !pipeline_in_scope(key, compute.contains(&n), used, early, route) {
+                return false;
+            }
+            if let Some(native) = native {
+                !native.contains(key)
+            } else {
+                again || !done.contains(&(stamp(n), key))
+            }
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.truncate(limit.unwrap_or(usize::MAX));
+    all
+}
+
+fn missing_route_keys(keys: &[String], route: &HashSet<String>) -> Vec<String> {
+    let known: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let mut missing: Vec<String> = route
+        .iter()
+        .filter(|k| !known.contains(k.as_str()))
+        .cloned()
+        .collect();
+    missing.sort();
+    missing
+}
+
+fn batch_chunk_size(total: usize, jobs: usize) -> usize {
+    (total / (jobs * 4).max(1)).clamp(16, 256)
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
     again: bool,
     used: bool,
+    route_file: Option<PathBuf>,
     these: Option<String>,
 ) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    let route_keys = match &route_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read --route-file {}", path.display()))?;
+            Some(parse_route_keys(&text)?)
+        }
+        None => None,
+    };
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     if let Some(game) = victory_core::Config::load()?.game_dir {
@@ -66,15 +167,12 @@ pub fn run(
     let bad_file = dir.join("warm-bad.txt");
     let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
-    if limit.is_none() && !keys.is_empty() {
-        known::repair_shaders(&dir)?;
-    }
     let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
     let stamp = |n: usize| {
         if revised.contains(&n) {
-            &revision
+            revision.as_str()
         } else {
-            &fingerprint
+            fingerprint.as_str()
         }
     };
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
@@ -96,23 +194,48 @@ pub fn run(
         .collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    if used && early.is_empty() && route_keys.is_none() {
+        eprintln!(
+            "note: early-pipelines.txt is missing or empty; --used will warm compute pipelines only (run without --used for the full catalog)"
+        );
+    }
+    let compute = if used {
+        known::compute_indices(&dir)
+    } else {
+        HashSet::new()
+    };
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            if bad.contains(key) || given_up.contains(key) {
-                return false;
-            }
-            if let Some(native) = &native {
-                !native.contains(key)
-            } else {
-                (again || !done.contains(&(stamp(n).as_str(), key)))
-                    && (!used || early.contains(key))
-            }
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    if let Some(route) = &route_keys {
+        let missing = missing_route_keys(&keys, route);
+        if !missing.is_empty() {
+            eprintln!(
+                "warning: {} key(s) from --route-file were not found in known-pipelines.bin (first: {})",
+                missing.len(),
+                missing[0]
+            );
+        }
+    }
+    let all = select_pipelines(
+        &keys,
+        &compute,
+        &early,
+        route_keys.as_ref(),
+        &bad,
+        &given_up,
+        native.as_ref(),
+        &done,
+        stamp,
+        again,
+        used,
+        limit,
+    );
+    if used || route_keys.is_some() {
+        if !all.is_empty() {
+            known::repair_shaders_for(&dir, &all)?;
+        }
+    } else if limit.is_none() && !keys.is_empty() {
+        known::repair_shaders(&dir)?;
+    }
     let jobs = jobs.unwrap_or_else(known::preparation_jobs).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
@@ -121,7 +244,7 @@ pub fn run(
             || keys
                 .iter()
                 .enumerate()
-                .filter(|(n, k)| done.contains(&(stamp(*n).as_str(), k.as_str())))
+                .filter(|(n, k)| done.contains(&(stamp(*n), k.as_str())))
                 .count(),
             |n| keys.iter().filter(|k| n.contains(k.as_str())).count()
         ),
@@ -227,9 +350,23 @@ pub fn run(
             .collect();
         let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
         let refused_now = refusals(&refused_now, &revision);
-        let absent: Vec<&str> = keys
+        let in_scope: Vec<&str> = keys
             .iter()
-            .map(String::as_str)
+            .enumerate()
+            .filter(|(n, k)| {
+                pipeline_in_scope(
+                    k.as_str(),
+                    compute.contains(n),
+                    used,
+                    &early,
+                    route_keys.as_ref(),
+                )
+            })
+            .map(|(_, k)| k.as_str())
+            .collect();
+        let absent: Vec<&str> = in_scope
+            .iter()
+            .copied()
             .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
             .collect();
         let missing = absent
@@ -242,8 +379,8 @@ pub fn run(
         );
         println!(
             "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
-            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
-            keys.len(),
+            in_scope.iter().filter(|k| durable.contains(**k)).count(),
+            in_scope.len(),
             bad_now.len(),
             absent.len() - missing
         );
@@ -359,7 +496,8 @@ fn run_batches(
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(256).collect();
+    let chunk_size = batch_chunk_size(all.len(), jobs);
+    let chunks: Vec<&[usize]> = all.chunks(chunk_size).collect();
     let next = AtomicUsize::new(0);
     // Stop launching workers after a setup failure. In-flight workers can still report.
     let failure = OnceLock::new();
@@ -676,5 +814,122 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn used_filters_native_to_early_union_compute() {
+        let keys: Vec<String> = [
+            "00000000000000000000000000000001", // early graphics
+            "00000000000000000000000000000002", // non-early compute
+            "00000000000000000000000000000003", // unused graphics (must be excluded!)
+            "00000000000000000000000000000004", // already native early
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let compute = HashSet::from([1usize]);
+        let early = HashSet::from([keys[0].as_str(), keys[3].as_str()]);
+        let native = HashSet::from([keys[3].clone()]);
+        let empty_str = HashSet::new();
+        let empty_done = HashSet::new();
+
+        let selected = select_pipelines(
+            &keys,
+            &compute,
+            &early,
+            None,
+            &empty_str,
+            &empty_str,
+            Some(&native),
+            &empty_done,
+            |_| "fp",
+            false,
+            true,
+            None,
+        );
+        // Must include #0 (early) and #1 (compute), exclude #2 (unused gfx) and #3 (already native).
+        assert_eq!(selected, vec![0, 1]);
+
+        // Without --used, includes #0, #1, and #2 (early sorted first).
+        let full = select_pipelines(
+            &keys,
+            &HashSet::new(),
+            &early,
+            None,
+            &empty_str,
+            &empty_str,
+            Some(&native),
+            &empty_done,
+            |_| "fp",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(full, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn route_file_filters_strictly_to_listed_keys() {
+        let keys: Vec<String> = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_route_keys(
+            "# sample route subset\n\nBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB # inline note\ndddddddddddddddddddddddddddddddd\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            HashSet::from([
+                keys[1].clone(),
+                "dddddddddddddddddddddddddddddddd".to_owned(),
+            ])
+        );
+        assert!(parse_route_keys("not-a-valid-key\n").is_err());
+        assert_eq!(
+            missing_route_keys(&keys, &parsed),
+            vec!["dddddddddddddddddddddddddddddddd".to_owned()]
+        );
+
+        let compute = HashSet::from([2usize]);
+        let early = HashSet::from([keys[0].as_str()]);
+        let native = HashSet::new();
+        let empty_str = HashSet::new();
+        let empty_done = HashSet::new();
+
+        let selected = select_pipelines(
+            &keys,
+            &compute,
+            &early,
+            Some(&parsed),
+            &empty_str,
+            &empty_str,
+            Some(&native),
+            &empty_done,
+            |_| "fp",
+            false,
+            false,
+            None,
+        );
+        assert_eq!(selected, vec![1]);
+    }
+
+    #[test]
+    fn dynamic_batch_chunk_size_saturates_workers() {
+        // 250-PSO smoke warm with 5 jobs -> chunk_size=16 (16 chunks across 5 workers)
+        assert_eq!(batch_chunk_size(250, 5), 16);
+        // 2,000-PSO route warm with 8 jobs -> chunk_size=62 (33 chunks across 8 workers)
+        assert_eq!(batch_chunk_size(2000, 8), 62);
+        // 5,000-PSO early+compute with 8 jobs -> chunk_size=156 (33 chunks across 8 workers)
+        assert_eq!(batch_chunk_size(5000, 8), 156);
+        // Full 100,000-PSO catalog with 8 jobs -> capped at 256 (matching default warm)
+        assert_eq!(batch_chunk_size(100000, 8), 256);
+        // Edge cases: empty / zero jobs
+        assert_eq!(batch_chunk_size(0, 5), 16);
+        assert_eq!(batch_chunk_size(100, 0), 100);
     }
 }
