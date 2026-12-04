@@ -4179,6 +4179,31 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    #[test]
+    fn clean_range_word_scan_matches_set_bit_count() {
+        let set = Blocks::new();
+        let boundary = Blocks::IN_PIECE;
+        for start in [0, 60, boundary - 4] {
+            for block in start..start + 12 {
+                set.insert(block);
+            }
+        }
+        for start in [0, 56, boundary - 8, 2 * boundary - 4] {
+            for first in start..start + 16 {
+                for last in first..=first + 16 {
+                    assert_eq!(
+                        set.covers_or_empty(first, last),
+                        set.range(first..last).count() == last - first,
+                        "{first}..{last}"
+                    );
+                }
+            }
+        }
+        set.remove(64);
+        assert!(!set.covers_or_empty(63, 66));
+        assert!(set.covers_or_empty(64, 64));
+    }
+
     /// The set of blocks against another of the same.
     #[test]
     fn blocks_are_a_set() {
