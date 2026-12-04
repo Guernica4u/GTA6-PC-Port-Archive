@@ -339,6 +339,11 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Experimental: 1 reduces proven fixed mesh output limits; 2 skips proven redundant index initialization; 3 enables both.
+# choices: 0|1|2|3
+# label: Mesh shader optimization
+VICTORY_MESH_OPT=0
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
