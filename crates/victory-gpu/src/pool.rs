@@ -422,6 +422,23 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    /// For the reports: the bytes free in its blocks' ranges (resting pieces
+    /// are not) and the largest of those ranges.
+    fn free(&self) -> (u64, u64) {
+        let ranges = || self.blocks.iter().flatten().flat_map(|b| b.free.0.values().copied());
+        (ranges().sum(), ranges().max().unwrap_or(0))
+    }
+
+    /// For the reports: its blocks by the tenth of them that pieces hold
+    /// (0 to 10 % first; a full block counts in the last).
+    fn deciles(&self) -> [u64; 10] {
+        let mut out = [0; 10];
+        for block in self.blocks.iter().flatten() {
+            out[(block.out.min(BLOCK) * 10 / BLOCK).min(9) as usize] += 1;
+        }
+        out
+    }
+
     /// Makes the pieces that rested long enough free, and returns empty
     /// blocks past [`SPARES`] so the caller can retire them after unlocking.
     fn rested(&mut self, now: u64) -> Vec<B> {
@@ -574,6 +591,92 @@ pub(crate) fn drains() -> [u64; 5] {
     ]
 }
 
+/// Bytes of the copy footprints ([`footprint`]) of the textures that hold
+/// pieces now, against [`HELD`]: what the pieces' rounding to their
+/// placement costs. Diagnostics builds only (0 otherwise).
+static PAYLOAD: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of all of `texture`'s levels as a copy lays them out (each
+/// level at a multiple of 512, its rows of 256): a little more than its
+/// texels, most so for the smallest levels. One more question to the layer
+/// under us for each texture, so in diagnostics builds only.
+#[cfg(feature = "diagnostics")]
+fn footprint(device: &ID3D12Device, texture: &ID3D12Resource) -> u64 {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize)
+    };
+    let mut total = 0u64;
+    // SAFETY: plain query of a valid description.
+    unsafe {
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            u32::from(desc.MipLevels) * layers,
+            0,
+            None,
+            None,
+            None,
+            Some(&raw mut total),
+        )
+    };
+    if total == u64::MAX { 0 } else { total }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn footprint(_device: &ID3D12Device, _texture: &ID3D12Resource) -> u64 {
+    0
+}
+
+/// The words of [`texture_blocks_report`]: `deciles` of the blocks by the
+/// tenth of them that textures hold, `held` and `resting` bytes of pieces,
+/// `free` bytes in ranges and the `largest` of those, and the `payload`
+/// bytes of the textures' copy footprints (`None`: not measured).
+fn texture_blocks_words(
+    deciles: [u64; 10],
+    [held, resting, free, largest]: [u64; 4],
+    payload: Option<u64>,
+) -> String {
+    let blocks: u64 = deciles.iter().sum();
+    let by_fill = deciles.map(|n| n.to_string()).join(" ");
+    let payload = match payload {
+        Some(payload) => format!(
+            "the textures' copy footprints {} MB in those {} MB of pieces ({} MB lost to the pieces' rounding)",
+            payload >> 20,
+            held >> 20,
+            held.saturating_sub(payload) >> 20
+        ),
+        None => "the textures' copy footprints not measured (a diagnostics build measures them)".into(),
+    };
+    format!(
+        "texture blocks {blocks} ({} MB) by the tenth of them textures hold, 0-10 % first: [{by_fill}]; textures hold \
+         {} MB, {} MB given back and resting, {} MB free (the largest free range {} KB); {payload}",
+        blocks * (BLOCK >> 20),
+        held >> 20,
+        resting >> 20,
+        free >> 20,
+        largest >> 10,
+    )
+}
+
+/// For the memory report: how full the blocks of textures are, one by one
+/// (a block is given back only when empty), the largest free range of any
+/// (a texture larger than it needs a new block) and what the pieces lose to
+/// their rounding.
+#[allow(dead_code)]
+pub(crate) fn texture_blocks_report() -> String {
+    let (deciles, resting, (free, largest)) = {
+        let pool = lock(&TEXTURES);
+        (pool.deciles(), pool.resting_bytes, pool.free())
+    };
+    let held = HELD.load(Ordering::Relaxed);
+    let payload = cfg!(feature = "diagnostics").then(|| PAYLOAD.load(Ordering::Relaxed));
+    texture_blocks_words(deciles, [held, resting, free, largest], payload)
+}
+
 static STAGED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn staged() -> u64 {
@@ -637,6 +740,8 @@ struct Reclaim {
     references: AtomicU32,
     piece: Piece,
     leaving: AtomicBool,
+    /// What it added to [`PAYLOAD`].
+    payload: u64,
 }
 
 struct Methods([*const (); 3]);
@@ -690,6 +795,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            PAYLOAD.fetch_sub(gone.payload, Ordering::Relaxed);
             let now = now();
             let mut pool = lock(&TEXTURES);
             if gone.leaving.load(Ordering::Relaxed)
@@ -892,12 +998,13 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, payload: u64) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
         leaving: AtomicBool::new(false),
+        payload,
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1019,7 +1126,11 @@ pub(crate) unsafe fn texture_with_growth(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            // (Never more than its piece: the report's difference is what
+            // the piece's rounding costs.)
+            let payload = footprint(device, &made).min(piece.len);
+            PAYLOAD.fetch_add(payload, Ordering::Relaxed);
+            give_back_with(&made, piece, payload);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1123,6 +1234,36 @@ mod tests {
         assert_eq!(pool.resting_bytes, BLOCK / 4);
         pool.reclaim(REST, SPARE, false);
         assert_eq!(pool.resting_bytes, 0);
+    }
+
+    /// What the texture blocks line is made of: a block counts in the tenth
+    /// its pieces hold of it (a full one in the last), and the free bytes
+    /// are those in ranges, a resting piece's not among them.
+    #[test]
+    fn blocks_are_counted_by_the_tenth_pieces_hold_and_free_bytes_by_their_ranges() {
+        let mut pool: Pool<u32> = Pool::new(1);
+        assert_eq!((pool.deciles(), pool.free()), ([0; 10], (0, 0)));
+        let (a, _, _) = pool.take(BLOCK / 2, 4096, 0, || Some(1)).unwrap();
+        pool.take(BLOCK / 2, 4096, 0, || Some(1)).unwrap();
+        pool.take(BLOCK / 8, 4096, 0, || Some(2)).unwrap();
+        assert_eq!(pool.deciles(), [0, 1, 0, 0, 0, 0, 0, 0, 0, 1], "a full block and one an eighth full");
+        assert_eq!(pool.free(), (BLOCK - BLOCK / 8, BLOCK - BLOCK / 8));
+        pool.give(a, 0);
+        assert_eq!(pool.deciles(), [0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(pool.free().0, BLOCK - BLOCK / 8, "the piece given back rests: not free yet");
+    }
+
+    #[test]
+    fn the_texture_blocks_line_says_fill_room_and_rounding() {
+        let deciles = [1, 0, 0, 0, 0, 2, 0, 0, 0, 4];
+        let bytes = [300 << 20, 20 << 20, 128 << 20, 3 << 20];
+        assert_eq!(
+            texture_blocks_words(deciles, bytes, Some(210 << 20)),
+            "texture blocks 7 (448 MB) by the tenth of them textures hold, 0-10 % first: [1 0 0 0 0 2 0 0 0 4]; \
+             textures hold 300 MB, 20 MB given back and resting, 128 MB free (the largest free range 3072 KB); the \
+             textures' copy footprints 210 MB in those 300 MB of pieces (90 MB lost to the pieces' rounding)"
+        );
+        assert!(texture_blocks_words(deciles, bytes, None).ends_with("(a diagnostics build measures them)"));
     }
 
     #[test]
