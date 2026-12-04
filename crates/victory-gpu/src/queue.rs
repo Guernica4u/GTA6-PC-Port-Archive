@@ -697,11 +697,12 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
-/// Plane `index`'s colour space, from a retail PresentX; none for a caller
-/// passing only the prefix (unreadable).
+/// Plane `index`'s colour space, from a retail PresentX of `planes` planes;
+/// none for a plane not given or a caller passing only the prefix
+/// (unreadable).
 #[cfg(windows)]
-fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
-    if parameters.is_null() {
+fn plane_color_space(parameters: *const Plane, index: usize, planes: u32) -> Option<u32> {
+    if parameters.is_null() || index >= planes as usize {
         return None;
     }
     let at = parameters
@@ -721,7 +722,7 @@ fn plane_order(parameters: *const Plane, planes: u32) -> [usize; 2] {
     if planes < 2 {
         return [0, 1];
     }
-    let spaces = [plane_color_space(parameters, 0), plane_color_space(parameters, 1)];
+    let spaces = [plane_color_space(parameters, 0, planes), plane_color_space(parameters, 1, planes)];
     static LAST: std::sync::Mutex<Option<[Option<u32>; 2]>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != Some(spaces) {
@@ -1099,7 +1100,7 @@ extern "system" fn present(
     #[cfg(windows)]
     let order = plane_order(plane_parameters, planes);
     #[cfg(windows)]
-    let color_space = plane_color_space(plane_parameters, order[0]);
+    let color_space = plane_color_space(plane_parameters, order[0], planes);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
