@@ -62,7 +62,52 @@ impl<S, T> ListFront<S, T> {
     }
 }
 
-/// Cached per-list summary keyed by deferred step count.
+/// Deferred steps whose mutable access invalidates any summary of their contents.
+pub(crate) struct DeferredSteps<T> {
+    steps: Vec<T>,
+    generation: usize,
+}
+
+impl<T> Default for DeferredSteps<T> {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl<T> DeferredSteps<T> {
+    pub(crate) fn generation(&self) -> usize {
+        self.generation
+    }
+}
+
+impl<T> std::ops::Deref for DeferredSteps<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.steps
+    }
+}
+
+impl<T> std::ops::DerefMut for DeferredSteps<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.generation = self.generation.checked_add(1).expect("deferred generation overflow");
+        &mut self.steps
+    }
+}
+
+impl<'a, T> IntoIterator for &'a DeferredSteps<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps.iter()
+    }
+}
+
+/// Cached per-list summary keyed by the generation of its deferred steps.
 pub(crate) struct CachedFront<S, T>(Option<(usize, Arc<ListFront<S, T>>)>);
 
 impl<S, T> Default for CachedFront<S, T> {
@@ -74,7 +119,7 @@ impl<S, T> Default for CachedFront<S, T> {
 impl<S, T> CachedFront<S, T> {
     pub(crate) fn prepare(
         &mut self,
-        steps: usize,
+        generation: usize,
         front: ListFront<S, T>,
         shared_empty: &Arc<ListFront<S, T>>,
     ) {
@@ -83,15 +128,12 @@ impl<S, T> CachedFront<S, T> {
         } else {
             Arc::new(front)
         };
-        self.0 = Some((steps, arc));
+        self.0 = Some((generation, arc));
     }
 
-    pub(crate) fn get(&self, steps: usize) -> Option<Arc<ListFront<S, T>>> {
-        let (recorded_steps, front) = self.0.as_ref()?;
-        // Refresh and texture steps are only appended or spliced into the
-        // list. Reset discards the steps and the front. Coalescing adjacent
-        // Copy steps in place does not change the refresh front.
-        (*recorded_steps == steps).then(|| front.clone())
+    pub(crate) fn get(&self, generation: usize) -> Option<Arc<ListFront<S, T>>> {
+        let (recorded_generation, front) = self.0.as_ref()?;
+        (*recorded_generation == generation).then(|| front.clone())
     }
 }
 
@@ -248,7 +290,7 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use super::{
-        CachedFront, FrontStep, ListFront, build_list_front, join_list_fronts,
+        CachedFront, DeferredSteps, FrontStep, ListFront, build_list_front, join_list_fronts,
         join_narrow_list_fronts, resolve_fronts,
     };
 
@@ -418,6 +460,40 @@ mod tests {
                 (reference_plan(&compacted).0, narrow.1)
             );
         }
+    }
+
+    #[test]
+    fn mutable_steps_invalidate_cached_refresh_and_texture_fronts() {
+        let empty = Arc::new(ListFront::default());
+        let mut steps = DeferredSteps::default();
+        let mut cache = CachedFront::<CopyObj, TexObj>::default();
+        let prepare = |cache: &mut CachedFront<CopyObj, TexObj>, steps: &DeferredSteps<RefStep>| {
+            let front = build_list_front(steps.iter().filter_map(|step| match *step {
+                RefStep::Refresh(id, from, len) => Some(FrontStep::Refresh(id, &CopyObj(0), from, len)),
+                RefStep::Texture(id) => Some(FrontStep::Texture(id, &TexObj(0))),
+                RefStep::Other => None,
+            }));
+            cache.prepare(steps.generation(), front, &empty);
+        };
+        steps.push(RefStep::Refresh(1, 0, 4));
+        steps.push(RefStep::Texture(1));
+        prepare(&mut cache, &steps);
+        let front = cache.get(steps.generation()).unwrap();
+        assert!(Arc::ptr_eq(&front, &cache.get(steps.generation()).unwrap()));
+        steps[0] = RefStep::Refresh(2, 8, 4);
+        assert!(cache.get(steps.generation()).is_none());
+        prepare(&mut cache, &steps);
+        *steps.last_mut().unwrap() = RefStep::Texture(2);
+        assert!(cache.get(steps.generation()).is_none());
+        prepare(&mut cache, &steps);
+        steps.pop();
+        assert!(cache.get(steps.generation()).is_none());
+        prepare(&mut cache, &steps);
+        steps.splice(0..0, [RefStep::Refresh(3, 0, 4)]);
+        assert!(cache.get(steps.generation()).is_none());
+        prepare(&mut cache, &steps);
+        steps.clear();
+        assert!(cache.get(steps.generation()).is_none());
     }
 
     #[test]
