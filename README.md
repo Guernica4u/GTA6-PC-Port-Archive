@@ -101,9 +101,10 @@ Put settings in `run.conf`, or after the mode:
 
 Precedence, from lowest to highest:
 
-1. Preset files
-2. `run.conf`
-3. `NAME=value` arguments after the mode
+1. What `./launcher.py` picks on Auto (`VICTORY_AUTO`), when started from it
+2. Preset files
+3. `run.conf`
+4. `NAME=value` arguments after the mode
 
 `F1` opens the in-game menu. It is on by default; `VICTORY_MENU=0` disables it.
 In it, `F10` saves and restarts the game.

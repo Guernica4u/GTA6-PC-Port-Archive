@@ -57,6 +57,9 @@ for dev in /sys/bus/pci/devices/*; do
     echo on | sudo -n tee "$dev/power/control" >/dev/null 2>&1
   fi
 done
+# What launcher.py worked out for this PC (VICTORY_AUTO="NAME=value ..."): the
+# lowest layer, under the preset, run.conf and the command line.
+auto=${VICTORY_AUTO:-}
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 # The menu used to keep its settings in local/menu.conf, over run.conf: put
 # them in run.conf, once.
@@ -79,6 +82,10 @@ if [ -f "$root/local/menu.conf" ]; then
   echo "Moved the menu's settings from local/menu.conf into run.conf."
 fi
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+read -ra auto <<< "$auto"
+for kv in "${auto[@]}"; do
+  [[ $kv =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$kv"
+done
 # A preset is a base below run.conf and the command line.
 preset=
 if [ -f "$root/run.conf" ]; then

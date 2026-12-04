@@ -186,6 +186,9 @@ class Conf:
 # ---------- settings ----------
 ON_OFF = (("1", "On"), ("0", "Off"))
 ROWS = (
+    Row("VICTORY_PRESET", "Preset", tuple((x, x.capitalize()) for x in ("potato", "low", "medium", "high", "ultra")),
+        "A base of settings from presets/, under run.conf: what is set here or in run.conf wins over it.\n"
+        "Auto: none. Every preset turns on FSR 4 on Series X, so Auto then picks Series X."),
     Row("CONSOLE", "Console profile", (("series-s", "Series S"), ("series-x", "Series X (heavier)")),
         "Series S (what Auto picks for most cards): lighter.\n"
         "Series X: fuller detail. At 720p, 936p and 1440p it draws the interface too big (issue #24)."),
@@ -225,9 +228,12 @@ ROWS = (
 HAS_PLACE = {row.key for row in ROWS} | {"GAME"}
 
 
-def shown(row, values, fixed):
-    """The names in a row's box, and which of them is the one run.conf asks for."""
+def shown(row, values, fixed, base=None):
+    """The names in a row's box, and which of them is the one run.conf asks for. On Auto, what the preset (`base`) gives."""
     names = ["Auto"] + [label for _, label in row.choices]
+    if base and row.key in base and row.key not in values and row.key not in fixed:
+        x = base[row.key].strip()
+        names[0] = f"Auto ({next((label for c, label in row.choices if c == x.lower()), x)}, from the preset)"
     if row.key in fixed:
         return names + [f"{fixed[row.key]} (run.conf)"], len(names)
     if row.key not in values:
@@ -366,14 +372,38 @@ def interface_fits(size, conf):
     return height(size) >= 2160 or height(plane) >= 2160
 
 
+class Layered:
+    """run.conf over its preset (presets/NAME.conf), as run.sh layers them: `get` gives what a run gets of either, `fixed` and
+    `values` are run.conf's own, and `whose` says where a value comes from."""
+
+    def __init__(self, conf):
+        self.conf, self.fixed = conf, getattr(conf, "fixed", {})
+        self.values = getattr(conf, "values", conf)
+        self.name = (conf.get("VICTORY_PRESET") or "").strip()
+        self.base = {}
+        if NAME.match(self.name or "-") and "VICTORY_PRESET" not in self.fixed:
+            try:
+                self.base = Conf((ROOT / "presets" / f"{self.name}.conf").read_text(errors="replace"), names={}).values
+            except OSError:
+                pass
+
+    def get(self, key, default=None):
+        x = self.conf.get(key)
+        return self.base.get(key, default) if x is None else x
+
+    def whose(self, key):
+        return "run.conf" if self.conf.get(key) is not None else f"preset {self.name}"
+
+
 def resolve(hw, conf):
     """What Auto is for this PC, given what was set by hand (`conf`, anything with get). Where nothing is known to be better
     than what run.sh and the game pick by themselves, Auto gives nothing."""
     auto, notes = {}, []
+    conf = conf if isinstance(conf, Layered) else Layered(conf)
     # What the profile and the size go by, where only bash can tell it: Auto then picks neither. A wrong guess pairs Series S
     # with a size it stops at.
     fixed = getattr(conf, "fixed", {})
-    unsure = [k for k in ("CONSOLE", "VICTORY_OUTPUT", "VICTORY_FSR_4K") if k in fixed]
+    unsure = [k for k in ("CONSOLE", "VICTORY_OUTPUT", "VICTORY_FSR_4K", "VICTORY_PRESET") if k in fixed]
     output = conf.get("VICTORY_OUTPUT")
     fsr = "VICTORY_FSR_4K" not in unsure and conf.get("VICTORY_FSR_4K", "0").strip().lower() not in ("", "0")
     big = (hw.gen in ("RDNA3", "RDNA4") and hw.vram_gb >= 16 and hw.ram_gb >= 30 and (hw.screen or (0, 0))[1] >= 2160)
@@ -429,7 +459,9 @@ def resolve(hw, conf):
 
 def effective(hw, conf):
     """Everything a run is given, by name: (value, whose it is). What bash works out is told as it is written."""
-    given = {k: (conf.get(k), "run.conf") for k in {**conf.values, **conf.fixed}}
+    layered = Layered(conf)
+    given = {k: (x, f"preset {layered.name}") for k, x in layered.base.items()}
+    given.update({k: (conf.get(k), "run.conf") for k in {**conf.values, **conf.fixed}})
     given.update({k: (x, "auto") for k, x in resolve(hw, conf).auto.items()})
     return dict(sorted(given.items()))
 
@@ -498,9 +530,11 @@ def run_log(mode):
 def cmd_run(a):
     conf, hw = Conf.load(CONF), get_hardware()
     profile = resolve(hw, conf)
-    command = [str(ROOT / "run.sh"), a.cmd, *(f"{k}={x}" for k, x in profile.auto.items())]
+    # (Under the preset and run.conf, as run.sh layers it: an argument would be over them, also after the F1 menu's restart.)
+    auto = " ".join(f"{k}={x}" for k, x in profile.auto.items())
+    command, env = [str(ROOT / "run.sh"), a.cmd], {**os.environ, "VICTORY_AUTO": auto}
     if a.dry_run:
-        print(f"# {profile.summary}\n{shlex.join(command)}")
+        print(f"# {profile.summary}\nVICTORY_AUTO={shlex.quote(auto)} {shlex.join(command)}")
         return 0
     check_ready(conf)
     head = [f"launcher: {hw.gpu} ({hw.gen}, {hw.vram_gb} GB), {hw.cpu}, {hw.ram_gb} GB RAM"]
@@ -510,11 +544,11 @@ def cmd_run(a):
     if os.path.isfile("/proc/self/fd/1"):  # the window's, which is the log
         print(head, end="", flush=True)
         os.chdir(ROOT)
-        os.execv(command[0], command)
+        os.execve(command[0], command, env)
     log = run_log(a.cmd)
     log.write_text(head)
     with open(log, "ab") as out, open(log, "rb") as seen:
-        child = subprocess.Popen(command, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(command, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
         while True:
             try:
                 ended = child.poll() is not None
@@ -945,7 +979,7 @@ def window():
             conf = self.session.conf
             for row in ROWS:
                 box = self.boxes[row.key]
-                names, at = shown(row, conf.values, conf.fixed)
+                names, at = shown(row, conf.values, conf.fixed, Layered(conf).base)
                 model = box.get_model()
                 if [model.get_string(i) for i in range(model.get_n_items())] != names:
                     box.set_model(Gtk.StringList.new(names))

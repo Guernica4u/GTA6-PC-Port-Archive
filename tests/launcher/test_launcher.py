@@ -242,6 +242,31 @@ class Auto(unittest.TestCase):
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("x" * before + self.FSR4_LINE.format(ran) + "stats: frame fps=19.0\n")
 
+    def preset(self, name, text):
+        (self.root / "presets").mkdir(exist_ok=True)
+        (self.root / "presets" / f"{name}.conf").write_text(text)
+
+    def test_a_preset_is_the_base_auto_goes_by(self):
+        self.preset("high", "VICTORY_BVH_BUILDER=0\nVICTORY_FSR_4K=quality\n")
+        self.fsr4()
+        p = v.resolve(hw(gen="RDNA4"), v.Conf("VICTORY_PRESET=high\n"))
+        self.assertEqual(p.auto, {"CONSOLE": "series-x"})
+        self.assertEqual(p.notes, [])
+        self.assertRegex(p.summary, r"Series X, 3840x2160 \(FSR\), no ray tracing")
+
+    def test_run_conf_wins_over_the_preset(self):
+        self.preset("high", "VICTORY_FSR_4K=quality\n")
+        p = v.resolve(hw(), v.Conf("VICTORY_PRESET=high\nVICTORY_FSR_4K=0\n"))
+        self.assertEqual(p.auto, self.SERIES_S)
+
+    def test_a_preset_with_no_file_is_no_base(self):
+        for text in ("VICTORY_PRESET=nosuch\n", "VICTORY_PRESET=high\n"):
+            self.assertEqual(v.resolve(hw(), v.Conf(text)).auto, self.SERIES_S, text)
+
+    def test_a_preset_only_bash_can_tell_leaves_the_profile_to_run_sh(self):
+        p = v.resolve(hw(), v.Conf("VICTORY_PRESET=$(echo high)\n"))
+        self.assertEqual(p.auto, {})
+
     def test_most_cards_get_the_lighter_profile(self):
         for card in (hw(), hw(vram=8, gen="RDNA3"), hw(vram=16, gen="RDNA4"), hw(gen="Unknown", vram=0, screen=None),
                      hw(vram=24, gen="RDNA3", screen=(2560, 1440)), hw(vram=16, gen="RDNA2", screen=(3840, 2160)),
@@ -462,9 +487,19 @@ class Rows(unittest.TestCase):
             with self.subTest(row.key):
                 self.assertTrue(f'"{row.key}"' in source or f"{{{row.key}:-" in scripts)
 
+    def test_the_preset_box_offers_the_presets_of_this_checkout(self):
+        row = next(r for r in v.ROWS if r.key == "VICTORY_PRESET")
+        self.assertEqual(sorted(x for x, _ in row.choices), sorted(p.stem for p in (REPO / "presets").glob("*.conf")))
+
     def test_auto_is_first_and_what_a_file_without_the_key_shows(self):
         for row in v.ROWS:
             self.assertEqual(v.shown(row, {}, {}), (["Auto"] + [label for _, label in row.choices], 0))
+
+    def test_auto_says_what_the_preset_gives(self):
+        row = next(r for r in v.ROWS if r.key == "VICTORY_BVH_BUILDER")
+        base = {"VICTORY_BVH_BUILDER": "0"}
+        self.assertEqual(v.shown(row, {}, {}, base), (["Auto (Off, from the preset)", "On", "Off"], 0))
+        self.assertEqual(v.shown(row, {"VICTORY_BVH_BUILDER": "1"}, {}, base), (["Auto", "On", "Off"], 1))
 
     def test_a_value_set_by_hand_is_shown(self):
         row = next(r for r in v.ROWS if r.key == "CONSOLE")
@@ -566,7 +601,7 @@ class App(Temp):
         (self.app / "env.sh").write_text("PROTON_DIR=/proton\nWINE_BIN=/proton/wine\n")
         (self.game / "game_scarlett_master.exe").write_bytes(b"MZ")
         self.write("run.sh", f"{sys.executable} - \"$@\" <<'X'\nimport json,os,sys\n"
-                             f"open({str(self.calls)!r},'a').write(json.dumps([sys.argv[1:],os.getcwd()])+'\\n')\nX\n"
+                             f"open({str(self.calls)!r},'a').write(json.dumps([sys.argv[1:],os.getcwd(),os.environ.get('VICTORY_AUTO')])+'\\n')\nX\n"
                              "echo said by the run\nexit ${FAKE_EXIT:-0}\n")
         self.write("setup.sh", f"echo \"setup $*\" >> {str(self.root / 'setup')!r}\necho built\n")
         self.conf(f"GAME='{self.game}'\n")
@@ -603,8 +638,9 @@ class App(Temp):
 class Launch(App):
     def given(self):
         self.assertEqual(len(self.seen()), 1)
-        mode, *pairs = self.seen()[0][0]
-        return mode, dict(x.split("=", 1) for x in pairs)
+        (mode, *rest), _, auto = self.seen()[0]
+        self.assertEqual(rest, [])  # (Auto is under run.conf: never an argument, which would be over it.)
+        return mode, dict(x.split("=", 1) for x in (auto or "").split())
 
     def test_play_gives_run_sh_what_auto_is(self):
         r = self.run_it("play")
@@ -620,6 +656,22 @@ class Launch(App):
         self.run_it("play")
         _, pairs = self.given()
         self.assertEqual(pairs, {})
+
+    def test_auto_is_given_as_the_layer_under_the_preset_and_run_conf(self):
+        self.run_it("play")
+        (args, _, auto) = self.seen()[0]
+        self.assertEqual(args, ["play"])
+        self.assertRegex(auto, r"(^| )CONSOLE=series-[sx]( |$)")
+
+    def test_a_preset_in_run_conf_is_what_auto_goes_by(self):
+        (self.app / "presets").mkdir()
+        (self.app / "presets/high.conf").write_text("# a preset\nVICTORY_BVH_BUILDER=0\nVICTORY_FSR_4K=quality\n")
+        self.conf(f"GAME='{self.game}'\nVICTORY_PRESET=high\n")
+        self.run_it("play")
+        _, pairs = self.given()
+        self.assertEqual(pairs, {"CONSOLE": "series-x"})  # (Series S does not start with FSR 4 to the output.)
+        text = (self.app / "local/run/last.log").read_text()
+        self.assertIn("launcher: VICTORY_FSR_4K=quality (preset high)\n", text)
 
     def test_play_leaves_run_conf_as_it_is(self):
         before = self.conf()
