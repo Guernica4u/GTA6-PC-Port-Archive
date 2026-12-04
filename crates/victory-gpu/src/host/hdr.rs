@@ -165,18 +165,25 @@ pub(crate) enum DisplayHdr {
 /// What the first output's display can do and does about HDR: Windows'
 /// advanced colour state of the display (`DisplayConfigGetDeviceInfo`, live,
 /// where DXGI's colour space keeps what it was when it was first asked), and
-/// its peak from DXGI. Asked again at most every 2 seconds, so a change in
-/// Windows shows while the menu is open.
+/// its peak from DXGI. What was last found: Windows is asked on a thread of
+/// its own, again at most every 2 seconds, so a change in Windows shows while
+/// the menu is open and the frame does not wait for it.
 pub(crate) fn display_hdr() -> DisplayHdr {
-    static LAST: std::sync::Mutex<Option<(std::time::Instant, DisplayHdr)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, state)) = *last
-        && at.elapsed() < std::time::Duration::from_secs(2)
-    {
-        return state;
+    static LAST: std::sync::Mutex<(Option<std::time::Instant>, DisplayHdr)> =
+        std::sync::Mutex::new((None, DisplayHdr::Unknown));
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    let (at, state) = *LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+    if stale && !ASKING.swap(true, Ordering::AcqRel) {
+        let asked = std::thread::Builder::new().name("hdr display".into()).spawn(|| {
+            let state = ask_display_hdr();
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = (Some(std::time::Instant::now()), state);
+            ASKING.store(false, Ordering::Release);
+        });
+        if asked.is_err() {
+            ASKING.store(false, Ordering::Release);
+        }
     }
-    let state = ask_display_hdr();
-    *last = Some((std::time::Instant::now(), state));
     state
 }
 
