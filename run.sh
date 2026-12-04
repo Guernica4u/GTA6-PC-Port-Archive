@@ -83,9 +83,12 @@ if [ -f "$root/local/menu.conf" ]; then
 fi
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
 read -ra auto <<< "$auto"
+taken=()
 for kv in "${auto[@]}"; do
-  [[ $kv =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$kv"
+  [[ $kv =~ ^[A-Za-z0-9_]+=[A-Za-z0-9._-]+$ ]] && export "$kv" && taken+=("$kv")
 done
+# (For the F1 menu: what applies where run.conf and the preset set nothing.)
+[ ${#taken[@]} -eq 0 ] || export VICTORY_AUTO="${taken[*]}"
 # A preset is a base below run.conf and the command line.
 preset=
 if [ -f "$root/run.conf" ]; then

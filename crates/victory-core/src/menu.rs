@@ -252,8 +252,25 @@ impl Menu {
         let mut menu = Menu::new(parse_defs(&defs_text), &conf_text);
         menu.presets = load_presets(defs, &menu.settings);
         menu.fill_from_preset();
+        if let Ok(auto) = std::env::var("VICTORY_AUTO") {
+            menu.default_to(&auto);
+        }
         menu.attention = read_attention(&attention_file(state));
         menu
+    }
+
+    /// What `launcher.py` picked for this PC (`VICTORY_AUTO`, the pairs
+    /// `run.sh` took): the default of the rows run.conf and the preset leave
+    /// unset, as it is what applies there. It is never written to run.conf.
+    pub fn default_to(&mut self, auto: &str) {
+        for pair in auto.split_whitespace() {
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if let Some(setting) = self.settings.iter_mut().find(|s| s.name == name) {
+                setting.default = value.to_owned();
+            }
+        }
     }
 
     /// Fills rows the menu file and environment leave unset from the selected
@@ -752,6 +769,15 @@ mod tests {
         assert_eq!(m.value(0), Some("1"));
         m.reset();
         assert_eq!(m.effective(1), ("a", true));
+    }
+
+    #[test]
+    fn what_the_launcher_picked_is_the_default_of_rows_nothing_sets() {
+        let mut m = menu("VICTORY_WARM=1\n");
+        m.default_to("VICTORY_OUTPUT=b VICTORY_WARM=0 NOPE=x bad");
+        assert_eq!(m.effective(1), ("b", true));
+        assert_eq!(m.effective(0), ("1", false));
+        assert_eq!(m.apply("VICTORY_WARM=1\n"), "VICTORY_WARM=1\n");
     }
 
     #[test]

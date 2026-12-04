@@ -160,5 +160,5 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
-| `VICTORY_AUTO="NAME=value ..."` | What `./launcher.py` picks on Auto for this PC. `run.sh` puts it under the preset, `run.conf` and the command line |
+| `VICTORY_AUTO="NAME=value ..."` | What `./launcher.py` picks on Auto for this PC. `run.sh` puts it under the preset, `run.conf` and the command line, and the `F1` menu shows it where they set nothing |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
