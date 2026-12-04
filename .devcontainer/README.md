@@ -119,6 +119,21 @@ the compositor's colour management to cross the same socket, which is the part
 least exercised here. Playing on the host stays the supported path — this is the
 same build, with the container in place of a host toolchain.
 
+### Which display it uses
+
+One rule, so a checkout behaves the same on every desktop:
+
+| the host has | the guest gets | what you see |
+|---|---|---|
+| `DISPLAY` and `/tmp/.X11-unix` | X through Xwayland, cookie included | a window Wine's X11 driver holds the cursor in |
+| only `WAYLAND_DISPLAY` | the compositor's own socket | a Wayland-native window; no X round trip |
+| neither | `weston --backend=headless` inside the container | frames render, nothing to watch |
+
+`PLAY_DISPLAY=x11|wayland|both|headless` overrides the choice; `auto` is the
+default. The cookie is taken from `XAUTHORITY`, else from mutter's
+`.mutter-Xwaylandauth.*` under `$XDG_RUNTIME_DIR`, else `~/.Xauthority`, because
+the host session keeps it outside `$HOME`.
+
 ## Podman, and the render node
 
 Both engines work. Docker's daemon must be up; with rootless podman, `play.sh`

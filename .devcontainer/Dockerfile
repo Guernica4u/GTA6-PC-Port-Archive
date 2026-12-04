@@ -235,12 +235,6 @@ RUN userdel -r ubuntu 2>/dev/null || true \
 #
 #    The i386 half is for Proton's 32-bit side: without it wine stops with
 #    `/lib/ld-linux.so.2: could not open` before it prints its own banner.
-#
-#    The Vulkan driver is Mesa's RADV, from the distribution rather than from
-#    this checkout: an image with no ICD has `vkCreateInstance: Found no
-#    drivers!`, and the title then never creates its device, so it hangs at
-#    "title pipelines known" with no error of its own. The patched Mesa that
-#    `./setup.sh mesa` builds is for testing; playing needs a working driver.
 RUN dpkg --add-architecture i386 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -252,13 +246,21 @@ RUN dpkg --add-architecture i386 \
       libgnutls30 \
       libpulse0 \
       libstdc++6:i386 \
+      libx11-6 \
+      libxcb1 \
+      libxcursor1 \
+      libxext6 \
+      libxfixes3 \
+      libxi6 \
+      libxinerama1 \
+      libxkbfile1 \
       libxkbcommon0 \
-      mesa-vulkan-drivers \
-      mesa-vulkan-drivers:i386 \
+      libxrandr2 \
+      weston \
  && rm -rf /var/lib/apt/lists/* \
- && for lib in libpulse.so.0 libxkbcommon.so.0 libfreetype.so.6 libasound.so.2 libfontconfig.so.1; do \
+ && for lib in libpulse.so.0 libxkbcommon.so.0 libfreetype.so.6 libasound.so.2 libfontconfig.so.1 libX11.so.6 libXi.so.6 libXcursor.so.1 libXfixes.so.3 libXinerama.so.1 libXrandr.so.2; do \
       ldconfig -p | grep -q "${lib}" || { echo "play runtime: no ${lib}" >&2; exit 1; }; \
     done \
  && ldconfig -p | grep -q 'ld-linux.so.2' \
- && ls /usr/share/vulkan/icd.d/radeon_icd*.json >/dev/null \
- && echo "play runtime: $(ldconfig -p | grep -c 'libpulse\.so') pulse, $(ldconfig -p | grep -c 'libxkbcommon\.so') xkbcommon, 32-bit loader, $(ls /usr/share/vulkan/icd.d/*icd*.json | wc -l) ICD(s)"
+ && command -v weston >/dev/null || { echo "play runtime: no weston (headless fallback)" >&2; exit 1; } \
+ && echo "play runtime: $(ldconfig -p | grep -c 'libpulse\.so') pulse, $(ldconfig -p | grep -c 'libxkbcommon\.so') xkbcommon, X client libs, 32-bit loader, weston"
