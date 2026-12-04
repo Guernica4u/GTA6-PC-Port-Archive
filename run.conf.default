@@ -339,6 +339,10 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Experimental: use resource-scoped host barriers for eligible whole-resource texture dependencies.
+# label: Scoped texture barriers
+VICTORY_TEXTURE_BARRIERS=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
