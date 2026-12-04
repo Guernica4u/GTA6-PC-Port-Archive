@@ -6138,7 +6138,11 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
-    let left_out = mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out;
+    let left_out = if mgr.marks.is_some() {
+        mgr.named_blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out
+    } else {
+        mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out
+    };
     let copy_src = COPY_SRC_MISSING.load(Ordering::Relaxed);
     let (out_of_order, wrong_source, stale_binds) = {
         let ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
