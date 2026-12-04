@@ -30,15 +30,17 @@ pub(crate) struct PressureSample {
 }
 
 impl PressureSample {
-    /// Returns the smaller of physical and process headroom, or `None` when
-    /// required telemetry is missing or zeroed.
-    pub(crate) fn effective_free(self) -> Option<u64> {
-        if self.total_vram == 0 || self.process_budget == 0 || self.process_usage == 0 {
+    /// A zero usage is valid; only absent capacity or budget invalidates a sample.
+    fn process_free(self) -> Option<u64> {
+        if self.total_vram == 0 || self.process_budget == 0 {
             return None;
         }
+        Some(self.process_budget.saturating_sub(self.process_usage))
+    }
+
+    pub(crate) fn effective_free(self) -> Option<u64> {
         let physical_free = self.total_vram.saturating_sub(self.physical_used);
-        let process_free = self.process_budget.saturating_sub(self.process_usage);
-        Some(physical_free.min(process_free))
+        Some(physical_free.min(self.process_free()?))
     }
 }
 
@@ -46,6 +48,7 @@ impl PressureSample {
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct PressureController {
     room: Option<u64>,
+    process_free: Option<u64>,
     healthy_streak: u8,
     cooldown: u8,
     last_live: u64,
@@ -57,9 +60,15 @@ impl PressureController {
         self.room.unwrap_or(baseline)
     }
 
+    /// Use the same headroom basis between migration passes, with fresh physical usage.
+    pub(crate) fn free(&self, physical_free: u64) -> u64 {
+        self.process_free.map_or(physical_free, |free| physical_free.min(free))
+    }
+
     /// Resets controller state so the fixed baseline cap takes over cleanly.
     pub(crate) fn reset(&mut self) {
         self.room = None;
+        self.process_free = None;
         self.healthy_streak = 0;
         self.cooldown = 0;
         self.last_live = 0;
@@ -82,6 +91,7 @@ impl PressureController {
             return (0, Some(free));
         }
 
+        self.process_free = sample.and_then(PressureSample::process_free);
         let old = self.room.unwrap_or(baseline);
         let floor = baseline.saturating_sub(CUT_ROOM).max(baseline.min(MIN_FLOOR));
         let ceiling = baseline.saturating_add(LIFT_ROOM);
@@ -263,6 +273,33 @@ mod tests {
     }
 
     #[test]
+    fn zero_usage_and_interpass_headroom_remain_consistent() {
+        let total = 16 * 1024 * MIB;
+        let base = baseline_for_vram(16);
+        let mut ctrl = PressureController::default();
+        let sample = PressureSample {
+            total_vram: total,
+            physical_used: total - 2048 * MIB,
+            process_budget: 512 * MIB,
+            process_usage: 0,
+        };
+        assert_eq!(sample.effective_free(), Some(512 * MIB));
+        let (room, free) = ctrl.update(base, base, Some(sample));
+        assert!(room < base);
+        assert_eq!(free, Some(512 * MIB));
+        // Non-pass ticks must still respect the last valid process budget.
+        assert_eq!(ctrl.free(2048 * MIB), 512 * MIB);
+        assert_eq!(ctrl.room(base), room);
+        // A fresh physical emergency must not be hidden by the cached budget.
+        assert_eq!(ctrl.free(128 * MIB), 128 * MIB);
+        // Physical recovery alone cannot exceed the last known process headroom.
+        assert_eq!(ctrl.free(4096 * MIB), 512 * MIB);
+        assert_eq!(ctrl.update(base, room, None), (base, None));
+        assert_eq!(ctrl.free(4096 * MIB), 4096 * MIB);
+        assert_eq!(ctrl.room(base), base);
+    }
+
+    #[test]
     fn missing_or_zero_telemetry_resets_safely_and_takes_min_headroom() {
         let total = 16 * 1024 * MIB;
         let base = baseline_for_vram(16);
@@ -310,12 +347,6 @@ mod tests {
                 physical_used: 0,
                 process_budget: 0,
                 process_usage: 1024 * MIB,
-            }),
-            Some(PressureSample {
-                total_vram: total,
-                physical_used: 0,
-                process_budget: total,
-                process_usage: 0,
             }),
         ] {
             let (r, eff) = ctrl.update(base, 1024 * MIB, bad);
