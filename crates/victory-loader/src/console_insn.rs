@@ -154,6 +154,7 @@ unsafe fn patch_insertq(at: usize, code: &[u8], dst: u8, src: u8, len: u8, idx: 
         || code[0] != 0xf2
         || (code.len() == 7 && !(0x40..=0x4f).contains(&code[1]))
         || code[code.len() - 5..code.len() - 3] != [0x0f, 0x78]
+        || (at & 15) + code.len() > 16
     {
         return false;
     }
@@ -171,14 +172,13 @@ unsafe fn patch_insertq(at: usize, code: &[u8], dst: u8, src: u8, len: u8, idx: 
     ) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + code.len() > 16 {
+    if *used + body.len() > STUBS_LEN {
         return false;
     }
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code,
     // one instruction, so no thread is inside its other bytes (int3s after the jump).
-    unsafe {
+    let done = unsafe {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
         let [a, b, c, d, e] = jump;
         if code.len() == 6 {
             patch(at, code.try_into().unwrap_or([0; 6]), [a, b, c, d, e, 0xcc])
@@ -189,7 +189,12 @@ unsafe fn patch_insertq(at: usize, code: &[u8], dst: u8, src: u8, len: u8, idx: 
                 [a, b, c, d, e, 0xcc, 0xcc],
             )
         }
+    };
+    // (Not patched: nothing jumps to the stub, the next one may take its place.)
+    if done {
+        *used += body.len().next_multiple_of(16);
     }
+    done
 }
 
 /// `VICTORY_INSERTQ_PATCH=0`: every `insertq` stays an exception, emulated.
@@ -198,7 +203,8 @@ fn insertq_patch_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_INSERTQ_PATCH").map_or(true, |v| v != "0"))
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
+/// Room for stubs ([`clzero_stub`], [`insertq_stub`]) near the title's code: where it is and
+/// the bytes used.
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
@@ -237,6 +243,9 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
+    if (at & 15) + 5 > 16 {
+        return false;
+    }
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
     if stubs.is_none() {
         *stubs = near(at).map(|place| (place, 0));
@@ -248,15 +257,18 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
+    if *used + body.len() > STUBS_LEN {
         return false;
     }
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
+    let done = unsafe {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
         patch(at, [a, b, c, d, e], jump)
+    };
+    if done {
+        *used += body.len().next_multiple_of(16);
     }
+    done
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
@@ -509,8 +521,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // SAFETY: `n` bytes at `rip` are readable.
-    let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
+    // Copied once: another thread may put a jump to a stub there while this one looks, and the
+    // check for that jump and the decode below must see the same bytes.
+    let mut bytes = [0u8; 16];
+    // SAFETY: `n` bytes at `rip` are readable, and `n` is at most 16.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), n) };
+    let code = &bytes[..n];
     // Another thread replaced the instruction by a jump to a stub between this one's fault
     // and now: the fault was the old instruction's; the jump runs when it is tried again.
     if let [0xe9, a, b, c, d, ..] = *code {
@@ -804,6 +820,31 @@ mod tests {
                 assert_eq!(rax, mark);
                 // CF, PF, AF, ZF, SF, OF
                 assert_eq!(before & 0x8d5, after & 0x8d5);
+            }
+            // One register as both: both copies are taken before either is written.
+            for (len, idx) in [(8u8, 8u8), (16, 32), (32, 8)] {
+                let code = insertq_stub(page, back, 1, 1, len, idx).expect("a whole-byte field");
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                let (lo, hi): (u64, u64);
+                std::arch::asm!(
+                    "movq xmm1, rcx",
+                    "pinsrq xmm1, rcx, 1",
+                    "call r9",
+                    "movq r10, xmm1",
+                    "pextrq r11, xmm1, 1",
+                    in("rcx") d,
+                    in("r9") page,
+                    out("r10") lo,
+                    out("r11") hi,
+                    out("rax") _,
+                    out("xmm1") _,
+                );
+                assert_eq!(
+                    lo,
+                    decode::insertq(d, d, len, idx),
+                    "xmm1, xmm1, len {len} idx {idx}"
+                );
+                assert_eq!(hi, 0, "xmm1, xmm1, len {len} idx {idx}");
             }
             VirtualFree(page as *mut _, 0, MEM_RELEASE);
         }
