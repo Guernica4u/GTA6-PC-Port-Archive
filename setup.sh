@@ -160,22 +160,23 @@ step_mesa() {
   # patch (say, after a merge) is applied again on the next run.
   local stamp="$tarball_sum $(cat "$root/patches/mesa.patch" ${subs[@]+"${subs[@]}"} | sha256sum)"
 
-  if [ ! -d "$src_dir/meson.build" ]; then
+  if [ ! -f "$src_dir/meson.build" ] || [ "$(cat "$src_dir/.tarball-sum" 2>/dev/null)" != "$tarball_sum" ]; then
     echo "fetching mesa $tarball_name"
     fetch "$tarball_url" "$tarball_sum" "$tarball"
     echo "extracting mesa"
     rm -rf "$src_dir"
     mkdir -p "$src_dir"
     tar -xf "$tarball" -C "$src_dir" --strip-components=1
+    echo "$tarball_sum" > "$src_dir/.tarball-sum"
   fi
 
   if [ ! -d "$src_dir/.git" ]; then
     git -C "$src_dir" init -q
     git -C "$src_dir" add -A
-    git -C "$src_dir" commit -q -m "upstream"
+    git -C "$src_dir" -c user.name=setup -c user.email=setup@local commit -q -m "upstream"
   elif ! git -C "$src_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$src_dir" add -A
-    git -C "$src_dir" commit -q -m "upstream"
+    git -C "$src_dir" -c user.name=setup -c user.email=setup@local commit -q -m "upstream"
   fi
 
   if [ "$(cat "$src_dir/.git/um-stamp" 2>/dev/null)" != "$stamp" ]; then
