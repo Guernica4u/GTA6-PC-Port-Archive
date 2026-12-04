@@ -1198,6 +1198,10 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        // Live-in values have no local definition, but still belong to the value domain.
+        for &(_, v) in &p.inputs {
+            max_val = max_val.max(v.0 as usize + 1);
+        }
         let mut locs = vec![DefLoc::None; max_val];
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
@@ -1411,6 +1415,8 @@ impl<'a> Lanes<'a> {
             self.first[b] = c;
             // EXEC where known in this block (read or written so far).
             let mut now = None;
+            // mask() memoizes this SSA key; BDD nodes remain append-only until block-end GC.
+            // Do not carry last_exec across GC or introduce in-loop GC without clearing it.
             let mut last_exec: Option<(Key, Bool)> = None;
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
