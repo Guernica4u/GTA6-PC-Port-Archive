@@ -124,6 +124,11 @@ VICTORY_CARD_PULL=
 # Also move to the card pages it was only shown, never read hot.
 VICTORY_PAGES_SEEN=
 
+# Experimental: shadow compares promotion rankings; 1 applies CPU-aware ranking; 0 retains the original order.
+# choices: 0|shadow|1
+# label: CPU-aware VRAM ranking
+VICTORY_POOL_ACCESS_RANK=
+
 # Stop a play run before the card driver's GTT limit on 16 GB APUs: one run
 # whose driver memory reaches the guard line is stopped instead of freezing
 # the desktop. Off by default.
