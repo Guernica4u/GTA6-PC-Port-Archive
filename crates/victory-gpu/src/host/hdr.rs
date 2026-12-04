@@ -4,9 +4,9 @@
 //!
 //! With HDR on, the title passes its interface as an SDR plane (colour space
 //! 0) and the scene as an HDR10 plane (colour space 12); the queue shows the
-//! scene under the interface.
+//! scene under the interface, and the composer blends them in PQ.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -17,6 +17,28 @@ use super::host;
 /// Whether HDR presentation is asked for (`VICTORY_HDR=1`).
 pub(crate) fn hdr_enabled() -> bool {
     crate::switch::on("VICTORY_HDR")
+}
+
+/// The swap chain shows an HDR colour space (PQ or scRGB).
+static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn hdr_active() -> bool {
+    HDR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// How bright SDR content (the game's interface, the overlay) is shown on
+/// an HDR output, in nits (`VICTORY_HDR_PAPER_WHITE`, 80 to 500, default
+/// 203 as ITU-R BT.2408 gives it).
+pub(crate) fn paper_white() -> f32 {
+    static NITS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *NITS.get_or_init(|| {
+        std::env::var("VICTORY_HDR_PAPER_WHITE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(203.0)
+            .clamp(80.0, 500.0)
+    })
 }
 
 /// The colour space of the scene plane of the title's last PresentX
@@ -167,8 +189,10 @@ pub(crate) fn composed_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-/// The colour space a new swap chain is in (SDR).
+/// The colour space a new swap chain is in (SDR), and no HDR shown until one
+/// is set on it.
 pub(super) fn new_swap_chain() -> DXGI_COLOR_SPACE_TYPE {
+    HDR_ACTIVE.store(false, Ordering::Relaxed);
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 }
 
@@ -197,6 +221,10 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color_space: &mut D
         }
         return;
     }
+    HDR_ACTIVE.store(
+        want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        Ordering::Relaxed,
+    );
     tracing::info!(color_space = want.0, format = format.0, support, frame, "swap chain color space set");
     *color_space = want;
 }
@@ -230,5 +258,96 @@ mod tests {
         assert_eq!(color_space_for(DXGI_FORMAT_R16G16B16A16_FLOAT, None), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
         assert!(is_hdr_color_space(Some(12)) && is_hdr_color_space(Some(1)));
         assert!(!is_hdr_color_space(Some(0)) && !is_hdr_color_space(None));
+    }
+
+    /// SMPTE ST 2084's constants, written as the standard writes them.
+    const PQ_M1: f64 = 2610.0 / 16384.0;
+    const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const PQ_C1: f64 = 3424.0 / 4096.0;
+    const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+    /// Linear BT.709 to linear BT.2020, rows applied to a column (r, g, b);
+    /// the shaders carry the same seven digits.
+    const P709_TO_P2020: [[f64; 3]; 3] = [
+        [0.6274039, 0.3292830, 0.0433131],
+        [0.0690973, 0.9195404, 0.0113623],
+        [0.0163914, 0.0880133, 0.8955953],
+    ];
+
+    /// SMPTE ST 2084 inverse EOTF: nits (0 to 10000) to the 0 to 1 PQ signal.
+    fn pq_encode(nits: f64) -> f64 {
+        let y = if nits.is_finite() { nits.clamp(0.0, 10000.0) / 10000.0 } else { 0.0 };
+        let p = y.powf(PQ_M1);
+        ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
+    }
+
+    /// SMPTE ST 2084, table values: nits and the 10-bit full range code.
+    #[test]
+    fn pq_matches_st_2084() {
+        for (nits, code) in [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)] {
+            assert_eq!((pq_encode(nits) * 1023.0).round() as u32, code, "{nits} nits");
+        }
+        assert!((pq_encode(100.0) - 0.508078).abs() < 2e-6);
+        assert!((pq_encode(1000.0) - 0.751827).abs() < 2e-6);
+        assert!(pq_encode(0.0) < 1e-5);
+    }
+
+    /// CIE xy of the primaries (red, green, blue) as BT.709 and BT.2020 give
+    /// them, and of D65.
+    const XY_709: [[f64; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
+    const XY_2020: [[f64; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+    const XY_D65: [f64; 2] = [0.3127, 0.3290];
+
+    type M3 = [[f64; 3]; 3];
+
+    fn mul(a: &M3, b: &M3) -> M3 {
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+    }
+
+    fn inverse(m: &M3) -> M3 {
+        let [[a, b, c], [d, e, f], [g, h, i]] = *m;
+        let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        [
+            [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+            [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+            [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det],
+        ]
+    }
+
+    /// Linear RGB of the given primaries to CIE XYZ, white at D65 with Y = 1.
+    fn to_xyz(primaries: &[[f64; 2]; 3]) -> M3 {
+        let xyz = |[x, y]: [f64; 2]| [x / y, 1.0, (1.0 - x - y) / y];
+        let columns = primaries.map(xyz);
+        let unscaled: M3 = std::array::from_fn(|r| std::array::from_fn(|c| columns[c][r]));
+        let white = xyz(XY_D65);
+        let inv = inverse(&unscaled);
+        let scale: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| inv[r][c] * white[c]).sum());
+        std::array::from_fn(|r| std::array::from_fn(|c| unscaled[r][c] * scale[c]))
+    }
+
+    #[test]
+    fn the_gamut_matrix_follows_from_the_primaries() {
+        let up = mul(&inverse(&to_xyz(&XY_2020)), &to_xyz(&XY_709));
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((up[r][c] - P709_TO_P2020[r][c]).abs() < 5e-7, "[{r}][{c}]");
+            }
+            assert!((P709_TO_P2020[r].iter().sum::<f64>() - 1.0).abs() < 1e-6, "white stays white");
+        }
+    }
+
+    /// The shaders carry the matrix's seven digits and the curve's constants.
+    #[test]
+    fn the_shaders_carry_the_same_numbers() {
+        let rows = P709_TO_P2020.map(|row| row.map(|v| format!("{v:.7}")).join(", "));
+        for (name, source) in [("compose", crate::compose::SOURCE)] {
+            for row in &rows {
+                assert!(source.contains(row.as_str()), "{name} lost the matrix row {row}");
+            }
+            for (constant, value) in [("PQ_M1", PQ_M1), ("PQ_M2", PQ_M2), ("PQ_C1", PQ_C1), ("PQ_C2", PQ_C2), ("PQ_C3", PQ_C3)] {
+                assert!(source.contains(&format!("{constant} = {value}")), "{name} lost {constant} = {value}");
+            }
+        }
     }
 }
