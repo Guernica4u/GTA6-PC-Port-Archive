@@ -268,6 +268,10 @@ struct Capture {
     absolute: Option<(usize, i32, i32)>,
     blocked: u8,
     last_flags: usize,
+    /// Last pad printed by `VICTORY_DEBUG_PAD=1` (log on change, not per poll).
+    last_log: PadState,
+    /// Whether the "not captured" state was already printed.
+    unattached_logged: bool,
 }
 
 static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
@@ -695,8 +699,22 @@ pub(super) fn read(keys: &[KeyState]) -> PadState {
     let window = state.window as HWND;
     // SAFETY: only the focused title receives physical mouse inputs.
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
+        // `VICTORY_DEBUG_PAD=1`: said once, because a mouse that never captured
+        // explains a dead trigger better than any pad value does.
+        if super::debug_pad() && !state.unattached_logged {
+            // SAFETY: a plain query.
+            let foreground = unsafe { wm::GetForegroundWindow() };
+            tracing::info!(
+                captured_window = state.window,
+                foreground_window = foreground as usize,
+                wanted = WANTED.load(Relaxed),
+                "native mouse pad: not captured, keyboard only"
+            );
+            state.unattached_logged = true;
+        }
         return keyboard;
     }
+    state.unattached_logged = false;
     let now = Instant::now();
     // Fallback cursor-warp delta path if WM_INPUT hasn't fired recently (e.g.
     // Wayland/XWayland without relative-pointer raw input).
@@ -727,6 +745,28 @@ pub(super) fn read(keys: &[KeyState]) -> PadState {
     // the camera stick between game frames.
     let [right_x, right_y] = state.motion.last_stick;
     let pad = merged(keyboard, mouse_pad(pressed, right_x, right_y, driving));
+    // `VICTORY_DEBUG_PAD=1`: what the title is handed, on change only. `keys`
+    // lists the virtual keys down, `pressed` is bit 0 = LMB, bit 1 = RMB, and
+    // `blocked` is what a re-lock muted; `lt`/`rt` say whether the triggers move
+    // with the buttons. Enough to tell a lost button from a lost field.
+    if super::debug_pad() && pad != state.last_log {
+        let held: Vec<u8> = {
+            let mut v: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+            v.sort_unstable();
+            v
+        };
+        tracing::info!(
+            pressed,
+            blocked = state.blocked,
+            driving,
+            buttons = format_args!("{:#x}", pad.buttons),
+            lt = pad.left_trigger,
+            rt = pad.right_trigger,
+            keys = ?held,
+            "native mouse pad"
+        );
+        state.last_log = pad;
+    }
     let flags = pad.buttons as usize
         | (usize::from(pad.left_trigger > 0.0) << 16)
         | (usize::from(pad.right_trigger > 0.0) << 17)

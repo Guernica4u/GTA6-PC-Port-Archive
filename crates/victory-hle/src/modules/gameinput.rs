@@ -171,6 +171,48 @@ fn mouse_invert_y() -> bool {
     *INVERT
 }
 
+/// Zero pad, for the debug line's last value.
+#[cfg(windows)]
+const PAD_ZERO: PadState = PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+};
+
+/// `VICTORY_DEBUG_PAD=1` in the native branch (the default one): the buttons
+/// Wine reports, the trigger axes the relay holds, and the pad handed over.
+/// Printed on change only: 125 polls a second would drown the log otherwise.
+#[cfg(windows)]
+fn debug_native_pad(buttons: u8, axes: [f32; 6], pad: PadState) {
+    use std::sync::Mutex;
+    static LAST: Mutex<PadState> = Mutex::new(PAD_ZERO);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != pad {
+        tracing::info!(
+            buttons = format_args!("{buttons:#04x}"),
+            relay_lt = axes[4],
+            relay_rt = axes[5],
+            lt = pad.left_trigger,
+            rt = pad.right_trigger,
+            pad_buttons = format_args!("{:#x}", pad.buttons),
+            "native pad"
+        );
+        *last = pad;
+    }
+}
+
+/// `VICTORY_DEBUG_PAD=1`: log the mouse pad each poll (`mouse pad` lines).
+#[cfg(windows)]
+fn debug_pad() -> bool {
+    static PAD: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_DEBUG_PAD").is_ok_and(|v| parse_env_flag(&v)));
+    *PAD
+}
+
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
 ///
 /// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
@@ -1029,7 +1071,21 @@ impl State {
                     pad.buttons |= arrows_dpad(&keys);
                 }
             }
-            with_held_axes(pad, victory_loader::keyboard_events::held_axes())
+            // The same buttons also drive the analog triggers, for the scenes
+            // that read the pad's axes rather than the F13/F14 actions: the
+            // pull prompts, the scripted LT/RT, brake and gas.
+            if nm.buttons & 1 != 0 {
+                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+            }
+            if nm.buttons & 2 != 0 {
+                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+            }
+            let axes = victory_loader::keyboard_events::held_axes();
+            let pad = with_held_axes(pad, axes);
+            if debug_pad() {
+                debug_native_pad(nm.buttons, axes, pad);
+            }
+            pad
         } else if mouse::enabled() {
             self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
         } else {
@@ -2064,6 +2120,22 @@ mod host {
             }
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            }
+            // `VICTORY_DEBUG_PAD=1`: what this layer sees of the mouse and what
+            // it hands the title. Say `lt`/`rt` here and whether the title acts
+            // on them: that separates a lost button (upstream: Xwayland, Wine)
+            // from a lost action (downstream: the title's own mapping).
+            if debug_pad() {
+                tracing::info!(
+                    lmb,
+                    rmb,
+                    mmb,
+                    locked = self.mouse_locked,
+                    in_client,
+                    lt = pad.left_trigger,
+                    rt = pad.right_trigger,
+                    "mouse pad"
+                );
             }
             pad
         }

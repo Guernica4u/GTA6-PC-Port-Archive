@@ -370,7 +370,11 @@ fn in_menu_now(base: usize) -> bool {
     let (mut play, mut nav) = (false, false);
     for a in (0..count).map(|i| array + i * 0x160) {
         let id = read32(a + 0x128);
-        let active = read32(a + 0x158) & 2 != 0;
+        // Bit 3 says "active in a menu" in some menus (the same one
+        // `resolve_active_sources` learned to accept from #448): without it
+        // this function answers "not a menu" and every key of that menu is
+        // dropped before the bit-3 check is ever reached.
+        let active = read32(a + 0x158) & (2 | 8) != 0;
         if id == PLAY_ACTION {
             play = active;
         } else if active && MENU_ACTIONS.contains(&id) {
@@ -399,7 +403,8 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
 }
 
 fn action_active(action: usize) -> bool {
-    action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & 2 != 0
+    // Same two bits as `in_menu_now`: a menu's actions may only be on bit 3.
+    action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & (2 | 8) != 0
 }
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
@@ -541,6 +546,12 @@ fn apply_press(
     apply_press_many(held, key, &[(source, axis, value)], emit);
 }
 
+/// The virtual keys the mouse buttons are injected as (F13, F14, F15). Those
+/// buttons already drive the pad's triggers (LMB = RT, RMB = LT), so a trigger
+/// source resolved from the click's own action must not be sent as well: a held
+/// right click sent both LT and RT into the title (#383's pull prompts).
+const MOUSE_BUTTON_KEYS: [u32; 3] = [0x7c, 0x7d, 0x7e];
+
 fn apply_press_many(
     held: &mut Vec<HeldKey>,
     key: u32,
@@ -550,7 +561,19 @@ fn apply_press_many(
     if held.iter().any(|h| h.key == key) || sources.is_empty() {
         return;
     }
-    for &(source, axis, value) in sources {
+    let sources: Vec<(u32, bool, f32)> = if MOUSE_BUTTON_KEYS.contains(&key) {
+        sources
+            .iter()
+            .copied()
+            .filter(|&(source, _, _)| !is_trigger(source))
+            .collect()
+    } else {
+        sources.to_vec()
+    };
+    if sources.is_empty() {
+        return;
+    }
+    for &(source, axis, value) in &sources {
         if axis {
             let before = axis_value(held, source);
             held.push(HeldKey {
@@ -1027,7 +1050,19 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        let state = read32(action + 0x158);
+
+        // if in menu, use bit 3 to allow input on override save menu and certain storyline menus, otherwise use old detection logic
+        let eligible = if in_menu_now(base) {
+            state & (2 | 8) != 0
+        } else {
+            state & 2 != 0
+        };
+
+        if !eligible
+            || read32(action + 4) == 0
+            || read(action + 8) == 0
+        {
             continue;
         }
         let entry = read(read(action + 8));
@@ -1630,6 +1665,30 @@ mod tests {
                 (0x3011, 3, 0.0),
             ]
         );
+    }
+
+    #[test]
+    fn a_mouse_button_sends_no_trigger_source() {
+        // A right click: its action resolves to RT's source, which the pad
+        // already carries (RMB = LT). The pad would then read LT+RT.
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many(
+            &mut held,
+            0x7d,
+            &[(0x300c, false, 1.0), (0x3006, false, 1.0)],
+            |s, k, v| events.push((s, k, v)),
+        );
+        assert_eq!(events, [(0x3006, 7, 1.0)]);
+        assert_eq!(held.len(), 1, "the dropped source is not held either");
+
+        // A keyboard key keeps its trigger source: no pad trigger comes with it.
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many(&mut held, u32::from(b'Z'), &[(0x300c, false, 1.0)], |s, k, v| {
+            events.push((s, k, v))
+        });
+        assert_eq!(events, [(0x300c, 7, 1.0)]);
     }
 
     #[test]
