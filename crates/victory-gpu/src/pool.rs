@@ -240,6 +240,9 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Blocks being emptied that a piece was cut from all the same, for
+    /// want of room in the others, since the start.
+    refilled: u64,
 }
 
 impl<B: Clone> Pool<B> {
@@ -251,6 +254,7 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            refilled: 0,
         }
     }
 
@@ -366,7 +370,7 @@ impl<B: Clone> Pool<B> {
         block.used_to = block.used_to.max(start + len);
         block.out += len;
         if std::mem::take(&mut block.draining) {
-            REFILLED.fetch_add(1, Ordering::Relaxed);
+            self.refilled += 1;
         }
         Some((
             Piece {
@@ -533,7 +537,6 @@ pub(crate) fn in_holes() -> [u64; 2] {
 
 static GOING: AtomicU64 = AtomicU64::new(0);
 static GONE: AtomicU64 = AtomicU64::new(0);
-static REFILLED: AtomicU64 = AtomicU64::new(0);
 
 struct Going(#[allow(dead_code)] ID3D12Heap);
 
@@ -589,12 +592,15 @@ pub(crate) fn drain(only: &[usize]) {
 pub(crate) fn drains() -> [u64; 5] {
     let (each, _) = texture_blocks();
     let count = |of: fn(&Standing) -> bool| each.iter().flatten().filter(|b| of(b)).count() as u64;
+    // (Only textures' blocks were ever marked in this pool: its count is
+    // what the one counter of all pools was.)
+    let refilled = lock(&TEXTURES).refilled;
     [
         count(|_| true),
         count(|b| b.draining),
         count(|b| b.draining && b.out == b.leaving),
         GONE.load(Ordering::Relaxed),
-        REFILLED.load(Ordering::Relaxed),
+        refilled,
     ]
 }
 
