@@ -1832,7 +1832,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let most = 3221225472;
-    let settle = 20000;
+    let settle = crate::vram::SETTLE_MS;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
@@ -1865,7 +1865,14 @@ pub(crate) fn targets_room_kept() -> u64 {
         let given = crate::vram::GIVEN.load(Relaxed);
         let (kept, give) =
             crate::vram::released(targets, most, now.saturating_sub(since), world_for, given);
-        if give && !crate::vram::GIVEN.swap(true, Relaxed) {
+        // Only over what was read: a `drew` that took it back in between
+        // (on the presenting thread) is not undone.
+        if give
+            && !given
+            && crate::vram::GIVEN
+                .compare_exchange(false, true, Relaxed, Relaxed)
+                .is_ok()
+        {
             tracing::info!(
                 targets_mb = targets >> 20,
                 world_s = world_for / 1000,

@@ -151,7 +151,7 @@ pub(crate) fn drew(draws: f64) {
 
 /// How long render targets must have stopped growing, and the world been
 /// drawn, before the room kept for them is given back.
-const SETTLE_MS: u64 = 20_000;
+pub(crate) const SETTLE_MS: u64 = 20_000;
 
 /// Whether the room kept for render targets
 /// ([`crate::resource::targets_room_kept`]) is given back to textures: they
@@ -192,7 +192,10 @@ pub(crate) fn released(
     given: bool,
 ) -> (u64, bool) {
     if quiet_ms >= SETTLE_MS && targets >= most / 2 {
-        (0, true)
+        // Given back for this world only once it has been drawn for a
+        // while: targets still held when the world is left (a 4K world, back
+        // to a menu) must not mark the next world's room given back.
+        (0, given || world_for_ms >= SETTLE_MS)
     } else if given || give_back(targets, most, quiet_ms, world_for_ms) {
         (kept_after(targets, most), true)
     } else {
@@ -375,7 +378,8 @@ mod tests {
     #[test]
     fn where_the_room_came_back_before_nothing_is_kept() {
         // Targets at half the reserve or more, settled: 0, as off.
-        assert_eq!(released(1_600 * M, MOST, 20_000, 0, false), (0, true));
+        assert_eq!(released(1_600 * M, MOST, 20_000, 0, false), (0, false));
+        assert_eq!(released(1_600 * M, MOST, 20_000, 20_000, false), (0, true));
         assert_eq!(released(2_300 * M, MOST, 20_000, 60_000, true), (0, true));
         // Growing again: the headroom, not the whole room.
         assert_eq!(
@@ -391,6 +395,29 @@ mod tests {
         assert_eq!(
             released(1_233 * M, MOST, 20_000, 5_000, false),
             (MOST - 1_233 * M, false)
+        );
+    }
+
+    #[test]
+    fn targets_held_past_the_world_do_not_give_the_next_room_back() {
+        // A 4K world given back, left with its 2.3 GB of targets not freed
+        // yet: nothing kept, as off, but not given back for the next world.
+        assert_eq!(released(2_300 * M, MOST, 30_000, 0, false), (0, false));
+        // They drop in the menu, and the next world's come against the
+        // whole room, as off.
+        assert_eq!(
+            released(600 * M, MOST, 1_000, 0, false),
+            (MOST - 600 * M, false)
+        );
+        assert_eq!(
+            released(1_000 * M, MOST, 1_000, 5_000, false),
+            (MOST - 1_000 * M, false)
+        );
+        // A big-target world that grows again after its give-back keeps the
+        // headroom, not the whole room.
+        assert_eq!(
+            released(2_100 * M, MOST, 1_000, 60_000, true),
+            (HEADROOM, true)
         );
     }
 
