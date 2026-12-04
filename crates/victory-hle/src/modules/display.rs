@@ -58,10 +58,10 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 1: enabled, with the host display's luminance (`VICTORY_HDR=1` on a
-/// display in HDR); else 2: disabled, as we present in SDR and the title
-/// must render SDR.
+/// display in HDR, while the swap chain has not refused HDR10); else 2:
+/// disabled, as we present in SDR and the title must render SDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut HdrModeInfo) -> u32 {
-    if let Some([min, max, max_full]) = victory_gpu::hdr_display_info() {
+    if let Some([min, max, max_full]) = victory_gpu::hdr_mode() {
         if !info.is_null() {
             // SAFETY: the title passes room for the structure or null.
             unsafe {
