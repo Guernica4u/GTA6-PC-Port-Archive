@@ -882,9 +882,11 @@ mod cpu_check_tests {
     }
 }
 
+/// `1`: AMD FSR 3.1 frame generation; `4`: the driver's ML generator on the
+/// direct path (3.x direct if unavailable).
 #[cfg(any(windows, test))]
 fn framegen_requested(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "4"))
 }
 
 #[cfg(windows)]
@@ -963,11 +965,14 @@ mod series_s_output_tests {
     }
 
     #[test]
-    fn framegen_env_accepts_one_with_whitespace() {
+    fn framegen_env_accepts_one_and_four_with_whitespace() {
         assert!(framegen_requested(Some("1")));
         assert!(framegen_requested(Some(" 1 ")));
+        assert!(framegen_requested(Some("4")));
+        assert!(framegen_requested(Some(" 4 ")));
         assert!(!framegen_requested(None));
         assert!(!framegen_requested(Some("")));
         assert!(!framegen_requested(Some("0")));
+        assert!(!framegen_requested(Some("2")));
     }
 }
