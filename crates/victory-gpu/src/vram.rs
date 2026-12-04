@@ -95,6 +95,47 @@ pub(crate) static ROOM_NOW: AtomicU64 = AtomicU64::new(0);
 /// title memory past its room).
 pub(crate) static PRESSED: AtomicBool = AtomicBool::new(false);
 
+/// A second of frames with this many draws each or more is the world:
+/// menus and loading screens draw under 500.
+const WORLD_DRAWS: f64 = 2_000.0;
+
+/// When the world was first drawn (`host::now_ms`, at least 1; 0: not yet).
+pub(crate) static WORLD_MS: AtomicU64 = AtomicU64::new(0);
+
+fn world_frame(draws: f64) -> bool {
+    draws >= WORLD_DRAWS
+}
+
+/// Told each second the draws a frame (`host::Host::frame`).
+pub(crate) fn drew(draws: f64) {
+    if world_frame(draws) && WORLD_MS.load(Relaxed) == 0 {
+        WORLD_MS.store(crate::host::now_ms().max(1), Relaxed);
+    }
+}
+
+/// How long render targets must have stopped growing, and the world been
+/// drawn, before the room kept for them is given back.
+const SETTLE_MS: u64 = 20_000;
+
+/// Whether the room kept for render targets
+/// ([`crate::resource::targets_room_kept`]) is given back to textures: they
+/// grew by no 64 MiB in `quiet_ms`, and either hold half of the `most` kept
+/// for them (as before: Series X's 2.2 GB and more at its first world
+/// frame) or the world has been drawn for `world_for_ms`. Series S's
+/// targets (some 1,450 MB, 720p inside 1080p) never reach half, and their
+/// 1.7 GB stayed kept for the whole run (play-20261202-112605: the texture
+/// side at 90 % of the budget with 2.8 GB of the card free, copies idle for
+/// 2 s let go, 117,000 of them in 160 s).
+pub(crate) fn give_back(targets: u64, most: u64, quiet_ms: u64, world_for_ms: u64) -> bool {
+    quiet_ms >= SETTLE_MS && (targets >= most / 2 || world_for_ms >= SETTLE_MS)
+}
+
+/// `VICTORY_RESERVE_RELEASE=1`: [`give_back`] decides, once for good.
+pub(crate) fn releasing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RESERVE_RELEASE"))
+}
+
 /// `now` less what `last` held, which becomes `now`.
 fn since(last: &AtomicU64, now: u64) -> u64 {
     now.saturating_sub(last.swap(now, Relaxed))
@@ -227,6 +268,34 @@ mod tests {
         assert_eq!(since(&last, 10), 10);
         assert_eq!(since(&last, 25), 15);
         assert_eq!(since(&last, 25), 0);
+    }
+
+    const MOST: u64 = 3 * G;
+
+    #[test]
+    fn before_the_world_the_reserve_stays() {
+        // Run 193: 652 MB of render targets before the world, settled.
+        assert!(!give_back(652 * M, MOST, 60_000, 0));
+    }
+
+    #[test]
+    fn series_s_targets_give_it_back_once_the_world_settles() {
+        // Series S (720p inside 1080p): some 1,450 MB of targets, under 1.5 GiB.
+        assert!(give_back(1_450 * M, MOST, 20_000, 20_000));
+        assert!(!give_back(1_450 * M, MOST, 19_999, 60_000));
+        assert!(!give_back(1_450 * M, MOST, 60_000, 19_999));
+    }
+
+    #[test]
+    fn targets_of_half_the_reserve_give_it_back_as_before() {
+        assert!(give_back(MOST / 2, MOST, 20_000, 0));
+        assert!(!give_back(MOST / 2, MOST, 19_999, 0));
+    }
+
+    #[test]
+    fn a_world_is_thousands_of_draws() {
+        assert!(!world_frame(450.0));
+        assert!(world_frame(2_000.0));
     }
 
     #[test]
