@@ -1207,7 +1207,7 @@ fn refit_refused(built_flags: i32, built_keys: &[GeomKey], flags: i32, keys: &[G
         return None;
     }
     let but_for_vertex_count = built_keys.iter().zip(keys).all(|(a, b)| match (a, b) {
-        (GeomKey::Triangles { vertex_count: _, .. }, GeomKey::Triangles { vertex_count, .. }) => {
+        (GeomKey::Triangles { .. }, GeomKey::Triangles { vertex_count, .. }) => {
             let mut a = a.clone();
             if let GeomKey::Triangles { vertex_count: va, .. } = &mut a {
                 *va = *vertex_count;
