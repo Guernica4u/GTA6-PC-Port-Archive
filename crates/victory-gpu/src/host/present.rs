@@ -1229,6 +1229,7 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
+            hdr::set_window(hwnd);
             Ok(Presenter {
                 swap_chain,
                 allow_tearing,
