@@ -249,7 +249,7 @@ pub fn use_frame_generation(dir: &Path) -> Result<String, String> {
 }
 
 /// Whether the host's FidelityFX serves the title's.
-pub(crate) fn serving() -> bool {
+pub fn serving() -> bool {
     HOST.get().is_some()
 }
 
