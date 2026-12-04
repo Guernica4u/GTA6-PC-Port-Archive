@@ -62,7 +62,7 @@ pub(crate) fn set_plane_color_space(color_space: Option<u32>) {
 /// `VICTORY_HDR=1` and Windows HDR is on for the display
 /// (`IDXGIOutput6::GetDesc1`), with fallbacks and an optional
 /// `VICTORY_HDR_MAX_NITS` override.
-pub fn hdr_display_info() -> Option<[f32; 3]> {
+pub(crate) fn hdr_display_info() -> Option<[f32; 3]> {
     static INFO: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
@@ -92,6 +92,16 @@ pub fn hdr_display_info() -> Option<[f32; 3]> {
             .map(|n| n.clamp(200.0, 10_000.0));
         Some(luminance([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance], override_max))
     })
+}
+
+/// The swap chain refused HDR10 (PQ) once this run.
+static PQ_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// What the title is told for `XDisplayTryEnableHdrMode`: the display's
+/// luminance ([`hdr_display_info`]) while HDR can be shown, `None` once the
+/// swap chain refused HDR10.
+pub fn hdr_mode() -> Option<[f32; 3]> {
+    hdr_display_info().filter(|_| !PQ_REFUSED.load(Ordering::Relaxed))
 }
 
 /// `[min, max, max_full_frame]` as the display reports them, with values it
@@ -346,6 +356,9 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color: &mut SwapCol
             "swap chain color space not set; not asked again until another is wanted"
         );
         color.refused = Some(want);
+        if want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            PQ_REFUSED.store(true, Ordering::Relaxed);
+        }
         return;
     }
     HDR_ACTIVE.store(
