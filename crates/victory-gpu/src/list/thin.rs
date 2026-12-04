@@ -631,8 +631,36 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    let asked = unsafe { crate::waits::Asked::of(count, groups) };
-    front(this).put(BARRIER_GROUPS, &[u64::from(count), asked.word()]);
+    if crate::waits::texture_barriers_on() {
+        let plan = unsafe { crate::waits::Plan::of(count, groups) };
+        if plan.textures.is_empty() {
+            front(this).put(
+                BARRIER_GROUPS,
+                &[
+                    u64::from(count),
+                    plan.global.word(),
+                    u64::from(plan.all_stages),
+                    0,
+                    u64::from(plan.buffer_count),
+                ],
+            );
+        } else {
+            front(this).put_with(
+                BARRIER_GROUPS,
+                &[
+                    u64::from(count),
+                    plan.global.word(),
+                    u64::from(plan.all_stages),
+                    plan.textures.len() as u64,
+                    u64::from(plan.buffer_count),
+                ],
+                &[bytes_of(plan.textures.as_ptr(), plan.textures.len())],
+            );
+        }
+    } else {
+        let asked = unsafe { crate::waits::Asked::of(count, groups) };
+        front(this).put(BARRIER_GROUPS, &[u64::from(count), asked.word()]);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -878,13 +906,42 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::groups_asked(
-                list,
-                n as u32,
-                w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
-                    crate::waits::Asked::from_word(word)
-                }),
-            ),
+            BARRIER_GROUPS => {
+                if w.len() <= 2 {
+                    super::groups_asked(
+                        list,
+                        n as u32,
+                        w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
+                            crate::waits::Asked::from_word(word)
+                        }),
+                    );
+                } else {
+                    let asked = w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
+                        crate::waits::Asked::from_word(word)
+                    });
+                    let all_stages = w.get(2).map_or(crate::waits::SHADERS, |&s| s as u8);
+                    let tex_count = w.get(3).map_or(0, |&c| c as usize);
+                    let buffer_count = w.get(4).map_or(0, |&c| c as u32);
+                    let words_needed =
+                        tex_count.saturating_mul(size_of::<crate::waits::TextureWait>() / 8);
+                    let textures: &[crate::waits::TextureWait] =
+                        if tex_count == 0 || w.len() < 5 + words_needed {
+                            &[]
+                        } else {
+                            let ptr = at::<crate::waits::TextureWait>(w, 5, tex_count);
+                            // SAFETY: `put_with` stored `tex_count` `TextureWait`s (8-byte aligned) at word 5.
+                            unsafe { std::slice::from_raw_parts(ptr, tex_count) }
+                        };
+                    super::groups_planned(
+                        list,
+                        n as u32,
+                        asked,
+                        all_stages,
+                        textures,
+                        buffer_count,
+                    );
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1110,5 +1167,55 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn barrier_groups_plan_round_trips_texture_waits_in_thin_stream() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        let tws = [
+            crate::waits::TextureWait {
+                resource: 0xDEAD_BEEF_1000,
+                sync_before: 0x80,
+                sync_after: 0x4,
+                access_before: 0x10,
+                access_after: 0x80,
+                layout_before: 3,
+                layout_after: 6,
+            },
+            crate::waits::TextureWait {
+                resource: 0xCAFE_BABE_2000,
+                sync_before: 0x80,
+                sync_after: 0x80,
+                access_before: 0x10,
+                access_after: 0x10,
+                layout_before: 3,
+                layout_after: 3,
+            },
+        ];
+        f.put_with(
+            BARRIER_GROUPS,
+            &[
+                1,
+                crate::waits::Asked::NONE.word(),
+                u64::from(crate::waits::COMPUTE),
+                tws.len() as u64,
+                0,
+            ],
+            &[bytes_of(tws.as_ptr(), tws.len())],
+        );
+        let s = std::mem::take(&mut f.words);
+        let len = (s[0] >> 16) as usize;
+        assert_eq!(s[0] & 0xffff, BARRIER_GROUPS);
+        let w = &s[1..1 + len];
+        assert_eq!(w[0], 1);
+        assert_eq!(w[1], crate::waits::Asked::NONE.word());
+        assert_eq!(w[2], u64::from(crate::waits::COMPUTE));
+        assert_eq!(w[3], 2);
+        assert_eq!(w[4], 0);
+        let tex_count = w[3] as usize;
+        let ptr = at::<crate::waits::TextureWait>(w, 5, tex_count);
+        let decoded = unsafe { std::slice::from_raw_parts(ptr, tex_count) };
+        assert_eq!(decoded, &tws);
     }
 }

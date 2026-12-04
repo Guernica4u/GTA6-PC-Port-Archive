@@ -5231,6 +5231,36 @@ impl HostList {
         }
     }
 
+    /// As [`HostList::move_copy`], using a barrier-supplied before hint when
+    /// this copy has not yet been touched in the current command list.
+    pub(crate) fn barrier_move(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        before_hint: u32,
+        wanted: u32,
+    ) -> (u32, u32) {
+        let flags = copy.flags();
+        let before_hint = legal_for(flags, before_hint);
+        let wanted = legal_for(flags, wanted);
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((before_hint, wanted, copy));
+                if before_hint != wanted {
+                    self.changed_something();
+                }
+                (before_hint, wanted)
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.changed_something();
+                }
+                (before, wanted)
+            }
+        }
+    }
+
     /// The host texture of title texture `resource` and the state this
     /// list has it in now, if the list uses it.
     #[cfg(feature = "diagnostics")]
@@ -9748,6 +9778,22 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+pub(crate) fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer (or null for global); the barrier never releases it.
+                pResource: match resource {
+                    Some(r) => unsafe { std::mem::transmute_copy(r) },
+                    None => std::mem::ManuallyDrop::new(None),
+                },
             }),
         },
     }

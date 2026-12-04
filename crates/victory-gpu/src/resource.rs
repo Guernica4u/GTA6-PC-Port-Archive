@@ -1199,7 +1199,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 #[cfg(windows)]
-type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -1736,6 +1736,16 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         r.host.used.store(now, Relaxed);
     }
     made.clone()
+}
+
+/// The host copy and optional colour twin of title texture `this` if already
+/// made, without allocating a host copy on miss.
+#[cfg(windows)]
+pub(crate) fn hosted_if_made(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
