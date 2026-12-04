@@ -138,9 +138,12 @@ enum Command {
         /// Those made before too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only the pipelines earlier runs drew with (plus compute pipelines preloaded at boot).
         #[arg(long)]
         used: bool,
+        /// Only the pipelines listed in this newline-delimited file of 32-hex keys.
+        #[arg(long)]
+        route_file: Option<PathBuf>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -244,8 +247,9 @@ fn main() -> Result<()> {
             limit,
             again,
             used,
+            route_file,
             these,
-        } => warm::run(jobs, limit, again, used, these),
+        } => warm::run(jobs, limit, again, used, route_file, these),
         Command::Run {
             exe,
             unimplemented,
