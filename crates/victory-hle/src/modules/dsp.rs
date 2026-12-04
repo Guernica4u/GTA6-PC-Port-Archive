@@ -34,7 +34,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -188,12 +188,14 @@ pub(crate) struct Stream {
 
 /// What a stream shares with the DSP thread ([`dsp_thread`]): the status
 /// block the title polls (where activation told it), and the convolution
-/// for the shapes [`conv`] knows (`convolves`). Deactivation takes the
+/// for the shapes [`conv`] knows (`convolves`). Deactivation sets
+/// `stopped`, so the stream's queued commands skip their work, then takes the
 /// convolution out under its lock, so a command the thread runs after that
 /// writes nothing into the title's buffers.
 pub(crate) struct Shared {
     status: UnsafeCell<Status>,
     convolves: bool,
+    stopped: AtomicBool,
     conv: Mutex<Option<conv::Convolver>>,
 }
 
@@ -239,7 +241,9 @@ unsafe impl Send for Job {}
 
 impl Job {
     fn run(self) {
-        {
+        // A stream being deactivated: its queue drains without the work, so
+        // deactivation waits for at most the command running now.
+        if !self.shared.stopped.load(Ordering::Acquire) {
             let mut conv = self.shared.conv.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(conv) = conv.as_mut() {
                 let mut scratch = Vec::new();
@@ -510,6 +514,7 @@ pub(crate) extern "system" fn XDspActivate(
                 result: S_OK,
             }),
             convolves: conv.is_some(),
+            stopped: AtomicBool::new(false),
             conv: Mutex::new(conv),
         }),
     });
@@ -528,8 +533,9 @@ pub(crate) extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
     // A command of its own the DSP thread runs from now on writes nothing:
-    // the title may free or reuse its buffers (one running now finishes
-    // first, well under a millisecond).
+    // the title may free or reuse its buffers. Queued ones skip their work;
+    // one running now finishes first, well under a millisecond.
+    stream.shared.stopped.store(true, Ordering::Release);
     stream
         .shared
         .conv
@@ -1153,6 +1159,53 @@ pub(crate) mod conv {
             assert!(y.iter().all(|v| v.is_finite()));
             assert_eq!(XDspDeactivate(stream), S_OK);
             assert_eq!(XDspDisconnect(dsp), S_OK);
+        }
+
+        /// A command of a stopped stream skips its work without taking the
+        /// stream's lock, so deactivation waits for the command running at
+        /// most, not for the stream's whole queue (each command of which
+        /// would otherwise take the lock in turn).
+        #[test]
+        fn a_stopped_streams_commands_do_not_wait_for_its_lock() {
+            use super::super::*;
+            let shared = Arc::new(Shared {
+                status: UnsafeCell::new(Status {
+                    submitted: 1,
+                    completed: 0,
+                    reserved: 0,
+                    result: S_OK,
+                }),
+                convolves: true,
+                stopped: AtomicBool::new(false),
+                conv: Mutex::new(Convolver::new(&laid_out(&[1.0, 1.0]))),
+            });
+            let held = shared.conv.lock().unwrap();
+            shared.stopped.store(true, Ordering::Release);
+            let mut y = vec![9f32; N];
+            let job = Job {
+                shared: shared.clone(),
+                input: Some(vec![0.5f32; N].into()),
+                output: y.as_mut_ptr(),
+                samples: N,
+                gains: [1.0, 1.0],
+                ticket: 1,
+            };
+            let ran = std::thread::spawn(move || job.run());
+            let began = std::time::Instant::now();
+            // SAFETY: the shared status block.
+            while unsafe { std::ptr::read_volatile(&raw const (*shared.status()).completed) } != 1 {
+                assert!(
+                    began.elapsed().as_secs() < 5,
+                    "the command waited for the lock"
+                );
+                std::thread::yield_now();
+            }
+            ran.join().unwrap();
+            drop(held);
+            assert!(
+                y.iter().all(|&v| v == 9.0),
+                "a stopped stream's command wrote"
+            );
         }
 
         /// A response as the layout reads them says nothing; one with sound in
