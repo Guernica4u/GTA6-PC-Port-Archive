@@ -356,7 +356,11 @@ fn decode_with_packing(
         if bc == 7 && _packed && std::arch::is_x86_feature_detected!("bmi2") {
             #[cfg(test)]
             PACKED_BC7_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return packed_bc7(records.chunks_exact(stride), dst.chunks_exact_mut(block), tables);
+            return packed_bc7(
+                records.chunks_exact(stride),
+                dst.chunks_exact_mut(block),
+                tables,
+            );
         }
         // SAFETY: `fast` is only passed after `accelerated` asked the CPU.
         return unsafe { x86::blocks(bc, &records, stride, dst, block, tables) };
@@ -3130,7 +3134,6 @@ fn packed_bc7<'a>(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
 
@@ -3139,8 +3142,14 @@ mod tests {
     #[ignore = "explicit paired current-upstream BC7 audit"]
     fn prc_bc7_current_simd_paired() {
         use std::{hint::black_box, time::Instant};
-        assert!(accelerated() && std::arch::is_x86_feature_detected!("bmi2"), "AVX2/SSE4.1/SSSE3/BMI2 required");
-        let blocks = std::env::var("PRC_BC7_BLOCKS").unwrap_or("8".into()).parse::<usize>().unwrap();
+        assert!(
+            accelerated() && std::arch::is_x86_feature_detected!("bmi2"),
+            "AVX2/SSE4.1/SSSE3/BMI2 required"
+        );
+        let blocks = std::env::var("PRC_BC7_BLOCKS")
+            .unwrap_or("8".into())
+            .parse::<usize>()
+            .unwrap();
         assert!(matches!(blocks, 4 | 8));
         let widths = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
         let packed = |t: &Tables, records: &[u8], dst: &mut [u8]| {
@@ -3156,7 +3165,12 @@ mod tests {
         let bytes = include_bytes!("bcpack-tables.bin");
         for dictionary in [false, true] {
             let t = Tables::parse_with(bytes, dictionary).unwrap();
-            let codes: Vec<_> = t.ctrl7.iter().enumerate().filter_map(|(i, &v)| (v != 0).then_some(i)).collect();
+            let codes: Vec<_> = t
+                .ctrl7
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != 0).then_some(i))
+                .collect();
             assert_eq!(codes.len(), 285);
             for rounds in [4, 32, 256] {
                 let n = rounds * codes.len();
@@ -3171,21 +3185,33 @@ mod tests {
                 scalar(&t, &records, &mut want).unwrap();
                 let mut got = vec![0u8; n * 16];
                 for arm in [0, 1] {
-                    if arm == 0 { simd(&t, &records, &mut got).unwrap(); }
-                    else { packed(&t, &records, &mut got).unwrap(); }
+                    if arm == 0 {
+                        simd(&t, &records, &mut got).unwrap();
+                    } else {
+                        packed(&t, &records, &mut got).unwrap();
+                    }
                     assert_eq!(got, want, "dictionary={dictionary}, arm={arm}, n={n}");
                 }
                 for block in 0..blocks {
-                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let order = if block % 2 == 0 {
+                        [0, 1, 1, 0]
+                    } else {
+                        [1, 0, 0, 1]
+                    };
                     let mut ns = [0u128; 4];
                     for (i, arm) in order.into_iter().enumerate() {
                         let start = Instant::now();
-                        if arm == 0 { simd(&t, black_box(&records), black_box(&mut got)).unwrap(); }
-                        else { packed(&t, black_box(&records), black_box(&mut got)).unwrap(); }
+                        if arm == 0 {
+                            simd(&t, black_box(&records), black_box(&mut got)).unwrap();
+                        } else {
+                            packed(&t, black_box(&records), black_box(&mut got)).unwrap();
+                        }
                         ns[i] = start.elapsed().as_nanos();
                         assert_eq!(got, want, "dictionary={dictionary}, arm={arm}, n={n}");
                     }
-                    println!("PRC_BC7_PAIRED scope=pack dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                    println!(
+                        "PRC_BC7_PAIRED scope=pack dictionary={dictionary} count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                    );
                 }
             }
         }
@@ -3204,20 +3230,28 @@ mod tests {
             candidate(&mut got);
             assert_eq!(got, want);
             for block in 0..blocks {
-                let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                let order = if block % 2 == 0 {
+                    [0, 1, 1, 0]
+                } else {
+                    [1, 0, 0, 1]
+                };
                 let mut ns = [0u128; 4];
                 for (i, arm) in order.into_iter().enumerate() {
                     let start = Instant::now();
-                    if arm == 0 { decode_with(7, black_box(&input), black_box(&mut got), &t, true).unwrap(); }
-                    else { candidate(black_box(&mut got)); }
+                    if arm == 0 {
+                        decode_with(7, black_box(&input), black_box(&mut got), &t, true).unwrap();
+                    } else {
+                        candidate(black_box(&mut got));
+                    }
                     ns[i] = start.elapsed().as_nanos();
                     assert_eq!(got, want, "decode arm={arm}, n={n}");
                 }
-                println!("PRC_BC7_PAIRED scope=decode dictionary=synthetic count={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                println!(
+                    "PRC_BC7_PAIRED scope=decode dictionary=synthetic count={n} block={block} order={order:?} ns={ns:?} oracle=exact"
+                );
             }
         }
     }
-
 
     #[test]
     fn the_shipped_tables_parse() {
@@ -3564,7 +3598,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "explicit process-level BC7 production switch test"]
@@ -3591,7 +3624,10 @@ mod tests {
         let truncated = &input[..input.len() / 2];
         got.fill(0);
         want.fill(0);
-        assert_eq!(decode(7, truncated, &mut got, &t), decode_with(7, truncated, &mut want, &t, false));
+        assert_eq!(
+            decode(7, truncated, &mut got, &t),
+            decode_with(7, truncated, &mut want, &t, false)
+        );
         assert_eq!(got, want);
         println!("PRC_BC7_ACTIVATION packed={activated} oracle=exact");
     }
