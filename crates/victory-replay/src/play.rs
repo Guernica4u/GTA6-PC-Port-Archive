@@ -30,6 +30,7 @@ use super::wire::{
     self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+pub mod check;
 pub mod diverge;
 pub mod look;
 mod merge;
