@@ -239,6 +239,26 @@ float cached_interior_at(float2 uv, float ref_z) {
     return wsum > 0.0 ? saturate(isum / wsum) : 0.0;
 }
 
+// `VICTORY_AMBIENT_WINDOW_AIR`: how much of the view is indoors (exact
+// stencil), on a 16x9 grid. With the camera in a room, columns that see the
+// outdoors through a window still hold the room's air in front of the glass;
+// the volume passes bound them like the room.
+float view_interior_share() {
+    if (!stencil_cache_ready()) return 0.0;
+    float sum = 0.0;
+    for (int y = 0; y < 9; y++) {
+        for (int x = 0; x < 16; x++) {
+            int2 c = int2((float2(x, y) + 0.5) / float2(16.0, 9.0) * float2(CACHED_W, CACHED_H));
+            sum += (cached_signed_z_at(c) < 0.0) ? 1.0 : 0.0;
+        }
+    }
+    return sum / 144.0;
+}
+
+float window_air_weight(float share) {
+    return extra_u != 0u ? smoothstep(0.45, 0.75, share) : 0.0;
+}
+
 // 3x3 column interior summary for 3D volume/froxel passes (alpha & air).
 float cached_col_interior(float2 uv) {
     if (!stencil_cache_ready()) return 0.0;
@@ -1288,6 +1308,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 RWTexture3D<float3> alpha_light : register(u0);
 groupshared float gs_alpha_sky;
 groupshared float3 gs_alpha_room;
+groupshared float gs_alpha_indoors;
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 4, 2)]
@@ -1301,6 +1322,7 @@ void bound_alpha_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         gs_alpha_sky = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
         gs_alpha_room = room_bounce_base();
+        gs_alpha_indoors = window_air_weight(view_interior_share());
     }
     GroupMemoryBarrierWithGroupSync();
     uint w, h, d;
@@ -1319,6 +1341,7 @@ void bound_alpha_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool has_st = stencil_cache_ready();
     float col_int = has_st ? cached_col_interior(uv) : 0.0;
     float int_w = has_st ? smoothstep(0.25, 0.65, col_int) : 0.0;
+    if (has_st) int_w = max(int_w, gs_alpha_indoors);
     // When exact interior stencil is cached, leave exterior/underwater/sky
     // froxels 100% untouched so underwater or night scenes never get 32x16
     // blocky dark squares from low sky/diffuse readings.
@@ -1396,10 +1419,13 @@ void bound_alpha_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 // Interior-gated 3D air inscattering clamp (`CS_AccumulateLocalLightInscatteringVolume`):
 // prevents sky-colored haze veil inside rooms without touching outdoor godrays.
 RWTexture3D<float3> scattered : register(u0);
+groupshared float gs_air_indoors;
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 2)]
-void clear_air_ext(uint3 at : SV_DispatchThreadID) {
+void clear_air_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) gs_air_indoors = window_air_weight(view_interior_share());
+    GroupMemoryBarrierWithGroupSync();
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
@@ -1408,6 +1434,7 @@ void clear_air_ext(uint3 at : SV_DispatchThreadID) {
     bool has_st = stencil_cache_ready();
     float col_int = has_st ? cached_col_interior(uv) : 0.0;
     float int_w = has_st ? smoothstep(0.25, 0.65, col_int) : 1.0;
+    if (has_st) int_w = max(int_w, gs_air_indoors);
     // Only act on interior columns when stencil cache is active, leaving
     // outdoor atmosphere, underwater scattering, and volumetric sunlight rays 100% untouched.
     if (has_st && int_w <= 0.0) return;
