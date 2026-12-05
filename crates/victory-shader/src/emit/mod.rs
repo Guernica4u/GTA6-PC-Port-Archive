@@ -94,6 +94,7 @@
 
 pub(crate) use victory_dxil::bitcode;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod cube_array_tests;
 #[cfg(all(test, windows))]

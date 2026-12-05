@@ -2467,3 +2467,5 @@ fn v_cndmask_b32_sdwa_and_dpp_do_not_propagate_stale_f16_vals() {
         assert_eq!(got, 1.0f32.to_bits(), "{backend}: v_cndmask_b32_dpp f16 lane 0");
     });
 }
+
+mod cost_checks;

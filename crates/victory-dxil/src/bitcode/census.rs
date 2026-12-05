@@ -57,8 +57,27 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
+thread_local! {
+    /// Whether this thread counts the modules it writes ([`counting`]).
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread counting the modules it writes (see [`take`]),
+/// as `VICTORY_SHADER_CENSUS` does for the whole process: a test asks a
+/// translation's cost this way without setting the process's environment.
+pub fn counting<R>(f: impl FnOnce() -> R) -> R {
+    let old = COUNTING.replace(true);
+    let r = f();
+    COUNTING.set(old);
+    r
+}
+
+/// Whether modules are counted (`VICTORY_SHADER_CENSUS` set, or this thread
+/// counts them for a test, [`counting`]).
 pub fn enabled() -> bool {
+    if COUNTING.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
 }
