@@ -16,7 +16,9 @@
 //! 2. Uses full 512-bit AVX-512 (`avx512f`) on Zen 5 / AVX-512 hosts to process
 //!    16 entities per iteration with native hardware `_mm512_mask_compressstoreu_*`
 //!    (zero 8 KiB permutation LUT loads, zero `VPERMPS`, zero stores on culled
-//!    chunks).
+//!    chunks). The kernels are dispatched only when `avx2` and `fma` are present
+//!    as well, because an odd trailing chunk runs the AVX2 kernel inside them
+//!    (`avx512_spatial_cull_allowed`).
 //! 3. On AVX2+FMA hosts (and for an odd trailing chunk), skips output writes
 //!    completely when the 8-lane match mask is zero and scatters only active
 //!    lanes via `trailing_zeros()`.
@@ -40,6 +42,15 @@ pub(crate) const SPATIAL_SEGMENT_CULL_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xc0, 0x00,
     0x00, 0x00, 0xc5, 0x78, 0x29, 0xbc, 0x24, 0xb0, 0x00, 0x00, 0x00, 0xc5,
 ];
+
+/// Whether the AVX-512 spatial cull kernels may run. Either gets an odd trailing
+/// 8-entity chunk from the `avx2,fma` kernel, so AVX-512F alone is not enough:
+/// this call's `target_feature` contract needs the AVX2 and FMA features to be
+/// present too (an AVX-512F-only CPU does not imply them).
+#[cfg(target_arch = "x86_64")]
+fn avx512_spatial_cull_allowed(avx512f: bool, avx2: bool, fma: bool) -> bool {
+    avx512f && avx2 && fma
+}
 
 /// Title SoA spatial grid descriptor passed in `r9`.
 #[repr(C)]
@@ -127,10 +138,37 @@ unsafe fn spatial_radius_cull_avx512(
     }
 
     if chunk < end_chunk {
-        // Handle the single odd trailing 8-entity chunk with AVX2+FMA.
-        // SAFETY: `avx512f` implies `avx2` and `fma` on x86-64.
-        out_pos = unsafe {
-            spatial_radius_cull_avx2(out_indices, out_dist_sq, out_pos, grid, chunk, end_chunk, center)
+        // Handle the single odd trailing 8-entity chunk with AVX2+FMA. The
+        // dispatch above already requires `avx2 && fma`, but check again here:
+        // this function's own `target_feature` contract says nothing about the
+        // AVX2 kernel it would call, and a direct caller (the tests) or a future
+        // change to the dispatch must not run that kernel without its features.
+        out_pos = if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe {
+                spatial_radius_cull_avx2(
+                    out_indices,
+                    out_dist_sq,
+                    out_pos,
+                    grid,
+                    chunk,
+                    end_chunk,
+                    center,
+                )
+            }
+        } else {
+            unsafe {
+                spatial_radius_cull_scalar(
+                    out_indices,
+                    out_dist_sq,
+                    out_pos,
+                    grid,
+                    chunk,
+                    end_chunk,
+                    center,
+                )
+            }
         };
     }
 
@@ -260,7 +298,11 @@ pub extern "win64" fn recomp_spatial_radius_cull(
         let c = *center;
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if avx512_spatial_cull_allowed(
+                std::arch::is_x86_feature_detected!("avx512f"),
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("fma"),
+            ) {
                 return spatial_radius_cull_avx512(
                     out_indices,
                     out_dist_sq,
@@ -393,17 +435,37 @@ unsafe fn spatial_segment_cull_avx512(
     }
 
     if chunk < end_chunk {
-        out_pos = unsafe {
-            spatial_segment_cull_avx2(
-                out_indices,
-                out_dist_sq,
-                out_pos,
-                grid,
-                chunk,
-                end_chunk,
-                seg_start,
-                seg_end,
-            )
+        // The odd trailing 8-entity chunk is the AVX2 kernel's: its `avx2,fma`
+        // contract is rechecked here so this function is sound even when called
+        // directly (the dispatch above also requires those features).
+        out_pos = if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe {
+                spatial_segment_cull_avx2(
+                    out_indices,
+                    out_dist_sq,
+                    out_pos,
+                    grid,
+                    chunk,
+                    end_chunk,
+                    seg_start,
+                    seg_end,
+                )
+            }
+        } else {
+            unsafe {
+                spatial_segment_cull_scalar(
+                    out_indices,
+                    out_dist_sq,
+                    out_pos,
+                    grid,
+                    chunk,
+                    end_chunk,
+                    seg_start,
+                    seg_end,
+                )
+            }
         };
     }
 
@@ -565,7 +627,11 @@ pub extern "win64" fn recomp_spatial_segment_cull(
         let b = *seg_end;
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f") {
+            if avx512_spatial_cull_allowed(
+                std::arch::is_x86_feature_detected!("avx512f"),
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("fma"),
+            ) {
                 return spatial_segment_cull_avx512(
                     out_indices,
                     out_dist_sq,
@@ -891,9 +957,16 @@ mod tests {
                     }
                 }
 
-                // Explicitly test the 16-wide AVX-512 path on capable hosts.
+                // Explicitly test the 16-wide AVX-512 path on capable hosts
+                // (the same features its trailing-chunk call needs).
                 #[cfg(target_arch = "x86_64")]
-                if start_chunk < end_chunk && std::arch::is_x86_feature_detected!("avx512f") {
+                if start_chunk < end_chunk
+                    && avx512_spatial_cull_allowed(
+                        std::arch::is_x86_feature_detected!("avx512f"),
+                        std::arch::is_x86_feature_detected!("avx2"),
+                        std::arch::is_x86_feature_detected!("fma"),
+                    )
+                {
                     let mut avx512_idx = vec![0xdead_beefu32; cap + 16];
                     let mut avx512_d2 = vec![-1.0f32; cap + 16];
                     let avx512_end = unsafe {
@@ -945,5 +1018,19 @@ mod tests {
         assert_eq!(empty_end, 5);
         assert_eq!(empty_idx[5], 0xdead_beef);
         assert_eq!(empty_d2[5].to_bits(), (-1.0f32).to_bits());
+    }
+
+    /// The AVX-512 kernels process 16-wide chunks but hand an odd trailing
+    /// 8-entity chunk to the `avx2,fma` kernel: the dispatch predicate must ask
+    /// for all three features, or that call breaks its `target_feature`
+    /// contract.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_spatial_cull_allowed_needs_avx2_and_fma_too() {
+        assert!(avx512_spatial_cull_allowed(true, true, true));
+        assert!(!avx512_spatial_cull_allowed(true, true, false));
+        assert!(!avx512_spatial_cull_allowed(true, false, true));
+        assert!(!avx512_spatial_cull_allowed(false, true, true));
+        assert!(!avx512_spatial_cull_allowed(false, false, false));
     }
 }
