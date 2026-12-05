@@ -1235,6 +1235,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit native WARP validation"]
     fn gpudetile_production_prepared_copy_exact_and_paired() {
         use std::time::Instant;
         assert!(enabled(), "run with VICTORY_GPU_DETILE=1");
@@ -1350,6 +1351,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicit native WARP validation"]
     fn gpudetile_exhaustive_byte_exact_warp_and_hardware() {
         let mut warp = TestGpu::open(true).expect("WARP D3D12 adapter");
         run_exhaustive_matrix(&mut warp);
