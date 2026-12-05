@@ -42,12 +42,23 @@
 //! 4096 from `directionalShadowQuality`); `VICTORY_SHADOW_CASCADES` caps the
 //! cascades it draws (the title's 4); `VICTORY_SHADOW_DIST=low` puts both
 //! shadow distances at 0; `VICTORY_LOW_VOLUMETRIC=1` pins the
-//! volumetric/reflection map to 128 px and 7 mips; `VICTORY_TREE_TESS=0`
-//! turns tree tessellation off; `VICTORY_ITER_TIER=0` puts the subsystem
+//! volumetric/reflection map to 128 px and 7 mips; `VICTORY_TREE_TESS=1`
+//! turns tree tessellation off; `VICTORY_ITER_TIER=1` puts the subsystem
 //! iteration-count tier at its lowest; `VICTORY_WORLD_DIST_SCALE` scales the
 //! squared world LOD0/LOD1/LOD2 distances, so lower models and their pop come
-//! nearer. For `VICTORY_TREE_TESS` and `VICTORY_ITER_TIER` the 0 *is* the
-//! switch (xmem's spelling), not "off".
+//! nearer. The two switches with no value of their own are asked for as
+//! `1`/`on` (`true`, `yes` as well) and left to the title as unset, `0`/`off`
+//! (`false`, `no` as well): xmem's `=0` spelling for `VICTORY_TREE_TESS` and
+//! `VICTORY_ITER_TIER` is not this tree's.
+//!
+//! Two of them need care. `VICTORY_ITER_TIER`'s site reads the settings member
+//! `VICTORY_TITLE_QUALITY` offers as `hairQuality` (`[rsi+0x60]`), so the two
+//! are refused together, with a warning, rather than one silently dropping
+//! what the other stored ([`iter_tier_hair_quality`]). `VICTORY_WORLD_DIST_SCALE`'s
+//! site keeps the title's `xmm0` as it found it (see
+//! [`world_dist_scale_code`]): the title's code there does, and nothing
+//! proves it dead past the site. Everything else these switches do is still
+//! to be checked in game on 1.0.2.1 (`VICTORY_ITER_TIER` in particular).
 
 use crate::frame_rate::Patched;
 use crate::resolution::Site;
@@ -172,7 +183,10 @@ pub(crate) const TREE_TESS_CALL: Site = Site {
 };
 
 /// +0x2243767: `mov ecx, [rsi+0x60] ; mov edx, [rsi+0xd0] ; call` (the
-/// subsystem iteration-count tier).
+/// subsystem iteration-count tier). The first read is the settings member
+/// `crate::title_quality::HAIR_QUALITY` (`hairQuality`) too: the patch would
+/// drop what `VICTORY_TITLE_QUALITY` stores there, so the two switches are
+/// refused together ([`iter_tier_hair_quality`]).
 pub(crate) const SUBSYSTEM_ITER_TIER: Site = Site {
     at: 0x2243767,
     what: "subsystem iteration-count tier",
@@ -184,13 +198,15 @@ pub(crate) const SUBSYSTEM_ITER_TIER: Site = Site {
 };
 
 /// The table the squared world LOD0/LOD1/LOD2 distances are read from (three
-/// f32 there; the replacement's 16-byte load reads the fourth along with
-/// them and never uses it).
+/// f32 there; the replacement's 16-byte operands read the fourth along with
+/// them and never use it).
 const WORLD_LOD_TABLE_RVA: usize = 0x7453e24;
 
 /// +0x4fd06cb: the three squared world LOD distances: each read from
 /// [`WORLD_LOD_TABLE_RVA`], squared, multiplied by the input in `xmm0` and
-/// stored to `[rax]`, `[rax+4]`, `[rax+8]`.
+/// stored to `[rax]`, `[rax+4]`, `[rax+8]`. The title's code there reads
+/// `xmm0` and writes only `xmm1` and `rax`; [`world_dist_scale_code`] keeps
+/// it that way.
 pub(crate) const WORLD_LOD_DIST_SCALE: Site = Site {
     at: 0x4fd06cb,
     what: "world LOD distance scale",
@@ -327,20 +343,31 @@ fn iter_tier_low_code() -> Vec<u8> {
 }
 
 /// What goes at [`WORLD_LOD_DIST_SCALE`] (65 bytes) for `scale`: the three
-/// squared LOD distances read as one 16-byte load, squared, multiplied by
-/// `scale * scale` (broadcast) and by the input the title passes in `xmm0`,
-/// then stored to `[rax]`, `[rax+4]` and `[rax+8]`.
+/// squared LOD distances, read as the memory operand of the multiplies (16
+/// bytes at a time, as the title's code reads them), multiplied by
+/// `scale * scale` (built in `xmm1` and broadcast) and by the input the title
+/// passes in `xmm0`, then stored to `[rax]`, `[rax+4]` and `[rax+8]`.
+///
+/// `xmm0` is read, never written: the title's code there keeps it (only
+/// `xmm1` and `rax` change, both of which it overwrites itself), and nothing
+/// shows it dead past the site. The table is the memory operand of the
+/// multiplies: VEX-encoded instructions take unaligned operands, and the
+/// table (`WORLD_LOD_TABLE_RVA`) is not 16-byte aligned. The two multiplies
+/// by the table are factor * t, then * t again: factor * t * t, without a
+/// second register for the table.
 fn world_dist_scale_code(scale: f32) -> Vec<u8> {
-    let table_disp = (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32;
     let mut code = Vec::with_capacity(WORLD_LOD_DIST_SCALE.bytes.len());
     code.push(0xb8); // mov eax, scale * scale
     code.extend_from_slice(&(scale * scale).to_bits().to_le_bytes());
     code.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
-    code.extend_from_slice(&[0xc5, 0xfa, 0x59, 0xc1]); // vmulss xmm0, xmm0, xmm1
-    code.extend_from_slice(&[0xc5, 0xf8, 0xc6, 0xc0, 0x00]); // vshufps xmm0, xmm0, xmm0, 0
-    code.extend_from_slice(&[0xc5, 0xf8, 0x10, 0x0d]); // vmovups xmm1, [rip+table]
-    code.extend_from_slice(&table_disp.to_le_bytes());
-    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc9]); // vmulps xmm1, xmm1, xmm1
+    code.extend_from_slice(&[0xc5, 0xf0, 0xc6, 0xc9, 0x00]); // vshufps xmm1, xmm1, xmm1, 0
+    // (Each 8 bytes: `vmulps xmm1, xmm1, [rip+table]`; the displacement counts
+    // from the end of the instruction.)
+    for at in [14usize, 22] {
+        let disp = (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + at + 8) as i64) as i32;
+        code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0x0d]);
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
     code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
     code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
     code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
@@ -406,6 +433,41 @@ fn asked_switch<T>(var: &str, expected: &str, parse: impl Fn(&str) -> Option<T>)
     value
 }
 
+/// What a switch that has no value of its own says: `Some(true)` for on
+/// (`1`, `on`, `true`, `yes`), `Some(false)` for off (`0`, `off`, `false`,
+/// `no`, empty), `None` for anything else.
+fn toggle(spec: &str) -> Option<bool> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" | "" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `var`, a switch with no value of its own, asks for its patch: on
+/// as `1`/`on` (`true`, `yes` as well, [`toggle`]); unset or off leaves the
+/// title's own. Another value is said why and left alone.
+fn asked_toggle(var: &str) -> bool {
+    let Some(spec) = std::env::var(var).ok() else { return false };
+    match toggle(&spec) {
+        Some(on) => on,
+        None => {
+            eprintln!(
+                "VIctory: {var}={spec}: expected 1/on to enable, or 0/off to leave it as the title has it"
+            );
+            false
+        }
+    }
+}
+
+/// The level `VICTORY_TITLE_QUALITY` asks for the settings member
+/// [`crate::title_quality::HAIR_QUALITY`] (the title's `hairQuality`), if it
+/// asks for it: [`SUBSYSTEM_ITER_TIER`]'s site reads that same member
+/// (`[rsi+0x60]`), so the two switches are refused together then.
+fn iter_tier_hair_quality() -> Option<u32> {
+    crate::title_quality::asked_level(crate::title_quality::HAIR_QUALITY)
+}
+
 /// `VICTORY_LOW_SHADOWS=<n>`: 512, 768, 1024, 1280, 1536 or 2048, the
 /// resolution forced on the sun's shadow map.
 fn low_shadows(spec: &str) -> Option<(u32, Vec<u8>)> {
@@ -435,23 +497,6 @@ fn low_volumetric(spec: &str) -> Option<Vec<u8>> {
         "1" | "on" | "low" | "128" | "true"
     )
     .then(low_volumetric_code)
-}
-
-/// `VICTORY_TREE_TESS=0` (`off`, `false` or `no` as well): tree tessellation
-/// off.
-fn tree_tess_off(spec: &str) -> Option<Vec<u8>> {
-    matches!(
-        spec.trim().to_ascii_lowercase().as_str(),
-        "0" | "off" | "false" | "no"
-    )
-    .then(tree_tess_off_code)
-}
-
-/// `VICTORY_ITER_TIER=0` (`low` or `off` as well): the subsystem
-/// iteration-count tier at its lowest.
-fn iter_tier_low(spec: &str) -> Option<Vec<u8>> {
-    matches!(spec.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off")
-        .then(iter_tier_low_code)
 }
 
 /// `VICTORY_WORLD_DIST_SCALE=<s>`, 0.05 to 1.0: the squared world LOD0/LOD1/
@@ -559,11 +604,30 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(code) = asked_switch("VICTORY_LOW_VOLUMETRIC", "1 or on", low_volumetric) {
         asked.push((&VOLUMETRIC_RES, code, "128px/7mips".into(), Vec::new()));
     }
-    if let Some(code) = asked_switch("VICTORY_TREE_TESS", "0 or off", tree_tess_off) {
-        asked.push((&TREE_TESS_CALL, code, "off".into(), Vec::new()));
+    if asked_toggle("VICTORY_TREE_TESS") {
+        asked.push((&TREE_TESS_CALL, tree_tess_off_code(), "off".into(), Vec::new()));
     }
-    if let Some(code) = asked_switch("VICTORY_ITER_TIER", "0 or low", iter_tier_low) {
-        asked.push((&SUBSYSTEM_ITER_TIER, code, "0".into(), Vec::new()));
+    // (Refused when `VICTORY_TITLE_QUALITY` sets the same settings member the
+    // site reads: see [`iter_tier_hair_quality`].)
+    if asked_toggle("VICTORY_ITER_TIER") {
+        match iter_tier_hair_quality() {
+            Some(level) => {
+                let site = format!("{:#x}", SUBSYSTEM_ITER_TIER.at);
+                let why =
+                    "VICTORY_TITLE_QUALITY asks for hairQuality, the settings member this site reads";
+                eprintln!(
+                    "VIctory: VICTORY_ITER_TIER: not patched: {why} (hairQuality={level}); \
+                     drop one of the two switches"
+                );
+                tracing::warn!(site = %site, why, "detail: not patched");
+            }
+            None => asked.push((
+                &SUBSYSTEM_ITER_TIER,
+                iter_tier_low_code(),
+                "0".into(),
+                Vec::new(),
+            )),
+        }
     }
     if let Some((scale, code)) =
         asked_switch("VICTORY_WORLD_DIST_SCALE", "0.05 to 1.0", world_dist_scale)
@@ -698,19 +762,16 @@ mod tests {
         for spec in ["0", "off", "2", ""] {
             assert_eq!(low_volumetric(spec), None, "{spec}");
         }
-        // TREE_TESS: 0/off/false/no are the switch, not "off".
-        for spec in ["0", "off", "false", "no", " FALSE "] {
-            assert!(tree_tess_off(spec).is_some(), "{spec}");
+        // TREE_TESS and ITER_TIER have no value of their own: 1/on (and true,
+        // yes) turns theirs on, 0/off (and false, no) leaves the title's own.
+        for spec in ["1", "on", "true", "yes", " ON "] {
+            assert_eq!(toggle(spec), Some(true), "{spec}");
         }
-        for spec in ["1", "on", "true", ""] {
-            assert_eq!(tree_tess_off(spec), None, "{spec}");
+        for spec in ["0", "off", "false", "no", "", " OFF "] {
+            assert_eq!(toggle(spec), Some(false), "{spec}");
         }
-        // ITER_TIER: 0/low/off.
-        for spec in ["0", "low", "off", " Low "] {
-            assert!(iter_tier_low(spec).is_some(), "{spec}");
-        }
-        for spec in ["1", "high", ""] {
-            assert_eq!(iter_tier_low(spec), None, "{spec}");
+        for spec in ["2", "low", "high", "1.0"] {
+            assert_eq!(toggle(spec), None, "{spec}");
         }
         // WORLD_DIST_SCALE: 0.05 to 1.0, 1.0 allowed (xmem's docs), off for 0.
         for (spec, scale) in [("0.05", 0.05), ("0.5", 0.5), (" 1 ", 1.0)] {
@@ -774,32 +835,52 @@ mod tests {
     }
 
     #[test]
+    fn the_iter_tier_site_reads_the_member_title_quality_sets_as_hair_quality() {
+        // The site's first instruction is `mov ecx, [rsi+60h]`: the settings
+        // member `VICTORY_TITLE_QUALITY` offers as `hairQuality`. The two are
+        // refused together (apply_asked), so this coupling is stated twice and
+        // tested once.
+        assert_eq!(SUBSYSTEM_ITER_TIER.bytes[..3], [0x8b, 0x4e, 0x60]);
+        assert_eq!(crate::title_quality::HAIR_QUALITY, 0x60);
+    }
+
+    #[test]
     fn the_world_dist_scale_code_scales_the_tables_squares() {
         let code = world_dist_scale_code(0.5);
         assert_eq!(code.len(), WORLD_LOD_DIST_SCALE.bytes.len());
         assert_eq!(code[0], 0xb8, "mov eax, scale * scale");
         assert_eq!(f32::from_bits(u32::from_le_bytes(code[1..5].try_into().unwrap())), 0.25);
         assert_eq!(code[5..9], [0xc5, 0xf9, 0x6e, 0xc8], "vmovd xmm1, eax");
-        assert_eq!(code[9..13], [0xc5, 0xfa, 0x59, 0xc1], "vmulss xmm0, xmm0, xmm1");
-        assert_eq!(code[13..18], [0xc5, 0xf8, 0xc6, 0xc0, 0x00], "vshufps xmm0, xmm0, xmm0, 0");
-        assert_eq!(code[18..22], [0xc5, 0xf8, 0x10, 0x0d], "vmovups xmm1, [rip+table]");
-        // The displacement counts from the end of the 8-byte load, 26 bytes
-        // into the replacement, to the table.
-        let disp = i32::from_le_bytes(code[22..26].try_into().unwrap());
+        assert_eq!(code[9..14], [0xc5, 0xf0, 0xc6, 0xc9, 0x00], "vshufps xmm1, xmm1, xmm1, 0");
+        // The table twice, as the memory operand of the multiplies (factor * t,
+        // then * t): the displacements count from the end of each 8-byte
+        // instruction, to the table.
+        for (at, end) in [(14usize, 22usize), (22, 30)] {
+            assert_eq!(
+                code[at..at + 4],
+                [0xc5, 0xf0, 0x59, 0x0d],
+                "vmulps xmm1, xmm1, [rip+table]"
+            );
+            let disp = i32::from_le_bytes(code[at + 4..at + 8].try_into().unwrap());
+            assert_eq!(
+                (WORLD_LOD_DIST_SCALE.at as i64 + end as i64 + i64::from(disp)) as usize,
+                WORLD_LOD_TABLE_RVA
+            );
+        }
+        assert_eq!(code[30..34], [0xc5, 0xf0, 0x59, 0xc8], "vmulps xmm1, xmm1, xmm0");
         assert_eq!(
-            (WORLD_LOD_DIST_SCALE.at as i64 + 26 + i64::from(disp)) as usize,
-            WORLD_LOD_TABLE_RVA
-        );
-        assert_eq!(
-            code[26..48],
+            code[34..48],
             [
-                0xc5, 0xf0, 0x59, 0xc9, // vmulps xmm1, xmm1, xmm1
-                0xc5, 0xf0, 0x59, 0xc8, // vmulps xmm1, xmm1, xmm0
                 0x48, 0x8b, 0x07, // mov rax, [rdi]
                 0xc5, 0xf8, 0x13, 0x08, // vmovlps [rax], xmm1
                 0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02, // vextractps [rax+8], xmm1, 2
             ]
         );
         assert!(code[48..].iter().all(|&b| b == 0x90), "the rest nops");
+        // `xmm0` is read once (the last multiply, which writes `xmm1`) and is
+        // never a destination: every one of the 48 bytes of code above is
+        // pinned, and none of them writes `xmm0` (the title's code there keeps
+        // it; only `xmm1` and `rax` change, as they do there).
+        assert_eq!(code.windows(4).filter(|w| *w == [0xc5, 0xf0, 0x59, 0xc8]).count(), 1);
     }
 }

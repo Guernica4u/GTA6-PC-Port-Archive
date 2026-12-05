@@ -45,13 +45,18 @@ pub struct Knob {
     pub max: u32,
 }
 
+/// The offset of the settings member `hairQuality` in the settings object.
+/// `detail`'s `VICTORY_ITER_TIER` site reads the same member (`[rsi+0x60]`),
+/// so the two switches are refused together there (`detail::apply_asked`).
+pub const HAIR_QUALITY: usize = 0x60;
+
 /// The enum members of the settings object (graphics, then advancedGraphics),
 /// at their offsets from the object (game_scarlett_master.exe 1.0.2.1).
 pub const KNOBS: &[Knob] = &[
     Knob { name: "ambientLightingQuality", offset: 0x44, max: 7 },
     Knob { name: "directionalShadowQuality", offset: 0x50, max: 3 },
     Knob { name: "globalIlluminationQuality", offset: 0x58, max: 7 },
-    Knob { name: "hairQuality", offset: 0x60, max: 7 },
+    Knob { name: "hairQuality", offset: HAIR_QUALITY, max: 7 },
     Knob { name: "lightingQuality", offset: 0x64, max: 7 },
     Knob { name: "localShadowQuality", offset: 0x68, max: 3 },
     Knob { name: "mirrorQuality", offset: 0x6c, max: 7 },
@@ -125,6 +130,12 @@ pub fn asked() -> Option<Vec<Store>> {
             None
         }
     }
+}
+
+/// The level `VICTORY_TITLE_QUALITY` asks for the member at `offset`, if it
+/// asks for that one.
+pub fn asked_level(offset: usize) -> Option<u32> {
+    asked()?.into_iter().find(|s| s.offset == offset).map(|s| s.value)
 }
 
 /// Where the pieces are.
