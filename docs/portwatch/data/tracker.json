@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-05T01:41:55.556Z",
+  "updated": "2026-12-05T04:19:17.304Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -2547,7 +2547,7 @@
         "openIssues": 13,
         "createdAt": "2026-11-20T00:25:27Z",
         "pushedAt": "2026-12-04T08:43:16Z",
-        "commits7d": 41,
+        "commits7d": 37,
         "archived": false,
         "missing": false
       },
@@ -3640,7 +3640,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1048,
+        "stars": 1052,
         "pushedAt": "2026-12-04T01:16:27Z"
       }
     },
@@ -3721,7 +3721,7 @@
       "desc": "One launcher over bundled snapshots of four tracked projects; untested with any game.",
       "stats": {
         "stars": 4,
-        "pushedAt": "2026-12-04T17:05:47Z"
+        "pushedAt": "2026-12-05T01:54:13Z"
       }
     },
     {
@@ -10711,21 +10711,52 @@
       "pushedAt": "2026-12-05T01:32:15Z"
     },
     {
-      "repo": "DinosaurPlanetRecomp/dino-recomp",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-05",
-      "pushedAt": "2026-11-25T08:54:44Z"
-    },
-    {
       "repo": "M374LX/alexvsbus",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-05",
       "pushedAt": "2026-11-30T02:39:46Z"
+    },
+    {
+      "repo": "jacksonhcooke-beep/threeport",
+      "reason": "thin (substance 24)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-12-05T03:12:53Z"
+    },
+    {
+      "repo": "Blackwall-6/blackwall-site",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-12-05T02:28:00Z"
+    },
+    {
+      "repo": "appdoze/rpf9-rs",
+      "reason": "thin (substance 32)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-12-05T02:35:10Z"
+    },
+    {
+      "repo": "DinosaurPlanetRecomp/dino-recomp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-11-25T08:54:44Z"
     }
   ],
   "changes": [
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted vi-rdna4/VIctory-9070XT (possible effort, substance 60)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted iFrosty-tech/VIctory16r16vr (possible effort, substance 88)."
+    },
     {
       "date": "2026-12-05",
       "kind": "new",
@@ -10824,7 +10855,7 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 65)."
+      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 63)."
     },
     {
       "date": "2026-12-05",
@@ -10874,12 +10905,12 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted tshadofr/Leila (possible effort, substance 42)."
+      "text": "Scout spotted imyatesy-cmd/gta6-pc-tracker (possible effort, substance 40)."
     },
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted imyatesy-cmd/gta6-pc-tracker (possible effort, substance 40)."
+      "text": "Scout spotted tshadofr/Leila (possible effort, substance 42)."
     },
     {
       "date": "2026-12-05",
@@ -10900,11 +10931,6 @@
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted 0Arbor0/Arbor-mix (possible effort, substance 66)."
     },
     {
       "date": "2026-12-05",
@@ -11085,11 +11111,6 @@
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted b1tninja/gta6 (tool, substance 37)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted Slaktarn700/SlaktarnVI (possible effort, substance 74)."
     },
     {
       "date": "2026-12-05",
@@ -11288,12 +11309,19 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-05T01:41:55.556Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 142 new candidates, 2 flagged.",
-    "lastDmcaCheck": "2026-12-05T01:41:55.556Z",
+    "lastRun": "2026-12-05T04:19:17.304Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 142 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-05T04:19:17.304Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "GTA 6 May Officially Be Coming to PC as Take-Two Drops Its Biggest Hint Yet",
+      "outlet": "OpenCritic",
+      "link": "https://news.google.com/rss/articles/CBMirgFBVV95cUxNN2ZFQi1saHY2VmNMeE5mLTBrZlZ5azc5bmZ4UWpVaHNCNWhwRjF5WUZmUmMxRGdaOFlYa2JXb2dXR2RSc05MOHRyRE5OUmgzeFJyWEh1Nk43Z2xRVjVpRGU0U0RteDJzTnFJOWhkSHBscmhmUkx3Nkd6aFJXVlIwMTlfSkVyWi1rTmVEaGp5RjVRQ04zRzBCWTJqRlozaF9OQ1UxREpwMFUyNy1JTHc?oc=5",
+      "date": "2026-12-05T03:00:05.000Z",
+      "via": "Google News"
+    },
     {
       "title": "Take-Two Sends New DMCA Wave Against GTA 6 PC Ports",
       "outlet": "JournalArta",
@@ -11442,6 +11470,13 @@
       "via": "Bing News"
     },
     {
+      "title": "GTA 6 New Leak Reveals Trailer 2 Strip Club! What’s Cyberleek’s Next Move?",
+      "outlet": "TechJuice",
+      "link": "https://news.google.com/rss/articles/CBMinAFBVV95cUxQRF9EQ3lLbGpfWTRiSGQ0WFhZYlRIWm5BSDlmbFAwMzI2VGx1cWFnSVZjWDR2TGg0aXRTc05paXNhZURvcXRFcExzbUt3OXFCSlR1UGUxV3luOU1FVlBSX2ZzSUUzVUFFNWd5LVBYemMtR2FQMXZ2Uko3VlVteER0djVtV3NFcGRJN1J0V2tNMmFXSl9nZjF0eGRzcEs?oc=5",
+      "date": "2026-12-04T12:48:35.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "Take-Two Cracks Down on GTA VI PC Ports as Beijing Station Flags Taiwan Flag",
       "outlet": "AD HOC NEWS",
       "link": "https://news.google.com/rss/articles/CBMi4gFBVV95cUxNSldkM0IzTG1oSE9GakdNRXJxQzlhYVUyRzZyQ29OTmJIQlJ4NUZGYmpNeHhsN0tyN3RJZDFlYTFhd3FUWV9WVnN0NjNEU08xR3cwRUVsQW9OX0pkSGQ0czh1M3pwNmJwWXU4alg0N1hSTkV0TGlkbzE1a2tYRTVETS1JdzRfTkQwVnlUNnB3aXg2WjdWaVlxS2xqLVRBMzhzTW5zZTI4SGpOQm96dTBpdGlZRF9qUnVySzg5c3h3UnlaT1gxTEtrZUxqVE1nQ1VPWG5NY19GNlVSSzJBNi1QSV9R?oc=5",
@@ -11488,20 +11523,6 @@
       "outlet": "Insider Gaming",
       "link": "https://news.google.com/rss/articles/CBMihAFBVV95cUxPOFdSVy1RcUM5SFFkTzlFMVExb213TkduTlVoelgwUU9yeTZsRzN5Q1lSNUlVTWpUZHBrQnZVcXhWTE9fNkJYMjVNWEh1WDd2TXItWlRBUEcyOWM0Y3lteTRoSkRHTzh2R1hUSGE1eVFWQWhnSUhRa1ZaWDBFVTFHb19Pdm0?oc=5",
       "date": "2026-12-04T11:02:22.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 on PC: Why rapid progress has suddenly slowed",
-      "outlet": "Notebookcheck",
-      "link": "https://news.google.com/rss/articles/CBMimwFBVV95cUxPWnREMmV6Mm5MRmhNdmdKNUpYdExVQmdqUWFmTC1hMmVOQktmOWhyQ0VsQmtpeXlNM25SYVJZM2ZXbFYtQzVXSktjV0xCTWh2ZGhnUjdMV0FjSDNrcEV2eUduRGp3ZkhYNkswdEE1WDZnZldlampYX2VXSjZwZnhKY0VRQllpWUh5TTlYcnhiWFBIXzdtMWhfTVpqOA?oc=5",
-      "date": "2026-12-04T09:02:00.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 almost had three protagonists like GTA 5, new leak reveals scrapped character",
-      "outlet": "The Times of India",
-      "link": "https://news.google.com/rss/articles/CBMi9gFBVV95cUxPeFRuQlFHQjcxTkZhQzJlUEIzTndVS0xNZXhOakcxZnVWY254SWlvTS1kb1BxcTZkY1NrMXg0TWVGTlRoUThWaEM3cGw0T09aZnV1b0E4V2ltNWpHU3p4QTlLQjlHR2dDZFpvODU2Z3ZqOExzZmFRUzlxa2xVdEdEckRCYVhhQkV6RnV5dHBHMmVweUliOTVfSDBNZnRhLXNuSmpmN3Y3YUxIN25ZQm4xbE1JVllmR1Y4TVlVQUgtckNkTk5QTm1PakRrbGdDZUVTUkF1ZGhHS3hHSHlIUF9mRGg1TXBFZmpJZXg4ZkRYbVdNZzhCeHfSAfsBQVVfeXFMTUVGWDNRNFZ3Vi1xUG5OWlh6ODFOQTZLOWdMampVWHM5YXd6S242U0lMd0k2NUc0QTZIUlRZNlBORU1tTlJVdXdDZHJaZHZVUUwyWm1seUx0UXZQM2M3bDdRYnlBeTZWeEFmU3NIdUZwY0JTMEl0Yi1Gel9qYjNPSnNERDNQTWd6VlZDM2Q2TzZLYWFSWUlQMDhjeDRXaENHQXhxRUxqWlYtUHdGVmhYOXgzTjRFRkViRm1NYWc2a1FnUExRaEZGWW1yejItVHFQM3lxLU5tUV9LR0xNX2pUWW9yMzVSS3lCYkRQeTBhUHpoVjl6Q1o3dW0tdlU?oc=5",
-      "date": "2026-12-04T08:56:00.000Z",
       "via": "Google News"
     }
   ],
