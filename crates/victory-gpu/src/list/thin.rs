@@ -66,6 +66,18 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// [`Order`]'s stamp of when the recording began (0: no order).
+    began: u64,
+    /// No piece of the recording was handed over yet.
+    first: bool,
+    /// The words not handed over yet hold the call that closes the list.
+    closing: bool,
+    /// What a dispatch or indirect execution asks of the order with the
+    /// pipeline bound ([`of_culling`]).
+    culling: Asks,
+    /// The recording holds a dispatch or indirect execution made with one
+    /// bound: recordings begun after it is closed wait for it ([`Order`]).
+    marked: bool,
 }
 
 impl Drop for Front {
@@ -95,6 +107,11 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.began = if order_on() { held(&ORDER).stamp() } else { 0 };
+        self.first = true;
+        self.closing = false;
+        self.culling = of_culling(pipeline);
+        self.marked = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -145,6 +162,19 @@ impl Front {
         if crate::live::THIN_SPLIT_CHECK.get() || crate::live::THIN_SPLIT.get() {
             ahead_hand(recording, seq, words.clone());
         }
+        // For the order (`order_on`): the first piece asks whether what was
+        // closed before the recording began is translated; the closing one
+        // tells when the recording is.
+        let (first, closing) = (std::mem::take(&mut self.first), std::mem::take(&mut self.closing));
+        let marks = if self.began == 0 {
+            (0, 0)
+        } else {
+            // (Only a recording with a culling call in it is waited for;
+            // every one with `order_mode` 3.)
+            let noted = closing && (self.marked || order_mode() == 3);
+            (if first { self.began } else { 0 }, if noted { held(&ORDER).closed(Arc::downgrade(recording)) } else { 0 })
+        };
+        let number = older::handed(recording);
         // (Once the recording is split, what follows goes to the second
         // thread's part: `Recording::split`.)
         // (A part gets a later one under its own lock, once: seen without
@@ -157,6 +187,8 @@ impl Front {
                     Some(child) => child,
                     None => {
                         inner.chunks.push_back(words);
+                        inner.marks.push_back(marks);
+                        inner.numbers.push_back(number);
                         break !std::mem::replace(&mut inner.scheduled, true);
                     }
                 }
@@ -167,13 +199,7 @@ impl Front {
         let recording = &recording;
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
-            if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
-                let _ready = held(&READY);
-                held(&URGENT).push_back(recording.clone());
-                URGENT_LEN.fetch_add(1, Relaxed);
-            } else {
-                held(&READY).push_back(recording.clone());
-            }
+            enqueue(recording.clone(), false);
             WORK.notify_one();
         }
     }
@@ -182,6 +208,7 @@ impl Front {
         if self.closed {
             return;
         }
+        self.closing = true;
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -397,18 +424,489 @@ fn hurry(recording: &Arc<Recording>) {
     if !urgent_on() {
         return;
     }
-    let mut ready = held(&READY);
-    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
-        && let Some(r) = ready.remove(at)
     {
-        held(&URGENT).push_back(r);
-        URGENT_LEN.fetch_add(1, Relaxed);
-        HURRIED.fetch_add(1, Relaxed);
+        let mut ready = held(&READY);
+        if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
+            && let Some(r) = ready.remove(at)
+        {
+            held(&URGENT).push_back(r);
+            URGENT_LEN.fetch_add(1, Relaxed);
+            HURRIED.fetch_add(1, Relaxed);
+        }
+    }
+    // Held back for the order: what it is held back for goes ahead with it.
+    for waited_for in held_back_for(recording) {
+        go_ahead(&waited_for, u64::MAX);
     }
 }
 
 /// Recordings moved ahead since the last line ([`hurry`]).
 static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+/// Puts `recording` among those that wait for a thread: with the submitted
+/// ones ([`URGENT`]) if the title submitted it or something waits for it in
+/// the title's order ([`Recording::goes_first`]), else among [`READY`];
+/// `ahead`: before those already there. (Which it is is read under
+/// [`READY`]'s lock, where [`Recording::wanted_to`] changes it.)
+fn enqueue(recording: Arc<Recording>, ahead: bool) {
+    let mut ready = held(&READY);
+    if urgent_on() && recording.goes_first() {
+        let mut urgent = held(&URGENT);
+        if ahead {
+            urgent.push_front(recording);
+        } else {
+            urgent.push_back(recording);
+        }
+        URGENT_LEN.fetch_add(1, Relaxed);
+    } else if ahead {
+        ready.push_front(recording);
+    } else {
+        ready.push_back(recording);
+    }
+}
+
+/// Something waits in the title's order for `recording` (a first part), for
+/// its pieces numbered up to `to` ([`older`]'s numbers; `u64::MAX`: for all
+/// of it): it and its later parts are taken as the submitted ones are, and
+/// do not give way to them ([`Recording::run`]). Without this the wait could
+/// be for a recording the title has not submitted yet, which gives way to
+/// every submitted one: the submitted list waited for the unsubmitted one,
+/// and that one for the submitted ones.
+///
+/// What such a recording is itself held back for ([`Order`]) goes ahead
+/// with it. (One step is all: what those are held back for was closed
+/// earlier still, and is among them.)
+fn go_first(recording: &Arc<Recording>, to: u64) {
+    // (Already waited for: what it is held back for went ahead when it was
+    // first waited for, or when it was held back, `Recording::run`.)
+    let first = recording.wanted.load(Relaxed) == 0;
+    go_ahead(recording, to);
+    if first {
+        for waited_for in held_back_for(recording) {
+            go_ahead(&waited_for, u64::MAX);
+        }
+    }
+}
+
+/// [`go_first`] for `recording` and its later parts alone. (Each part is
+/// marked before its later part is looked for, and a part made meanwhile
+/// takes the mark from the one it was split from, after it is linked:
+/// [`Recording::split`]. So one of the two sees the other.)
+fn go_ahead(recording: &Arc<Recording>, to: u64) {
+    if !urgent_on() {
+        return;
+    }
+    let mut at = Some(recording.clone());
+    while let Some(part) = at {
+        part.wanted_to(to);
+        at = held(&part.inner).child.clone();
+    }
+}
+
+/// The recordings `recording` is held back for by the order, if it is
+/// ([`Order::hold`]): those closed before it began and not translated yet.
+fn held_back_for(recording: &Arc<Recording>) -> Vec<Arc<Recording>> {
+    let order = held(&ORDER);
+    if order.held.is_empty() {
+        return Vec::new();
+    }
+    let Some(&(began, _)) = order.held.iter().find(|(_, r)| Arc::ptr_eq(r, recording)) else {
+        return Vec::new();
+    };
+    order.before(began).filter_map(Weak::upgrade).collect()
+}
+
+/// Since the last line: recordings taken out of [`READY`] to go first
+/// because something waited for them in the title's order ([`go_first`]).
+static WENT_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the lists the title records after a culling list wait for
+/// it (`VICTORY_THIN_ORDER`, off unless set; how far: [`order_mode`]).
+///
+/// Why: with [`on`] a row of trees went missing for a frame every few seconds
+/// (RX 9070 XT, 2026-12-03). It did not with `VICTORY_THIN=0` nor with one
+/// translating thread, so two lists translated at once are the cause.
+/// Translated in the call, a list the title recorded after it had closed
+/// another is never translated before that one; here it could be, and what
+/// the culling programs' list leaves behind for the others was then read
+/// before its time.
+///
+/// The order: a recording that holds a dispatch or indirect execution made
+/// with one of [`CULLING`] or [`MESHLETS`] bound is noted when the title
+/// closes it. A
+/// recording the title begins after that is not begun to be translated
+/// before that one is translated to its end. Every other recording is
+/// translated side by side as before and nothing waits for it. Nothing waits
+/// for words not recorded yet, so nothing waits for the title: of the noted
+/// recordings left, the one closed first can always run.
+///
+/// And the other way round: the culling call itself is not translated before
+/// every stream handed over before the title made it ([`older`]). Either
+/// half alone left the row blinking on that PC; both together stopped it.
+///
+/// Holding every recording back for every one closed before it stopped the
+/// row as well, but cost where the processor has few cores to spare (8
+/// cores: 5.6 to 35.4 ms of these threads a frame at 8,000 draws and more,
+/// So-AFK-So/AFK-VI 77a07e1). Making only the culling calls wait for older
+/// streams (kroeeee-eeee/RDNA-proton-line 606ff7d, the second half here)
+/// left the row blinking on the same PC.
+fn order_on() -> bool {
+    order_mode() != 0
+}
+
+/// How far the order goes (`VICTORY_THIN_ORDER`, [`crate::live::THIN_ORDER`]):
+/// 0 nowhere (lists are translated as their words come; the default); 1
+/// the recordings begun after a culling list or a list of the meshlet
+/// arguments program wait for it, and the culling calls wait for older
+/// streams ([`CULLING`], [`MESHLETS`]); 2 the meshlet arguments program's
+/// calls wait for older streams as well; 3 (`all`) every recording waits
+/// for every recording closed before it began, which is what cost so much
+/// on few cores.
+///
+/// Why the meshlet arguments program's lists are waited for and its calls
+/// do not wait (RX 9070 XT, 12 translating threads, some 220 lists and
+/// 40,000 calls a frame, 2026-12-05): with the culling programs alone a row
+/// of trees still blinked; with either half for the meshlet lists it did
+/// not, at the same 40 frames a second, and with both it did not at 35 (some
+/// 13 such lists a frame, each then a line all the lists before it and all
+/// after it meet at; 28 with 3). Of the two halves this one adds no call
+/// that sleeps: with the other the translating threads slept 85 ms of a
+/// frame between them, with this one 9.5.
+///
+/// Off by default, because the order is waiting: there the thread that
+/// submits stood 11.6 ms of a frame for translation with 1 and 3.0 with 0.
+/// At 40 frames a second it had 8.4 ms to stand for the card anyway and the
+/// frame grew by 0.3 ms; where the card is not what the frame waits for,
+/// those 9 ms are the frame's.
+///
+/// The menu changes it while the title runs. A change is for the recordings
+/// begun and the streams handed over after it: what was noted before is
+/// still told and let go as it is translated, so nothing is left held back.
+fn order_mode() -> u8 {
+    crate::live::THIN_ORDER.get().round().clamp(0.0, 3.0) as u8
+}
+
+/// The title's programs that cull what is drawn, by the hashes the log names
+/// shaders with: the three for trees (found by kroeeee-eeee/RDNA-proton-line
+/// 606ff7d), and those for grass, props (with and without culling), simple
+/// and far objects that `flashrec` and the walls trace name. With the trees'
+/// alone, plants and road studs still blinked on an RX 7900 XTX with 16
+/// translating threads. The depth pyramid program is left out (never bound
+/// in the runs looked at); the meshlet arguments program is [`MESHLETS`].
+const CULLING: [&str; 8] = [
+    "55679a0547649d0b",
+    "89d08e561897d4e5",
+    "f8f50ab85e7b10bb",
+    "9209777e8face9dd",
+    "17af15c4015cb4b6",
+    "fdd56d97a806bcca",
+    "42f717f1b4d18e94",
+    "1c4b3c0547e3e6fa",
+];
+
+/// The program that writes the arguments the meshlet draws are made with
+/// (`meshlet_args` in `flashrec`'s table). Apart from [`CULLING`], because
+/// it is bound in many lists (some 13 a frame) and asks less of the order
+/// ([`meshlets_ask`]): an RX 9060 XT lost the primitives of its mesh shader
+/// culling pipelines for single frames with [`CULLING`] alone, and an
+/// RX 9070 XT a row of trees.
+const MESHLETS: [&str; 1] = ["9146291b38ea9ce1"];
+
+/// What a dispatch or indirect execution asks of the order
+/// ([`older::at_call`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Asks {
+    /// The call waits for the streams handed over before it ([`older`]).
+    waits: bool,
+    /// Its recording is one those begun after it is closed wait for
+    /// ([`Front::marked`]).
+    waited_for: bool,
+}
+
+/// What a call made with `pipeline` bound (the title's, alive, or null)
+/// asks: both of a culling program, and of the meshlet arguments program
+/// what the mode says.
+fn of_culling(pipeline: This) -> Asks {
+    let mode = order_mode();
+    if mode == 0 {
+        return Asks::default();
+    }
+    if crate::pipeline::has_shader(pipeline, &CULLING) {
+        return Asks { waits: true, waited_for: true };
+    }
+    let (waits, waited_for) = meshlets_ask(mode);
+    if (waits || waited_for) && crate::pipeline::has_shader(pipeline, &MESHLETS) {
+        Asks { waits, waited_for }
+    } else {
+        Asks::default()
+    }
+}
+
+/// Of the meshlet arguments program's calls, by [`order_mode`]: whether
+/// they wait for older streams, and whether their recordings are waited
+/// for.
+const fn meshlets_ask(mode: u8) -> (bool, bool) {
+    match mode {
+        0 => (false, false),
+        1 => (false, true),
+        _ => (true, true),
+    }
+}
+
+/// The culling calls' own wait ([`order_on`]; after
+/// kroeeee-eeee/RDNA-proton-line 606ff7d): each stream handed over gets a
+/// number; a culling call writes into its stream how many were handed over
+/// when the title made it (the title's thread does not wait); the thread of
+/// ours that comes to that word sleeps until every older stream is
+/// translated, 100 ms at most (`VICTORY_THIN_ORDER_WAIT_MS`, in the menu).
+///
+/// No two threads wait for each other: a stream is numbered when it is
+/// handed over, after every call in it was made, so a call waits only for
+/// streams older than its own, and its list's older streams are translated
+/// before it. A recording held back by [`Order`] began after the culling
+/// recording was closed, so none of its streams is older than a call in
+/// that one. The bound is for every thread of ours waiting while an
+/// older stream has none to run it.
+///
+/// What a call waits for goes first ([`go_first`]): the recordings the older
+/// streams are of are taken as the submitted ones are. (Before, a submitted
+/// culling list could sleep its bound out for a stream of a recording not
+/// submitted yet, which gave way to every submitted one meanwhile; a wait
+/// that gives up lets the call run before that stream, which is the fault
+/// the wait is for.)
+mod older {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// The streams not translated yet by number, and the recording each was
+    /// handed over by (its first part).
+    type Waiting = BTreeMap<u64, Weak<Recording>>;
+
+    /// Streams handed over so far, and those not translated yet.
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    static WAITING: Mutex<Waiting> = Mutex::new(BTreeMap::new());
+    /// Rung when the oldest stream not translated yet is translated.
+    static MOVED: Condvar = Condvar::new();
+    /// Threads sleeping on [`MOVED`] (changed under [`WAITING`]'s lock).
+    static SLEEPING: AtomicU64 = AtomicU64::new(0);
+    /// Since the last line: culling calls, the microseconds the translating
+    /// threads waited for older streams, waits that gave up, waits longer
+    /// than [`LONG`], the longest wait's microseconds.
+    static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// A wait longer than this is counted on its own in the line: the first
+    /// value of the bound, so that a run shows how many of its waits would
+    /// have given up with that one.
+    const LONG: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The longest a call waits (`VICTORY_THIN_ORDER_WAIT_MS`, 100 ms; with
+    /// 20 ms, the first value, waits gave up in heavy scenes and where an
+    /// older list stood at a pipeline being made, and the ground blinked).
+    fn most() -> std::time::Duration {
+        std::time::Duration::from_millis(crate::live::THIN_ORDER_WAIT_MS.get().clamp(0.0, 200.0) as u64)
+    }
+
+    /// A stream of `recording` is handed over: its number (none with the
+    /// order off).
+    pub(super) fn handed(recording: &Arc<Recording>) -> Option<u64> {
+        if !order_on() {
+            return None;
+        }
+        // (Numbered under the lock, so a number a call wrote down is among
+        // the waiting until its stream is translated.)
+        let mut waiting = held(&WAITING);
+        let number = HANDED.fetch_add(1, AcqRel) + 1;
+        waiting.insert(number, Arc::downgrade(recording));
+        Some(number)
+    }
+
+    /// The stream of that number is translated (or let go of).
+    pub(super) fn translated(number: u64) {
+        let mut waiting = held(&WAITING);
+        let oldest = waiting.first_key_value().is_some_and(|(&first, _)| first == number);
+        waiting.remove(&number);
+        if oldest && SLEEPING.load(Relaxed) != 0 {
+            MOVED.notify_all();
+        }
+    }
+
+    /// In the title's call, before a dispatch or indirect execution is
+    /// written down: one made with a culling program bound marks its
+    /// recording and notes how far the handing over was (each as the
+    /// program asks: [`of_culling`]).
+    #[inline]
+    pub(super) fn at_call(front: &mut Front) {
+        if front.culling.waited_for {
+            front.marked = true;
+        }
+        if front.culling.waits {
+            front.put(OLDER, &[HANDED.load(Acquire)]);
+        }
+    }
+
+    /// The call after this was made when `before` streams were handed over:
+    /// they are waited for.
+    pub(super) fn at_translation(before: u64) {
+        STATS[0].fetch_add(1, Relaxed);
+        let older = |w: &mut Waiting| w.first_key_value().is_some_and(|(&oldest, _)| oldest <= before);
+        let most = most();
+        if most.is_zero() {
+            return;
+        }
+        // Whose the older streams are: they go first, so that the wait is
+        // not for a recording that gives way to the submitted ones.
+        let owners = {
+            let mut waiting = held(&WAITING);
+            if !older(&mut waiting) {
+                return;
+            }
+            let mut owners: Vec<Arc<Recording>> = Vec::new();
+            for owner in waiting.range(..=before).filter_map(|(_, owner)| owner.upgrade()) {
+                if !owners.iter().any(|o| Arc::ptr_eq(o, &owner)) {
+                    owners.push(owner);
+                }
+            }
+            owners
+        };
+        for owner in &owners {
+            go_first(owner, before);
+        }
+        // (Let go of with no lock held: the last of a recording ends it.)
+        drop(owners);
+        let waiting = held(&WAITING);
+        let began = std::time::Instant::now();
+        SLEEPING.fetch_add(1, Relaxed);
+        let (waiting, result) = MOVED.wait_timeout_while(waiting, most, older).unwrap_or_else(|e| e.into_inner());
+        SLEEPING.fetch_sub(1, Relaxed);
+        drop(waiting);
+        let waited = began.elapsed();
+        if result.timed_out() {
+            STATS[2].fetch_add(1, Relaxed);
+        }
+        if waited > LONG {
+            STATS[3].fetch_add(1, Relaxed);
+        }
+        let micros = waited.as_micros() as u64;
+        STATS[1].fetch_add(micros, Relaxed);
+        STATS[4].fetch_max(micros, Relaxed);
+    }
+
+    /// For the frame-rate line.
+    pub(super) fn line(frames: f64) {
+        let [calls, micros, gave_up, long, longest] = STATS.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+        tracing::info!(
+            "culling calls per frame (VICTORY_THIN_ORDER): {:.1}; the translating threads waited {:.2} ms for older streams; {:.2} waits gave up after {} ms (VICTORY_THIN_ORDER_WAIT_MS); since the last line {long:.0} waits were longer than {} ms, the longest {:.1} ms",
+            calls / frames,
+            micros / 1000.0 / frames,
+            gave_up / frames,
+            most().as_millis(),
+            LONG.as_millis(),
+            longest / 1000.0
+        );
+    }
+}
+
+/// The order of what the title recorded ([`order_on`]): stamps that count
+/// its recordings' beginnings and closings, the closings of the recordings
+/// not translated to their end yet, and what is held back for them (`T`: a
+/// recording; `P`: what names a closed one, for [`go_first`]).
+struct Order<T, P = ()> {
+    /// The stamp given last.
+    last: u64,
+    /// The stamps at which the recordings closed and not translated to their
+    /// end yet were closed, and whose each is.
+    pending: std::collections::BTreeMap<u64, P>,
+    /// Held back: the stamp it began at, and what it is.
+    held: Vec<(u64, T)>,
+}
+
+impl<T, P> Order<T, P> {
+    const fn new() -> Self {
+        Order { last: 0, pending: std::collections::BTreeMap::new(), held: Vec::new() }
+    }
+
+    /// The next stamp: a recording begins.
+    fn stamp(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// A recording (`whose`) is closed: the stamp to tell [`Self::finished`]
+    /// once it is translated to its end.
+    fn closed(&mut self, whose: P) -> u64 {
+        let at = self.stamp();
+        self.pending.insert(at, whose);
+        at
+    }
+
+    /// Whose the closed recordings are that what began at `began` waits for.
+    fn before(&self, began: u64) -> impl Iterator<Item = &P> {
+        self.pending.range(..began).map(|(_, whose)| whose)
+    }
+
+    /// Whether what began at `began` may be translated now: nothing closed
+    /// before it began is left. (Its own closing is later than its beginning.)
+    fn may_run(&self, began: u64) -> bool {
+        self.pending.first_key_value().is_none_or(|(&closed, _)| closed >= began)
+    }
+
+    /// Holds `what` back until [`Self::may_run`] says so for `began`.
+    fn hold(&mut self, began: u64, what: T) {
+        self.held.push((began, what));
+    }
+
+    /// The recording closed at `closed` is translated to its end: what may
+    /// run now of what was held back, the earliest first.
+    fn finished(&mut self, closed: u64) -> Vec<T> {
+        self.pending.remove(&closed);
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let first = self.pending.first_key_value().map_or(u64::MAX, |(&closed, _)| closed);
+        let mut free = Vec::new();
+        let mut i = 0;
+        while i < self.held.len() {
+            if self.held[i].0 <= first {
+                free.push(self.held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        free.sort_by_key(|f| f.0);
+        free.into_iter().map(|f| f.1).collect()
+    }
+}
+
+static ORDER: Mutex<Order<Arc<Recording>, Weak<Recording>>> = Mutex::new(Order::new());
+/// Since the last line: recordings held back for the order ([`order_on`]).
+static ORDER_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// The recording closed at `closed` is translated to its end
+/// ([`Order::finished`]): what was held back for it goes among the
+/// recordings to translate, ahead of those that came since.
+fn order_finished(closed: u64) {
+    let free = held(&ORDER).finished(closed);
+    if free.is_empty() {
+        return;
+    }
+    let several = free.len() > 1;
+    {
+        let mut ready = held(&READY);
+        let urgent = urgent_on();
+        for r in free.into_iter().rev() {
+            if urgent && r.goes_first() {
+                held(&URGENT).push_front(r);
+                URGENT_LEN.fetch_add(1, Relaxed);
+            } else {
+                ready.push_front(r);
+            }
+        }
+    }
+    if several {
+        WORK.notify_all();
+    } else {
+        WORK.notify_one();
+    }
+}
 
 std::thread_local! {
     /// This thread translates lists (one of [`start`]'s).
@@ -635,6 +1133,14 @@ pub(crate) struct Recording {
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
+    /// Something waits in the title's order for its pieces numbered up to
+    /// this ([`older`]'s numbers; `u64::MAX`: for all of it; 0: nothing
+    /// does): it is taken as a submitted one is ([`go_first`]).
+    wanted: AtomicU64,
+    /// Of the first part of a split recording: what its closing piece tells
+    /// the order ([`order_finished`]), kept until every part is translated
+    /// ([`Recording::told`]).
+    tell: AtomicU64,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -693,6 +1199,13 @@ static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// For each of `chunks`: the stamp to ask [`Order::may_run`] with before
+    /// it is translated, and the one to tell [`Order::finished`] after (0:
+    /// none; `Front::hand_over`).
+    marks: VecDeque<(u64, u64)>,
+    /// For each of `chunks`: its number among all streams handed over
+    /// ([`older`]; none with the order off).
+    numbers: VecDeque<Option<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -739,6 +1252,66 @@ impl Recording {
             base: AtomicU64::new(0),
             part: AtomicU32::new(0),
             prep_claimed: AtomicBool::new(false),
+            wanted: AtomicU64::new(0),
+            tell: AtomicU64::new(0),
+        }
+    }
+
+    /// Taken before the recordings the title has not submitted: it is
+    /// submitted, or something waits for it in the title's order.
+    fn goes_first(&self) -> bool {
+        self.submitted_at.load(Relaxed) != 0 || self.wanted.load(Relaxed) != 0
+    }
+
+    /// Something waits for its pieces numbered up to `to` ([`go_first`]):
+    /// if it waits among [`READY`], it goes before the submitted ones.
+    fn wanted_to(self: &Arc<Self>, to: u64) {
+        if self.wanted.load(Relaxed) >= to {
+            return;
+        }
+        // (Under the lock `enqueue` reads it under: a recording is in
+        // `READY` only if nothing waited for it when it went there, and
+        // the first that does takes it out.)
+        let mut ready = held(&READY);
+        if self.wanted.fetch_max(to, Relaxed) != 0 {
+            return;
+        }
+        if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, self))
+            && let Some(r) = ready.remove(at)
+        {
+            held(&URGENT).push_front(r);
+            URGENT_LEN.fetch_add(1, Relaxed);
+            WENT_FIRST.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether something waits in the title's order for its next piece,
+    /// numbered `next` (none: no number, or no piece). Once the pieces
+    /// waited for are taken it is a recording like the others again.
+    fn awaited(&self, next: Option<u64>) -> bool {
+        loop {
+            match self.wanted.load(Relaxed) {
+                0 => return false,
+                u64::MAX => return true,
+                to if next.is_some_and(|n| n <= to) => return true,
+                to => {
+                    if self.wanted.compare_exchange(to, 0, Relaxed, Relaxed).is_ok() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Its closing piece is translated, which tells the order `tell`
+    /// ([`order_finished`]): now, or, said by a later part of a split
+    /// recording, once every part is translated ([`Recording::complete`]).
+    /// (The closing piece of a split recording is in its last part, and the
+    /// parts before it may still be at their pieces.)
+    fn told(self: &Arc<Self>, tell: u64) {
+        match self.parent.get().and_then(|_| self.root()) {
+            Some(first) => first.tell.store(tell, Release),
+            None => order_finished(tell),
         }
     }
 
@@ -894,6 +1467,12 @@ impl Recording {
                 return;
             }
             later.chunks = inner.chunks.split_off(from);
+            // (The order's marks and the streams' numbers go with their
+            // pieces: one each per chunk.)
+            let marks_from = from.min(inner.marks.len());
+            later.marks = inner.marks.split_off(marks_from);
+            let numbers_from = from.min(inner.numbers.len());
+            later.numbers = inner.numbers.split_off(numbers_from);
             later.scheduled = true;
             let moved = later.chunks.len() as u64;
             drop(later);
@@ -907,13 +1486,9 @@ impl Recording {
         SPLITS[1].fetch_add(moved, Relaxed);
         SPLITS[4].fetch_max(u64::from(part) + 2, Relaxed);
         child.queued_at.store(micros_now(), Relaxed);
-        if urgent_on() && child.submitted_at.load(Relaxed) != 0 {
-            let _ready = held(&READY);
-            held(&URGENT).push_back(child);
-            URGENT_LEN.fetch_add(1, Relaxed);
-        } else {
-            held(&READY).push_back(child);
-        }
+        // (After it is linked: `go_ahead`.)
+        child.wanted.fetch_max(self.wanted.load(Relaxed), Relaxed);
+        enqueue(child, false);
         WORK.notify_one();
     }
 
@@ -962,20 +1537,49 @@ impl Recording {
     }
 
     /// Translates what there is. Unsubmitted recordings yield between chunks
-    /// when submitted `URGENT` recordings are waiting for a worker.
+    /// when submitted `URGENT` recordings are waiting for a worker, unless
+    /// something waits in the title's order for the next chunk
+    /// ([`Recording::awaited`]). A thread that only helps while it waits for
+    /// a submitted one ([`Recording::wait`]) takes of an unsubmitted
+    /// recording no more than what is waited for.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back, seq, left) = {
+            let (chunk, back, seq, left, tell, number) = {
                 let mut inner = held(&self.inner);
                 if self.submitted_at.load(Relaxed) == 0
-                    && self.calls.load(Relaxed) < 512
-                    && URGENT_LEN.load(Relaxed) > 0
                     && !inner.chunks.is_empty()
+                    && (!TRANSLATOR.get() || (self.calls.load(Relaxed) < 512 && URGENT_LEN.load(Relaxed) > 0))
+                    && !self.awaited(inner.numbers.front().copied().flatten())
                 {
                     drop(inner);
-                    held(&READY).push_back(self.clone());
+                    enqueue(self.clone(), false);
                     WORK.notify_one();
                     return;
+                }
+                // In the title's order (`order_on`): held back while a
+                // recording closed before this one began is not translated
+                // to its end. It stays scheduled; `order_finished` puts it
+                // back among the recordings to translate.
+                if let Some(&(ask, _)) = inner.marks.front()
+                    && ask != 0
+                {
+                    let mut order = held(&ORDER);
+                    if !order.may_run(ask) {
+                        order.hold(ask, self.clone());
+                        ORDER_HELD.fetch_add(1, Relaxed);
+                        // What a submitted or awaited recording is held
+                        // back for goes ahead with it (`go_first`; read
+                        // under the order's lock, as `hurry` and
+                        // `go_first` look under it for what is held).
+                        let ahead: Vec<Arc<Recording>> =
+                            if self.goes_first() { order.before(ask).filter_map(Weak::upgrade).collect() } else { Vec::new() };
+                        drop(order);
+                        drop(inner);
+                        for waited_for in &ahead {
+                            go_ahead(waited_for, u64::MAX);
+                        }
+                        return;
+                    }
                 }
                 // Pieces queued behind the one taken now.
                 let left = inner.chunks.len().saturating_sub(1) as u64;
@@ -999,10 +1603,12 @@ impl Recording {
                     }
                     return;
                 };
+                let (_, tell) = inner.marks.pop_front().unwrap_or_default();
+                let number = inner.numbers.pop_front().flatten();
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This, seq, left)
+                (chunk, inner.back as This, seq, left, tell, number)
             };
             #[cfg(windows)]
             if seq > 0 && crate::live::THIN_SPLIT_CHECK.get() && self.parent.get().is_none() {
@@ -1018,6 +1624,12 @@ impl Recording {
             }
             let waited = WAITED.get();
             let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            if let Some(number) = number {
+                older::translated(number);
+            }
+            if tell != 0 {
+                self.told(tell);
+            }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;
@@ -1081,6 +1693,11 @@ impl Recording {
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
+                // (Split: every part is translated now, `Recording::told`.)
+                let tell = self.tell.swap(0, AcqRel);
+                if tell != 0 {
+                    order_finished(tell);
+                }
                 for cb in callbacks {
                     cb();
                 }
@@ -1103,6 +1720,19 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        // (Closed and never translated: nothing waits for it any longer.)
+        for (_, tell) in inner.marks.drain(..) {
+            if tell != 0 {
+                order_finished(tell);
+            }
+        }
+        for number in inner.numbers.drain(..).flatten() {
+            older::translated(number);
+        }
+        let tell = std::mem::take(self.tell.get_mut());
+        if tell != 0 {
+            order_finished(tell);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -1195,6 +1825,11 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        on = order_on(),
+        mode = order_mode(),
+        "a list is not translated before a culling list the title closed before it began it (VICTORY_THIN_ORDER=0: as their words come; 1: this, and the same of a list of the meshlet arguments program; 2: that program's calls wait for the lists before them too; 3 or all: before any list closed before it began; F1 > Pipelines changes it)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -1239,6 +1874,21 @@ pub(crate) fn line(frames: f64) {
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     let queued = [QUEUED[0].swap(0, Relaxed), QUEUED[1].swap(0, Relaxed), QUEUED[2].swap(0, Relaxed)];
     let longest = std::mem::take(&mut *held(&LONGEST));
+    if order_on() {
+        older::line(frames);
+        let (waiting, pending) = {
+            let order = held(&ORDER);
+            (order.held.len(), order.pending.len())
+        };
+        tracing::info!(
+            "lists held back for a culling list recorded before them (VICTORY_THIN_ORDER): {:.1} a frame; held back now {}, culling lists closed and not translated yet {}; mode {}; lists taken first because one of these or a culling call waited for them {:.1} a frame",
+            ORDER_HELD.swap(0, Relaxed) as f64 / frames,
+            waiting,
+            pending,
+            order_mode(),
+            WENT_FIRST.swap(0, Relaxed) as f64 / frames
+        );
+    }
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
@@ -1465,6 +2115,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const OLDER: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1499,6 +2150,32 @@ fn record(handle: u64) -> [u64; RECORD] {
     words
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
+
+/// The entries the order looks at ([`order_on`]).
+extern "system" fn set_pipeline_noted(this: This, pipeline: This) {
+    front(this).culling = of_culling(pipeline);
+    set_pipeline(this, pipeline);
+}
+extern "system" fn dispatch_noted(this: This, x: u32, y: u32, z: u32) {
+    older::at_call(front(this));
+    dispatch(this, x, y, z);
+}
+extern "system" fn dispatch_x_noted(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    older::at_call(front(this));
+    dispatch_x(this, x, y, z, flags);
+}
+extern "system" fn execute_indirect_noted(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    older::at_call(front(this));
+    execute_indirect(this, signature, max, arguments, offset, count, count_offset);
+}
 
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -1709,6 +2386,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        if op == OLDER {
+            older::at_translation(w[0]);
+            continue;
+        }
         work += u64::from(WORK_OPS.contains(&op));
         if run_plain(op, list, w) {
             continue;
@@ -1841,7 +2522,7 @@ const MINE: [(usize, *const ()); 50] = [
     (10, list_reset as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
+    (14, dispatch_noted as *const ()),
     (15, copy_buffer_region as *const ()),
     (16, copy_texture_region as *const ()),
     (17, copy_resource as *const ()),
@@ -1851,7 +2532,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_noted as *const ()),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
@@ -1872,14 +2553,14 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
-    (59, execute_indirect as *const ()),
+    (59, execute_indirect_noted as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
     (69, write32 as *const ()),
     (70, write64 as *const ()),
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
+    (78, dispatch_x_noted as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
@@ -1895,6 +2576,75 @@ mod tests {
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
+    /// The order of [`order_on`]: what the title records side by side runs
+    /// side by side; what it began after it closed something waits for it.
+    #[test]
+    fn a_list_waits_for_those_closed_before_it_began() {
+        // c is closed before d begins; e begins while d is recorded.
+        let mut order = Order::<char>::new();
+        let c = order.stamp();
+        let c_closed = order.closed(());
+        let d = order.stamp();
+        let e = order.stamp();
+        let d_closed = order.closed(());
+        let e_closed = order.closed(());
+        assert!(order.may_run(c));
+        assert!(!order.may_run(d) && !order.may_run(e));
+        order.hold(e, 'e');
+        order.hold(d, 'd');
+        // The earliest first; d and e do not wait for each other.
+        assert_eq!(order.finished(c_closed), ['d', 'e']);
+        assert!(order.may_run(d) && order.may_run(e));
+        // f begins after d is closed and before d is translated.
+        let f = order.stamp();
+        assert!(!order.may_run(f));
+        order.hold(f, 'f');
+        assert!(order.finished(e_closed).is_empty());
+        assert_eq!(order.finished(d_closed), ['f']);
+        assert!(order.pending.is_empty() && order.held.is_empty());
+        // Whatever is left, the recording closed first of it may run: it
+        // began before it was closed.
+        let (g, g_closed) = (order.stamp(), order.closed(()));
+        let (h, _) = (order.stamp(), order.closed(()));
+        assert!(g < g_closed && order.may_run(g) && !order.may_run(h));
+    }
+
+    /// What goes first with a recording held back ([`go_first`]): the
+    /// recordings closed before it began, and no later one.
+    #[test]
+    fn what_a_held_list_waits_for_is_named() {
+        let mut order = Order::<char, char>::new();
+        let _a = order.stamp();
+        let a_closed = order.closed('a');
+        let b = order.stamp();
+        let b_closed = order.closed('b');
+        let c = order.stamp();
+        let _late = order.closed('l');
+        assert!(order.before(b).eq(&['a']));
+        assert!(order.before(c).eq(&['a', 'b']));
+        order.hold(c, 'c');
+        // Translated, a closed one is waited for no longer.
+        assert!(order.finished(a_closed).is_empty());
+        assert!(order.before(c).eq(&['b']));
+        assert_eq!(order.finished(b_closed), ['c']);
+        assert_eq!(order.before(c).count(), 0);
+    }
+
+    /// A recording gives way again once the pieces waited for are taken
+    /// ([`Recording::awaited`]); one waited for to its end never does.
+    #[test]
+    fn a_recording_is_awaited_up_to_a_piece() {
+        let r = Recording::new(0);
+        assert!(!r.awaited(Some(3)) && !r.goes_first());
+        r.wanted.store(5, Relaxed);
+        assert!(r.goes_first() && r.awaited(Some(5)) && r.awaited(Some(2)));
+        assert!(!r.awaited(Some(6)) && !r.goes_first());
+        r.wanted.store(5, Relaxed);
+        assert!(!r.awaited(None) && r.wanted.load(Relaxed) == 0);
+        r.wanted.store(u64::MAX, Relaxed);
+        assert!(r.awaited(Some(u64::MAX - 1)) && r.awaited(None) && r.goes_first());
+    }
+
     #[test]
     fn every_recording_method_is_written_down() {
         const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];

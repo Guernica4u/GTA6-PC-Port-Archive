@@ -343,6 +343,27 @@ pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
 /// right after the first part's, in recording order.
 pub(crate) static THIN_SPLIT: LiveBool =
     LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"));
+/// How far thin lists keep the title's order (`crate::list::thin`
+/// `order_mode`; `VICTORY_THIN_ORDER`): 0 not at all (the default: the
+/// order costs the submitting thread waiting, which shows where the card
+/// is not what the frame waits for), 1 after the culling lists and the
+/// meshlet arguments program's lists, 2 with that program's calls waiting
+/// as the culling calls do, 3 after every list (`all`). Whole numbers; the
+/// menu rounds.
+pub(crate) static THIN_ORDER: LiveF32 = LiveF32::new("VICTORY_THIN_ORDER", || {
+    match std::env::var("VICTORY_THIN_ORDER").ok().as_deref().map(str::trim) {
+        None => 0.0,
+        Some("all") => 3.0,
+        // (Anything else that is not a number is "on".)
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(1.0, |v| v.round().clamp(0.0, 3.0)),
+    }
+});
+/// The longest a culling call waits for the streams handed over before it
+/// (`crate::list::thin` `older`; `VICTORY_THIN_ORDER_WAIT_MS`, 100; 0: it
+/// does not wait). A wait that gives up lets the call run out of the
+/// title's order.
+pub(crate) static THIN_ORDER_WAIT_MS: LiveF32 =
+    LiveF32::new("VICTORY_THIN_ORDER_WAIT_MS", || env_f32("VICTORY_THIN_ORDER_WAIT_MS").map_or(100.0, |v| v.clamp(0.0, 200.0)));
 /// What the title set, followed from a list's words, compared with the
 /// translating thread's state where each piece begins: the evidence that
 /// [`THIN_SPLIT`] begins its parts right (`VICTORY_THIN_SPLIT_CHECK=1`; off
@@ -400,6 +421,18 @@ pub(crate) static HUD_SHOW_DEV: LiveBool = LiveBool::new("VICTORY_HUD_DEV", || m
     Some(v) => v != "0",
     None => crate::overlay::saved("hud_dev").is_some_and(|v| v == "1"),
 });
+
+/// F3 HUD, with the developer metrics: after the submit thread's work, what
+/// it stood at lists not yet translated, as "Sub 9.8+11.6ms"
+/// (`VICTORY_HUD_SUB_WAIT=1`; default off, the figure is its work alone).
+pub(crate) static HUD_SUB_WAIT: LiveBool =
+    LiveBool::new("VICTORY_HUD_SUB_WAIT", || std::env::var_os("VICTORY_HUD_SUB_WAIT").is_some_and(|v| v == "1"));
+
+/// Whether the HUD shows that wait: asked for, or thin lists keep the
+/// title's order (`THIN_ORDER`), which is what makes it grow.
+pub(crate) fn hud_sub_wait() -> bool {
+    HUD_SUB_WAIT.get() || THIN_ORDER.get().round() >= 1.0
+}
 
 fn hud_dev_changed() {
     crate::overlay::save("hud_dev", if HUD_SHOW_DEV.get() { "1" } else { "0" });
@@ -845,13 +878,18 @@ fn frame_interval_changed() {
     crate::frame::interval_changed();
 }
 
+/// (The slider gives fractions; the order has whole steps.)
+fn thin_order_changed() {
+    THIN_ORDER.store(THIN_ORDER.get().round());
+}
+
 const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, unit: &'static str) -> Kind {
     Kind::Number { value, min, max, decimals, unit }
 }
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 44] = [
+    static ENTRIES: [Entry; 47] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -1036,6 +1074,20 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Pipelines",
+            label: "Thin: lists in the game's order (0 to 3)",
+            description: "Which lists wait for the lists the game closed before it began them, so that trees and props do not vanish for a frame. 0: none (the default; as fast as it gets, and rows of trees can blink). 1: lists begun after a culling list or a list of the meshlet arguments program (stops the blink; the thread that submits waits some 9 ms more a frame for translation, which costs nothing while it would wait for the card anyway and frames where it would not). 2: the meshlet program's calls also wait for the lists before them, as the culling calls do (more waiting). 3: every list (the most waiting). A change applies to the lists begun after it. The STATS log's 'lists held back' line shows what it does.",
+            kind: number(&THIN_ORDER, 0.0, 3.0, 0, ""),
+            apply: Some(thin_order_changed),
+        },
+        Entry {
+            group: "Pipelines",
+            label: "Thin: longest wait of a culling call",
+            description: "How long a culling call waits for the lists handed over before it to be translated (with the order above at 1 or more). A wait that gives up lets the call run out of the game's order, which can show as a row of trees or props gone for one frame; the STATS log's 'waits gave up' counts them. Longer: fewer give-ups, and a longer stall when the lists before it are slow. 0: the call does not wait.",
+            kind: number(&THIN_ORDER_WAIT_MS, 0.0, 200.0, 0, "ms"),
+            apply: None,
+        },
+        Entry {
+            group: "Pipelines",
             label: "Thin: check split points (no split)",
             description: "Diagnostics for splitting a big list across threads: spare threads follow what the game sets in each list and compare it with the translating thread's state at each piece. Nothing is split; it only logs matches and mismatches (STATS log).",
             kind: Kind::Bool(&THIN_SPLIT_CHECK),
@@ -1096,6 +1148,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Shows translator timings (Submit ms and Late command lists) on the F3 HUD. Off by default to keep gameplay uncluttered.",
             kind: Kind::Bool(&HUD_SHOW_DEV),
             apply: Some(hud_dev_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Developer HUD: submit wait",
+            description: "With the developer metrics on: after the submit thread's work, shows how long it stood waiting for lists to be translated, as 'Sub 9.8+11.6ms'. A frame is no shorter than the two together. Shown by itself while 'Thin: lists in the game's order' is 1 or more, which is what makes the wait grow; turn this on to see it with the order off as well.",
+            kind: Kind::Bool(&HUD_SUB_WAIT),
+            apply: None,
         },
         Entry {
             group: "Overlay",

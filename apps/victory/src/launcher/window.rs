@@ -230,6 +230,7 @@ enum What {
     Prepare,
     Prompts,
     PhoneYoutube,
+    ThinOrder,
     Shaders,
     Warm,
     WarmAll,
@@ -286,7 +287,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 58] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -333,6 +334,7 @@ const WIDGETS: [Widget; 57] = [
     eng_left(What::Stream, Kind::Switch, "Larger streaming limits", 356, 42, "The game's streaming limits raised from the console's. Recommended."),
     eng_left(What::Soft, Kind::Switch, "Software page table", 400, 42, "Streams through a page table of ours: no freezes while driving. Recommended."),
     eng_left(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 444, 42, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
+    Widget { what: What::ThinOrder, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "Stop tree flicker", help: "Stops trees, bushes and props from vanishing for a single frame (VICTORY_THIN_ORDER=1). The price: the game's draw lists wait for each other. That costs about 1 fps while your graphics card is the limit, and more when your processor is. The F3 HUD's developer row then shows the wait after the submit time (Sub 6+10ms). Off by default. Does nothing in Safe Mode.", at: [260, 492, 416, 52] },
     // --- Settings -> Engine & Memory (Right column: Diagnostics & Overrides) ---
     Widget { what: What::Log, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "Write run logs", help: "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs.", at: [700, 112, 416, 48] },
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Engine), "OPEN LOGS FOLDER", [700, 172, 202, 34], "Opens the folder where run logs and launcher output are kept."),
@@ -757,6 +759,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
         What::PhoneYoutube => &mut c.phone_youtube,
+        What::ThinOrder => &mut c.thin_order,
         _ => return None,
     })
 }
@@ -770,6 +773,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::FsrVersion | What::Framegen => c.fsr != 0,
         What::FramegenVersion => c.fsr != 0 && c.framegen,
         What::Threads => c.fast,
+        What::ThinOrder => !c.safe(),
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
         What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => !BUSY.load(Ordering::Acquire),
         What::ProfileRename | What::ProfileDelete => {
@@ -1489,6 +1493,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::SkipIntro => "Skips only the 4K startup intro movie.",
         What::Prepare => "Translates shaders & warms pipelines before launch.",
         What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
+        What::ThinOrder => "Trees stop blinking. May cost fps if CPU-limited.",
         _ => return None,
     })
 }

@@ -239,6 +239,10 @@ pub(crate) struct Stats {
     pub(crate) card_ms: f64,
     /// The submitting thread's work per frame.
     pub(crate) submit_ms: f64,
+    /// What it stood per frame at lists not yet translated (thin lists),
+    /// where that is shown (`crate::live::hud_sub_wait`): after its work, as
+    /// the frame is no shorter than both.
+    pub(crate) submit_wait_ms: Option<f64>,
     /// Copies and texture refreshes per frame (ms).
     pub(crate) copies_ms: f64,
     pub(crate) textures_ms: f64,
@@ -909,6 +913,15 @@ fn shadow_text(painter: &egui::Painter, pos: Pos2, text: &str, font: FontId, col
     painter.text(pos, Align2::LEFT_CENTER, text, font, color)
 }
 
+/// The submitting thread's figure on the HUD: its work, and after it what
+/// it stood for the translation of lists where that is shown.
+fn sub_text(stats: &Stats) -> String {
+    match stats.submit_wait_ms {
+        Some(wait) => format!("Sub {:.1}+{:.1}ms", stats.submit_ms, wait),
+        None => format!("Sub {:.1}ms", stats.submit_ms),
+    }
+}
+
 /// Layout D (default): Frameless — zero box/border/background, sharp left
 /// accent ticks, crisp shadowed monospace telemetry, and unframed amber sparkline.
 fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
@@ -1004,13 +1017,13 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
                     ui,
                     AMBER,
                     "DEV",
-                    format!("Sub {:.1}ms", stats.submit_ms),
+                    sub_text(stats),
                     if stats.submit_ms > 30.0 { AMBER } else { TEXT },
                     format!("Late {:.1} · {:.0}ms", t.late_lists, t.latest_ms),
                     late_col,
                 );
             } else {
-                meter(ui, AMBER, "DEV", format!("Sub {:.1}ms", stats.submit_ms), TEXT, String::new(), DIM);
+                meter(ui, AMBER, "DEV", sub_text(stats), TEXT, String::new(), DIM);
             }
         }
 
@@ -1073,7 +1086,7 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
                 }
                 if show_dev {
                     sep(ui);
-                    ui.label(RichText::new(format!("Sub {:.1}ms", stats.submit_ms)).size(10.0).monospace().color(DIM));
+                    ui.label(RichText::new(sub_text(stats)).size(10.0).monospace().color(DIM));
                     if let Some(t) = stats.translators {
                         ui.label(
                             RichText::new(format!("Late {:.1}", t.late_lists))
@@ -1218,7 +1231,7 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
             }
             if show_dev {
                 hairline(ui);
-                kv(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { SUBTEXT });
+                kv(ui, "Submit", stats.submit_wait_ms.map_or_else(|| format!("{:.1} ms", stats.submit_ms), |wait| format!("{:.1} + {:.1} ms", stats.submit_ms, wait)), if stats.submit_ms > 30.0 { AMBER } else { SUBTEXT });
                 if let Some(t) = stats.translators {
                     kv(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { SUBTEXT });
                 }
@@ -2358,6 +2371,7 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HUD_GRAPH", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_CPU_RAM", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_DEV", Some(("Submit ms & Late command lists", DIM)), inspector);
+    entry_row_by_name(ui, state, "VICTORY_HUD_SUB_WAIT", Some(("Submit ms + its wait for translation", DIM)), inspector);
 
     section_label(ui, "Vehicle Speedometer");
 

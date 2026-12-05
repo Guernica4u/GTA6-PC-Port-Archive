@@ -164,6 +164,17 @@ const STOOD_FENCE: usize = 2;
 const STOOD_VALUE: usize = 3;
 const STOOD_OTHER: usize = 4;
 
+/// Since the start: microseconds of [`STOOD`] at lists not yet translated,
+/// for the overlay, which looks more often than the frame-rate line and so
+/// cannot read a counter that line takes back to 0.
+static STOOD_AT_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds our thread stood at lists not yet translated, since the
+/// start.
+pub(super) fn stood_at_lists_us() -> u64 {
+    STOOD_AT_LISTS.load(Relaxed)
+}
+
 struct Entry<W> {
     number: u64,
     queue: usize,
@@ -362,7 +373,11 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 if let Some((why, since)) = standing {
-                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    let stood = since.elapsed().as_micros() as u64;
+                    STOOD[why].fetch_add(stood, Relaxed);
+                    if why == STOOD_LISTS {
+                        STOOD_AT_LISTS.fetch_add(stood, Relaxed);
+                    }
                 }
                 (state.asked, state.next)
             };

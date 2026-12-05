@@ -211,7 +211,7 @@ impl CpuMeter {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 7;
+const COUNTERS: usize = 8;
 
 impl Counters {
     fn now() -> Counters {
@@ -229,6 +229,7 @@ impl Counters {
             crate::draw::dropped_now(),
             crate::draw::drawn(),
             record_ns,
+            crate::queue::behind_stood_at_lists_us(),
         ])
     }
 
@@ -469,6 +470,7 @@ impl Panel {
         s.card_ms = card_ms;
         s.card_busy = (card_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
         s.submit_ms = c[0] / 1e3;
+        s.submit_wait_ms = crate::live::hud_sub_wait().then_some(c[7] / 1e3);
         s.copies_ms = c[2] / 1e3;
         s.textures_ms = c[3] / 1e3;
         s.dropped = c[4].round() as u64;

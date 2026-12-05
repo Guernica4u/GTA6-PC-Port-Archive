@@ -472,6 +472,13 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
+/// Microseconds the thread that submits stood at lists not yet translated
+/// ([`crate::list::thin`]), since the start: for the overlay's counters.
+#[cfg(windows)]
+pub(crate) fn behind_stood_at_lists_us() -> u64 {
+    if behind::on() { behind::stood_at_lists_us() } else { 0 }
+}
+
 /// Per-frame `(idle_ms, thin_ms)` wait breakdown for the 5-second FPS log line.
 #[cfg(windows)]
 pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {

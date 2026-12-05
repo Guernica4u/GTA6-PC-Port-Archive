@@ -18,6 +18,9 @@ const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VI
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
+/// The thin lists' order, and with it the submit thread's wait beside its
+/// work on the developer HUD (what the order costs, where it can be seen).
+const THIN_ORDER: Set = &[("VICTORY_THIN_ORDER", "1"), ("VICTORY_HUD_SUB_WAIT", "1")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
 const NO_DLSS: Set = &[("VICTORY_DLSS", "0")];
@@ -167,6 +170,11 @@ pub(super) struct Choices {
     pub prompts: usize,
     /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
     pub phone_youtube: bool,
+    /// Trees and props no longer vanish for a frame: the thin lists are
+    /// translated in the game's order (`VICTORY_THIN_ORDER=1` with
+    /// `VICTORY_HUD_SUB_WAIT=1`; off by default, as it can cost frames where
+    /// the processor is the limit; nothing to do without the thin lists).
+    pub thin_order: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
@@ -270,6 +278,7 @@ impl Default for Choices {
             prepare: false,
             prompts: 0,
             phone_youtube: false,
+            thin_order: false,
             save_profile: String::new(),
             extra: String::new(),
         }
@@ -428,6 +437,7 @@ impl Choices {
             c.prompts = pos;
         }
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
+        c.thin_order = on("thin_order", c.thin_order);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -474,6 +484,7 @@ impl Choices {
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
             ("phone_youtube", bit(self.phone_youtube)),
+            ("thin_order", bit(self.thin_order)),
             ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
         ];
@@ -506,6 +517,10 @@ impl Choices {
         }
         if self.skip_intro {
             put(SKIP_INTRO);
+        }
+        // (The safe mode has no thin lists to put in order.)
+        if self.thin_order && !self.safe() {
+            put(THIN_ORDER);
         }
         if self.fast {
             put(FAST);
@@ -675,6 +690,7 @@ mod tests {
             prepare: true,
             prompts: 1,
             phone_youtube: true,
+            thin_order: true,
             save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
@@ -823,6 +839,12 @@ mod tests {
         let safe = Choices { fast: false, stream: false, soft: false, gpu_opt: false, ..Choices::default() }.settings(false);
         assert_eq!(safe["VICTORY_LAND_ECHO"], "0");
         assert!(!safe.contains_key("VICTORY_THIN"));
+        // The flicker switch asks for the thin lists' order and its figure on the HUD; off, and in safe mode, neither is named.
+        assert!(!Choices::default().settings(false).contains_key("VICTORY_THIN_ORDER"));
+        let ordered = Choices { thin_order: true, ..Choices::default() }.settings(false);
+        assert_eq!((ordered["VICTORY_THIN_ORDER"].as_str(), ordered["VICTORY_HUD_SUB_WAIT"].as_str()), ("1", "1"));
+        let safe_ordered = Choices { thin_order: true, fast: false, stream: false, soft: false, gpu_opt: false, ..Choices::default() }.settings(false);
+        assert!(!safe_ordered.contains_key("VICTORY_THIN_ORDER") && !safe_ordered.contains_key("VICTORY_HUD_SUB_WAIT"));
         // What is typed in goes over the rest; only our settings.
         let typed = Choices { extra: "victory_relay = 1; PATH=x; VICTORY_=2; VICTORY_A B=1".into(), ..Choices::default() };
         let s = typed.settings(false);
