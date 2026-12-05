@@ -179,18 +179,38 @@ pub fn asked_ffx_scale() -> Option<f32> {
     scale
 }
 
-/// `VICTORY_FFX_RENDER_ALIGN=<n>` (2 to 64; unset: 8; `1`: off): the sides of
-/// the scene the title draws behind FSR or DLSS made multiples of `n`. At
-/// 1706x960 (a 2560x1440 output at 2/3) and 960x540 (1920x1080 at 1/2) the
-/// title drew no clouds: its own code skipped the compute programs of its cloud
-/// pass at those sizes; at 1664x936 (quality for 2560x1440, aligned) they came
-/// back (MiniVI `4079343`, ported here).
+/// `VICTORY_FFX_RENDER_ALIGN=<n>` (1 to 64; `1`, unset or empty: off): the
+/// sides of the scene the title draws behind FSR or DLSS made multiples of
+/// `n`. At 1706x960 (a 2560x1440 output at 2/3) and 960x540 (1920x1080 at 1/2)
+/// the title drew no clouds: its own code skipped the compute programs of its
+/// cloud pass at those sizes; at 1664x936 (quality for 2560x1440, aligned) they
+/// came back (MiniVI `4079343`, ported here). Off until that and the sharpness
+/// have been checked in-game: aligning moves the scene off the title's size.
 pub fn render_align() -> u32 {
     static ALIGN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *ALIGN.get_or_init(|| match std::env::var("VICTORY_FFX_RENDER_ALIGN") {
-        Ok(v) => v.trim().parse::<u32>().ok().filter(|n| (2..=64).contains(n)).unwrap_or(1),
-        Err(_) => 8,
+    *ALIGN.get_or_init(|| {
+        let Some(spec) = std::env::var("VICTORY_FFX_RENDER_ALIGN").ok() else {
+            return 1;
+        };
+        align_requested(Some(spec.as_str())).unwrap_or_else(|why| {
+            eprintln!("VIctory: VICTORY_FFX_RENDER_ALIGN={spec}: {why}");
+            1
+        })
     })
+}
+
+/// What a `VICTORY_FFX_RENDER_ALIGN` value asks for: unset, empty or `1` is off
+/// (`1`), 2 to 64 is that alignment, and anything else says why it is not used.
+fn align_requested(value: Option<&str>) -> Result<u32, &'static str> {
+    let Some(value) = value else { return Ok(1) };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(1);
+    }
+    match value.parse::<u32>() {
+        Ok(align @ 1..=64) => Ok(align),
+        _ => Err("expected 1 (off) to 64, or unset for off"),
+    }
 }
 
 /// The title's sizes at `scale`: each side of the output times the scale in
@@ -1218,6 +1238,25 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The switch's value: unset, empty and `1` are off; 2 to 64 is the
+    /// alignment; zero, out of range and non-numbers are refused (and warned
+    /// about once by [`render_align`]).
+    #[test]
+    fn render_align_switch_parses() {
+        assert_eq!(align_requested(None), Ok(1), "unset: off");
+        assert_eq!(align_requested(Some("")), Ok(1), "empty is unset");
+        assert_eq!(align_requested(Some("   ")), Ok(1), "blank is unset");
+        assert_eq!(align_requested(Some("1")), Ok(1), "explicit off");
+        assert_eq!(align_requested(Some("2")), Ok(2));
+        assert_eq!(align_requested(Some(" 8 ")), Ok(8));
+        assert_eq!(align_requested(Some("64")), Ok(64));
+        assert!(align_requested(Some("0")).is_err(), "out of range");
+        assert!(align_requested(Some("65")).is_err(), "out of range");
+        assert!(align_requested(Some("-8")).is_err(), "out of range");
+        assert!(align_requested(Some("eight")).is_err(), "not a number");
+        assert!(align_requested(Some("8.0")).is_err(), "not a number");
+    }
 
     /// The scenes the title draws behind FSR/DLSS made multiples of 8: 1664x936
     /// for the 2/3 of 2560x1440 (1706x960 before), 952x536 for the 1/2 of

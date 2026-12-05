@@ -85,9 +85,9 @@ impl FsrPreset {
     }
 
     /// [`FsrPreset::render_scale`], or with `VICTORY_FFX_RENDER_ALIGN`
-    /// (`victory_loader::resolution::render_align`) the nearest under it whose
-    /// scene has both sides multiples of the alignment, so that the title binds
-    /// its cloud pass's compute programs (MiniVI `4079343`).
+    /// (`victory_loader::resolution::render_align`, off unless set) the nearest
+    /// under it whose scene has both sides multiples of the alignment, so that
+    /// the title binds its cloud pass's compute programs (MiniVI `4079343`).
     pub(super) fn scale_for(self, output: [u32; 2]) -> f32 {
         victory_loader::resolution::aligned_scale(self.render_scale(), output, victory_loader::resolution::render_align())
     }
@@ -132,7 +132,7 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset, outpu
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    // The scene sides are made multiples of `VICTORY_FFX_RENDER_ALIGN` (8
+    // The scene sides are made multiples of `VICTORY_FFX_RENDER_ALIGN` (off
     // unless set), where the preset's own scale does not give such sides
     // already: at 2/3 of 2560x1440 the title drew 1706x960 and its cloud pass
     // was never bound (MiniVI `4079343`).
@@ -232,12 +232,18 @@ mod tests {
         let aligned = victory_loader::resolution::aligned_scale;
         assert_eq!(FsrPreset::Quality.scale_for(qhd), aligned(FsrPreset::Quality.render_scale(), qhd, align));
         assert_eq!(sizes(FsrPreset::Quality.scale_for(qhd), qhd), FsrPreset::Quality.render_size_for(qhd));
-        // The switch's own value decides these; the defaults are 8 and on.
+        // Off until checked in-game: the title's own 1706x960 at 2/3 of
+        // 2560x1440. The switch's own value decides these otherwise.
+        if align == 1 {
+            assert_eq!(FsrPreset::Quality.render_size_for(qhd), [1706, 960]);
+            assert_eq!(FsrPreset::Performance.render_size_for(fhd), [960, 540]);
+        }
         if align == 8 {
             assert_eq!(FsrPreset::Quality.render_size_for(qhd), [1664, 936]);
             assert_eq!(FsrPreset::Performance.render_size_for(fhd), [952, 536]);
         }
-        // Where the preset's own scale already gives aligned sides, nothing moves.
+        // Where the preset's own scale already gives aligned sides (or the
+        // switch is off), nothing moves.
         for (preset, output) in [
             (FsrPreset::Quality, uhd),
             (FsrPreset::Quality, fhd),
@@ -245,7 +251,7 @@ mod tests {
             (FsrPreset::Native, uhd),
         ] {
             let own = sizes(preset.render_scale(), output);
-            if own.iter().all(|s| s % align.max(2) == 0) {
+            if align <= 1 || own.iter().all(|s| s % align == 0) {
                 assert_eq!(preset.scale_for(output), preset.render_scale(), "{preset:?} {output:?}");
             }
         }
