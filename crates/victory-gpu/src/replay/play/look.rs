@@ -253,102 +253,6 @@ pub fn flow(
     Ok(())
 }
 
-/// The dwords shown of one window at most.
-const SHOWN: usize = 48;
-
-/// What a piece of a buffer holds: `all` are its bytes, from `first` of the
-/// buffer on. How many of its dwords are not zero, and the dwords of the
-/// window (`most` bytes from `at` of the buffer) that lie in the piece, as
-/// hex and as floats.
-fn piece_text(all: &[u8], first: u64, at: u64, most: u64) -> String {
-    let dwords: Vec<u32> = all
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let set = dwords.iter().filter(|&&d| d != 0).count();
-    let mut text = format!("{set} of {} dwords not zero", dwords.len());
-    let end = first + all.len() as u64;
-    let (lo, hi) = (at.max(first), at.saturating_add(most).min(end));
-    if lo < hi {
-        let from = ((lo - first) / 4) as usize;
-        let to = ((hi - first).div_ceil(4) as usize).min(dwords.len());
-        let shown = &dwords[from.min(to)..to];
-        let set = shown.iter().filter(|&&d| d != 0).count();
-        let _ = write!(
-            text,
-            "; at {lo:#x}+{:#x}: {set} of {} not zero:",
-            hi - lo,
-            shown.len()
-        );
-        for d in shown.iter().take(SHOWN) {
-            let _ = write!(text, " {d:08x}({:.4})", f32::from_bits(*d));
-        }
-        if shown.len() > SHOWN {
-            let _ = write!(text, " ... ({} more)", shown.len() - SHOWN);
-        }
-    }
-    text
-}
-
-/// What the capture holds of buffers, each `(resource, at, bytes)`: its
-/// contents at the start of the frame and what the CPU had changed in it by
-/// each submission, each with how many of its dwords are not zero and the
-/// dwords of the window asked for. Read from the capture alone; no device is
-/// made.
-pub fn bytes(folder: &Path, what: &[(u32, u64, u64)], line: &mut dyn FnMut(&str)) -> Result<()> {
-    let folder = find(folder)?;
-    let frame = Frame::read(&folder.join("frame.bin"))?;
-    let contents = File::open(folder.join("contents.bin"))?;
-    let deltas = File::open(folder.join("deltas.bin"))?;
-    let read = |file: &File, from: u64, len: u64| -> Result<Vec<u8>> {
-        let mut all = vec![0u8; usize::try_from(len)?];
-        if from != ZERO {
-            let mut done = 0;
-            while done < all.len() {
-                match file.seek_read(&mut all[done..], from + done as u64)? {
-                    0 => bail!("the capture's file ends inside a piece ({from:#x}+{len:#x})"),
-                    n => done += n,
-                }
-            }
-        }
-        Ok(all)
-    };
-    for &(res, at, most) in what {
-        let Some(r) = frame.resources.iter().find(|r| r.id == res) else {
-            line(&format!("#{res} is not in the capture"));
-            continue;
-        };
-        if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
-            line(&format!(
-                "#{res} '{}' is a texture: --images shows what it holds",
-                r.name
-            ));
-            continue;
-        }
-        line(&format!(
-            "#{res} '{}' {:#x} bytes, {:?}, idle {}",
-            r.name, r.desc.width, r.place, r.idle
-        ));
-        for c in frame.contents.iter().filter(|c| c.res == res) {
-            let text = piece_text(&read(&contents, c.file, c.len)?, c.first, at, most);
-            line(&format!(
-                "  at the frame's start {:#x}+{:#x}: {text}",
-                c.first, c.len
-            ));
-        }
-        for (i, s) in frame.submits.iter().enumerate() {
-            for d in s.deltas.iter().filter(|d| d.res == res) {
-                let text = piece_text(&read(&deltas, d.file, d.len)?, d.at, at, most);
-                line(&format!(
-                    "  by submission {i} the CPU's side {:#x}+{:#x}: {text}",
-                    d.at, d.len
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn half(b: &[u8]) -> f32 {
     let h = u32::from(u16::from_le_bytes([b[0], b[1]]));
     small(h & 0x7fff, 10) * if h >> 15 == 1 { -1.0 } else { 1.0 }
@@ -444,6 +348,102 @@ fn texel(format: i32, b: &[u8]) -> [f32; 4] {
         62..=64 => [u8_at(0); 4],
         _ => [0.0; 4],
     }
+}
+
+/// The dwords shown of one window at most.
+const SHOWN: usize = 48;
+
+/// What a piece of a buffer holds: `all` are its bytes, from `first` of the
+/// buffer on. How many of its dwords are not zero, and the dwords of the
+/// window (`most` bytes from `at` of the buffer) that lie in the piece, as
+/// hex and as floats.
+fn piece_text(all: &[u8], first: u64, at: u64, most: u64) -> String {
+    let dwords: Vec<u32> = all
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let set = dwords.iter().filter(|&&d| d != 0).count();
+    let mut text = format!("{set} of {} dwords not zero", dwords.len());
+    let end = first + all.len() as u64;
+    let (lo, hi) = (at.max(first), at.saturating_add(most).min(end));
+    if lo < hi {
+        let from = ((lo - first) / 4) as usize;
+        let to = ((hi - first).div_ceil(4) as usize).min(dwords.len());
+        let shown = &dwords[from.min(to)..to];
+        let set = shown.iter().filter(|&&d| d != 0).count();
+        let _ = write!(
+            text,
+            "; at {lo:#x}+{:#x}: {set} of {} not zero:",
+            hi - lo,
+            shown.len()
+        );
+        for d in shown.iter().take(SHOWN) {
+            let _ = write!(text, " {d:08x}({:.4})", f32::from_bits(*d));
+        }
+        if shown.len() > SHOWN {
+            let _ = write!(text, " ... ({} more)", shown.len() - SHOWN);
+        }
+    }
+    text
+}
+
+/// What the capture holds of buffers, each `(resource, at, bytes)`: its
+/// contents at the start of the frame and what the CPU had changed in it by
+/// each submission, each with how many of its dwords are not zero and the
+/// dwords of the window asked for. Read from the capture alone; no device is
+/// made.
+pub fn bytes(folder: &Path, what: &[(u32, u64, u64)], line: &mut dyn FnMut(&str)) -> Result<()> {
+    let folder = find(folder)?;
+    let frame = Frame::read(&folder.join("frame.bin"))?;
+    let contents = File::open(folder.join("contents.bin"))?;
+    let deltas = File::open(folder.join("deltas.bin"))?;
+    let read = |file: &File, from: u64, len: u64| -> Result<Vec<u8>> {
+        let mut all = vec![0u8; usize::try_from(len)?];
+        if from != ZERO {
+            let mut done = 0;
+            while done < all.len() {
+                match file.seek_read(&mut all[done..], from + done as u64)? {
+                    0 => bail!("the capture's file ends inside a piece ({from:#x}+{len:#x})"),
+                    n => done += n,
+                }
+            }
+        }
+        Ok(all)
+    };
+    for &(res, at, most) in what {
+        let Some(r) = frame.resources.iter().find(|r| r.id == res) else {
+            line(&format!("#{res} is not in the capture"));
+            continue;
+        };
+        if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+            line(&format!(
+                "#{res} '{}' is a texture: --images shows what it holds",
+                r.name
+            ));
+            continue;
+        }
+        line(&format!(
+            "#{res} '{}' {:#x} bytes, {:?}, idle {}",
+            r.name, r.desc.width, r.place, r.idle
+        ));
+        for c in frame.contents.iter().filter(|c| c.res == res) {
+            let text = piece_text(&read(&contents, c.file, c.len)?, c.first, at, most);
+            line(&format!(
+                "  at the frame's start {:#x}+{:#x}: {text}",
+                c.first, c.len
+            ));
+        }
+        for (i, s) in frame.submits.iter().enumerate() {
+            for d in s.deltas.iter().filter(|d| d.res == res) {
+                let text = piece_text(&read(&deltas, d.file, d.len)?, d.at, at, most);
+                line(&format!(
+                    "  by submission {i} the CPU's side {:#x}+{:#x}: {text}",
+                    d.at, d.len
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Which textures to save, and how.
@@ -615,27 +615,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn texels() {
-        assert_eq!(
-            texel(10, &[0, 0x3c, 0, 0xc0, 0, 0, 0, 0x38]),
-            [1.0, -2.0, 0.0, 0.5]
-        );
-        assert_eq!(
-            texel(26, &(15u32 << 6 | 16 << 17 | 14 << 27).to_le_bytes()),
-            [1.0, 2.0, 0.5, 1.0]
-        );
-        assert_eq!(
-            texel(67, &(16u32 << 27 | 256).to_le_bytes()),
-            [1.0, 0.0, 0.0, 1.0]
-        );
-        assert_eq!(
-            texel(24, &(1023u32 << 10).to_le_bytes()),
-            [0.0, 1.0, 0.0, 0.0]
-        );
-        assert!(texel(54, &[1, 0x7c])[0].is_nan());
-    }
-
-    #[test]
     fn a_pieces_dwords_are_counted_and_shown() {
         let mut all = Vec::new();
         for d in [0u32, 1.0f32.to_bits(), 0, 7] {
@@ -785,5 +764,26 @@ mod tests {
         std::fs::write(dir.path().join("deltas.bin"), &deltas[..8]).unwrap();
         let e = bytes(dir.path(), &[(4, 0, 0x80)], &mut |_| {}).unwrap_err();
         assert!(e.to_string().contains("ends inside a piece"), "{e}");
+    }
+
+    #[test]
+    fn texels() {
+        assert_eq!(
+            texel(10, &[0, 0x3c, 0, 0xc0, 0, 0, 0, 0x38]),
+            [1.0, -2.0, 0.0, 0.5]
+        );
+        assert_eq!(
+            texel(26, &(15u32 << 6 | 16 << 17 | 14 << 27).to_le_bytes()),
+            [1.0, 2.0, 0.5, 1.0]
+        );
+        assert_eq!(
+            texel(67, &(16u32 << 27 | 256).to_le_bytes()),
+            [1.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            texel(24, &(1023u32 << 10).to_le_bytes()),
+            [0.0, 1.0, 0.0, 0.0]
+        );
+        assert!(texel(54, &[1, 0x7c])[0].is_nan());
     }
 }
