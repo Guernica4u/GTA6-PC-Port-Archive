@@ -2132,6 +2132,10 @@ mod tests {
                         vertices: &[],
                         stride: 0,
                         size: (16, 16),
+                        cbvs: &[],
+                        buffers: &[],
+                        input_primitive: 3,
+                        vertex_count: None,
                         mesh_groups: 1,
                     },
                 )
@@ -2287,6 +2291,10 @@ mod tests {
                         vertices: &[],
                         stride: 0,
                         size: (16, 16),
+                        cbvs: &[],
+                        buffers: &[],
+                        input_primitive: 3,
+                        vertex_count: None,
                         mesh_groups: 1,
                     },
                 )
@@ -2368,6 +2376,10 @@ mod tests {
                 vertices: &[],
                 stride: 0,
                 size: (size, size),
+                cbvs: &[],
+                buffers: &[],
+                input_primitive: 3,
+                vertex_count: None,
                 mesh_groups: 1,
             };
             let texels = host
@@ -2834,6 +2846,10 @@ mod tests {
                             vertices: &[],
                             stride: 0,
                             size: (16, 16),
+                            cbvs: &[],
+                            buffers: &[],
+                            input_primitive: 3,
+                            vertex_count: None,
                             mesh_groups: 1,
                         },
                     )
@@ -3803,6 +3819,10 @@ mod barycentric_tests {
                             vertices: &vertices,
                             stride: 32,
                             size: (8, 8),
+                            cbvs: &[],
+                            buffers: &[],
+                            input_primitive: 3,
+                            vertex_count: None,
                             mesh_groups: 0,
                         },
                     )
