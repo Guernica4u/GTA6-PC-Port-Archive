@@ -18,7 +18,6 @@ choices or the accepted range.
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
-
 | `VICTORY_REFRESH_PRIORITY` | unset | 0, 1 | Experimental: prioritize worker-pool copy parts of refreshes of at least 4 MiB. Default off; performance benefit not established. |
 
 ### Upscaling and frame generation
