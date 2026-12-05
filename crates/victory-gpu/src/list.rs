@@ -2124,6 +2124,7 @@ fn count_add(draws: u64, dispatches: u64, indirects: u64) {
 }
 
 fn count_draw() {
+    crate::queuestats::note_draw();
     count_add(1, 0, 0);
 }
 
@@ -2221,6 +2222,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
+    crate::queuestats::note_dispatch();
     count_add(0, 1, 0);
 }
 #[cfg(not(windows))]

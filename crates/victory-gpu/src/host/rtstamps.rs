@@ -68,6 +68,7 @@ struct Pending {
     pso: usize,
     frame: u64,
     weight: u64,
+    list_kind: u32,
 }
 
 #[derive(Default)]
@@ -76,6 +77,8 @@ struct Sums {
     names: HashMap<usize, String>,
     /// By kind: dispatches, ticks.
     kinds: HashMap<Kind, (u64, u64)>,
+    /// By the title list's kind (queuestats::kind_now): dispatches, ticks.
+    by_list_kind: HashMap<u32, (u64, u64)>,
     /// By pipeline: its kind, dispatches, ticks.
     pipelines: HashMap<usize, (Kind, u64, u64)>,
     /// Pairs never written (their list did not run).
@@ -248,6 +251,7 @@ fn after_weighted(
         kind,
         pso,
         frame: crate::frame::current(),
+        list_kind: crate::queuestats::kind_now(),
     });
     if sums.pending.len() % 4096 == 0 {
         read(ring, sums, crate::frame::current());
@@ -284,6 +288,8 @@ fn read(ring: &Ring, sums: &mut Sums, now: u64) {
         let took = end.saturating_sub(start).saturating_mul(p.weight);
         let k = sums.kinds.entry(p.kind).or_default();
         *k = (k.0 + p.weight, k.1 + took);
+        let l = sums.by_list_kind.entry(p.list_kind).or_default();
+        *l = (l.0 + p.weight, l.1 + took);
         let e = sums.pipelines.entry(p.pso).or_insert((p.kind, 0, 0));
         *e = (e.0, e.1 + p.weight, e.2 + took);
     }
@@ -315,6 +321,22 @@ pub(crate) fn line(frames: f64) {
         "renderer port RT: the card's time on dispatches per frame, by their own stamps (VICTORY_RT_STAMPS=1): {}",
         kinds.join(", ")
     );
+    let by = |k: u32| sums.by_list_kind.get(&k).copied().unwrap_or_default();
+    let others: (u64, u64) = sums
+        .by_list_kind
+        .iter()
+        .filter(|(k, _)| **k != 0 && **k != 2)
+        .fold((0, 0), |a, (_, v)| (a.0 + v.0, a.1 + v.1));
+    let (d, c) = (by(0), by(2));
+    tracing::info!(
+        "card time by the title list's kind (stamped/sampled): direct {:.2} ms in {:.0}, compute {:.2} ms in {:.0}, other {:.2} ms in {:.0}",
+        ms(d.1),
+        d.0 as f64 / frames,
+        ms(c.1),
+        c.0 as f64 / frames,
+        ms(others.1),
+        others.0 as f64 / frames
+    );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
     for (pso, (kind, n, t)) in top.into_iter().take(12) {
@@ -327,5 +349,6 @@ pub(crate) fn line(frames: f64) {
         );
     }
     sums.kinds.clear();
+    sums.by_list_kind.clear();
     sums.lost = 0;
 }

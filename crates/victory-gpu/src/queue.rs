@@ -73,6 +73,7 @@ pub(crate) fn queued() -> u64 {
 pub(crate) fn behind_line(frames: f64) {
     crate::list::thin::line(frames);
     behind::line(frames);
+    crate::queuestats::line(frames);
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or it will once
@@ -97,7 +98,6 @@ pub(crate) extern "system" fn create(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(?desc, "command queue");
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -107,7 +107,15 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
     });
-    object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
+    let hr = object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out);
+    // SAFETY: `out` is the title's out pointer (checked for null).
+    let made = if out.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { *out }
+    };
+    tracing::info!(?desc, queue = ?made, "command queue created");
+    hr
 }
 
 /// The console's queue description: an engine or pipe and a queue on it
@@ -133,7 +141,7 @@ pub(crate) extern "system" fn create_x(
     let Some(&x) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    tracing::debug!(desc = ?x, "console command queue");
+    tracing::info!(desc = ?x, "console command queue");
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,

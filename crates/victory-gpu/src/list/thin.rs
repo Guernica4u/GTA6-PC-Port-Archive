@@ -253,8 +253,12 @@ impl Recording {
             let began = crate::clock::Instant::now();
             let (calls, closed) = {
                 let _counts = super::CountBatch::begin();
-                translate(back, &chunk, || self.abandoned.load(Acquire))
+                crate::queuestats::set_kind_now(self.kind);
+                let done = translate(back, &chunk, || self.abandoned.load(Acquire));
+                crate::queuestats::set_kind_now(u32::MAX);
+                done
             };
+            crate::queuestats::note_calls(self.kind, calls);
             stats[0] += calls;
             stats[1] += began.elapsed().as_micros() as u64;
             let mut inner = held(&self.inner);

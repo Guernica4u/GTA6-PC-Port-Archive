@@ -138,8 +138,27 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
 }
+/// `VICTORY_QUEUE_STATS`: the fences the title has set from the CPU
+/// (`ID3D12Fence::Signal`), for the line of what the submitting thread stood
+/// at (`crate::queue`).
+static CPU_SET: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Whether the title has set fence `this` from the CPU ([`CPU_SET`]).
+pub(crate) fn set_by_cpu(this: usize) -> bool {
+    CPU_SET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&this)
+}
+
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    if crate::queuestats::level() != 0 {
+        let mut set = CPU_SET.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.contains(&(this as usize)) {
+            set.push(this as usize);
+        }
+    }
     set(this, value);
     // A queue may stand at it in the line.
     #[cfg(windows)]
