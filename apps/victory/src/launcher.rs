@@ -440,11 +440,12 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     if !toml_names_streamline(here) {
         put("VICTORY_STREAMLINE_DIR", streamline(home)?.to_string_lossy().into_owned());
     }
-    // Headless shader translation and pipeline warming never present frames or
-    // run DLSS; disabling Streamline/NGX init avoids 3+ seconds of wasted DLL
-    // loading per worker and prevents Streamline internal samplers from
-    // perturbing NVIDIA's static sampler ordering.
+    // Headless shader translation and pipeline warming never sample game input
+    // or present frames; disabling Anti-Lag and Streamline/NGX avoids needless
+    // driver initialization per worker and prevents Streamline internal
+    // samplers from perturbing NVIDIA's static sampler ordering.
     if job != Job::Play {
+        put("VICTORY_AMD_ANTILAG2", "0".to_owned());
         put("VICTORY_DLSS", "0".to_owned());
         put("VICTORY_DLSS_FRAMEGEN", "0".to_owned());
     }

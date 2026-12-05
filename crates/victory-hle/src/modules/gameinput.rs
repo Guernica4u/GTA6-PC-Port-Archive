@@ -854,6 +854,8 @@ extern "system" fn current_reading(
     // A change of the title's settings the overlay's menu asked for may be
     // taken here, on the title's thread (one load while none waits).
     #[cfg(windows)]
+    victory_gpu::amd_antilag2::before_input();
+    #[cfg(windows)]
     victory_gpu::overlay::feed::title_thread_point();
     let hub = hub(this);
     let state = hub.state();

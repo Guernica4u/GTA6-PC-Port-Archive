@@ -146,6 +146,7 @@ pub(super) struct Choices {
     pub borderless: bool,
     pub ray_tracing: bool,
     pub pc_quality: bool,
+    pub amd_antilag2: bool,
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
@@ -256,6 +257,7 @@ impl Default for Choices {
             borderless: false,
             ray_tracing: false,
             pc_quality: true,
+            amd_antilag2: false,
             fast: true,
             stream: true,
             soft: true,
@@ -418,6 +420,7 @@ impl Choices {
         c.borderless = on("borderless", c.borderless);
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.pc_quality = on("pc_quality", c.pc_quality);
+        c.amd_antilag2 = on("amd_antilag2", c.amd_antilag2);
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
@@ -480,6 +483,7 @@ impl Choices {
             ("borderless", bit(self.borderless)),
             ("ray_tracing", bit(self.ray_tracing)),
             ("pc_quality", bit(self.pc_quality)),
+            ("amd_antilag2", bit(self.amd_antilag2)),
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
@@ -602,6 +606,7 @@ impl Choices {
             set("VICTORY_ULTRAWIDE", "1");
         }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
+        set("VICTORY_AMD_ANTILAG2", if self.amd_antilag2 { "1" } else { "0" });
         // Series S mode at the console's own output size, whatever the
         // settings a Series X run saved: larger ones do not start there.
         if self.series_s && (eff_w, eff_h) != self.chosen_output() {
@@ -677,6 +682,7 @@ mod tests {
             borderless: true,
             ray_tracing: true,
             pc_quality: false,
+            amd_antilag2: true,
             fast: false,
             stream: false,
             soft: false,
@@ -696,6 +702,8 @@ mod tests {
         assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");
         assert_eq!(Choices::read(&c.own(), &menu), c);
         assert_eq!(Choices::read("", ""), Choices::default());
+        assert_eq!(Choices::default().settings(false)["VICTORY_AMD_ANTILAG2"], "0");
+        assert_eq!(Choices::read("amd_antilag2=1\n", "").settings(false)["VICTORY_AMD_ANTILAG2"], "1");
         // Auto-detect enables NVIDIA mode, DLSS, DLSS FG (2x), and safe in-place on NVIDIA GPUs.
         let nv = Choices::read_for("", "", Some(GpuVendor::Nvidia));
         assert!(nv.nvidia && !nv.fsr4 && nv.dlss && nv.dlss_fg == 2 && nv.framegen_3 && nv.inplace == 0);

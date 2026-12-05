@@ -17,6 +17,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+pub mod amd_antilag2;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;

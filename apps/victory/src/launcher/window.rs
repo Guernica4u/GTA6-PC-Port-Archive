@@ -210,6 +210,7 @@ enum What {
     FramegenVersion,
     RayTracing,
     PcQuality,
+    AntiLag2,
     // Settings -> Engine & Memory
     PresetFast,
     Safe,
@@ -285,7 +286,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 56] = [
+const WIDGETS: [Widget; 57] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -306,7 +307,7 @@ const WIDGETS: [Widget; 56] = [
     // --- Settings left navigation rail (4 clean single-column categories) ---
     Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
     Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
-    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Memory", help: "Fast/Safe presets, worker threads, in-place memory, logs, pagefile, and overrides.", at: [0, 166, 226, 40] },
+    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Memory", help: "Fast/Safe presets, worker threads, AMD Anti-Lag 2, in-place memory, logs, pagefile, and overrides.", at: [0, 166, 226, 40] },
     Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Game & Cache", help: "Game executable location, startup options, shader translation, and pipeline warming.", at: [0, 206, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
@@ -334,6 +335,7 @@ const WIDGETS: [Widget; 56] = [
     eng_left(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 444, 42, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
     // --- Settings -> Engine & Memory (Right column: Diagnostics & Overrides) ---
     Widget { what: What::Log, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "Write run logs", help: "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs.", at: [700, 112, 416, 48] },
+    Widget { what: What::AntiLag2, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "AMD Anti-Lag 2.0", help: "Uses AMD's Anti-Lag 2 SDK to reduce input latency. Requires a supported AMD GPU and driver.", at: [700, 230, 416, 48] },
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Engine), "OPEN LOGS FOLDER", [700, 172, 202, 34], "Opens the folder where run logs and launcher output are kept."),
     button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [914, 172, 202, 34], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
     // --- Settings -> Game & Cache ---
@@ -751,6 +753,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Stream => &mut c.stream,
         What::Soft => &mut c.soft,
         What::Log => &mut c.log,
+        What::AntiLag2 => &mut c.amd_antilag2,
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,

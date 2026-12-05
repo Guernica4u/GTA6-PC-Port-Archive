@@ -1035,6 +1035,8 @@ impl Host {
             } else {
                 DXGI_PRESENT(0)
             };
+            crate::amd_antilag2::mark_end_of_frame_rendering();
+            crate::amd_antilag2::set_framegen_frame_type(generated);
             let mut status = p.swap_chain.Present(0, present_flags);
             if p.allow_tearing && status == DXGI_ERROR_INVALID_CALL {
                 status = p.swap_chain.Present(0, DXGI_PRESENT(0));

@@ -157,11 +157,11 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
     NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x/3x/4x` on NVIDIA), ray
     tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
-  - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
-    advanced toggles (fast renderer, streaming limits, software page table, extra GPU
-    optimizations, in-place memory `ID3D12Device13`, logging), live **Windows Pagefile**
-    health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
-    **Launch Overrides**.
+  - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, AMD
+    Anti-Lag 2.0 on supported AMD drivers, expandable advanced toggles (fast renderer,
+    streaming limits, software page table, extra GPU optimizations, in-place memory
+    `ID3D12Device13`, logging), live **Windows Pagefile** health card + UAC-assisted 32 GB+
+    configurator, and semicolon-separated `VICTORY_*` **Launch Overrides**.
   - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
     auto-prepare toggles, live **Translated Shaders** & **Used Pipelines** cards,
     **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
@@ -211,6 +211,7 @@ Useful `-More` overrides:
 
 | Setting | What it does |
 |---|---|
+| `VICTORY_AMD_ANTILAG2 = '1'` | Enable AMD Anti-Lag 2.0 when the selected AMD driver supports its D3D12 extension |
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
