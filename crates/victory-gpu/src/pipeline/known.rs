@@ -636,12 +636,20 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
+    let mut resolved: HashMap<(u8, [u8; 32]), Arc<Shader>> = HashMap::new();
+    let mut resolve = |stage_idx: u8, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        if let Some(cached) = resolved.get(&(stage_idx, *hash)) {
+            return Some(Arc::clone(cached));
+        }
+        let stage = *STAGES.get(usize::from(stage_idx))?;
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         file.seek(SeekFrom::Start(at)).ok()?;
         file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        let full = blake3::hash(&bytes);
+        let shader = super::shader_hashed(stage, &bytes, full);
+        resolved.insert((stage_idx, *hash), Arc::clone(&shader));
+        Some(shader)
     };
     if entries.is_empty() {
         return;
@@ -657,7 +665,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let began = crate::clock::Instant::now();
         let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
         let made = super::prepared::with(&key, || {
-            parse(entry, &mut read)
+            parse(entry, &mut resolve)
                 .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
         })
         .is_some();
@@ -668,7 +676,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    resolve: &mut impl FnMut(u8, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -679,10 +687,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(
-            STAGES.get(usize::from(head[0]))?,
-            &read(&hash)?,
-        ));
+        shaders.push(resolve(head[0], &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -949,5 +954,39 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn parse_memoizes_shared_shader_containers() {
+        let bytes_a = b"shared-shader-container-payload-a";
+        let bytes_b = b"shared-shader-container-payload-b";
+        let hash_a = *blake3::hash(bytes_a).as_bytes();
+        let hash_b = *blake3::hash(bytes_b).as_bytes();
+        let mut entry = vec![0u8; 16];
+        entry.push(3); // 3 shaders, with (stage 0, hash_a) repeated twice
+        for (stage, hash) in [(0u8, hash_a), (1u8, hash_b), (0u8, hash_a)] {
+            entry.push(stage);
+            entry.extend_from_slice(&hash);
+        }
+        entry.push(0); // compute (no graphics state)
+
+        let mut resolved: HashMap<(u8, [u8; 32]), Arc<Shader>> = HashMap::new();
+        let mut misses = 0usize;
+        let mut resolve = |stage_idx: u8, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+            if let Some(cached) = resolved.get(&(stage_idx, *hash)) {
+                return Some(Arc::clone(cached));
+            }
+            misses += 1;
+            let raw: &[u8] = if *hash == hash_a { bytes_a } else { bytes_b };
+            let stage = *STAGES.get(usize::from(stage_idx))?;
+            let shader = super::super::shader_hashed(stage, raw, blake3::hash(raw));
+            resolved.insert((stage_idx, *hash), Arc::clone(&shader));
+            Some(shader)
+        };
+        let (shaders, g) = parse(&entry, &mut resolve).expect("parsed");
+        assert!(g.is_none());
+        assert_eq!(shaders.len(), 3);
+        assert_eq!(misses, 2, "duplicate (stage, hash) must hit memoized cache");
+        assert!(Arc::ptr_eq(&shaders[0], &shaders[2]));
     }
 }
