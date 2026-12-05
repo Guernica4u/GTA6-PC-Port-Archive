@@ -6,9 +6,9 @@
 //!
 //! The stand-in pad is driven by the player's own bindings
 //! (`%LOCALAPPDATA%\revictory\bindings.ini`, [`bindings`]) when the keyboard
-//! and mouse layer is on (`VICTORY_MNK`, on by default): WASD move, I/J/K/L
+//! and mouse layer is on (`VICTORY_MNK=1`, off by default): WASD move, I/J/K/L
 //! turn the camera, mouse look drives the right stick 1:1, the mouse's
-//! buttons and wheel are bound like keys. `VICTORY_MNK=0` (and a file that
+//! buttons and wheel are bound like keys. `VICTORY_MNK` unset or 0 (and a file that
 //! does not read) keeps the built-in keys; `VICTORY_KBM_GTA=1` keeps the old
 //! fixed GTA V layout and mouse look instead, as it was.
 #![allow(non_snake_case)]
@@ -2852,3 +2852,4 @@ mod tests {
         }
     }
 }
+

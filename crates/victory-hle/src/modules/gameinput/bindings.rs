@@ -3,8 +3,8 @@
 //!
 //! Read from `VICTORY_MNK_BINDINGS` or, by default,
 //! `%LOCALAPPDATA%\revictory\bindings.ini`; a file that is not there is
-//! written with [`DEFAULT_BINDINGS`] on the first start. `VICTORY_MNK=0`
-//! turns the layer, and the file, off, and `VICTORY_KBM_GTA=1` keeps the old
+//! written with [`DEFAULT_BINDINGS`] on the first start. `VICTORY_MNK=1`
+//! turns the layer, and the file, on (off by default), and `VICTORY_KBM_GTA=1` keeps the old
 //! fixed layout instead (deprecated). The file is read once, at the start of
 //! a run, and is the player's to edit (the format is described in the file
 //! itself and in the README).
@@ -359,11 +359,11 @@ impl Wheel {
     }
 }
 
-/// Whether the keyboard and mouse layer is on (`VICTORY_MNK=0` turns it off;
-/// it is on by default).
+/// Whether the keyboard and mouse layer is on (`VICTORY_MNK=1` turns it on;
+/// it is off by default).
 fn on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("VICTORY_MNK").map_or(true, |v| super::parse_env_flag(&v))
+        std::env::var("VICTORY_MNK").is_ok_and(|v| super::parse_env_flag(&v))
     });
     *ON
 }
@@ -408,7 +408,7 @@ pub(crate) fn load() -> Option<Bindings> {
         return None;
     }
     if !on() {
-        tracing::info!("keyboard and mouse bindings off (VICTORY_MNK=0)");
+        tracing::info!("keyboard and mouse bindings off (set VICTORY_MNK=1 to turn them on)");
         return None;
     }
     let Some(file) = path() else {
@@ -631,3 +631,5 @@ mod tests {
         assert_eq!(wheel.queue.len(), WHEEL_QUEUE_MAX);
     }
 }
+
+

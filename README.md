@@ -224,13 +224,13 @@ Useful `-More` overrides:
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | The older fixed GTA V keyboard + mouse layout, kept as it was: set, it uses its own table and mouse look and `bindings.ini` is not read (deprecated: unset it for the bindings file; `F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
-| `VICTORY_MNK = '0'` | Turn off the keyboard + mouse layer and its `bindings.ini` (on by default: WASD move, I/J/K/L camera, 1:1 mouse look, mouse buttons and wheel bound like keys) |
+| `VICTORY_MNK = '1'` | Turn on the keyboard + mouse layer and its `bindings.ini` (off by default: WASD move, I/J/K/L camera, 1:1 mouse look, mouse buttons and wheel bound like keys) |
 | `VICTORY_MNK_BINDINGS = '<path>'` | Read the keyboard + mouse bindings from another file (default `%LOCALAPPDATA%\revictory\bindings.ini`, written with the defaults on first start) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 
 ### Keyboard and mouse
 
-`VICTORY_MNK` (on by default) drives the title's stand-in gamepad from the keyboard and
+`VICTORY_MNK=1` (off by default) drives the title's stand-in gamepad from the keyboard and
 mouse through `%LOCALAPPDATA%\revictory\bindings.ini`, a text file of `action = key, key, ...`
 lines (each control gets one or more keys; `#` starts a comment). The file is written with
 the defaults on the first start and read once per run; `VICTORY_MNK_BINDINGS` names another
@@ -241,7 +241,7 @@ their menu meanings.
 
 Mouse look is on while no controller is connected; `F2`/`` ` `` toggles it, and `Esc`/`P`
 let the cursor go with the pause menu. With a controller connected the mouse look stays off
-until asked for, and the controller is unaffected. `VICTORY_MNK=0` turns the layer off
+until asked for, and the controller is unaffected. Unset or `VICTORY_MNK=0` turns the layer off
 (the built-in stand-in pad keys), and `VICTORY_KBM_GTA=1` keeps the older fixed layout
 instead. Set Button prompts to Keyboard in the launcher (`VICTORY_PROMPTS=keyboard`) and
 the title's prompts show the player's own keys, not the stand-in pad's defaults.
@@ -465,3 +465,4 @@ improvements adapted from the wider community (full commit attribution is preser
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party
 redistributables (`bin/fidelityfx-2.4.0/` and `bin/streamline/`) and format tables
 (`crates/victory-formats/src/bcpack-tables.bin`) remain under their respective terms.
+
