@@ -904,8 +904,9 @@ impl<'a> Lower<'a> {
                     // (gradients from the quad of lanes, `lane_gradients`)
                     || cs_derivatives_on() && matches!(n, "image_sample" | "image_sample_b")
             }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                // (a branch the wave takes together asks the wave; one each
+                // host wave takes on its own, `host_wide`, does not)
+                || wave_plan::any_wide_for_the_wave(&x.st.wide, &x.st.host_wide);
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -926,7 +927,7 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                    || wave_plan::any_wide_for_the_wave(&x.st.wide, &x.st.host_wide);
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {

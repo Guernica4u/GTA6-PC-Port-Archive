@@ -62,7 +62,7 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
-        if (st.wide.contains(&d) && !st.host_wide.contains(&d))
+        if wide_for_the_wave(&st.wide, &st.host_wide, d)
             || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
@@ -82,14 +82,27 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     Some(regions)
 }
 
+/// Whether the whole wave takes branch `b` together: it is among
+/// [`Structured::wide`] and not merely among [`Structured::host_wide`],
+/// which each host wave takes on its own.
+pub(super) fn wide_for_the_wave(wide: &HashSet<usize>, host_wide: &HashSet<usize>, b: usize) -> bool {
+    wide.contains(&b) && !host_wide.contains(&b)
+}
+
+/// Whether some branch is taken by the whole wave together (not only by each
+/// host wave on its own: [`Structured::host_wide`]).
+pub(super) fn any_wide_for_the_wave(wide: &HashSet<usize>, host_wide: &HashSet<usize>) -> bool {
+    wide.iter().any(|&b| !host_wide.contains(&b))
+}
 /// The per-lane branches (by block) whose loop's exit each host wave should
 /// decide for itself ([`crate::structure::structure_wide_host`]): the
 /// branches that close or leave a loop, per-lane, whose wave-wide meaning is
 /// known ([`Structured::wave_any`]).
 pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
     let n = p.blocks.len();
+    let order = crate::ir::reverse_postorder(&p.blocks);
     let mut rpo = vec![usize::MAX; n];
-    for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+    for (i, b) in order.iter().copied().enumerate() {
         rpo[b] = i;
     }
     let succ: Vec<Vec<usize>> = (0..n).map(|b| p.blocks[b].exit.successors()).collect();
@@ -99,9 +112,21 @@ pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
             preds[t].push(b);
         }
     }
+    let mut index = vec![usize::MAX; n];
+    for (i, b) in order.iter().copied().enumerate() {
+        index[b] = i;
+    }
+    let idom = crate::ir::idoms(&p.blocks, &order, &index);
     let mut out = HashSet::new();
     for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
-        for head in succ[latch].iter().copied().filter(|&h| rpo[h] <= rpo[latch]) {
+        for head in succ[latch]
+            .iter()
+            .copied()
+            // (A retreating edge is a loop's only when the head dominates the
+            // latch: an irreducible loop has another entry, and the blocks
+            // reached from it are not this loop's)
+            .filter(|&h| rpo[h] <= rpo[latch] && dominates(&idom, h, latch))
+        {
             // the loop's blocks: the head, and what reaches the latch without passing it
             let mut body = vec![false; n];
             body[head] = true;
@@ -118,7 +143,10 @@ pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
                     continue;
                 };
                 let leaves = !body[taken] || !body[not_taken] || b == latch;
-                let per_lane = !st.wide.contains(&b)
+                // (A branch already taken by each host wave on its own is
+                // not added again: `host_wide`.)
+                let wave_wide = wide_for_the_wave(&st.wide, &st.host_wide, b);
+                let per_lane = !wave_wide
                     && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
                 if leaves && per_lane && st.wave_any.get(b).copied().flatten().is_some() {
                     out.insert(b);
@@ -1045,3 +1073,86 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+
+/// Whether `a` dominates `b` in the reverse-postorder tree of immediate
+/// dominators `idom` (the entry's is itself; unreachable blocks' `usize::MAX`).
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    let mut at = b;
+    while at != usize::MAX {
+        if at == a {
+            return true;
+        }
+        if idom[at] == at {
+            return false;
+        }
+        at = idom[at];
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dominates, loop_branches};
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_loop_is_found_by_the_branch_that_closes_it() {
+        // A pixel program's first-lane loop (the words of `emit/tests.rs`'s
+        // `a_pixel_first_lane_loop_serves_helper_lanes`): one block branches
+        // back to the loop's head.
+        let words = [
+            0xD765_0000u32, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0x7E18_0500, // v_readfirstlane_b32 s12, v0
+            0x7D84_000C, // v_cmp_eq_u32 vcc, s12, v0
+            0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+            0xBF80_0000, // s_nop 0
+            0x7E02_02FF, 0x3F80_0000, // v_mov_b32 v1, 1.0
+            0x897E_157E, // s_xor_b32 exec_lo, exec_lo, s21
+            0xBF89_FFF8, // s_cbranch_execnz loop
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xF800_180F, 0x0101_0101, // exp mrt0 ...
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).expect("the program");
+        let st = crate::structure::structure(&p).expect("its lanes");
+        let loops = loop_branches(&p, &st);
+        assert!(!loops.is_empty(), "the branch that closes the loop is missing");
+        // (And each is a per-lane branch the structure knows the wave meaning of.)
+        for &b in &loops {
+            assert!(st.wave_any.get(b).copied().flatten().is_some());
+        }
+    }
+
+    #[test]
+    fn a_retreating_edge_from_an_irreducible_entry_is_not_a_loop_of_the_head() {
+        // 3's immediate dominator is 1, not 2: 3 is reachable from outside the
+        // 1 -> 2 -> 3 loop (an irreducible loop), so 3 -> 2 is no natural
+        // loop's back edge.
+        let idom = [0, 0, 1, 1];
+        assert!(!dominates(&idom, 2, 3));
+        assert!(dominates(&idom, 1, 3) && dominates(&idom, 0, 3));
+        // Every block dominates itself, and no unreachable one dominates.
+        let idom = [0, 0, 1, usize::MAX];
+        assert!(dominates(&idom, 1, 1) && dominates(&idom, 0, 0));
+        assert!(dominates(&idom, 1, 2));
+        assert!(!dominates(&idom, 3, 1) && !dominates(&idom, 1, 3));
+    }
+
+    #[test]
+    fn host_wide_branches_are_not_counted_as_wide_for_the_whole_wave() {
+        use super::{any_wide_for_the_wave, wide_for_the_wave};
+        let wide: HashSet<usize> = [1, 2].into_iter().collect();
+        let host_wide: HashSet<usize> = [2].into_iter().collect();
+        // Branch 2 is the host waves' own; branch 1 the whole wave's.
+        assert!(wide_for_the_wave(&wide, &host_wide, 1));
+        assert!(!wide_for_the_wave(&wide, &host_wide, 2));
+        assert!(any_wide_for_the_wave(&wide, &host_wide));
+        // Only host-wide branches: not a wave-wide branch at all.
+        let only_host: HashSet<usize> = [2].into_iter().collect();
+        assert!(!any_wide_for_the_wave(&only_host, &host_wide));
+        assert!(!any_wide_for_the_wave(&HashSet::new(), &host_wide));
+    }
+}

@@ -1064,12 +1064,25 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// Whether a [`loops_wave`] retry's wave requirement asks for no wider waves
 /// than the plain translation's (`None` there: it requires none).
 fn no_wider_than(original: &Result<(HostShader, Option<u32>), ShaderError>, wave: Option<u32>) -> bool {
+    let plain = match original.as_ref() {
+        Ok((_, wave)) => Some(*wave),
+        Err(_) => None,
+    };
+    wave_no_wider(plain, wave, lower::host_max_wave())
+}
+
+/// [`no_wider_than`] over what the plain translation needed: `None` when it
+/// failed (`then` true: a retry may fix it), `Some(None)` wave-agnostic, or
+/// `Some(Some(n))` needing at least `n` lanes.
+fn wave_no_wider(plain: Option<Option<u32>>, wave: Option<u32>, host_max: u32) -> bool {
     match wave {
         None => true,
-        Some(wave) if wave > lower::host_max_wave() => false,
-        Some(wave) => match original.as_ref() {
-            Ok((_, Some(plain))) => wave <= *plain,
-            _ => true,
+        Some(wave) if wave > host_max => false,
+        Some(wave) => match plain {
+            // A wave-agnostic program is not upgraded into a fixed-wave one.
+            Some(Some(needed)) => wave <= needed,
+            Some(None) => false,
+            None => true,
         },
     }
 }
