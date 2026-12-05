@@ -116,6 +116,10 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod soft;
+/// Page windows: windows of title memory held tile by tile in the PC's
+/// memory (`VICTORY_PAGE_WINDOWS=1`; off by default).
+#[cfg(windows)]
+mod pagewin;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
