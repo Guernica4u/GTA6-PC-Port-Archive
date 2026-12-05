@@ -1,8 +1,10 @@
-//! `victory replay --check` on the PC's own adapter (skipped without one): a
-//! frame of four lists that clear two float targets and write a third from a
-//! compute shader is recorded, and the check must name the two clears and the
+//! `victory replay --check` on the PC's own adapter (skipped without one). A
+//! frame of five lists is recorded that clears three float targets and writes
+//! two more from a compute shader. The check must name the two clears and the
 //! dispatch that put texels there that are not numbers or huge, with how many
-//! and where, and nothing else.
+//! and where, and nothing else; with `clean`, also the clear that only writes
+//! them where the frame before left them; and, when runs are not put back, the
+//! dispatch whose texels then differ from run to run.
 #![cfg(all(windows, feature = "diagnostics"))]
 
 use victory_gpu::replay::play::check::Check;
@@ -31,17 +33,38 @@ const HUGE: RECT = RECT {
     bottom: 40,
 };
 
-/// Fills a texture with numbers; with `broken`, ten texels of its third row
-/// are not numbers.
+/// Where the texels go that the frame before left not numbers.
+const STALE: RECT = RECT {
+    left: 48,
+    top: 16,
+    right: 52,
+    bottom: 20,
+};
+
+/// What the shader does.
+const NUMBERS: u32 = 0;
+/// Ten texels of the third row are not numbers.
+const BROKEN_ROW: u32 = 1;
+/// Counts in a texture the check does not look at (it holds integers).
+const COUNT: u32 = 2;
+/// The first four texels of the first four rows are that count.
+const COUNTED: u32 = 3;
+
 const WRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=1, b0), DescriptorTable(UAV(u0))"
-cbuffer C : register(b0) { uint broken; };
+#define RS "RootConstants(num32BitConstants=1, b0), DescriptorTable(UAV(u0, numDescriptors=2))"
+cbuffer C : register(b0) { uint mode; };
 RWTexture2D<float4> image : register(u0);
+RWTexture2D<uint> count : register(u1);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    if (mode == 2) {
+        if (id.x == 0 && id.y == 0) count[uint2(0, 0)] = count[uint2(0, 0)] + 1;
+        return;
+    }
     float4 v = float4(id.x, id.y, 0.25, 1);
-    if (broken != 0 && id.y == 2 && id.x < 10) v.x = asfloat(0x7fc00000u);
+    if (mode == 1 && id.y == 2 && id.x < 10) v.x = asfloat(0x7fc00000u);
+    if (mode == 3 && id.y < 4 && id.x < 4) v = (float)count[uint2(0, 0)];
     image[id.xy] = v;
 }
 "#;
@@ -83,13 +106,15 @@ struct Scene {
     value: u64,
     lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     _views: ID3D12DescriptorHeap,
-    /// The views of `fine` and `bad`.
-    at: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-    _fine: ID3D12Resource,
-    _bad: ID3D12Resource,
-    /// What the shader writes, its view and the shader.
-    _written: ID3D12Resource,
+    /// The views of `fine`, `bad` and `stale`.
+    at: [D3D12_CPU_DESCRIPTOR_HANDLE; 3],
+    _targets: [ID3D12Resource; 3],
+    /// What the shader writes (`written`, `counted` and the count), their
+    /// views (a table for each of the first two, the count after it) and the
+    /// shader.
+    _shader_textures: [ID3D12Resource; 3],
     shader_views: ID3D12DescriptorHeap,
+    step: u64,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     shown: ID3D12Resource,
@@ -142,7 +167,7 @@ impl Scene {
                     ..Default::default()
                 })
                 .unwrap();
-            let lists = (0..4)
+            let lists = (0..5)
                 .map(|_| {
                     let allocator: ID3D12CommandAllocator = device
                         .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -157,14 +182,14 @@ impl Scene {
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 2,
+                    NumDescriptors: 3,
                     ..Default::default()
                 })
                 .unwrap();
             let step =
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let start = views.GetCPUDescriptorHandleForHeapStart();
-            let at = [0, 1].map(|i| D3D12_CPU_DESCRIPTOR_HANDLE {
+            let at = [0, 1, 2].map(|i| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: start.ptr + i * step,
             });
             let (float, target) = (
@@ -173,28 +198,42 @@ impl Scene {
             );
             let fine = texture(float, target, D3D12_RESOURCE_STATE_RENDER_TARGET, "fine");
             let bad = texture(float, target, D3D12_RESOURCE_STATE_RENDER_TARGET, "bad");
+            let stale = texture(float, target, D3D12_RESOURCE_STATE_RENDER_TARGET, "stale");
             device.CreateRenderTargetView(&fine, None, at[0]);
             device.CreateRenderTargetView(&bad, None, at[1]);
-            let written = texture(
-                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                "written",
-            );
+            device.CreateRenderTargetView(&stale, None, at[2]);
+            let shader_texture = |format, name| {
+                texture(
+                    format,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    name,
+                )
+            };
+            let written = shader_texture(DXGI_FORMAT_R32G32B32A32_FLOAT, "written");
+            let counted = shader_texture(DXGI_FORMAT_R32G32B32A32_FLOAT, "counted");
+            let count = shader_texture(DXGI_FORMAT_R32_UINT, "count");
             let shader_views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 1,
+                    NumDescriptors: 4,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
                 .unwrap();
-            device.CreateUnorderedAccessView(
-                &written,
-                None::<&ID3D12Resource>,
-                None,
-                shader_views.GetCPUDescriptorHandleForHeapStart(),
-            );
+            let shader_step =
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let shader_start = shader_views.GetCPUDescriptorHandleForHeapStart();
+            for (i, t) in [&written, &count, &counted, &count].into_iter().enumerate() {
+                device.CreateUnorderedAccessView(
+                    t,
+                    None::<&ID3D12Resource>,
+                    None,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: shader_start.ptr + i * shader_step as usize,
+                    },
+                );
+            }
             let code = compile(WRITE);
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
             let pso: ID3D12PipelineState = device
@@ -216,10 +255,10 @@ impl Scene {
                 lists,
                 _views: views,
                 at,
-                _fine: fine,
-                _bad: bad,
-                _written: written,
+                _targets: [fine, bad, stale],
+                _shader_textures: [written, counted, count],
                 shader_views,
+                step: u64::from(shader_step),
                 root,
                 pso,
                 shown: texture(
@@ -245,46 +284,64 @@ impl Scene {
         }
     }
 
-    /// A frame: the first list fills `fine` with numbers and puts texels
-    /// that are not numbers into `bad`, the second puts huge ones there, the
-    /// third has the shader write some that are not numbers into `written`;
-    /// the fourth makes `bad` zero and `written` numbers again (so that the
-    /// next frame finds them so).
+    /// The shader on `written` (0) or `counted` (1).
+    ///
+    /// # Safety
+    /// An open list.
+    unsafe fn write(&self, l: &ID3D12GraphicsCommandList, texture: u64, mode: u32) {
+        // SAFETY: the caller's list; our heap, root signature and pipeline.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(self.shader_views.clone())]);
+            l.SetComputeRootSignature(&self.root);
+            l.SetPipelineState(&self.pso);
+            l.SetComputeRoot32BitConstant(0, mode, 0);
+            let start = self.shader_views.GetGPUDescriptorHandleForHeapStart();
+            l.SetComputeRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + texture * 2 * self.step,
+                },
+            );
+            l.Dispatch(SIZE / 8, SIZE / 8, 1);
+        }
+    }
+
+    /// A frame. The first list fills `fine` with numbers and puts texels
+    /// that are not numbers into `bad` and into `stale`; the second puts huge
+    /// ones into `bad`; the third has the shader write some that are not
+    /// numbers into `written`; the fourth counts and writes the count into
+    /// `counted`; the fifth makes `bad` zero and `written` and `counted`
+    /// numbers again, so that the next frame finds them so. `stale` keeps
+    /// its texels for the next frame.
     fn frame(&mut self) {
-        for n in 0..4 {
+        for n in 0..5 {
             // SAFETY: a list whose last run has finished; views of live
             // textures that are render targets.
             unsafe {
                 let (a, l) = &self.lists[n];
                 a.Reset().unwrap();
                 l.Reset(a, None).unwrap();
+                let broken = [f32::NAN, f32::INFINITY, 0.0, 1.0];
                 match n {
                     0 => {
                         l.ClearRenderTargetView(self.at[0], &[0.5, 1.0, 2.0, 1.0], None);
-                        l.ClearRenderTargetView(
-                            self.at[1],
-                            &[f32::NAN, f32::INFINITY, 0.0, 1.0],
-                            Some(&[BROKEN]),
-                        );
+                        l.ClearRenderTargetView(self.at[1], &broken, Some(&[BROKEN]));
+                        l.ClearRenderTargetView(self.at[2], &broken, Some(&[STALE]));
                     }
                     1 => l.ClearRenderTargetView(
                         self.at[1],
                         &[30000.0, 0.0, 0.0, 1.0],
                         Some(&[HUGE]),
                     ),
+                    2 => self.write(l, 0, BROKEN_ROW),
+                    3 => {
+                        self.write(l, 1, COUNT);
+                        self.write(l, 1, COUNTED);
+                    }
                     _ => {
-                        if n == 3 {
-                            l.ClearRenderTargetView(self.at[1], &[0.0; 4], None);
-                        }
-                        l.SetDescriptorHeaps(&[Some(self.shader_views.clone())]);
-                        l.SetComputeRootSignature(&self.root);
-                        l.SetPipelineState(&self.pso);
-                        l.SetComputeRoot32BitConstant(0, u32::from(n == 2), 0);
-                        l.SetComputeRootDescriptorTable(
-                            1,
-                            self.shader_views.GetGPUDescriptorHandleForHeapStart(),
-                        );
-                        l.Dispatch(SIZE / 8, SIZE / 8, 1);
+                        l.ClearRenderTargetView(self.at[1], &[0.0; 4], None);
+                        self.write(l, 0, NUMBERS);
+                        self.write(l, 1, NUMBERS);
                     }
                 }
                 l.Close().unwrap();
@@ -294,6 +351,55 @@ impl Scene {
         }
         record::present(&self.shown, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
+}
+
+/// The check's lines, which are also the report's.
+fn checked(folder: &std::path::Path, options: &Options, clean: bool) -> Vec<String> {
+    let mut player = Player::load(folder, options).unwrap();
+    let report = folder.join("report").join("check.txt");
+    let check = Check {
+        runs: 3,
+        limit: 1e4,
+        tolerance: 0.02,
+        report: Some(report.clone()),
+        clean,
+    };
+    let mut lines = Vec::new();
+    player
+        .check_texels(options, &check, &mut |line| lines.push(line))
+        .unwrap();
+    println!("{}", lines.join("\n"));
+    // What was said is what the report holds, and where it is.
+    let written = std::fs::read_to_string(&report).unwrap();
+    let said = lines.pop().unwrap();
+    assert_eq!(said, format!("report: {}", report.display()));
+    assert_eq!(written.trim_end(), lines.join("\n"));
+    lines
+}
+
+/// The lines of commands that made new bad texels.
+fn made(lines: &[String]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.contains(" not numbers, +"))
+        .collect()
+}
+
+#[track_caller]
+fn all_in(line: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(line.contains(part), "no {part:?} in {line:?}");
+    }
+}
+
+#[track_caller]
+fn one_with(lines: &[String], part: &str) {
+    assert!(
+        lines.iter().any(|l| l.contains(part)),
+        "no {part:?} in:\n{}",
+        lines.join("\n")
+    );
 }
 
 #[test]
@@ -325,48 +431,24 @@ fn writes_that_make_bad_texels_are_named() {
         std::fs::read_to_string(folder.join("notes.txt")).unwrap()
     );
 
+    // As recorded: the two clears and the dispatch, each with what it made
+    // and where (the box's last texel is the rectangle's last one).
     let options = Options::default();
-    let mut player = Player::load(&folder, &options).unwrap();
-    let report = dir.path().join("report").join("check.txt");
-    let check = Check {
-        runs: 3,
-        limit: 1e4,
-        tolerance: 0.02,
-        report: Some(report.clone()),
-        clean: false,
-    };
-    let mut lines = Vec::new();
-    player
-        .check_texels(&options, &check, &mut |line| lines.push(line))
-        .unwrap();
-    let text = lines.join("\n");
-    println!("{text}");
-    // What was said is what the report holds, and where it is.
-    let written = std::fs::read_to_string(&report).unwrap();
-    assert_eq!(
-        lines.last().unwrap(),
-        &format!("report: {}", report.display())
+    let lines = checked(&folder, &options, false);
+    one_with(&lines, " on 5 float textures");
+    one_with(
+        &lines,
+        "textures bad before the frame's first write that is looked at: 1",
     );
-    assert_eq!(written.trim_end(), lines[..lines.len() - 1].join("\n"));
-
-    let has = |part: &str| assert!(text.contains(part), "no {part:?} in:\n{text}");
-    has("after each list: ");
-    has(" on 3 float textures");
-    has("textures bad before the frame's first write that is looked at: 0\n");
-    // Each clear with what it made, and where: the box's last texel is the
-    // rectangle's last one.
-    let found: Vec<&str> = lines
+    let stale = lines
         .iter()
-        .map(String::as_str)
-        .filter(|l| l.contains(" not numbers, +"))
-        .collect();
+        .find(|l| l.contains(" before 0:"))
+        .expect("the texture that was bad before");
+    all_in(stale, &["64x64", " f10", ": 16 bad"]);
+    assert!(!stale.contains("taken as meant"), "{stale}");
+    let found = made(&lines);
     assert_eq!(found.len(), 3, "{found:?}");
-    let both = |line: &str, parts: &[&str]| {
-        for part in parts {
-            assert!(line.contains(part), "no {part:?} in {line:?}");
-        }
-    };
-    both(
+    all_in(
         found[0],
         &[
             "  0:",
@@ -377,8 +459,7 @@ fn writes_that_make_bad_texels_are_named() {
             " first at 8,4, box 8,4..23,11",
         ],
     );
-    assert!(!found[0].starts_with("  0:end"), "{}", found[0]);
-    both(
+    all_in(
         found[1],
         &[
             "  1:",
@@ -387,24 +468,94 @@ fn writes_that_make_bad_texels_are_named() {
             " first at 32,32, box 32,32..39,39",
         ],
     );
-    assert!(!found[1].starts_with("  1:end"), "{}", found[1]);
     // The dispatch by its pipeline's name (it has no hash of the title's).
-    both(
+    all_in(
         found[2],
         &[
             "  2:",
+            " pipeline ",
             " writes a texture",
             "64x64",
             " f2: +10 not numbers, +0 huge (bad after: 10)",
             " first at 0,2, box 0,2..9,2",
         ],
     );
-    assert!(found[2].contains(" pipeline "), "{}", found[2]);
-    assert!(!found[2].starts_with("  2:end"), "{}", found[2]);
-    // The same in every run, and the runs alike.
-    for line in &found {
+    for (n, line) in found.iter().enumerate() {
+        // After a command, not at the list's end; the same in every run.
+        assert!(!line.starts_with(&format!("  {n}:end")), "{line}");
         assert!(!line.contains("other counts in other runs"), "{line}");
     }
-    has("textures whose last contents differ between runs: 0 of 3\n");
-    has("total: 202 bad texels, 0 differing texels in 0 places, of 2 shaders and other writers");
+    one_with(
+        &lines,
+        "textures whose last contents differ between runs: 0 of 5",
+    );
+    one_with(
+        &lines,
+        "total: 202 bad texels, 0 differing texels in 0 places, of 2 shaders and other writers",
+    );
+
+    // Made zero where first looked at: the clear that writes them where the
+    // frame before left them is named too.
+    let lines = checked(&folder, &options, true);
+    let found = made(&lines);
+    assert_eq!(found.len(), 4, "{found:?}");
+    let again = found
+        .iter()
+        .find(|l| l.contains(" first at 48,16,"))
+        .expect("the clear of the stale texels");
+    all_in(
+        again,
+        &[
+            "  0:",
+            " copies-and-clears ",
+            ": +16 not numbers, +0 huge (bad after: 16)",
+            " box 48,16..51,19",
+        ],
+    );
+    one_with(
+        &lines,
+        "total: 218 bad texels, 0 differing texels in 0 places, of 2 shaders and other writers",
+    );
+
+    // Runs that are not put back count on: what the fourth list writes of
+    // the count differs from run to run, and is the same again at the end.
+    let counting = Options {
+        restore: false,
+        ..Default::default()
+    };
+    let lines = checked(&folder, &counting, false);
+    let from = lines
+        .iter()
+        .position(|l| l.starts_with("where parts of textures start to differ"))
+        .unwrap();
+    let to = lines
+        .iter()
+        .position(|l| l.starts_with("textures whose last contents differ"))
+        .unwrap();
+    let starts = &lines[from + 1..to];
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    all_in(
+        &starts[0],
+        &[
+            "  3:",
+            " pipeline ",
+            " writes a texture",
+            " f2: 4 parts, 16 texels beyond the tolerance, most at ",
+            ", box 0,0..3,3",
+        ],
+    );
+    assert!(
+        !starts[0].contains("before its first write"),
+        "{}",
+        starts[0]
+    );
+    one_with(&lines, "1 textures copied out where they start to differ");
+    one_with(
+        &lines,
+        "textures whose last contents differ between runs: 0 of 5",
+    );
+    one_with(
+        &lines,
+        "total: 202 bad texels, 16 differing texels in 1 places, of 2 shaders and other writers",
+    );
 }

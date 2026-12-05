@@ -80,35 +80,6 @@ Shader cache keys include `VICTORY_SHADER_OPT`. When comparing `63` with `191`,
 use the same capture with warm pipelines and check both the image and the GPU
 frame time.
 
-### Compare BVH arena update batching
-
-The arena update prelude batches independent page updates by default.
-Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
-
-### Compare an Xbox frame with a VIctory recording
-
-Compare a completed `VICTORY_RECORD` capture with Xbox frame PNGs:
-
-```sh
-victory replay compare-xbox capture-1 xbox-frames --out comparison
-```
-
-- Match game build, scene, camera, output dimensions, SDR color space and frame
-  order.
-- Supply one opaque 8-bit RGB PNG per recorded present, or a directory with
-  `frame-1.png` to `frame-N.png`.
-- **The report directory must be new.** Open `comparison/index.html` to see each
-  Xbox reference, recorded VIctory image and difference mask.
-- By default any RGB difference counts. `--threshold 3` highlights pixels where
-  any channel differs by more than 3.
-- The replay traces up to six regional peak differences per frame. Click an image
-  for coordinates, or probe exact pixels on a new run with
-  `--pixel 640,360 --pixel 900,500`.
-- Probes observe the presented texture and show the last observed change. Use
-  `replay --pixel` to follow a final copy back to an intermediate texture.
-  Writes of identical values are not observable.
-- Image comparison works from the PNGs even when GPU replay is unavailable.
-
 ### Find the commands that make bad or unstable texels
 
 ```sh
@@ -159,3 +130,32 @@ list, so a list with many is slow to look into. The pass and its barriers
 stand between the commands: runs are slower, and a race of the frame's own may
 not show. Where a texture starts to differ, the cause may lie in what an
 earlier command wrote into another one.
+
+### Compare BVH arena update batching
+
+The arena update prelude batches independent page updates by default.
+Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
+
+### Compare an Xbox frame with a VIctory recording
+
+Compare a completed `VICTORY_RECORD` capture with Xbox frame PNGs:
+
+```sh
+victory replay compare-xbox capture-1 xbox-frames --out comparison
+```
+
+- Match game build, scene, camera, output dimensions, SDR color space and frame
+  order.
+- Supply one opaque 8-bit RGB PNG per recorded present, or a directory with
+  `frame-1.png` to `frame-N.png`.
+- **The report directory must be new.** Open `comparison/index.html` to see each
+  Xbox reference, recorded VIctory image and difference mask.
+- By default any RGB difference counts. `--threshold 3` highlights pixels where
+  any channel differs by more than 3.
+- The replay traces up to six regional peak differences per frame. Click an image
+  for coordinates, or probe exact pixels on a new run with
+  `--pixel 640,360 --pixel 900,500`.
+- Probes observe the presented texture and show the last observed change. Use
+  `replay --pixel` to follow a final copy back to an intermediate texture.
+  Writes of identical values are not observable.
+- Image comparison works from the PNGs even when GPU replay is unavailable.
