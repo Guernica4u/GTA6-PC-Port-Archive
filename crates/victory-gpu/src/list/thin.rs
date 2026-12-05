@@ -237,6 +237,7 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        let mut stats = [0u64; 3];
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -245,7 +246,7 @@ impl Recording {
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
-                    return;
+                    break;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
@@ -253,19 +254,15 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = crate::clock::Instant::now();
-            let (calls, closed) = translate(
-                back,
-                &chunk,
-                || self.abandoned.load(Acquire),
-                |textures| {
+            let (calls, closed) = {
+                let _counts = super::CountBatch::begin();
+                translate(back, &chunk, || self.abandoned.load(Acquire), |textures| {
                     let inner = held(&self.inner);
-                    textures
-                        .iter()
-                        .all(|tw| inner.retained.contains_key(&tw.resource))
-                },
-            );
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    textures.iter().all(|tw| inner.retained.contains_key(&tw.resource))
+                })
+            };
+            stats[0] += calls;
+            stats[1] += began.elapsed().as_micros() as u64;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -277,8 +274,13 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 drop(retained);
-                STATS[2].fetch_add(1, Relaxed);
+                stats[2] += 1;
                 crate::queue::line_moved();
+            }
+        }
+        for (dst, n) in STATS.iter().zip(stats) {
+            if n != 0 {
+                dst.fetch_add(n, Relaxed);
             }
         }
     }
@@ -306,6 +308,9 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    if streams.is_empty() {
+        return;
+    }
     let mut words = held(&WORDS);
     for mut s in streams {
         if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
