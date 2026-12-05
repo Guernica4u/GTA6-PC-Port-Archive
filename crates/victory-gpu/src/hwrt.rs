@@ -818,6 +818,140 @@ void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+
+const SANITIZE_GRAPH_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=56, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Params : register(b0) { uint4 words[14]; };
+ByteAddressBuffer g_src : register(t0);
+RWByteAddressBuffer g_dst : register(u0);
+RWByteAddressBuffer g_counts : register(u1);
+
+uint index_at(uint at, uint mode) {
+    if (mode == 1) return g_src.Load(at);
+    uint w = g_src.Load(at & ~3u);
+    return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void sanitize_graph(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    [unroll] for (uint j = 0; j < 7; ++j) {
+        uint4 a = words[j * 2];
+        uint4 b = words[j * 2 + 1];
+        if (gid.x < b.y || gid.x >= b.z) continue;
+        uint t = (gid.x - b.y) * 64 + gi;
+        if (t >= a.z) return;
+        uint3 p;
+        uint cls = 0;
+        uint was;
+        if (b.w == 0) {
+            uint step = b.x == 1 ? 4 : 2;
+            uint at = a.x + t * 3 * step;
+            p = uint3(index_at(at, b.x), index_at(at + step, b.x), index_at(at + 2 * step, b.x));
+            if (p.x >= a.w || p.y >= a.w || p.z >= a.w) {
+                p = uint3(0, 0, 0);
+                g_counts.InterlockedAdd(0, 1, was);
+            }
+        } else {
+            uint at = a.x + t * a.w;
+            p = uint3(g_src.Load(at), g_src.Load(at + 4), b.x >= 3 ? g_src.Load(at + 8) : 0u);
+            uint3 m = p & 0x7FFFFFFFu;
+            if (m.x > 0x7F800000u) cls = 1;
+            else if (m.y > 0x7F800000u || m.z > 0x7F800000u) cls = 2;
+            else if (m.x == 0x7F800000u || m.y == 0x7F800000u || m.z == 0x7F800000u) cls = 3;
+            else if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) cls = 4;
+            if (cls != 0) g_counts.InterlockedAdd(cls * 4, 1, was);
+            if (cls == 1 || cls == 2) p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        }
+        g_dst.Store3(a.y + t * 12, p);
+        return;
+    }
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SanitizeTask {
+    src: u32,
+    dst: u32,
+    count: u32,
+    limit: u32,
+    mode: u32,
+    kind: u32,
+}
+
+impl SanitizeTask {
+    fn checked(src: u64, dst: u64, src_size: u64, dst_size: u64, count: u32, limit: u32, mode: u32, kind: u32) -> Option<Self> {
+        if count == 0 || count.div_ceil(64) > 65535 || dst % 16 != 0 { return None; }
+        let count64 = u64::from(count);
+        let src_end = match (kind, mode) {
+            (0, 0) if src % 2 == 0 => src.checked_add(count64 * 6)?.checked_add(3)? & !3,
+            (0, 1) if src % 4 == 0 => src.checked_add(count64 * 12)?,
+            (1, 2 | 3) if src % 4 == 0 && limit % 4 == 0 && limit >= mode * 4 =>
+                src.checked_add((count64 - 1) * u64::from(limit))?.checked_add(u64::from(mode) * 4)?,
+            _ => return None,
+        };
+        let dst_end = dst.checked_add(count64 * 12)?;
+        if src_end > src_size || dst_end > dst_size || src_end > u64::from(u32::MAX) || dst_end > u64::from(u32::MAX) { return None; }
+        Some(Self { src: u32::try_from(src).ok()?, dst: u32::try_from(dst).ok()?, count, limit, mode, kind })
+    }
+
+    fn groups(self) -> u32 { self.count.div_ceil(64) }
+}
+
+fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
+    if tasks.is_empty() || tasks.len() > 7 { return None; }
+    let mut params = [0; 56];
+    let mut groups = 0u32;
+    for (i, t) in tasks.iter().enumerate() {
+        let end = groups.checked_add(t.groups())?;
+        if end > 65535 { return None; }
+        let dst_end = u64::from(t.dst) + u64::from(t.count) * 12;
+        if tasks[..i].iter().any(|other| {
+            u64::from(t.dst) < u64::from(other.dst) + u64::from(other.count) * 12
+                && u64::from(other.dst) < dst_end
+        }) { return None; }
+        params[i * 8..i * 8 + 8].copy_from_slice(&[t.src, t.dst, t.count, t.limit, t.mode, groups, end, t.kind]);
+        groups = end;
+    }
+    Some((params, groups))
+}
+
+struct SanitizeGraph {
+    src: ID3D12Resource,
+    dst: ID3D12Resource,
+    src_base: u64,
+    dst_base: u64,
+    tasks: Vec<SanitizeTask>,
+}
+
+fn sanitize_graph_requested() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_HW_RT_SANITIZE_GRAPH").as_deref() == Ok("1"))
+}
+
+fn sanitize_graph_pipeline(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = crate::host::compile(SANITIZE_GRAPH_HLSL, s!("sanitize_graph"), s!("cs_5_1"))?;
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
+    let pso = root_pipeline(device, &code, &root)?;
+    Ok((root, pso))
+}
+
+fn record_sanitize_graph(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignature, pso: &ID3D12PipelineState,
+    src: u64, dst: u64, counts: u64, params: &[u32; 56], groups: u32) {
+    // SAFETY: caller keeps resources and leases on this list; ranges checked before packing.
+    unsafe {
+        l.SetComputeRootSignature(root);
+        l.SetPipelineState(pso);
+        l.SetComputeRoot32BitConstants(0, 56, params.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src);
+        l.SetComputeRootUnorderedAccessView(2, dst);
+        l.SetComputeRootUnorderedAccessView(3, counts);
+        l.Dispatch(groups, 1, 1);
+    }
+}
+
+static SANITIZE_GRAPH_SAVED: AtomicU64 = AtomicU64::new(0);
+
 /// The groups of a dispatch of `threads` 64-thread groups' worth: one row
 /// while it fits, else rows of the most a row takes. (Before, one row only:
 /// more than 4,194,240 threads left the geometry out.)
@@ -1090,6 +1224,7 @@ struct Work {
     /// The piece being filled: its buffer, GPU address and size.
     piece: Option<(ID3D12Resource, u64, u64)>,
     used: u64,
+    sanitize_graph: Option<SanitizeGraph>,
     /// The pieces written since the last flush: made readable by the builds
     /// before them, unordered access again after.
     touched: Vec<ID3D12Resource>,
@@ -5289,6 +5424,7 @@ struct HwRtManager {
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
+    sanitize_graph_pso: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a null geometry
     /// of the title's (or one that cannot be given, a bug) is built as in
     /// its place, so the geometries after it keep their `GeometryIndex`.
@@ -6358,6 +6494,12 @@ impl HwRtManager {
         let sanitize_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &clamp_code)? };
         let clamp_ib_pso = root_pipeline(device, &clamp_code, &sanitize_root)?;
         let copy_vb_pso = root_pipeline(device, &copy_code, &sanitize_root)?;
+        let sanitize_graph_pso = if sanitize_graph_requested() {
+            match sanitize_graph_pipeline(device) {
+                Ok(p) => Some(p),
+                Err(e) => { tracing::warn!(%e, "HWRT sanitize graph unavailable; using original passes"); None }
+            }
+        } else { None };
         let empty_geometry =
             create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 256 bytes, filled once.
@@ -6454,6 +6596,7 @@ impl HwRtManager {
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
+            sanitize_graph_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::aging(demote_on())),
             kept_leases: Mutex::new(LeasePool::aging(demote_on())),
@@ -6742,6 +6885,66 @@ impl HwRtManager {
             l.SetComputeRootUnorderedAccessView(3, counts);
             l.Dispatch(x, y, 1);
         }
+    }
+
+
+    fn flush_sanitize_graph(&self, list: &HostList, work: &mut Work) {
+        let Some(graph) = work.sanitize_graph.take() else { return };
+        if graph.tasks.len() > 1
+            && let Some((params, groups)) = pack_sanitize_graph(&graph.tasks)
+            && let Some((root, pso)) = &self.sanitize_graph_pso
+            && let Some(l) = list4(list)
+        {
+            list.keep(&graph.src);
+            list.keep(&graph.dst);
+            let counts = {
+                let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                list.keep(&pool.stats);
+                unsafe { pool.stats.GetGPUVirtualAddress() + SANITIZE_COUNTS_AT }
+            };
+            record_sanitize_graph(&l, root, pso, graph.src_base, graph.dst_base, counts, &params, groups);
+            SANITIZE_GRAPH_SAVED.fetch_add((graph.tasks.len() - 1) as u64, Ordering::Relaxed);
+            return;
+        }
+        for t in graph.tasks {
+            let pso = if t.kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
+            self.sanitize(list, pso, graph.src_base + u64::from(t.src), graph.dst_base + u64::from(t.dst), t.count, t.limit, t.mode);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sanitize_graph_or_direct(&self, list: &HostList, work: &mut Work, shadow: Option<&crate::shadow::Shadow>,
+        src: u64, dst: u64, count: u32, limit: u32, mode: u32, kind: u32) {
+        let candidate = (|| {
+            self.sanitize_graph_pso.as_ref()?;
+            if work.own.is_some() { return None; }
+            let shadow = shadow?;
+            let (buffer, dst_base, dst_size) = work.piece.as_ref()?;
+            if shadow.buffer.as_raw() == buffer.as_raw() { return None; }
+            let src_base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+            let src_size = shadow.width();
+            if src_base == 0 || src_base % 16 != 0 || *dst_base % 16 != 0 { return None; }
+            if src_base < dst_base.checked_add(*dst_size)? && *dst_base < src_base.checked_add(src_size)? { return None; }
+            let task = SanitizeTask::checked(src.checked_sub(src_base)?, dst.checked_sub(*dst_base)?,
+                src_size, *dst_size, count, limit, mode, kind)?;
+            Some((shadow.buffer.clone(), buffer.clone(), src_base, *dst_base, task))
+        })();
+        let Some((source, dest, src_base, dst_base, task)) = candidate else {
+            self.flush_sanitize_graph(list, work);
+            let pso = if kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
+            self.sanitize(list, pso, src, dst, count, limit, mode);
+            return;
+        };
+        if let Some(graph) = work.sanitize_graph.as_mut()
+            && graph.src.as_raw() == source.as_raw() && graph.dst.as_raw() == dest.as_raw()
+            && graph.src_base == src_base && graph.dst_base == dst_base && graph.tasks.len() < 7
+        {
+            graph.tasks.push(task);
+            if pack_sanitize_graph(&graph.tasks).is_some() { return; }
+            graph.tasks.pop();
+        }
+        self.flush_sanitize_graph(list, work);
+        work.sanitize_graph = Some(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -8201,6 +8404,7 @@ impl HwRtManager {
         work: &mut Work,
         out: &mut BatchOut,
     ) {
+        self.flush_sanitize_graph(list, work);
         if prepared.is_empty() {
             stage.clear();
             return;
@@ -8494,6 +8698,7 @@ impl HwRtManager {
             }
             // Its own pieces are read by this batch's builds like the
             // others; then they are its inputs', or the list's.
+            self.flush_sanitize_graph(list, &mut own);
             work.touched.append(&mut own.touched);
             let mut inputs = None;
             if keeps {
@@ -8657,7 +8862,7 @@ impl HwRtManager {
             Decoded(u64, u32),
             /// The title's, copied on the card: their card address, how
             /// many, the bytes of one.
-            Title(u64, u32, u64),
+            Title(u64, u32, u64, Arc<crate::shadow::Shadow>),
             /// None: this many vertices, in threes.
             Unindexed(u32),
         }
@@ -8732,7 +8937,7 @@ impl HwRtManager {
                 if let Some(max_idx) = scanned_max {
                     need_vc = need_vc.max(max_idx.saturating_add(1));
                 }
-                Indices::Title(host_ib, icount, isize)
+                Indices::Title(host_ib, icount, isize, sh)
             } else {
                 let vc = (vertex_count / 3) * 3;
                 if vc < 3 {
@@ -8766,6 +8971,7 @@ impl HwRtManager {
         };
         const MESHLET_NOT_WIDENED: &str = "meshlet indices name vertices past the count that could not be given";
         let mut given_vc = vertex_count;
+        let mut vb_source = None;
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
             let wide = if widen && u64::from(need_vc) * actual_stride.max(8) <= WIDEN_READ_MAX {
                 decode_title_quant24_vb(vertex_buffer, need_vc, actual_stride, stage).ok()
@@ -8810,6 +9016,7 @@ impl HwRtManager {
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return Err("vertices: not aligned as DXR wants in their copy");
             }
+            vb_source = Some(sh);
             // (A packed format is given the title's own bytes; floats are
             // copied below.)
             if !matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
@@ -8822,6 +9029,7 @@ impl HwRtManager {
             {
                 sh_wide.refresh(list, vertex_buffer, bytes_of(need_vc));
                 list.keep(&sh_wide.buffer);
+                vb_source = Some(sh_wide);
                 given_vc = need_vc;
             }
             (vfmt, host_vb, vstride, false)
@@ -8842,7 +9050,7 @@ impl HwRtManager {
         let (host_ib, icount, ifmt_eff, vcount_eff) = match indices {
             // (All under `given_vc`: it reaches the largest of them.)
             Indices::Decoded(ib, decoded_icount) => (ib, decoded_icount, DXGI_FORMAT_R16_UINT, given_vc),
-            Indices::Title(host_ib, icount, isize) => {
+            Indices::Title(host_ib, icount, isize, sh) => {
                 // The build's indices: the title's copied on the card. A
                 // triangle still naming a vertex at or past `given_vc` (the
                 // view not widened, or the buffer written since it was read
@@ -8851,7 +9059,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12).ok_or("indices: no build memory")?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index copy, {tris} triangles, {given_vc} vertices"));
-                self.sanitize(list, &self.clamp_ib_pso, host_ib, dst, tris, given_vc, u32::from(isize == 4));
+                self.sanitize_graph_or_direct(list, work, Some(&sh), host_ib, dst, tris, given_vc, u32::from(isize == 4), 0);
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
                 (dst, icount, DXGI_FORMAT_R32_UINT, given_vc)
@@ -8867,7 +9075,7 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            self.sanitize_graph_or_direct(list, work, vb_source.as_deref(), host_vb, dst, vcount_eff, vstride as u32, components, 1);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -9881,6 +10089,19 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
+
+    #[test]
+    fn sanitize_graph_admission() {
+        let a = SanitizeTask::checked(2, 0, 4096, 4096, 65, 20, 0, 0).unwrap();
+        let b = SanitizeTask::checked(1024, 784, 4096, 4096, 64, 12, 3, 1).unwrap();
+        let (words, groups) = pack_sanitize_graph(&[a, b]).unwrap();
+        assert_eq!(groups, 3);
+        assert_eq!(&words[..16], &[2, 0, 65, 20, 0, 0, 2, 0, 1024, 784, 64, 12, 3, 2, 3, 1]);
+        assert!(pack_sanitize_graph(&[a, a]).is_none());
+        assert!(SanitizeTask::checked(2, 0, 7, 4096, 1, 20, 0, 0).is_none());
+        assert!(SanitizeTask::checked(0, 1, 4096, 4096, 1, 20, 0, 0).is_none());
+        assert!(SanitizeTask::checked(0, 0, 4096, 4096, 1, 8, 3, 1).is_none());
+    }
 
     // --- The ledger: the card's order against the translators' ---
 
