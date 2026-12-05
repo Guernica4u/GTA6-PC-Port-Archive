@@ -139,6 +139,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(parse_shader_opt(Some("191")), usual | super::bitcode::opt::DOM_LOADS);
+        // The loop clean-up ported from sixmoon 1.3.0 is opted into by bit.
+        assert_eq!(parse_shader_opt(Some("319")), usual | super::bitcode::opt::LICM);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

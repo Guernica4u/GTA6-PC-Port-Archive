@@ -28,6 +28,14 @@
 //!   cannot tell which).
 //! - [`DOM_LOADS`]: extends this to raw SRV loads across dominated blocks
 //!   when every path from the first load is free of writes and barriers.
+//! - [`LICM`]: pure, non-trapping instructions that read nothing the loop
+//!   changes are moved out of a natural loop into its preheader (a
+//!   conditionally entered loop gets one made for it). From sixmoon 1.3.0
+//!   (`crates/sixmoon-shader/src/emit/bitcode/opt.rs`, Darner de329bffd6,
+//!   GPL-3.0-or-later).
+//!
+//! [`LICM`] is opt-in: [`DEFAULT`] leaves it out until replay timings on a
+//! target card say otherwise.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,13 +74,34 @@ pub const WIDE: u32 = 64;
 /// every path preserves its memory. Opt in (`VICTORY_SHADER_OPT=191`) until
 /// replay timings are verified.
 pub const DOM_LOADS: u32 = 128;
+/// Loop-invariant code motion to a loop's preheader (from sixmoon 1.3.0).
+/// Opt in: `VICTORY_SHADER_OPT=319` with the established passes.
+pub const LICM: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes (`63`). [`WIDE`] (`127`) and [`DOM_LOADS`] (`191`)
-/// can be opted into separately via `VICTORY_SHADER_OPT`.
-pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+/// The established passes (`63`). [`WIDE`] (`127`), [`DOM_LOADS`] (`191`)
+/// and [`LICM`] (`319`) can be opted into separately via
+/// `VICTORY_SHADER_OPT`; every pass is `511`.
+pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | LICM);
+
+/// `VICTORY_LICM_CBUF`: which loop-invariant reads leave a loop from a block
+/// that runs conditionally ([`LICM`]'s [`Module::can_hoist`]): 1 (the
+/// default) a constant buffer row at a constant index, 2 also a descriptor
+/// handle, 0 neither. On an RTX 2080 Ti (boat scene) 1 took 2.8 ms of the
+/// card's frame: the lighting gathers' ray march read 125 rows each step.
+/// Read only when [`LICM`] runs. Keyed by the shader cache. From sixmoon
+/// 1.3.0 (Darner de329bffd6, cafe, GPL-3.0-or-later).
+pub fn licm_cbuf() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_LICM_CBUF")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -117,6 +146,33 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for
+    /// the entry).
+    idom: Vec<usize>,
+}
+
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
+fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    let mut cur = b;
+    loop {
+        if cur == a {
+            return true;
+        }
+        if cur == 0 {
+            return false;
+        }
+        cur = idom[cur];
+    }
+}
+
+/// A natural loop detected through the dominator tree, for [`LICM`].
+struct NaturalLoop {
+    header: usize,
+    in_loop: Vec<bool>,
+    size: usize,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -237,7 +293,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | LICM) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -245,10 +301,17 @@ impl Module {
                 // (What is finite is looked at again once a round has joined
                 // the values it made the same.)
                 self.nonfinite_cache = None;
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+                    changed |= self.merge(passes);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                     changed |= self.simplify_cfg();
+                }
+                // The loop clean-up sees what the merge passes made.
+                if passes & LICM != 0 {
+                    changed |= self.licm();
                 }
                 if !changed {
                     break;
@@ -363,7 +426,327 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
+    }
+
+    /// Whether `name` (without the `dx.op.` prefix) is a call whose result
+    /// is the same wherever it runs, and cannot fault: arithmetic and the
+    /// handle and conversion operations.
+    fn is_speculatable_pure_call(name: &str) -> bool {
+        let base = name.split('.').next().unwrap_or(name);
+        matches!(
+            base,
+            "unary"
+                | "unaryBits"
+                | "binary"
+                | "tertiary"
+                | "quaternary"
+                | "isSpecialFloat"
+                | "legacyF16ToF32"
+                | "legacyF32ToF16"
+                | "makeDouble"
+                | "splitDouble"
+                | "dot2"
+                | "dot3"
+                | "dot4"
+        )
+    }
+
+    /// Whether instruction `i` inside a loop is pure, non-trapping, and safe
+    /// to hoist to the loop preheader (`guaranteed`: `i` executes on every
+    /// entry to the loop with the exact same active lanes as the preheader,
+    /// before any `dx.op.discard` or unknown side-effecting call).
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => self.int_k(*rhs).is_some_and(|(_, k)| k != 0),
+            Op::Bin(Bin::SDiv, _, rhs) => self
+                .int_k(*rhs)
+                .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Gep(..) => true,
+            // A load may fault (and main has no tag that tells a volatile one
+            // apart): never moved. The console's constant-buffer reads come
+            // through pure calls, which are covered below.
+            Op::Load(_) => false,
+            Op::Call(f, _) => {
+                if effects[*f as usize] != Effect::Pure {
+                    return false;
+                }
+                if guaranteed {
+                    return true;
+                }
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if Self::is_speculatable_pure_call(name) {
+                    return true;
+                }
+                // `VICTORY_LICM_CBUF` (1 by default): a constant buffer row at
+                // a constant index reads the same in every lane and cannot
+                // fault (the translation's rows lie inside the buffer it
+                // binds), so it may leave a loop from a block that runs
+                // conditionally. At 2, a descriptor handle too: making one
+                // reads nothing until it is used (the use stays where it was).
+                (licm_cbuf() >= 1
+                    && name.starts_with("cbufferLoadLegacy")
+                    && matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                        if args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())))
+                    || (licm_cbuf() >= 2
+                        && matches!(
+                            name,
+                            "createHandleFromHeap" | "createHandleFromBinding" | "annotateHandle"
+                        ))
+            }
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => false,
+        }
+    }
+
+    /// Whether every operand of instruction `i` is defined outside the loop
+    /// `in_loop` and dominates `dom_target`.
+    fn operands_invariant(
+        &self,
+        i: u32,
+        in_loop: &[bool],
+        def_block: &[usize],
+        idom: &[usize],
+        dom_target: usize,
+    ) -> bool {
+        let mut ok = true;
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(op) = v {
+                let b = def_block[op as usize];
+                if b == usize::MAX || in_loop[b] || !dominates(idom, b, dom_target) {
+                    ok = false;
+                }
+            }
+        });
+        ok
+    }
+
+    /// Splits conditional entry edge `entry_pred -> header` into
+    /// `entry_pred -> ph -> header`, updating header phis, `tree`, and outer
+    /// loop memberships.
+    fn split_preheader(
+        &mut self,
+        entry_pred: usize,
+        header: usize,
+        tree: &mut Tree,
+        loops: &mut [NaturalLoop],
+        cur_idx: usize,
+    ) -> usize {
+        let ph = self.new_block();
+        self.blocks[ph].term = Some(Term::Br(header));
+        match self.blocks[entry_pred].term {
+            Some(Term::CondBr(c, t, f)) => {
+                let t = if t == header { ph } else { t };
+                let f = if f == header { ph } else { f };
+                self.blocks[entry_pred].term = Some(Term::CondBr(c, t, f));
+            }
+            _ => unreachable!("split_preheader called on a non-CondBr predecessor"),
+        }
+        for n in 0..self.blocks[header].phis.len() {
+            let p = self.blocks[header].phis[n];
+            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                for (_, from) in incoming {
+                    if *from == entry_pred {
+                        *from = ph;
+                    }
+                }
+            }
+        }
+        tree.idom.push(entry_pred);
+        tree.idom[header] = ph;
+        tree.preds.push(vec![entry_pred]);
+        for p in &mut tree.preds[header] {
+            if *p == entry_pred {
+                *p = ph;
+            }
+        }
+        tree.children.push(vec![header]);
+        for c in &mut tree.children[entry_pred] {
+            if *c == header {
+                *c = ph;
+            }
+        }
+        if let Some(pos) = tree.order.iter().position(|&b| b == header) {
+            tree.order.insert(pos, ph);
+        }
+        for (k, lp) in loops.iter_mut().enumerate() {
+            let in_outer = k != cur_idx && lp.in_loop[entry_pred] && lp.in_loop[header];
+            lp.in_loop.push(in_outer);
+            if in_outer {
+                lp.size += 1;
+            }
+        }
+        ph
+    }
+
+    /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
+    /// natural loops (innermost first) to their dominating preheader.
+    fn licm(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let mut tree = self.dominator_tree();
+        // Group all backedges `(latch -> header)` by header.
+        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if dominates(&tree.idom, s, b) {
+                    latches_by_header.entry(s).or_default().push(b);
+                }
+            }
+        }
+        if latches_by_header.is_empty() {
+            return false;
+        }
+        let n_blocks = self.blocks.len();
+        let mut loops: Vec<NaturalLoop> = Vec::with_capacity(latches_by_header.len());
+        for (header, latches) in latches_by_header {
+            if header == 0 {
+                continue;
+            }
+            let mut in_loop = vec![false; n_blocks];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let size = in_loop.iter().filter(|&&x| x).count();
+            loops.push(NaturalLoop {
+                header,
+                in_loop,
+                size,
+            });
+        }
+        // Innermost loops first, deterministically ordered by header.
+        loops.sort_by_key(|l| (l.size, l.header));
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        for idx in 0..loops.len() {
+            let header = loops[idx].header;
+            let outside_preds: Vec<usize> = tree.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| !loops[idx].in_loop[p])
+                .collect();
+            if outside_preds.len() != 1 {
+                continue;
+            }
+            let entry_pred = outside_preds[0];
+            let mut preheader = match self.blocks[entry_pred].term {
+                Some(Term::Br(t)) if t == header => Some(entry_pred),
+                Some(Term::CondBr(_, t, f)) if (t == header) != (f == header) => None,
+                _ => continue,
+            };
+
+            // Blocks reached unconditionally from `header` along a single-pred /
+            // single-succ `Term::Br` chain without any instruction with an
+            // effect: instructions there run on every loop entry with the same
+            // active lanes as the preheader, so they may be moved even where
+            // speculation is not proven (a `dx.op.discard` ends the chain).
+            let mut guaranteed_blocks = vec![false; self.blocks.len()];
+            let mut cur = header;
+            loop {
+                if guaranteed_blocks[cur] {
+                    break;
+                }
+                guaranteed_blocks[cur] = true;
+                let writes = self.blocks[cur]
+                    .body
+                    .iter()
+                    .any(|&inst_id| self.class(&effects, inst_id) == Effect::Writes);
+                if writes {
+                    break;
+                }
+                match self.blocks[cur].term {
+                    Some(Term::Br(next))
+                        if loops[idx].in_loop[next]
+                            && next != header
+                            && tree.preds[next].len() == 1
+                            && tree.preds[next][0] == cur =>
+                    {
+                        cur = next;
+                    }
+                    _ => break,
+                }
+            }
+            let loop_blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| loops[idx].in_loop[b])
+                .collect();
+
+            loop {
+                let mut round_changed = false;
+                for &b in &loop_blocks {
+                    let mut guaranteed = guaranteed_blocks[b];
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        if self.class(&effects, i) == Effect::Writes {
+                            guaranteed = false;
+                        }
+                        let dom_target = preheader.unwrap_or(entry_pred);
+                        if self.can_hoist(&effects, i, guaranteed)
+                            && self.operands_invariant(
+                                i,
+                                &loops[idx].in_loop,
+                                &def_block,
+                                &tree.idom,
+                                dom_target,
+                            )
+                        {
+                            let ph = match preheader {
+                                Some(ph) => ph,
+                                None => {
+                                    let ph = self.split_preheader(
+                                        entry_pred, header, &mut tree, &mut loops, idx,
+                                    );
+                                    preheader = Some(ph);
+                                    ph
+                                }
+                            };
+                            self.blocks[ph].body.push(i);
+                            def_block[i as usize] = ph;
+                            round_changed = true;
+                            any_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round_changed {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what

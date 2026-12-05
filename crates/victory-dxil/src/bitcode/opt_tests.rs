@@ -1215,3 +1215,87 @@ fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
     );
     k.m.write();
 }
+
+/// `SIXMOON_LICM_CBUF`-style constant-buffer-row hoisting: a row at a
+/// constant index leaves a loop whose block runs conditionally; a row at an
+/// index the loop computes stays, and a descriptor handle stays at the
+/// default level (1).
+#[test]
+fn licm_moves_a_constant_row_out_of_a_loop_from_a_conditional_block() {
+    let inst_id = |v: V| match v {
+        V::Inst(i) => i,
+        _ => panic!("expected V::Inst, got {v:?}"),
+    };
+    let mut k = kit();
+    let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+    let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    k.m.ptr(hty);
+    k.m.ptr(fty);
+    let heap = k.m.function(
+        "dx.op.createHandleFromHeap",
+        hty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let cb = k.m.function(
+        "dx.op.cbufferLoadLegacy.i32",
+        fty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let (k0, k1, k3, k4, k59, k218) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(3),
+        k.m.i32(4),
+        k.m.i32(59),
+        k.m.i32(218),
+    );
+    let no = k.m.bool(false);
+    let cond = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let handle = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+    let (head, guarded, latch, exit) = (
+        k.m.new_block(),
+        k.m.new_block(),
+        k.m.new_block(),
+        k.m.new_block(),
+    );
+    k.m.terminate(k.b, Term::Br(head));
+    let idx = k.m.phi(head, i32t);
+    let has = k.m.cmp(head, pred::NE, cond, k0);
+    k.m.terminate(head, Term::CondBr(has, guarded, latch));
+    let row = k.m.call(guarded, cb, vec![k59, handle, k3]);
+    let moving = k.m.call(guarded, cb, vec![k59, handle, idx]);
+    // A descriptor handle at a loop-varying argument: not speculatable at the
+    // default `VICTORY_LICM_CBUF=1` (only at 2).
+    let handle_here = k.m.call(guarded, heap, vec![k218, idx, no, no]);
+    let sum = k.m.bin(guarded, Bin::Add, row, moving);
+    let sum = k.m.bin(guarded, Bin::Add, sum, handle_here);
+    k.m.call(guarded, k.writes, vec![idx, sum]);
+    k.m.terminate(guarded, Term::Br(latch));
+    let next = k.m.bin(latch, Bin::Add, idx, k1);
+    let more = k.m.cmp(latch, pred::IULT, next, k4);
+    k.m.terminate(latch, Term::CondBr(more, head, exit));
+    k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+    k.m.terminate(exit, Term::Ret);
+
+    k.m.optimise(LICM);
+    assert!(
+        !k.m.blocks[guarded].body.contains(&inst_id(row)),
+        "the constant row leaves the loop"
+    );
+    assert!(
+        !k.m.blocks[k.b].body.is_empty(),
+        "the hoisted row made it into the entry"
+    );
+    assert!(
+        k.m.blocks[guarded].body.contains(&inst_id(moving)),
+        "a row at the loop's index stays"
+    );
+    assert!(
+        k.m.blocks[guarded].body.contains(&inst_id(handle_here)),
+        "a descriptor handle at a loop-varying index stays at level 1"
+    );
+    k.m.write();
+}

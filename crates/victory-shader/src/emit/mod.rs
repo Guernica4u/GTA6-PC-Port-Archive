@@ -338,7 +338,7 @@ fn store_floor_given() {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass but the ones below that are opted into (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -348,13 +348,27 @@ fn store_floor_given() {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it),
 ///   128 reuse identical raw SRV loads across dominated blocks within an
-///   unbroken memory region (`191` adds it to the defaults).
+///   unbroken memory region (`191` adds it to the defaults),
+///   256 loop-invariant code motion to the loop preheader (`319` adds it to
+///   the defaults; `VICTORY_LICM_CBUF` picks what may leave a conditional
+///   block).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// `VICTORY_LICM_CBUF`'s value when it is not the default 1: which
+/// loop-invariant reads the [`bitcode::opt::LICM`] pass may move out of a
+/// block that runs conditionally (1 a constant buffer row at a constant
+/// index, 2 also a descriptor handle, 0 neither). Only meaningful when the
+/// pass runs (`VICTORY_SHADER_OPT` bit [`bitcode::opt::LICM`]); the shader
+/// cache keys on it. From sixmoon 1.3.0.
+pub fn licm_cbuf_key() -> Option<u32> {
+    let level = bitcode::opt::licm_cbuf();
+    (level != 1).then_some(level)
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD

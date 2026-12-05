@@ -499,6 +499,12 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
         }
+        // The loop clean-up's constant-buffer rows (`VICTORY_LICM_CBUF`), only
+        // when non-default (`VICTORY_SHADER_OPT` already keys the pass itself).
+        if let Some(level) = victory_shader::emit::licm_cbuf_key() {
+            bytes.extend_from_slice(b"VICTORY_LICM_CBUF=");
+            bytes.extend_from_slice(&level.to_le_bytes());
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
