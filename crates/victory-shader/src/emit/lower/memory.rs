@@ -450,7 +450,7 @@ impl<'a> Lower<'a> {
     /// If instruction `(b, j)` is a `global_load_dword{,x2,x3,x4}` reading title
     /// memory by VGPR pair address (not inside an ordered section), returns
     /// `(base_lo_val, base_hi_val, dst_reg, byte_offset, dword_count)`.
-    pub(super) fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u8, i32, u8)> {
+    pub(super) fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u16, i32, u8)> {
         if self.sections.get(&b).is_some_and(|s| s.contains_key(&j)) {
             return None;
         }
@@ -502,7 +502,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         let guard_key = self.x.st.guards[b][i];
-        let mut items: Vec<(usize, u8, i32, u8)> = vec![(i, dreg0, off0, n0)];
+        let mut items: Vec<(usize, u16, i32, u8)> = vec![(i, dreg0, off0, n0)];
         let mut min_off = off0;
         let mut max_end = off0 + 4 * i32::from(n0);
         for j in i + 1..self.x.p.blocks[b].insts.len() {
@@ -625,7 +625,7 @@ impl<'a> Lower<'a> {
         for &(j, dreg_j, _, n_j) in &items {
             let inst_j = &self.x.p.blocks[b].insts[j];
             for k in 0..n_j {
-                self.write(inst_j, Reg::V(dreg_j + k), final_vals[cursor], guard);
+                self.write(inst_j, Reg::V(dreg_j + u16::from(k)), final_vals[cursor], guard);
                 cursor += 1;
             }
         }
@@ -655,7 +655,7 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
@@ -684,7 +684,7 @@ impl<'a> Lower<'a> {
             let pairs: Vec<(V, V)> = words.into_iter().map(|w| (w, zero)).collect();
             let words = self.end_guarded(gate, &pairs);
             for (k, x) in words.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }

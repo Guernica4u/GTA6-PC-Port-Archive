@@ -562,6 +562,8 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1216,6 +1218,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => Default::default(),
             },
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             exchange,
             clane: None,
             pair: None,
@@ -1381,7 +1384,7 @@ impl<'a> Lower<'a> {
             && super::shader_opt() & victory_dxil::bitcode::opt::WIDE != 0
         {
             for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -1427,7 +1430,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
