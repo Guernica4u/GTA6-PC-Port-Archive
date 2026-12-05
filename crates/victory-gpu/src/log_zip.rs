@@ -22,18 +22,28 @@
 //!   zip already holds.
 //!
 //! Nothing else: no saves, settings, shaders or game files. A file over
-//! [`MOST`] is left out and named in `README.txt` in the zip. In the zipped
-//! copies the user's folder (`%USERPROFILE%`) is written as `%USERPROFILE%`,
-//! so the user name stays out of a public report (README.txt says so). The
-//! zip's name keeps clear of words an issue tracker's spam check takes for a
-//! tool.
+//! [`MOST`] (64 MiB) is left out and named in `README.txt` in the zip: a
+//! single log that large takes long enough to pack that the cap keeps the
+//! read, the deflate and the archive well inside the memory of a 16 GB PC.
+//! In the zipped copies the user's folder (`%USERPROFILE%`) is written as
+//! `%USERPROFILE%`, so the user name stays out of a public report (README.txt
+//! says so). The zip's name keeps clear of words an issue tracker's spam
+//! check takes for a tool.
+//!
+//! Peak memory is one log, not every log: each file is read, packed by a
+//! [`zip::Writer`] and dropped before the next one is read, so the largest
+//! moment is a 64 MiB read plus, only when the log names the user, its
+//! redacted copy and one deflate buffer — about 190 MiB — plus the compressed
+//! archive so far, instead of every log raw in memory at once.
 
 use crate::zip;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The largest log put in the zip; a bigger one is named in `README.txt` instead.
-pub const MOST: u64 = 200 << 20;
+/// The largest log put in the zip (64 MiB); a bigger one is named in
+/// `README.txt` instead. A play log is itself capped at 32 MiB (the log cap),
+/// so this leaves room for a crash log and the hardware summary in one report.
+pub const MOST: u64 = 64 << 20;
 /// Deflate's strongest level: logs are text, packed once and read once.
 const LEVEL: i32 = 9;
 
@@ -177,7 +187,9 @@ fn hide_profile(text: &[u8], profile: &str) -> Option<Vec<u8>> {
 
 /// Writes `files` (from [`pick`]) and `extra` (already in memory: `hardware.txt`) into a
 /// new zip in `reports`, named `name`, the user's folder `profile` hidden in the copies
-/// ([`hide_profile`]; the files on disk stay as they are). The zip.
+/// ([`hide_profile`]; the files on disk stay as they are). Returns the zip and the names
+/// of the entries actually in it: a file over [`MOST`] is left out (named only in the
+/// zip's `README.txt`), and only what the writer took is listed.
 fn write(
     files: &[(String, PathBuf)],
     extra: &[(String, Vec<u8>)],
@@ -185,17 +197,19 @@ fn write(
     name: &str,
     when: (u16, u16),
     profile: Option<&str>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, Vec<String>)> {
     if files.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no logs found"));
     }
-    let (mut entries, mut notes, mut hidden) = (Vec::new(), String::new(), false);
+    let (mut notes, mut hidden) = (String::new(), false);
+    let mut zip = zip::Writer::new(when, LEVEL);
+    let mut written = Vec::new();
     for (inside, path) in files {
         let size = std::fs::metadata(path)?.len();
         if size > MOST {
             notes.push_str(&format!(
                 "{inside}: {} MB, over the {} MB a report zip takes; left out\r\n",
-                size >> 20,
+                size.div_ceil(1 << 20),
                 MOST >> 20
             ));
             continue;
@@ -205,7 +219,8 @@ fn write(
             data = less;
             hidden = true;
         }
-        entries.push((inside.clone(), data));
+        zip.add(inside, &data)?;
+        written.push(inside.clone());
     }
     for (inside, data) in extra {
         let mut data = data.clone();
@@ -213,7 +228,8 @@ fn write(
             data = less;
             hidden = true;
         }
-        entries.push((inside.clone(), data));
+        zip.add(inside, &data)?;
+        written.push(inside.clone());
     }
     if hidden {
         notes.push_str(
@@ -222,20 +238,21 @@ fn write(
         );
     }
     if !notes.is_empty() {
-        entries.push(("README.txt".to_owned(), notes.into_bytes()));
+        zip.add("README.txt", notes.as_bytes())?;
+        written.push("README.txt".to_owned());
     }
-    let bytes = zip::write_packed(&entries, when, LEVEL)?;
+    let bytes = zip.finish()?;
     std::fs::create_dir_all(reports)?;
     let to = reports.join(name);
     // Written whole under another name first: a zip is never seen half written.
     let part = reports.join(format!("{name}.part"));
     std::fs::write(&part, bytes)?;
     std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    Ok(to)
+    Ok((to, written))
 }
 
 /// Zips the logs for a report into `<home>\reports` (see the module's notes). The zip and
-/// what is in it, by name, `hardware.txt` last.
+/// the entries written into it, by name, `hardware.txt` and any `README.txt` last.
 pub fn make(
     home: &Path,
     titles: &[PathBuf],
@@ -251,17 +268,14 @@ pub fn make(
     let (when, (y, mo, d, h, mi, s)) = stamp();
     let name = zip_name((y, mo, d, h, mi, s));
     let profile = std::env::var("USERPROFILE").ok();
-    let to = write(
+    write(
         &files,
         std::slice::from_ref(&hardware),
         &home.join("reports"),
         &name,
         when,
         profile.as_deref(),
-    )?;
-    let mut names: Vec<String> = files.into_iter().map(|(inside, _)| inside).collect();
-    names.push(hardware.0);
-    Ok((to, names))
+    )
 }
 
 /// `hardware.txt` for the zip: the machine and this session's `VICTORY_*`
@@ -443,11 +457,14 @@ mod tests {
             .unwrap()
             .set_len(MOST + 1)
             .unwrap();
-        let (zip, _) = make(&dir, &[], None).unwrap();
+        let (zip, names) = make(&dir, &[], None).unwrap();
+        // A skipped log is not an entry: it is named only in README.txt.
+        assert_eq!(names, ["hardware.txt", "README.txt"], "{names:?}");
+        assert!(!names.iter().any(|name| name == "play-big.log"), "{names:?}");
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
         assert_eq!(back.len(), 2);
         let readme = entry(&back, "README.txt");
-        assert!(readme.starts_with(b"play-big.log: 200 MB"), "{readme:?}");
+        assert!(readme.starts_with(b"play-big.log: 65 MB"), "{readme:?}");
         assert!(entry(&back, "hardware.txt").starts_with(b"ReVIctory hardware"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -500,7 +517,8 @@ mod tests {
             Some(profile),
         )
         .unwrap();
-        let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
+        assert_eq!(zip.1, ["play-1.log", "hardware.txt", "README.txt"]);
+        let back = zip::read(&std::fs::read(zip.0).unwrap()).unwrap();
         assert_eq!(entry(&back, "hardware.txt"), b"at %USERPROFILE%\\x\n");
         assert!(String::from_utf8_lossy(entry(&back, "README.txt")).contains("%USERPROFILE%"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -542,7 +560,17 @@ mod tests {
         }
         let files = pick(&dir, std::slice::from_ref(&title), None);
         assert_eq!(files.len(), 3);
-        let zip = write(&files, &[], &dir.join("reports"), "t.zip", (0, 0), Some(profile)).unwrap();
+        let (zip, names) =
+            write(&files, &[], &dir.join("reports"), "t.zip", (0, 0), Some(profile)).unwrap();
+        assert_eq!(
+            names,
+            [
+                "play-1.log",
+                "0123ABCD/crashes.log",
+                "0123ABCD/dumps/victory-1-crash.log",
+                "README.txt"
+            ]
+        );
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
         assert_eq!(back.len(), 4);
         for (name, data) in &back[..3] {
