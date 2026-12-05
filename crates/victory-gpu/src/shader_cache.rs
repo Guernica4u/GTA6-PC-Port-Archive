@@ -513,12 +513,6 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::firstlane_uniform_on() {
             bytes.extend_from_slice(b"VICTORY_FIRSTLANE_UNIFORM=1");
         }
-        // The legacy product's assumed-finite bits (`VICTORY_LEGACY_FINITE`),
-        // only when asked (`VICTORY_LEGACY_MUL` is keyed separately below).
-        if let Some(bits) = victory_shader::emit::legacy_finite_key() {
-            bytes.extend_from_slice(b"VICTORY_LEGACY_FINITE=");
-            bytes.extend_from_slice(&bits.to_le_bytes());
-        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.

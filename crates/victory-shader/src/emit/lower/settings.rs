@@ -126,32 +126,6 @@ pub fn legacy_mul_key() -> Option<&'static str> {
     }
 }
 
-/// `VICTORY_LEGACY_FINITE`: the values a legacy multiply takes as numbers and
-/// no infinities (`opt::Module::assumed_finite`): 1 constant buffer reads, 2
-/// texture reads, 4 buffer reads, 8 sums, products, selects, minima and
-/// maxima of such values, 16 a loop's phi of them. 0 (the default) assumes
-/// nothing and proves each factor exactly (`opt::Module::bounded`). An
-/// approximation used only where the host's legacy product is written as
-/// `VICTORY_RDNA_FLOAT`'s `LEGACY` bit; part of the shader cache's key when
-/// non-zero. From sixmoon 1.3.0 (Darner de329bffd6, cafe, GPL-3.0-or-later).
-pub(crate) fn legacy_finite() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        std::env::var("VICTORY_LEGACY_FINITE")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-            & 31
-    })
-}
-
-/// The level of [`legacy_finite`] for a cache's key: `None` for the default
-/// 0, so that default translations keep their key.
-pub fn legacy_finite_key() -> Option<u32> {
-    let bits = legacy_finite();
-    (bits != 0).then_some(bits)
-}
-
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`legacy_mul_form`], for its thread only.

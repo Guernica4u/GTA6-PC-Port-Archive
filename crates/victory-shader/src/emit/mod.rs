@@ -388,17 +388,6 @@ pub fn firstlane_uniform_on() -> bool {
     lower::firstlane_uniform_on()
 }
 
-/// `VICTORY_LEGACY_FINITE`'s bits when non-zero: which reads and sums the
-/// lowering takes as finite to skip a legacy product's zero test (1 constant
-/// buffer reads, 2 texture reads, 4 buffer reads, 8 sums and products of
-/// such values, 16 a loop's phi of them). 0 (the default) proves each factor
-/// exactly. An approximation, used only where the host's legacy product is
-/// written as RDNA's, and only when asked. Part of the translation; the
-/// shader cache keys on it. From sixmoon 1.3.0.
-pub fn legacy_finite_key() -> Option<u32> {
-    lower::legacy_finite_key()
-}
-
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

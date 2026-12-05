@@ -706,13 +706,7 @@ impl<'a> Lower<'a> {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
-            // `VICTORY_LEGACY_FINITE` (0 by default: exact) also takes
-            // reads and their sums and products as finite.
-            let k = legacy_finite();
-            let (fa, fb) = (
-                self.s.m.assumed_finite(a, k, 8),
-                self.s.m.assumed_finite(b, k, 8),
-            );
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 if fm != 0 {

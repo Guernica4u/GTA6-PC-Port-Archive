@@ -49,7 +49,7 @@ pub use lds_gs::lds_bounds_on;
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, host_hw_bvh_active, host_hw_bvh_opcode, host_max_wave,
-    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_finite_key, legacy_mul_key,
+    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
     nvidia_mode, parse_nvidia_mode, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
     set_host_nvidia, set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
