@@ -832,12 +832,17 @@ fn packed_bc7<'a>(
     let (controls, dictionary) = t.packed_bc7.get_or_init(|| {
         (
             t.ctrl7.iter().copied().map(bc7_fast::Control::new).collect(),
-            t.bc7.iter().map(bc7_fast::History::from_dictionary).collect(),
+            t.bc7
+                .iter()
+                .map(bc7_fast::History::from_dictionary)
+                .collect(),
         )
     });
     let mut history = [bc7_fast::History::default(); HISTORY];
     for (i, (record, block)) in records.zip(out).enumerate() {
-        let record = record.try_into().map_err(|_| Error("invalid BC7 record length"))?;
+        let record = record
+            .try_into()
+            .map_err(|_| Error("invalid BC7 record length"))?;
         // SAFETY: this path is entered only on BMI2-capable x86_64.
         unsafe {
             bc7_fast::decode_block(i, record, block, controls, dictionary, &mut history)?;
@@ -1396,7 +1401,10 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     fn packed_test_records(t: &Tables, rounds: usize) -> Vec<[u8; 32]> {
-        let codes: Vec<_> = t.ctrl7.iter().enumerate()
+        let codes: Vec<_> = t
+            .ctrl7
+            .iter()
+            .enumerate()
             .filter_map(|(code, ctrl)| (*ctrl != 0).then_some(code))
             .collect();
         assert!(!codes.is_empty());
@@ -1412,8 +1420,12 @@ mod tests {
                     *b = state as u8;
                 }
                 // The first four fields are paired 4-bit reference symbols.
-                for b in &mut record[..4] { *b &= 15; }
-                if round == 0 { record[..4].fill(0); }
+                for b in &mut record[..4] {
+                    *b &= 15;
+                }
+                if round == 0 {
+                    record[..4].fill(0);
+                }
                 record[30] = (code & 31) as u8;
                 record[31] = (code >> 5) as u8;
                 records.push(record);
@@ -1425,7 +1437,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn packed_bc7_matches_all_shipped_controls_and_histories() {
-        if !std::arch::is_x86_feature_detected!("bmi2") { return; }
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
         let bytes = include_bytes!("bcpack-tables.bin");
         for dictionary in [false, true] {
             let t = Tables::parse_with(bytes, dictionary).unwrap();
@@ -1433,10 +1447,24 @@ mod tests {
             assert!(records.len() >= 4096);
             let mut a = vec![0u8; records.len() * 16];
             let mut b = a.clone();
-            bc7(records.iter().map(|r| r.as_slice()), a.chunks_exact_mut(16), &t).unwrap();
-            packed_bc7(records.iter().map(|r| r.as_slice()), b.chunks_exact_mut(16), &t).unwrap();
+            bc7(
+                records.iter().map(|r| r.as_slice()),
+                a.chunks_exact_mut(16),
+                &t,
+            )
+            .unwrap();
+            packed_bc7(
+                records.iter().map(|r| r.as_slice()),
+                b.chunks_exact_mut(16),
+                &t,
+            )
+            .unwrap();
             for (i, (a, b)) in a.chunks_exact(16).zip(b.chunks_exact(16)).enumerate() {
-                assert_eq!(a, b, "dictionary={dictionary}, record={i}, control={:?}", &records[i][30..]);
+                assert_eq!(
+                    a, b,
+                    "dictionary={dictionary}, record={i}, control={:?}",
+                    &records[i][30..]
+                );
             }
         }
     }
@@ -1462,11 +1490,23 @@ mod tests {
                     assert!(ep <= t.bc7.len() && ix <= t.bc7.len());
                     let mut a = [0; 16];
                     let mut b = a;
-                    bc7(std::iter::once(record.as_slice()), std::iter::once(a.as_mut_slice()), &t)
-                        .unwrap();
-                    packed_bc7(std::iter::once(record.as_slice()), std::iter::once(b.as_mut_slice()), &t)
-                        .unwrap();
-                    assert_eq!(a, b, "dictionary={dictionary}, refs={ep}/{ix}, control={:?}", &record[30..]);
+                    bc7(
+                        std::iter::once(record.as_slice()),
+                        std::iter::once(a.as_mut_slice()),
+                        &t,
+                    )
+                    .unwrap();
+                    packed_bc7(
+                        std::iter::once(record.as_slice()),
+                        std::iter::once(b.as_mut_slice()),
+                        &t,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        a, b,
+                        "dictionary={dictionary}, refs={ep}/{ix}, control={:?}",
+                        &record[30..]
+                    );
                 }
             }
         }
@@ -1475,7 +1515,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn packed_bc7_rejects_unused_codes() {
-        if !std::arch::is_x86_feature_detected!("bmi2") { return; }
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return;
+        }
         let t = Tables::builtin().unwrap();
         for (code, _) in t.ctrl7.iter().enumerate().filter(|(_, c)| **c == 0) {
             let mut record = [0u8; 32];
@@ -1515,7 +1557,11 @@ mod tests {
         run(true);
         for block in 0..8 {
             let mut times = Vec::new();
-            for fast in if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+            for fast in if block % 2 == 0 {
+                [false, true, true, false]
+            } else {
+                [true, false, false, true]
+            } {
                 times.push((fast, run(fast)));
             }
             println!("BC7_TIMES block={block} records={} {times:?}", records.len());

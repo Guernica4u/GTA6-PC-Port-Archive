@@ -234,8 +234,7 @@ pub(super) fn decode_block(
     if three {
         // In three-subset modes the first two rows have only RGB.
         let raw = [s[20], s[21], s[10], s[11], s[18], s[19], 0, 0];
-        ep.rows[2] =
-            reconstruct_row(raw, base.rows[if common == 3 { 2 } else { 0 }], scale, mask);
+        ep.rows[2] = reconstruct_row(raw, base.rows[if common == 3 { 2 } else { 0 }], scale, mask);
     }
     let rx = &pick(i, ix_ref, history, dictionary, &zero).ix;
     let ix = std::array::from_fn(|set| {
