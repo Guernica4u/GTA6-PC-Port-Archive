@@ -2325,3 +2325,5 @@ fn the_f16_rounding_mode_follows_paths() {
     // s_round_mode 0xC: f16 toward zero.
     assert_eq!(f16_round_at_end(&[0xBFA4_000C, cvt]), Some(3), "s_round_mode");
 }
+
+mod cost_checks;

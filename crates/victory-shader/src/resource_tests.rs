@@ -899,6 +899,56 @@ fn the_console_waterfall_over_a_first_lane_offset_is_one() {
     assert_eq!(r.waterfall.loads, [load]);
 }
 
+/// The console compiler's waterfall over an M0 register index: each lane
+/// reads register v2 + (lane & 3) (v2..v5 hold the lane's number as a
+/// float); the loop reads the first active lane's index, narrows EXEC to
+/// the lanes with the same one, moves it to M0 and reads with
+/// `v_movrels_b32`, then drops those lanes. The value goes to the buffer
+/// at dword 16 of the table, at lane * 4.
+pub(crate) const WATERFALL_MOVREL_WAVE32: &[u32] = &[
+    0xBE84_0300, // s_mov_b32 s4, s0
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0A02,
+    0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+    0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+    0x360E_0083, // v_and_b32 v7, 3, v0
+    0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+    0x7E06_0302, // v_mov_b32 v3, v2
+    0x7E08_0302, // v_mov_b32 v4, v2
+    0x7E0A_0302, // v_mov_b32 v5, v2
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xBE97_037E, // s_mov_b32 s23, exec_lo
+    0xBE95_037E, // s_mov_b32 s21, exec_lo
+    0x7E28_0507, // 0x34: v_readfirstlane_b32 s20, v7
+    0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+    0xBEFC_0314, // s_mov_b32 m0, s20
+    0x7E18_8702, // v_movrels_b32 v12, v2
+    0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+    0xBF89_FFFA, // s_cbranch_execnz -> 0x34
+    0xBEFE_0317, // s_mov_b32 exec_lo, s23
+    0xE070_1000,
+    0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// The loop over an M0 index is proven like a descriptor's
+/// (`VICTORY_MOVREL_WATERFALL`, on by default): its compare and its
+/// first-lane read become the lane's own, so one pass serves every lane.
+#[test]
+fn the_console_waterfall_over_an_m0_index_is_one() {
+    let r = waterfall(WATERFALL_MOVREL_WAVE32, false).unwrap();
+    assert_eq!(r.waterfall.compares.len(), 1);
+    assert_eq!(r.waterfall.reads.len(), 1);
+    assert!(r.waterfall.loads.is_empty());
+    // Without its back edge (an s_nop), it is no waterfall: as it stands.
+    let mut words = WATERFALL_MOVREL_WAVE32.to_vec();
+    let back = words.iter().position(|&w| w == 0xBF89_FFFA).unwrap();
+    words[back] = 0xBF80_0000;
+    let r = waterfall(&words, false).unwrap();
+    assert!(r.waterfall.compares.is_empty());
+    assert!(r.waterfall.reads.is_empty());
+}
+
 /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes
 /// below 16 load table entry (lane & 1) with two `global_load_dwordx4`,
 /// the others pick per lane with `v_cndmask_b32` (lanes below 24 the

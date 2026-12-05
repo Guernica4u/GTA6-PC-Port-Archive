@@ -450,6 +450,13 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_CUBE_ARRAYS",
             "VICTORY_F32_DENORM",
+            // The exact cost rewrites (`victory-shader`'s `emit::cost`, on unless
+            // `0`; `VICTORY_LEGACY_MUL_FORMS` off unless `1`) and the M0-indexed
+            // waterfall proof (on unless `0`).
+            "VICTORY_MOVREL_WATERFALL",
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
+            "VICTORY_LEGACY_MUL_FORMS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

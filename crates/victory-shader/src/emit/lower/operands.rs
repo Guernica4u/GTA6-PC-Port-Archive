@@ -338,6 +338,17 @@ impl<'a> Lower<'a> {
         if host_rdna() & super::super::rdna::MAX_MIN != 0 {
             return r;
         }
+        // A constant whose magnitude bits are not all zero: the two are never
+        // both zero, so the test below (on the bits) is false whatever the
+        // other operand is and its select decides nothing
+        // (`VICTORY_MINMAX_NONZERO`, [`super::super::cost`]). A denormal or
+        // NaN constant counts: its bits are not zero.
+        let nonzero = |l: &Self, v: V| l.s.m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if super::super::cost::on(super::super::cost::Rewrite::MinMaxNonzero)
+            && (nonzero(self, a) || nonzero(self, b))
+        {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -621,6 +632,11 @@ impl<'a> Lower<'a> {
                 return self.binary(36, t, high);
             }
         }
+        if super::super::cost::on(super::super::cost::Rewrite::Med3Clamp)
+            && let Some(r) = self.med3_clamp(a, b, third)
+        {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -632,6 +648,63 @@ impl<'a> Lower<'a> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// The median of one value `x` and two constants (the clamp of `x` to a
+    /// range), when two of the three operands are constants
+    /// (`VICTORY_MED3_CLAMP`, [`super::super::cost`]); `None` otherwise. From
+    /// Darner's `lower/minmax.rs`.
+    ///
+    /// Bounds that are normal numbers or infinities: with `lo` the lesser and
+    /// `hi` the greater, the median of the three is `min(max(x, lo), hi)` for
+    /// every `x` that is no NaN (the median is the middle one of three values
+    /// in one order, and the host's maximum and minimum are selections of one
+    /// of their operands). A NaN `x` gives the least of the three, `lo`, as the
+    /// general form does: the maximum of a NaN and `lo` is `lo` (the host's
+    /// maximum skips a NaN), and `lo` is not above `hi`. No two of the three
+    /// can then differ only in a way a host decides on its own (a maximum of
+    /// -0 and +0 is the host's, WARP's by the order of its operands).
+    ///
+    /// The lower bound +0 and the upper a positive normal number or infinity
+    /// (`clamp(x, 0, 1)`, the commonest): `x > 0 ? min(x, hi) : +0`. Above 0
+    /// `x` is no zero, so the minimum is the host's only where the two are
+    /// one value; at or below 0, a NaN included, the console's median is +0
+    /// (its maximum orders -0 below +0; with a NaN it takes the least of the
+    /// three, +0). The general form leaves `x = -0` to the host's maximum of
+    /// -0 and +0, which may give -0: this one gives the console's +0 there.
+    /// Other zero bounds, and denormal or NaN ones, stay with the general form.
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        // (no NaN, no zero, no denormal: the exponent is not 0 and the value no NaN)
+        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+        let positive = |k: u32| k & 0x8000_0000 == 0 && !odd(k);
+        let up = match (c1, c2) {
+            (0, h) | (h, 0) if positive(h) => Some(h),
+            _ => None,
+        };
+        if let Some(hi) = up {
+            let c = self.cur;
+            let zero = self.s.m.f32(0);
+            let hi = self.s.m.f32(hi);
+            let above = self.s.m.cmp(c, pred::OGT, x, zero);
+            let low = self.binary(36, x, hi);
+            return Some(self.s.m.select(c, above, low, zero));
+        }
+        if odd(c1) || odd(c2) {
+            return None;
+        }
+        // The order of the floats that are no NaN, as an integer's.
+        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -754,6 +827,21 @@ impl<'a> Lower<'a> {
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             self.s.zero_tests += 1;
             return self.s.m.select(c, z, zero, m);
+        }
+        // `VICTORY_LEGACY_MUL_FORMS` ([`super::super::cost`], off unless 1): the
+        // cases where the test for a zero factor cannot change a bit (the host's
+        // RDNA form above leaves it out of them already, without the `+0`).
+        if super::super::cost::on(super::super::cost::Rewrite::LegacyMulForms) {
+            let constant = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b));
+            match super::super::cost::legacy_mul_form(true, a == b, constant) {
+                super::super::cost::LegacyForm::Plain => return self.s.m.bin(c, Bin::Mul, a, b),
+                super::super::cost::LegacyForm::PlusZero => {
+                    let m = self.s.m.bin(c, Bin::Mul, a, b);
+                    let zero = self.s.m.f32(0);
+                    return self.s.m.bin(c, Bin::Add, m, zero);
+                }
+                super::super::cost::LegacyForm::Tested => {}
+            }
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
