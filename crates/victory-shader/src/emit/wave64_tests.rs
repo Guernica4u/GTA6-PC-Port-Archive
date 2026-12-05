@@ -1074,7 +1074,7 @@ fn rdna_wave32_relaxation_is_exact_and_opt_in() {
 
     // The full-wave lane count must never use the relaxation.
     let mut cross = words.to_vec();
-    cross.splice(0..0, [0xD765_0007, 0x0001_00C1]); // v_mbcnt_lo
+    cross.splice(2..3, [0xD765_0001, 0x0001_00C1]); // v_mbcnt_lo v1
     assert_eq!(run(&cross, 64, true, 1, 64).0, Some(64));
 }
 
