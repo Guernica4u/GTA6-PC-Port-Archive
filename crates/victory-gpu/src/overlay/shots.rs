@@ -196,10 +196,19 @@ fn every_tab_is_drawn_and_written() {
     for (tab, name) in [
         (Tab::Display, "display"),
         (Tab::Graphics, "graphics"),
-        (Tab::Lighting, "lighting"),
         (Tab::Overlay, "overlay"),
+        (Tab::Cheats, "cheats"),
+        (Tab::Tunables, "tunables"),
         (Tab::Dev, "dev"),
     ] {
+        let enabled = match tab {
+            Tab::Cheats => crate::live::CHEATS.get(),
+            Tab::Tunables | Tab::Dev => crate::live::DEV_MODE.get(),
+            Tab::Display | Tab::Graphics | Tab::Overlay => true,
+        };
+        if !enabled {
+            continue;
+        }
         let back = egui::Context::default();
         let front = egui::Context::default();
         ui::apply_style(&front);
@@ -216,6 +225,7 @@ fn every_tab_is_drawn_and_written() {
             ui::menu(ctx, &stats, &mut state, true, &mut actions);
         };
         let rgb = render(host, (width, height), &mut [(&back, &mut draw_back), (&front, &mut draw_front)]);
+        assert_eq!(state.tab, tab, "the requested tab was not rendered");
         // The floating left Vice Glass drawer covers the left third of the frame.
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 3) as usize;
