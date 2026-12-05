@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The movie's asset name, as the Xbox build asks for it.
 const XBOX_MOVIE: &[u8] = b"platform_xbsx.input_icons";
+/// The icon movie is about 28 KiB. UI movies are far larger, so a cap keeps
+/// one that happens to mention the same name from being taken for the icons.
+const MAX_MOVIE_BYTES: usize = 512 * 1024;
 /// The converted movie's file name.
 pub const GFX_FILE: &str = "platform_ps5.input_icons.gfx";
 /// The converted texture pool's file name.
@@ -50,10 +53,12 @@ impl Icons {
         }
         if out.len() < self.gfx.len() {
             if !TOO_BIG.swap(true, Ordering::Relaxed) {
+                // `out` is this request's whole destination, never a fragment
+                // of it, so the movie cannot be substituted here.
                 tracing::warn!(
                     converted = self.gfx.len(),
-                    slot = out.len(),
-                    "DualSense icons: the converted movie is larger than the title's slot; keeping the Xbox icons"
+                    destination = out.len(),
+                    "DualSense icons: the converted movie is larger than this request's destination; keeping the Xbox icons"
                 );
             }
             return false;
@@ -75,7 +80,8 @@ impl Icons {
 
 /// Whether `data` is a Scaleform `GFX` movie whose name table mentions `name`.
 fn is_movie(data: &[u8], name: &[u8]) -> bool {
-    data.len() >= 4
+    !name.is_empty()
+        && data.len() >= 4
         && &data[..4] == b"GFX*"
         && data.windows(name.len()).any(|window| window == name)
 }
@@ -83,7 +89,7 @@ fn is_movie(data: &[u8], name: &[u8]) -> bool {
 /// Whether `data` is the Xbox input-icon movie, or the converted movie that
 /// keeps its names.
 fn is_xbox_movie(data: &[u8]) -> bool {
-    is_movie(data, XBOX_MOVIE)
+    data.len() <= MAX_MOVIE_BYTES && is_movie(data, XBOX_MOVIE)
 }
 
 /// Whether `path` is the title's `data/ttdb/ui/platform.ttpf`, in any case and
@@ -162,7 +168,7 @@ pub(crate) fn redirect(path: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn icons(gfx: &[u8]) -> Icons {
+    fn make_icons(gfx: &[u8]) -> Icons {
         Icons {
             dir: PathBuf::from("unused"),
             gfx: gfx.to_vec(),
@@ -185,9 +191,26 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_name_is_never_a_movie() {
+        assert!(!is_movie(b"GFX*", b""));
+        assert!(!is_movie(b"", b""));
+    }
+
+    #[test]
+    fn a_large_movie_is_not_the_icon_movie() {
+        let mut big = movie(XBOX_MOVIE);
+        big.resize(MAX_MOVIE_BYTES + 1, 0);
+        assert!(!is_xbox_movie(&big));
+
+        let mut at_cap = movie(XBOX_MOVIE);
+        at_cap.resize(MAX_MOVIE_BYTES, 0);
+        assert!(is_xbox_movie(&at_cap));
+    }
+
+    #[test]
     fn replaces_the_movie_and_pads() {
         let converted = movie(b"platform_xbsx.input_icons.Main_Button_1");
-        let icons = icons(&converted);
+        let icons = make_icons(&converted);
         let mut out = movie(XBOX_MOVIE);
         out.resize(converted.len() + 7, 0xaa);
         assert!(icons.replace_gfx(&mut out));
@@ -197,14 +220,14 @@ mod tests {
 
     #[test]
     fn leaves_other_assets_alone() {
-        let icons = icons(b"GFX*platform_xbsx.input_icons");
+        let icons = make_icons(b"GFX*platform_xbsx.input_icons");
         let mut other = b"GFX*some.other.movie".to_vec();
         let before = other.clone();
         assert!(!icons.replace_gfx(&mut other));
         assert_eq!(other, before);
         // A replacement that would not fit is refused.
         let mut short = movie(XBOX_MOVIE);
-        let too_big = icons(&vec![0u8; short.len() + 1]);
+        let too_big = make_icons(&vec![0u8; short.len() + 1]);
         assert!(!too_big.replace_gfx(&mut short));
     }
 

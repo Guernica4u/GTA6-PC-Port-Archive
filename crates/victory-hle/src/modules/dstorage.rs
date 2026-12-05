@@ -1381,6 +1381,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         // converted PlayStation glyphs when one is configured.
         if super::dualsense_icons::substitute_gfx(out) {
             tracing::info!("dstorage: replaced the Xbox button icons with the PlayStation ones");
+            // The whole slot now holds the converted movie and its padding; on
+            // the copy path only the returned length reaches the title.
+            return Ok(out.len());
         }
         Ok(written)
     })?;
