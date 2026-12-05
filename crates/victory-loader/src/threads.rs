@@ -79,10 +79,20 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 static BEFORE_THREAD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
+static BEFORE_DLL_TEARDOWN: OnceLock<fn()> = OnceLock::new();
 
 /// Runs the title runner's final save while worker threads can still release locks.
 pub fn set_before_thread_shutdown(save: fn()) {
     let _ = BEFORE_THREAD_SHUTDOWN.set(save);
+}
+
+/// Runs `hook` once the title's images have detached (`DLL_PROCESS_DETACH`), just
+/// before the process ends and the DLLs it loaded — Streamline, its NGX plugins,
+/// the driver — are detached: the last of our own code that runs. Nothing of the
+/// title is to be called from it. For NVIDIA Streamline's `slShutdown`, whose
+/// teardown order against those DLLs at process exit is what can crash it.
+pub fn set_before_dll_teardown(hook: fn()) {
+    let _ = BEFORE_DLL_TEARDOWN.set(hook);
 }
 
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
@@ -150,6 +160,12 @@ extern "C" fn detach_all() {
                 std::ptr::without_provenance_mut(1),
             )
         };
+    }
+    // The title's images are gone; the DLLs this process loaded (Streamline and
+    // its NGX plugins among them) are detached when the CRT ends the process,
+    // after this returns. Nothing of the title runs from here on.
+    if let Some(hook) = BEFORE_DLL_TEARDOWN.get() {
+        hook();
     }
 }
 
