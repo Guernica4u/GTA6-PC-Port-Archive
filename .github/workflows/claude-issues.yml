@@ -56,8 +56,8 @@ jobs:
           allowed_non_write_users: "*"
           claude_args: |
             --model claude-opus-5-5
-            --max-turns 15
-            --allowedTools "Read,Grep,Glob,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue list:*),Bash(gh search issues:*)"
+            --max-turns 40
+            --allowedTools "Read,Grep,Glob,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh issue list:*),Bash(gh search issues:*),Bash(gh label list:*),Bash(gh issue status:*)"
           prompt: |
             You are triaging issue #${{ github.event.issue.number }} of ${{ github.repository }}
             (ReVictory-RDNA3: a compatibility layer that runs an Xbox Series title on
