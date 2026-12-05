@@ -338,7 +338,7 @@ fn store_floor_given() {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass but the ones below that are opted into (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -348,13 +348,55 @@ fn store_floor_given() {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it),
 ///   128 reuse identical raw SRV loads across dominated blocks within an
-///   unbroken memory region (`191` adds it to the defaults).
+///   unbroken memory region (`191` adds it to the defaults),
+///   256 loop-invariant code motion to the loop preheader (`319` adds it to
+///   the defaults; `VICTORY_LICM_CBUF` picks what may leave a conditional
+///   block), 512 redundant `dx.op.barrier` calls dropped within a block
+///   (`575` adds it; `831` is both with the defaults, `1023` every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// `VICTORY_LICM_CBUF`'s value when it is not the default 1: which
+/// loop-invariant reads the [`bitcode::opt::LICM`] pass may move out of a
+/// block that runs conditionally (1 a constant buffer row at a constant
+/// index, 2 also a descriptor handle, 0 neither). Only meaningful when the
+/// pass runs (`VICTORY_SHADER_OPT` bit [`bitcode::opt::LICM`]); the shader
+/// cache keys on it. From sixmoon 1.3.0.
+pub fn licm_cbuf_key() -> Option<u32> {
+    let level = bitcode::opt::licm_cbuf();
+    (level != 1).then_some(level)
+}
+
+/// `VICTORY_MASK_RECIPES=1` (off by default): the lowering may build a lane
+/// mask by its recipe (`structure::Recipe`) where that is fewer operations
+/// than one per decision node. Exact: the same boolean function. Part of the
+/// translation; the shader cache keys on it. From sixmoon 1.3.0.
+pub fn mask_recipes_on() -> bool {
+    crate::structure::mask_recipes()
+}
+
+/// `VICTORY_FIRSTLANE_UNIFORM=1` (off by default): a `v_readfirstlane` of a
+/// value every lane holds alike is lowered as the lane's own value, no
+/// cross-lane call. Exact. Part of the translation; the shader cache keys on
+/// it. From sixmoon 1.3.0.
+pub fn firstlane_uniform_on() -> bool {
+    lower::firstlane_uniform_on()
+}
+
+/// `VICTORY_LEGACY_FINITE`'s bits when non-zero: which reads and sums the
+/// lowering takes as finite to skip a legacy product's zero test (1 constant
+/// buffer reads, 2 texture reads, 4 buffer reads, 8 sums and products of
+/// such values, 16 a loop's phi of them). 0 (the default) proves each factor
+/// exactly. An approximation, used only where the host's legacy product is
+/// written as RDNA's, and only when asked. Part of the translation; the
+/// shader cache keys on it. From sixmoon 1.3.0.
+pub fn legacy_finite_key() -> Option<u32> {
+    lower::legacy_finite_key()
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD

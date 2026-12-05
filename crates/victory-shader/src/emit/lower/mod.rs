@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Recipe, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -49,10 +49,11 @@ pub use lds_gs::lds_bounds_on;
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, host_hw_bvh_active, host_hw_bvh_opcode, host_max_wave,
-    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key, nvidia_mode,
-    parse_nvidia_mode, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
-    set_host_rdna, set_thread_max_wave, with_pixel_mask,
+    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_finite_key, legacy_mul_key,
+    nvidia_mode, parse_nvidia_mode, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
+    set_host_nvidia, set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
+pub use wave_plan::firstlane_uniform_on;
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
 
@@ -471,6 +472,15 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// `VICTORY_MASK_RECIPES=1`: per lane boolean, the i1 operations it takes and whether its
+    /// recipe ([`Recipe`]) takes fewer than its decision nodes.
+    recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Those whose search the depth limit cut, with the depth it started at.
+    recipe_cost_cut: HashMap<Bool, (usize, bool, usize)>,
+    /// Per lane boolean: its node count and the variables it tests.
+    bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
+    /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
+    recipe_nest: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -1143,6 +1153,10 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            recipe_cost: HashMap::new(),
+            recipe_cost_cut: HashMap::new(),
+            bool_shape: HashMap::new(),
+            recipe_nest: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -1207,7 +1221,14 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, wave_tid(p, x)),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    lane_uniform(p, x.st, all, wave_tid(p, x), true)
+                }
+                // `VICTORY_FIRSTLANE_UNIFORM`: without an exchange too (no LDS reads).
+                None if firstlane_uniform_on() => match all_lane_blocks(x.st) {
+                    Some(all) => lane_uniform(p, x.st, &all, wave_tid(p, x), false),
+                    None => HashSet::new(),
+                },
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {

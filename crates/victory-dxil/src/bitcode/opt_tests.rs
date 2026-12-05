@@ -1215,3 +1215,222 @@ fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
     );
     k.m.write();
 }
+
+/// `SIXMOON_LICM_CBUF`-style constant-buffer-row hoisting: a row at a
+/// constant index leaves a loop whose block runs conditionally; a row at an
+/// index the loop computes stays, and a descriptor handle stays at the
+/// default level (1).
+#[test]
+fn licm_moves_a_constant_row_out_of_a_loop_from_a_conditional_block() {
+    let inst_id = |v: V| match v {
+        V::Inst(i) => i,
+        _ => panic!("expected V::Inst, got {v:?}"),
+    };
+    let mut k = kit();
+    let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+    let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    k.m.ptr(hty);
+    k.m.ptr(fty);
+    let heap = k.m.function(
+        "dx.op.createHandleFromHeap",
+        hty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let cb = k.m.function(
+        "dx.op.cbufferLoadLegacy.i32",
+        fty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let (k0, k1, k3, k4, k59, k218) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(3),
+        k.m.i32(4),
+        k.m.i32(59),
+        k.m.i32(218),
+    );
+    let no = k.m.bool(false);
+    let cond = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let handle = k.m.call(k.b, heap, vec![k218, k0, no, no]);
+    let (head, guarded, latch, exit) = (
+        k.m.new_block(),
+        k.m.new_block(),
+        k.m.new_block(),
+        k.m.new_block(),
+    );
+    k.m.terminate(k.b, Term::Br(head));
+    let idx = k.m.phi(head, i32t);
+    let has = k.m.cmp(head, pred::NE, cond, k0);
+    k.m.terminate(head, Term::CondBr(has, guarded, latch));
+    let row = k.m.call(guarded, cb, vec![k59, handle, k3]);
+    let moving = k.m.call(guarded, cb, vec![k59, handle, idx]);
+    // A descriptor handle at a loop-varying argument: not speculatable at the
+    // default `VICTORY_LICM_CBUF=1` (only at 2).
+    let handle_here = k.m.call(guarded, heap, vec![k218, idx, no, no]);
+    let sum = k.m.bin(guarded, Bin::Add, row, moving);
+    let sum = k.m.bin(guarded, Bin::Add, sum, handle_here);
+    k.m.call(guarded, k.writes, vec![idx, sum]);
+    k.m.terminate(guarded, Term::Br(latch));
+    let next = k.m.bin(latch, Bin::Add, idx, k1);
+    let more = k.m.cmp(latch, pred::IULT, next, k4);
+    k.m.terminate(latch, Term::CondBr(more, head, exit));
+    k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+    k.m.terminate(exit, Term::Ret);
+
+    k.m.optimise(LICM);
+    assert!(
+        !k.m.blocks[guarded].body.contains(&inst_id(row)),
+        "the constant row leaves the loop"
+    );
+    assert!(
+        !k.m.blocks[k.b].body.is_empty(),
+        "the hoisted row made it into the entry"
+    );
+    assert!(
+        k.m.blocks[guarded].body.contains(&inst_id(moving)),
+        "a row at the loop's index stays"
+    );
+    assert!(
+        k.m.blocks[guarded].body.contains(&inst_id(handle_here)),
+        "a descriptor handle at a loop-varying index stays at level 1"
+    );
+    k.m.write();
+}
+
+/// `BARRIERS`: a barrier whose mode an earlier barrier covers is dropped
+/// across pure arithmetic, while a barrier after an effect, or one that
+/// covers more bits than the earlier one, stays.
+#[test]
+fn barriers_drops_covered_barriers_only_across_pure_arithmetic() {
+    fn barrier_count(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"))
+            .count()
+    }
+    // The kit's `writes` call is a buffer store: an effect that orders memory.
+    let mut k = kit();
+    let void = k.m.void();
+    let i32t = k.m.int(32);
+    let bty = k.m.func_ty(void, vec![i32t, i32t]);
+    k.m.ptr(bty);
+    let barrier =
+        k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+    let (op80, m1, m8, m9) = (k.m.i32(80), k.m.i32(1), k.m.i32(8), k.m.i32(9));
+    let one = k.m.i32(1);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.bin(k.b, Bin::Add, one, one);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    k.m.call(k.b, barrier, vec![op80, m8]);
+    // A store between two barriers: neither may be dropped.
+    k.m.call(k.b, k.writes, vec![one, one]);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(BARRIERS);
+    assert_eq!(
+        barrier_count(&k.m, k.b),
+        2,
+        "one of each covered pair stays; the store breaks the coverage"
+    );
+    k.m.write();
+}
+
+/// `BARRIERS`: a barrier between two reads of thread-group memory is dropped
+/// where a group+TGSM barrier bounds each read phase and the block returns.
+#[test]
+fn barriers_drops_the_middle_barrier_between_two_lds_read_phases() {
+    fn barrier_count(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"))
+            .count()
+    }
+    let mut k = kit();
+    let void = k.m.void();
+    let i32t = k.m.int(32);
+    let bty = k.m.func_ty(void, vec![i32t, i32t]);
+    k.m.ptr(bty);
+    let barrier =
+        k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+    let (op80, m1, m9, zero) = (k.m.i32(80), k.m.i32(1), k.m.i32(9), k.m.i32(0));
+    let arr = k.m.array(4, i32t);
+    let lds = k.m.global("lds", arr, 3);
+    let p = k.m.element(k.b, lds, zero);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    let a = k.m.load(k.b, p);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    let b = k.m.load(k.b, p);
+    k.m.bin(k.b, Bin::Add, a, b);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(BARRIERS);
+    assert_eq!(
+        barrier_count(&k.m, k.b),
+        2,
+        "the group+TGSM anchors stay, the group-only barrier between the reads goes"
+    );
+    k.m.write();
+}
+
+/// `VICTORY_LEGACY_FINITE`: the assumed-finite bits take reads and their
+/// sums as finite, and nothing at 0 (the default, exact).
+#[test]
+fn assumed_finite_takes_reads_and_sums_only_when_asked() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let arr = k.m.array(4, i32t);
+    let fty = k.m.func_ty(arr, vec![i32t, i32t]);
+    k.m.ptr(fty);
+    let cb = k.m.function(
+        "dx.op.cbufferLoadLegacy.i32",
+        fty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let (op59, handle) = (k.m.i32(59), k.m.i32(0));
+    let call = k.m.call(k.b, cb, vec![op59, handle]);
+    let row = k.m.extract(k.b, call, 3);
+    // 0: nothing is assumed (the exact test).
+    assert!(!k.m.assumed_finite(row, 0, 8));
+    // 1: a constant buffer row at a constant index.
+    assert!(k.m.assumed_finite(row, 1, 8));
+    // 2 only: a constant buffer row is not a texture read.
+    assert!(!k.m.assumed_finite(row, 2, 8));
+    // 8: a sum of such a row, and a product, are taken finite too.
+    let sum = k.m.bin(k.b, Bin::Add, row, row);
+    let product = k.m.bin(k.b, Bin::Mul, row, sum);
+    assert!(k.m.assumed_finite(sum, 1 | 8, 8));
+    assert!(k.m.assumed_finite(product, 1 | 8, 8));
+    assert!(!k.m.assumed_finite(product, 1, 8), "a sum needs bit 8");
+    // A loop's join of them needs bit 16.
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let arr = k.m.array(4, i32t);
+    let fty = k.m.func_ty(arr, vec![i32t, i32t]);
+    k.m.ptr(fty);
+    let cb = k.m.function(
+        "dx.op.cbufferLoadLegacy.i32",
+        fty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let (op59, handle) = (k.m.i32(59), k.m.i32(0));
+    let call = k.m.call(k.b, cb, vec![op59, handle]);
+    let row = k.m.extract(k.b, call, 3);
+    let (head, exit) = (k.m.new_block(), k.m.new_block());
+    k.m.terminate(k.b, Term::Br(head));
+    let join = k.m.phi(head, i32t);
+    let worse = k.m.bin(head, Bin::Add, join, row);
+    k.m.terminate(head, Term::Br(exit));
+    k.m.set_phi(join, vec![(row, k.b), (worse, head)]);
+    k.m.terminate(exit, Term::Ret);
+    assert!(!k.m.assumed_finite(join, 1 | 8, 8), "a join needs bit 16");
+    assert!(k.m.assumed_finite(join, 1 | 8 | 16, 8));
+    k.m.write();
+}

@@ -706,7 +706,13 @@ impl<'a> Lower<'a> {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            // `VICTORY_LEGACY_FINITE` (0 by default: exact) also takes
+            // reads and their sums and products as finite.
+            let k = legacy_finite();
+            let (fa, fb) = (
+                self.s.m.assumed_finite(a, k, 8),
+                self.s.m.assumed_finite(b, k, 8),
+            );
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 if fm != 0 {
@@ -773,6 +779,50 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        if crate::structure::mask_recipes()
+            && self.recipe_nest < 4 * crate::structure::RECIPE_DEPTH
+            && let Some(rc) = self.recipe_plan(b, at)
+        {
+            self.recipe_nest += 1;
+            let v = self.boolean_recipe(rc, at);
+            self.recipe_nest -= 1;
+            let v = v?;
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        self.boolean_nodes(b, at)
+    }
+
+    /// [`Self::boolean`] by `b`'s recipe: one i1 operation over its operands.
+    fn boolean_recipe(&mut self, rc: Recipe, at: usize) -> Result<V, Why> {
+        Ok(match rc {
+            Recipe::And(x, y) | Recipe::Or(x, y) | Recipe::Xor(x, y) => {
+                let (x, y) = (self.boolean(x, at)?, self.boolean(y, at)?);
+                let op = match rc {
+                    Recipe::And(..) => Bin::And,
+                    Recipe::Or(..) => Bin::Or,
+                    _ => Bin::Xor,
+                };
+                self.s.m.bin(at, op, x, y)
+            }
+            Recipe::Not(x) => {
+                let x = self.boolean(x, at)?;
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, x, t)
+            }
+            Recipe::Ite(f, x, y) => {
+                let (f, x, y) = (
+                    self.boolean(f, at)?,
+                    self.boolean(x, at)?,
+                    self.boolean(y, at)?,
+                );
+                self.s.m.select(at, f, x, y)
+            }
+        })
+    }
+
+    /// [`Self::boolean`] by `b`'s decision nodes, one i1 operation each.
+    fn boolean_nodes(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
@@ -798,6 +848,91 @@ impl<'a> Lower<'a> {
         };
         self.bools.insert((at, b), v);
         Ok(v)
+    }
+
+    fn bool_shape(&mut self, b: Bool) -> (usize, std::rc::Rc<Vec<u32>>) {
+        if let Some(s) = self.bool_shape.get(&b) {
+            return s.clone();
+        }
+        let (n, vars) = self.x.st.bools.shape(b);
+        let s = (n, std::rc::Rc::new(vars));
+        self.bool_shape.insert(b, s.clone());
+        s
+    }
+
+    /// The i1 operations `b` takes ([`Self::boolean`]), and whether by its recipe: where
+    /// the recipe's operands test no variable `b` does not (so each is made of values the
+    /// nodes would read) and take fewer operations than `b`'s nodes, one each.
+    fn recipe_cost(&mut self, b: Bool, depth: usize) -> (usize, bool) {
+        let (cost, by_recipe, _) = self.recipe_cost_cut(b, depth);
+        (cost, by_recipe)
+    }
+
+    /// `b`'s recipe, where [`Self::boolean`] at `at` makes `b` in fewer operations by it
+    /// than by its nodes: operands already made there cost nothing.
+    fn recipe_plan(&mut self, b: Bool, at: usize) -> Option<Recipe> {
+        let rc = self.x.st.bools.recipe(b)?;
+        if !self.recipe_fits(b, rc) {
+            return None;
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut cost = 1usize;
+        for x in rc.operands() {
+            if !self.bools.contains_key(&(at, x)) {
+                cost += self.recipe_cost(x, 0).0;
+            }
+        }
+        (cost < nodes).then_some(rc)
+    }
+
+    /// Whether `rc`'s operands test no variable `b` does not.
+    fn recipe_fits(&mut self, b: Bool, rc: Recipe) -> bool {
+        let (_, vars) = self.bool_shape(b);
+        rc.operands().into_iter().all(|x| {
+            let (_, xv) = self.bool_shape(x);
+            xv.iter().all(|v| vars.binary_search(v).is_ok())
+        })
+    }
+
+    /// [`Self::recipe_cost`], and whether the depth limit cut the search (such a cost is
+    /// not remembered: asked again from nearer the top, the recipe may be followed).
+    fn recipe_cost_cut(&mut self, b: Bool, depth: usize) -> (usize, bool, bool) {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return (0, false, false);
+        }
+        if let Some(&(c, r)) = self.recipe_cost.get(&b) {
+            return (c, r, false);
+        }
+        // (one found from as near the top or nearer: as good, and the search stays linear)
+        if let Some(&(c, r, d)) = self.recipe_cost_cut.get(&b)
+            && d <= depth
+        {
+            return (c, r, true);
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut best = (nodes, false);
+        let mut cut = false;
+        if let Some(rc) = self.x.st.bools.recipe(b) {
+            if depth >= crate::structure::RECIPE_DEPTH {
+                cut = true;
+            } else if self.recipe_fits(b, rc) {
+                let mut cost = 1usize;
+                for x in rc.operands() {
+                    let (c, _, xcut) = self.recipe_cost_cut(x, depth + 1);
+                    cost += c;
+                    cut |= xcut;
+                }
+                if cost < nodes {
+                    best = (cost, true);
+                }
+            }
+        }
+        if cut {
+            self.recipe_cost_cut.insert(b, (best.0, best.1, depth));
+        } else {
+            self.recipe_cost.insert(b, best);
+        }
+        (best.0, best.1, cut)
     }
 
     pub(super) fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {

@@ -18,7 +18,7 @@ fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
         let inst = &p.blocks[0].insts[0];
         let tid = inst.read(Reg::V(0)).unwrap();
         let shifted = inst.writes.iter().find(|w| w.0 == Reg::V(7)).unwrap().1;
-        let uniform = super::lane_uniform(&p, &st, &[true], Some(tid));
+        let uniform = super::lane_uniform(&p, &st, &[true], Some(tid), true);
         let expected = (0..64u32).all(|lane| lane.wrapping_shr(shift) == 0);
         assert_eq!(uniform.contains(&shifted), expected, "inline shift {shift}");
     }
@@ -39,7 +39,7 @@ fn a_swap_also_depends_on_its_old_destination() {
     assert_eq!(swap.name(), "v_swap_b32");
     let old_v0 = swap.read(Reg::V(0)).unwrap();
     let new_v1 = swap.write(Reg::V(1)).unwrap();
-    let uniform = super::lane_uniform(&p, &st, &[true], Some(old_v0));
+    let uniform = super::lane_uniform(&p, &st, &[true], Some(old_v0), true);
     assert!(!uniform.contains(&new_v1));
 }
 

@@ -6,7 +6,7 @@
 use super::super::{bitcode, shader_opt};
 use super::{
     Attr, Bin, Cast, Dpp, Fields, Inst, Lower, MaskData, NULL, Operand, Reg, V, Val, Why,
-    all_lane_blocks, flags, need, pred,
+    all_lane_blocks, firstlane_uniform_on, flags, need, pred,
 };
 
 impl Lower<'_> {
@@ -1267,7 +1267,6 @@ impl Lower<'_> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
@@ -1277,6 +1276,16 @@ impl Lower<'_> {
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                // `VICTORY_FIRSTLANE_UNIFORM=1`: every lane holds the first lane's value, so
+                // the wave read is the lane's own value — exact, and no cross-lane call.
+                if alike
+                    && matches!(v.src.first(), Some(Operand::Vector { .. }))
+                    && self.partial_active.is_none()
+                    && firstlane_uniform_on()
+                {
+                    return int(self, a);
+                }
+                let (mine, any) = self.first_lane(a, guard);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: `VICTORY_FIRSTLANE_OWN=1` takes the host wave's own

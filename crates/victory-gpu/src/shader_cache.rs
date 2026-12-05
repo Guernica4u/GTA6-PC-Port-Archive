@@ -499,6 +499,26 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
         }
+        // The loop clean-up's constant-buffer rows (`VICTORY_LICM_CBUF`), only
+        // when non-default (`VICTORY_SHADER_OPT` already keys the pass itself).
+        if let Some(level) = victory_shader::emit::licm_cbuf_key() {
+            bytes.extend_from_slice(b"VICTORY_LICM_CBUF=");
+            bytes.extend_from_slice(&level.to_le_bytes());
+        }
+        // Lowering clean-ups ported from sixmoon 1.3.0, only when enabled so
+        // existing caches keep their key.
+        if victory_shader::emit::mask_recipes_on() {
+            bytes.extend_from_slice(b"VICTORY_MASK_RECIPES=1");
+        }
+        if victory_shader::emit::firstlane_uniform_on() {
+            bytes.extend_from_slice(b"VICTORY_FIRSTLANE_UNIFORM=1");
+        }
+        // The legacy product's assumed-finite bits (`VICTORY_LEGACY_FINITE`),
+        // only when asked (`VICTORY_LEGACY_MUL` is keyed separately below).
+        if let Some(bits) = victory_shader::emit::legacy_finite_key() {
+            bytes.extend_from_slice(b"VICTORY_LEGACY_FINITE=");
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
