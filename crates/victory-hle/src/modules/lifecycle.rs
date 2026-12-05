@@ -349,6 +349,14 @@ extern "system" fn window_proc(
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
     }
+    // The keyboard and mouse layer's wheel: a notch is a short press of the
+    // wheel's pseudo key, and the wheel is the only input that arrives as a
+    // message rather than as a state the input poll reads.
+    #[cfg(windows)]
+    if message == wm::WM_MOUSEWHEEL {
+        let delta = ((wparam >> 16) as u16 as i16) as i32;
+        super::gameinput::wheel_scroll(delta);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
