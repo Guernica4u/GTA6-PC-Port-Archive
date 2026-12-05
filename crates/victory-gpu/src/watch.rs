@@ -1008,7 +1008,7 @@ fn remove_watch_hints(map: &mut BTreeMap<usize, usize>, first: usize, last: usiz
 
 /// Record the full tracked pages of a newly reserved MEM_WRITE_WATCH range.
 pub fn title_memory_watched(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::{Release, Acquire};
+    use std::sync::atomic::Ordering::Release;
     let Some(end) = at.checked_add(len) else { return };
     let (first, last) = (at.div_ceil(PAGE), end / PAGE);
     if first >= last {
@@ -1017,9 +1017,7 @@ pub fn title_memory_watched(at: usize, len: usize) {
     let mut hints = WATCH_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
     remove_watch_hints(&mut hints, first, last);
     hints.insert(first, last);
-    if !WATCH_RESERVATIONS_PRESENT.load(Acquire) {
-        WATCH_RESERVATIONS_PRESENT.store(true, Release);
-    }
+    WATCH_RESERVATIONS_PRESENT.store(true, Release);
 }
 
 fn forget_watch_hints(at: usize, len: usize) {
@@ -1078,22 +1076,33 @@ fn ask_run_with(
     query: &mut impl FnMut(usize, usize) -> Option<Vec<(usize, u16)>>,
     hint: &mut impl FnMut(&[(usize, usize)]) -> Option<usize>,
 ) {
-    if pieces.len() < 2 {
-        return;
-    }
-    let cut = hint(pieces).filter(|&cut| cut > 0 && cut < pieces.len());
-    if cut.is_none() {
-        let first = pieces[0].0;
-        let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-        if let Some(pages) = query(first, last) {
-            written.extend(pages);
-            asked.push((first, last));
-            return;
+    // Keep the original left-to-right query order without an unbounded
+    // recursive stack when many small, adjacent reservations are known.
+    let mut pending = Vec::new();
+    let mut current = pieces;
+    loop {
+        if current.len() >= 2 {
+            let cut = hint(current).filter(|&cut| cut > 0 && cut < current.len());
+            let mut split = true;
+            if cut.is_none() {
+                let first = current[0].0;
+                let last = current.iter().map(|p| p.1).max().unwrap_or(first);
+                if let Some(pages) = query(first, last) {
+                    written.extend(pages);
+                    asked.push((first, last));
+                    split = false;
+                }
+            }
+            if split {
+                let (a, b) = current.split_at(cut.unwrap_or(current.len() / 2));
+                pending.push(b);
+                current = a;
+                continue;
+            }
         }
+        let Some(next) = pending.pop() else { break };
+        current = next;
     }
-    let (a, b) = pieces.split_at(cut.unwrap_or(pieces.len() / 2));
-    ask_run_with(a, asked, written, query, hint);
-    ask_run_with(b, asked, written, query, hint);
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
