@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -1543,6 +1543,18 @@ mod tests {
         assert_eq!(super::pc_state(0x10_0000 | 0x80), 0x80);
         assert_eq!(super::pc_state(0x40_0000 | 0x0200_0000), 0x40_0000);
         assert_eq!(super::texture_state(0x10_0000 | 0x1 | 0x4), 0x4);
+    }
+
+    /// Shared memory is over at 92% and back under only below 82%
+    /// (`VICTORY_SEGMENT_TIGHT`), so one sample either way does not flap it.
+    #[test]
+    fn shared_memory_tightens_and_recovers_with_hysteresis() {
+        let (pct, budget) = (92, 1000);
+        assert!(!super::Host::over_line(919, budget, false, pct));
+        assert!(super::Host::over_line(921, budget, false, pct));
+        assert!(super::Host::over_line(829, budget, true, pct));
+        assert!(!super::Host::over_line(819, budget, true, pct));
+        assert!(!super::Host::over_line(0, 0, false, pct));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -6332,7 +6344,64 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
+    /// Whether the adapter's shared (NON_LOCAL) aperture has gone above
+    /// `VICTORY_SEGMENT_TIGHT` percent of its budget (default 92; it says
+    /// recovered below 82; sampled at most every 100 ms; 0 disables). A card
+    /// whose own memory is oversubscribed spills into the shared aperture,
+    /// and submissions sent ahead then hold command allocators that the
+    /// title's own allocations need. When tight, [`Host::send_late`] settles
+    /// the flights in the air and trims idle lists and preludes.
+    fn shared_tight(&self) -> bool {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        static TIGHT_PCT: OnceLock<u64> = OnceLock::new();
+        static TIGHT: AtomicBool = AtomicBool::new(false);
+        static LOOKED: AtomicU64 = AtomicU64::new(0);
+        let pct = *TIGHT_PCT.get_or_init(|| {
+            std::env::var("VICTORY_SEGMENT_TIGHT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(92)
+        });
+        if pct == 0 {
+            return false;
+        }
+        let now = now_ms();
+        let last = LOOKED.load(Ordering::Relaxed);
+        if now >= last + 100
+            && LOOKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            && let Some([_, _, shared_budget, shared_used]) = self.video_memory()
+            && shared_budget > 0
+        {
+            let was = TIGHT.load(Ordering::Relaxed);
+            let tight = Self::over_line(shared_used, shared_budget, was, pct);
+            if TIGHT.swap(tight, Ordering::Relaxed) != tight {
+                let line = if was { pct.saturating_sub(10) } else { pct };
+                tracing::info!(
+                    tight,
+                    shared_mb = shared_used >> 20,
+                    shared_budget_mb = shared_budget >> 20,
+                    threshold_pct = line,
+                    "shared GPU memory (NON_LOCAL) {} {line}% of budget",
+                    if tight { "exceeded; settling flights and trimming idle lists" } else { "recovered; resuming ahead flights" }
+                );
+            }
+        }
+        TIGHT.load(Ordering::Relaxed)
+    }
+
+    /// Whether `used` of `budget` is over `pct` percent; while it was over,
+    /// the line it must come back under is ten percent lower (hysteresis).
+    fn over_line(used: u64, budget: u64, was: bool, pct: u64) -> bool {
+        let line = if was { pct.saturating_sub(10) } else { pct };
+        u128::from(used) * 100 > u128::from(budget) * u128::from(line)
+    }
+
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
+        let tight = self.shared_tight();
+        if tight {
+            crate::list::trim_idle();
+            preludes::trim(FINISHED.load(Ordering::Acquire));
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
@@ -6380,6 +6449,11 @@ impl Host {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
+            self.settle(&mut submitted, WHY_MOST);
+        } else if tight {
+            // Shared memory tight (`VICTORY_SEGMENT_TIGHT`): settle what is in
+            // the air, so the title's next allocations are not held up by
+            // command allocators of flights sent ahead.
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
