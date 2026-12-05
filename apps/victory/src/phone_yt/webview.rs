@@ -313,6 +313,8 @@ const ANTI_PAUSE_SCRIPT: &str = r#"(function(){
   } catch (_) {}
 })();"#;
 
+// (The Win32 spelling, kept for the signatures that mirror the COM API.)
+#[allow(clippy::upper_case_acronyms)]
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = -2147467262;
@@ -453,7 +455,7 @@ static ENV_OPTIONS_VTBL: EnvOptionsVtbl = EnvOptionsVtbl {
 };
 
 impl EnvOptions {
-    fn new(target_version: String) -> *mut c_void {
+    fn create(target_version: String) -> *mut c_void {
         Box::into_raw(Box::new(EnvOptions {
             vtable: &ENV_OPTIONS_VTBL,
             refs: AtomicU32::new(1),
@@ -606,7 +608,7 @@ static CB_VTBL: ComCallbackVtbl = ComCallbackVtbl {
 };
 
 impl ComCallback {
-    fn new() -> (*mut c_void, mpsc::Receiver<(HRESULT, *mut c_void)>) {
+    fn create() -> (*mut c_void, mpsc::Receiver<(HRESULT, *mut c_void)>) {
         let (tx, rx) = mpsc::channel();
         let boxed = Box::new(ComCallback {
             vtable: &CB_VTBL,
@@ -892,8 +894,8 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     let _ = std::fs::create_dir_all(&user_data);
     let user_data_w = wide(&user_data.to_string_lossy());
 
-    let (env_cb, env_rx) = ComCallback::new();
-    let env_opts = EnvOptions::new(runtime_ver);
+    let (env_cb, env_rx) = ComCallback::create();
+    let env_opts = EnvOptions::create(runtime_ver);
     let hr = unsafe {
         create_env(
             1, // checkRunningInstance = TRUE
@@ -923,7 +925,7 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     // ICoreWebView2Environment::CreateCoreWebView2Controller = vtable slot 3
     let create_ctrl: unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> HRESULT =
         unsafe { std::mem::transmute(com_slot(env_ptr, 3)) };
-    let (ctrl_cb, ctrl_rx) = ComCallback::new();
+    let (ctrl_cb, ctrl_rx) = ComCallback::create();
     let hr = unsafe { create_ctrl(env_ptr, hwnd, ctrl_cb) };
     unsafe { com_release(ctrl_cb) };
     unsafe { com_release(env_ptr) };
@@ -1338,3 +1340,4 @@ mod tests {
         }
     }
 }
+

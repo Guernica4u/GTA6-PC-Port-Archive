@@ -65,9 +65,9 @@ pub fn enable_amd_bvh(device: &ID3D12Device) -> Option<AmdExtGuard> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
     // IID_IAmdExtD3DFactory: {014937EC-9288-446F-A9AC-D75A8E3A984F}
-    const IID_FACTORY: GUID = GUID::from_u128(0x0149_37EC_9288_446F_A9AC_D75A8E3A984F);
+    const IID_FACTORY: GUID = GUID::from_u128(0x0149_37EC_9288_446F_A9AC_D75A_8E3A_984F);
     // IID_IAmdExtD3DShaderIntrinsics: {BA019D53-CCAB-4CBD-B56A-7230ED4330AD}
-    const IID_INTRINSICS: GUID = GUID::from_u128(0xBA01_9D53_CCAB_4CBD_B56A_7230ED4330AD);
+    const IID_INTRINSICS: GUID = GUID::from_u128(0xBA01_9D53_CCAB_4CBD_B56A_7230_ED43_30AD);
     const SUPPORT_INTERSECT_INTERNAL: u32 = 0x0D;
     const SUPPORT_INTERSECT_BVH_NODE: u32 = 0x19;
     const OPCODE_INTERSECT_BVH_NODE: u8 = 0x22;
@@ -2146,3 +2146,4 @@ impl Host {
         }
     }
 }
+

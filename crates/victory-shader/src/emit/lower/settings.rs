@@ -228,6 +228,8 @@ thread_local! {
     pub(crate) static TEST_HW_BVH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     /// Override for [`bvh_va_cache_on`] in unit tests.
     pub(crate) static TEST_BVH_VA_CACHE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for native SM 6.2 FP16 codegen, for its thread only.
+    pub(crate) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Hardware BVH opcode active for lowering (`0` = software BVH fallback).
@@ -450,4 +452,5 @@ pub(crate) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         _ => false,
     })
 }
+
 

@@ -1050,7 +1050,7 @@ static ENUM_INJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 static GET_ITEM_INJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn is_readable_ptr(addr: usize, len: usize) -> bool {
-    if addr < 0x1_0000 || addr > 0x7fff_ffff_0000 || (addr & 3) != 0 {
+    if !(0x1_0000..=0x7fff_ffff_0000).contains(&addr) || (addr & 3) != 0 {
         return false;
     }
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
@@ -1451,7 +1451,7 @@ extern "system" fn hook_resolve_managed_path(
     if !param_3.is_null() {
         let arr_ptr = unsafe { *(param_3.cast::<*const u32>()) };
         let arr_len = unsafe { *((param_3.cast::<usize>()).add(1)) };
-        if !arr_ptr.is_null() && arr_len >= 2 && arr_len <= 16 {
+        if !arr_ptr.is_null() && (2..=16).contains(&arr_len) {
             let h0 = unsafe { *arr_ptr };
             if h0 == H_HOME_APP_C || h0 == H_HOME_APP_L {
                 let h1 = unsafe { *arr_ptr.add(1) };

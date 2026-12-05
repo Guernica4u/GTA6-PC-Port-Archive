@@ -178,16 +178,20 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         2 => Swizzle::SW_64KB_D,
         l => Swizzle(texture::layout_mode(l)?),
     };
-    texture::Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
-        format: desc.format,
-        samples: desc.sample_count.max(1),
-        swizzle,
-    })
+    texture::Texture::for_gpu(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array_size),
+            mips: u32::from(desc.mip_levels),
+            format: desc.format,
+            samples: desc.sample_count.max(1),
+            swizzle,
+        },
+        crate::console::current().pipes(),
+        0,
+    )
     .ok()
 }
 
@@ -1502,7 +1506,7 @@ fn base_from(desc: &ResourceDesc, first: u32) -> u32 {
         return 0;
     };
     let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if !layout.addressable() {
         return 0;
     }
     let block = u64::from(layout.desc.block.max(1));
@@ -1617,7 +1621,7 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
     }
     let t = texture_layout(&r.desc).filter(|t| t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if !layout.addressable() {
         return None;
     }
     let level = read_from(layout, first);
@@ -2089,6 +2093,42 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a placed texture description `desc` is title-filled ([`fills`]).
+#[cfg(windows)]
+pub(crate) fn placed_title_fills(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout (as `placed_size`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    fills(&d)
+}
+
+/// Whether a resource description is depth/stencil-backed (by flag or depth/typeless-depth format).
+#[cfg(windows)]
+fn is_depth_desc(d: &ResourceDesc) -> bool {
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    if d.flags & ALLOW_DEPTH_STENCIL != 0 {
+        return true;
+    }
+    matches!(
+        pc_format(d.format),
+        19..=22 | 39 | 40 | 44..=47 | 53 | 55
+    )
+}
+
+/// Whether texture `this` is depth/stencil-backed (including typeless depth
+/// resources that may be aliased by a color/float SRV).
+#[cfg(windows)]
+pub(crate) fn is_depth(this: This) -> bool {
+    !this.is_null() && is_depth_desc(&resource(this).desc)
+}
+
+/// Whether a placed texture description `desc` is depth/stencil-backed.
+#[cfg(windows)]
+pub(crate) fn placed_is_depth(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout (as `placed_size`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    is_depth_desc(&d)
+}
+
 /// The bytes of title memory texture `this` takes whole (0 for a buffer).
 #[cfg(windows)]
 pub(crate) fn title_texture_bytes(this: This) -> u64 {
@@ -2227,9 +2267,10 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
         if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && dropped == 0 {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
-            // What the upload can read: a console layout, no XOR mode
-            // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            // What the upload can read: a console layout with addressing
+            // (`crate::texture` `staging`), which the XOR modes have.
+            let readable =
+                texture_layout(&r.desc).is_some_and(|t| t.planes[0].layout.addressable());
             let partly = readable
                 && bytes >= crate::tiles::floor()
                 && (crate::tiles::all()
@@ -4013,7 +4054,7 @@ fn host_texture_as(
     if fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+        && texture_layout(desc).is_some_and(|t| t.planes[0].layout.addressable())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture(
@@ -4254,6 +4295,12 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 pub(crate) fn default_view_kind(this: This) -> Option<(u32, u32)> {
     let (_, d) = texture_memory(this)?;
     Some((d.format, default_view_dimension(d.dimension, d.depth_or_array_size, d.sample_count)?))
+}
+
+/// The array slice / depth count of texture `this` (`0` for buffers or null).
+#[cfg(windows)]
+pub(crate) fn texture_array_size(this: This) -> u32 {
+    texture_memory(this).map_or(0, |(_, d)| u32::from(d.depth_or_array_size))
 }
 
 /// A texture's width and height (`None` for buffers).

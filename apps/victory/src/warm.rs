@@ -201,6 +201,18 @@ pub fn check_status() -> Result<()> {
     Ok(())
 }
 
+/// What the warm says when the book's `known-shaders.bin` cannot be opened:
+/// which file, why, and that `known-pipelines.bin` is no use without it. Made
+/// before any worker starts: they open it once and end at once without it,
+/// each pipeline going uncounted ("0 made").
+fn missing_shaders(path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "cannot open {} ({e}): the warm needs it beside known-pipelines.bin (both are written by runs with \
+         VICTORY_PIPELINE_BOOK=1; copy them together)",
+        path.display()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     jobs: Option<usize>,
@@ -319,6 +331,14 @@ pub fn run(
             String::new()
         }
     );
+    // Without the shaders the pipelines name, every worker ends at once with
+    // nothing made and nothing refused, and its pipelines were dropped
+    // uncounted ("0 made ... 0 have no host pipeline, 0 ended their process").
+    if !all.is_empty()
+        && let Err((path, e)) = known::shaders_file(&dir)
+    {
+        anyhow::bail!("{}", missing_shaders(&path, &e));
+    }
     if progress {
         println!("PROGRESS warm 0 {} 0 0 0", all.len());
         let _ = std::io::stdout().flush();
@@ -1204,5 +1224,21 @@ mod tests {
             select_pipelines_grouped(&keys, &groups, &done, &bad, &early, false, false, None),
             vec![1, 2, 0, 3]
         );
+    }
+
+    #[test]
+    fn a_missing_shaders_file_is_named_with_what_to_do() {
+        // `known-pipelines.bin` copied in without `known-shaders.bin` beside
+        // it (issue #12): the workers would all end at once, silently, so the
+        // warm says which file is missing and that both go together.
+        let err = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let said = missing_shaders(Path::new(r"D:\cache\pipelines\known-shaders.bin"), &err);
+        assert!(
+            said.starts_with(r"cannot open D:\cache\pipelines\known-shaders.bin"),
+            "the file that failed to open is named: {said}"
+        );
+        assert!(said.contains("known-pipelines.bin"), "the file it is needed beside is named: {said}");
+        assert!(said.contains("VICTORY_PIPELINE_BOOK=1"), "how both are made is said: {said}");
+        assert!(said.contains("copy them together"), "what to do is said: {said}");
     }
 }

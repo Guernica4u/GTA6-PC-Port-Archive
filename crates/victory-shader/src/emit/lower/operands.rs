@@ -364,6 +364,10 @@ impl<'a> Lower<'a> {
 
     /// Whether SM 6.2 native 16-bit `half` codegen is active for this shader.
     pub(crate) fn native_f16_on(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = super::TEST_NATIVE_FP16.get() {
+            return on && !f16_nearest_on();
+        }
         super::super::native_fp16() && !f16_nearest_on()
     }
 
@@ -1292,6 +1296,8 @@ impl<'a> Lower<'a> {
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
             && Self::sdwa_dst(inst).is_none()
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
             && let Some(new) = inst.write(Reg::V(reg))
         {
             self.floats.insert(new, f);
@@ -1838,3 +1844,4 @@ impl<'a> Lower<'a> {
     }
 
 }
+

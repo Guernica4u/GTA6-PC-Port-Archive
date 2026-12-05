@@ -362,7 +362,35 @@ type ReleaseSlotFn = unsafe extern "win64" fn(*mut u8, usize);
 const CLEAR_SLOTS_START: usize = 0xdb40;
 const CLEAR_SLOTS_END: usize = 0x12180;
 const CLEAR_SLOTS_COUNT: usize = (CLEAR_SLOTS_END - CLEAR_SLOTS_START) / 8; // 2,248 pointers
-const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(4));
+const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(8));
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_test_epi64_mask};
+
+    let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
+    let mut i = 0usize;
+    while i < CLEAR_SLOTS_COUNT {
+        let p = unsafe { base_ptr.add(i) };
+        let v = unsafe { _mm512_loadu_si512(p as *const __m512i) };
+        let mut mask = _mm512_test_epi64_mask(v, v);
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot_ptr = unsafe { p.add(k) };
+            let val = unsafe { slot_ptr.read() };
+            if val != 0 {
+                unsafe {
+                    release(ctx, val);
+                    slot_ptr.write(0);
+                }
+            }
+        }
+        i += 8;
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -412,9 +440,15 @@ pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
         pre(ctx);
         let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
-            clear_slots_avx2(ctx, release);
-            return;
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                clear_slots_avx512(ctx, release);
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                clear_slots_avx2(ctx, release);
+                return;
+            }
         }
         clear_slots_scalar(ctx, release);
     }
@@ -1419,6 +1453,78 @@ mod tests {
         for i in 0..CLEAR_SLOTS_COUNT {
             assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
         }
+    }
+
+    static RELEASED_AVX512: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "win64" fn record_release_avx512(_ctx: *mut u8, val: usize) {
+        RELEASED_AVX512.lock().unwrap().push(val);
+    }
+
+    /// AVX-512 equivalence: the 8-pointers-per-`_mm512_loadu_si512` path must
+    /// release slots in exactly the same ascending order as AVX2/scalar and
+    /// invalidate all slots.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn clear_slots_avx512_matches_scalar_exact_order_and_zero_all() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            eprintln!("skipping clear_slots_avx512 equivalence test: CPU lacks avx512f");
+            return;
+        }
+        let mut ctx_words = vec![0u64; (CLEAR_SLOTS_END + 64) / 8];
+        let ctx = ctx_words.as_mut_ptr() as *mut u8;
+        let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
+        // Spans a fully-populated 8-lane group (40..=47), adjacent lanes, a
+        // sparse middle region and the very last slot.
+        let indices = [
+            0usize,
+            3,
+            4,
+            17,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            407,
+            408,
+            1025,
+            CLEAR_SLOTS_COUNT - 1,
+        ];
+        let expected: Vec<usize> = (0..indices.len()).map(|k| 0x1000 + k).collect();
+        let refill = |base_ptr: *mut usize| {
+            for (k, &idx) in indices.iter().enumerate() {
+                unsafe { base_ptr.add(idx).write(0x1000 + k) };
+            }
+        };
+
+        // Scalar reference order.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_scalar(ctx, record_release_avx512) };
+        let scalar_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(scalar_released, expected, "scalar release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // AVX-512 must reproduce the exact same order and invalidation.
+        refill(base_ptr);
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        let avx512_released = RELEASED_AVX512.lock().unwrap().clone();
+        assert_eq!(avx512_released, expected, "avx512 release order");
+        for i in 0..CLEAR_SLOTS_COUNT {
+            assert_eq!(unsafe { base_ptr.add(i).read() }, 0);
+        }
+
+        // A second pass over the already-zeroed array must release nothing.
+        RELEASED_AVX512.lock().unwrap().clear();
+        unsafe { clear_slots_avx512(ctx, record_release_avx512) };
+        assert!(RELEASED_AVX512.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -67,6 +67,13 @@ pub mod tls;
 mod ps5_rumble;
 #[cfg(windows)]
 mod vehicle_notch;
+/// In tests, DLL loads are held off while a test writes a minidump of this
+/// process: a dump suspends every thread, and a thread suspended inside
+/// `LoadLibraryEx` holds the loader lock the dump needs. Loads take it for
+/// reading (loads stay parallel); the dump test takes it for writing once.
+#[cfg(all(test, windows))]
+pub(crate) static TEST_LOAD_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// The title's TLS index and its rewritten TLS-array loads, for code of
 /// ours that reads the title's thread-local data or compares its code.
 #[cfg(windows)]
@@ -106,3 +113,4 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
