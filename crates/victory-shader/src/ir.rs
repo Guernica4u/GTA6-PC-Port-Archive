@@ -169,11 +169,14 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+    let mut list_iter = list.into_iter().zip(flows).enumerate().peekable();
+    let (mut r_buf, mut w_buf) = (Vec::new(), Vec::new());
+    let mut b = 0usize;
+    while let Some((n, (machine, flow))) = list_iter.next() {
+        while b + 1 < leaders.len() && leaders[b + 1] <= machine.offset {
+            b += 1;
+        }
+        let next = list_iter.peek().map(|(_, (m, _))| m.offset);
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -201,7 +204,8 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
             blocks[b].exit = Exit::Jump(fallthrough()?);
             continue;
         }
-        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
+        let ends =
+            flow != Flow::Next || next.is_none_or(|n| leaders.get(b + 1).copied() == Some(n));
         if ends {
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
@@ -214,19 +218,27 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if effects_into(
+            &machine, &fields, name, lanes, vgprs, &mut r_buf, &mut w_buf,
+        )? {
             // Lanes disabled in EXEC keep the old value.
-            for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-                if !reads.contains(w) {
-                    reads.push(*w);
+            let extra = w_buf
+                .iter()
+                .filter(|w| matches!(w, Reg::V(_)) && !r_buf.contains(w))
+                .count();
+            let mut reads = Vec::with_capacity(r_buf.len() + extra);
+            reads.extend(r_buf.iter().map(|&r| (r, NONE)));
+            for &w in &w_buf {
+                if matches!(w, Reg::V(_)) && !r_buf.contains(&w) {
+                    reads.push((w, NONE));
                 }
             }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+            let writes = w_buf.iter().map(|&r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads: unset(reads),
-                writes: unset(writes),
+                reads,
+                writes,
             });
         }
     }
@@ -312,6 +324,13 @@ fn unspill(
             _ => None,
         }
     }
+    if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_none()
+        && !list
+            .iter()
+            .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return Vec::new();
+    }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
@@ -320,13 +339,15 @@ fn unspill(
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let (mut r_buf, mut w_buf) = (Vec::new(), Vec::new());
     for inst in list.iter() {
         let Some(name) = inst.name() else {
             return Vec::new();
         };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(kept) = effects_into(inst, &fields, name, lanes, vgprs, &mut r_buf, &mut w_buf)
+        else {
             if crate::envs::var_os("VICTORY_WHY_UNSPILL").is_some() {
                 eprintln!("WHY-UNSPILL none: effects unknown for {name}");
             }
@@ -334,13 +355,13 @@ fn unspill(
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+        if kept {
+            for &reg in &w_buf {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &reg in &r_buf {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -350,8 +371,8 @@ fn unspill(
             // lanes it parks scalars in, so it does not make those VGPRs
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
-            let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            let n_reads = r_buf.len();
+            for (k, &reg) in r_buf.iter().chain(w_buf.iter()).enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -1014,14 +1035,34 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<(usize, usize)> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
+    let mut max_val = 0usize;
+    for &(_, v) in &p.inputs {
+        if v != NONE {
+            max_val = max_val.max(v.0 as usize + 1);
+        }
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if phi.value != NONE {
+                max_val = max_val.max(phi.value.0 as usize + 1);
+            }
+        }
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                if v != NONE {
+                    max_val = max_val.max(v.0 as usize + 1);
+                }
+            }
+        }
+    }
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: Vec<Value> = vec![NONE; max_val];
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: Vec<bool> = vec![false; max_val];
+    let idle = |inst: &Inst, live: &[bool]| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -1030,7 +1071,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 || name.starts_with("s_rfe")
                 || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
+            && inst
+                .writes
+                .iter()
+                .all(|w| w.1 == NONE || !live.get(w.1.0 as usize).copied().unwrap_or(false))
     };
     for block in &p.blocks {
         for inst in &block.insts {
@@ -1042,7 +1086,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     .chain(&inst.writes)
                     .all(|r| matches!(r.0, Reg::S(_)))
             {
-                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
+                for (w, r) in inst.writes.iter().zip(&inst.reads) {
+                    if w.1 != NONE {
+                        copy[w.1.0 as usize] = r.1;
+                    }
+                }
             }
         }
     }
@@ -1053,14 +1101,22 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             for inst in &block.insts {
                 if !idle(inst, &live) {
                     for r in &inst.reads {
-                        changed |= live.insert(r.1);
+                        let idx = r.1.0 as usize;
+                        if idx < live.len() && !live[idx] {
+                            live[idx] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
             for phi in &block.phis {
-                if live.contains(&phi.value) {
+                if phi.value != NONE && live[phi.value.0 as usize] {
                     for &a in &phi.args {
-                        changed |= live.insert(a);
+                        let idx = a.0 as usize;
+                        if idx < live.len() && !live[idx] {
+                            live[idx] = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1082,7 +1138,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !scalar || deep && (phi.value == NONE || !live[phi.value.0 as usize]) {
                 continue;
             }
             let before: Vec<Value> = join
@@ -1152,8 +1208,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 }
 
 /// The value `v` is a copy of, followed to the end of `copy`'s chains.
-fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value {
-    while let Some(&c) = copy.get(&v) {
+fn follow(copy: &[Value], mut v: Value) -> Value {
+    while let Some(&c) = copy.get(v.0 as usize).filter(|&&c| c != NONE) {
         v = c;
     }
     v
@@ -1161,7 +1217,7 @@ fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value
 
 /// The one value every argument of the scalar `phi` comes to (the phi's own value left
 /// aside, as a loop's back edge brings it), if there is one.
-fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> Option<Value> {
+fn single_source(copy: &[Value], phi: &Phi) -> Option<Value> {
     let mut one = None;
     for x in phi
         .args
@@ -1180,16 +1236,19 @@ fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> O
 /// which changed it, one after the other, as the console's compiler leaves them): such a phi
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
 /// added, for a phi may pass through the ones before it.
-fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
+fn copy_through_phis(p: &Program, copy: &mut [Value]) {
     let mut added = true;
     while added {
         added = false;
         for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+            if phi.value == NONE
+                || copy[phi.value.0 as usize] != NONE
+                || !matches!(phi.reg, Reg::S(_) | Reg::Scc)
+            {
                 continue;
             }
             if let Some(one) = single_source(copy, phi) {
-                copy.insert(phi.value, one);
+                copy[phi.value.0 as usize] = one;
                 added = true;
             }
         }
@@ -1534,6 +1593,9 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
 }
 
 fn remove_trivial_phis_steps(blocks: &mut [Block], values: u32) -> usize {
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return 0;
+    }
     fn find(replaced: &mut [Value], v: Value, steps: &mut usize) -> Value {
         let mut root = v;
         while replaced[root.0 as usize] != root {
@@ -1613,37 +1675,50 @@ const DROPPED: &[&str] = &[
     "v_clrexcp",
 ];
 
-/// Registers read, registers written.
-type Effects = (Vec<Reg>, Vec<Reg>);
-
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
 pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     let lanes = 1 + u8::from(p.wave64);
-    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
-        .ok()
-        .flatten()
-        .map_or_else(Vec::new, |e| e.0)
+    let (mut r, mut w) = (Vec::new(), Vec::new());
+    if effects_into(
+        &inst.machine,
+        &inst.fields,
+        inst.name(),
+        lanes,
+        p.vgprs,
+        &mut r,
+        &mut w,
+    )
+    .ok()
+        == Some(true)
+    {
+        r
+    } else {
+        Vec::new()
+    }
 }
 
-/// Registers an instruction reads and writes, one per dword, or `None` if
+/// Registers an instruction reads and writes, one per dword, or `false` if
 /// the IR drops it.
-fn effects(
+fn effects_into(
     inst: &Instruction,
     fields: &Fields,
     name: &'static str,
     lanes: u8,
     vgprs: u16,
-) -> Result<Option<Effects>, ShaderError> {
+    r: &mut Vec<Reg>,
+    w: &mut Vec<Reg>,
+) -> Result<bool, ShaderError> {
+    r.clear();
+    w.clear();
     if DROPPED.contains(&name) {
-        return Ok(None);
+        return Ok(false);
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
-    let (mut r, mut w) = (Vec::new(), Vec::new());
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
         add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
@@ -1663,16 +1738,16 @@ fn effects(
                 return Err(unsupported());
             }
             for s in src {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
                 // These change (or may keep) the destination's old value.
                 if name.starts_with("s_bitset")
                     || name.starts_with("s_cmov")
                     || matches!(name, "s_addk_i32" | "s_mulk_i32")
                 {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 }
             }
             if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
@@ -1713,21 +1788,14 @@ fn effects(
             ..
         } => match name {
             "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
+                regs(data.as_ref().ok_or_else(unsupported)?, w)?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
+                regs(base, r)?;
+                regs(soffset, r)?;
                 let data = data.as_ref().ok_or_else(unsupported)?;
-                regs(
-                    data,
-                    if name.contains("_load_") {
-                        &mut w
-                    } else {
-                        &mut r
-                    },
-                )?;
+                regs(data, if name.contains("_load_") { w } else { r })?;
             }
             _ => return Err(unsupported()),
         },
@@ -1751,9 +1819,9 @@ fn effects(
             };
             for (i, s) in v.src.iter().enumerate() {
                 if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
+                    indexed(s, r)?;
                 } else {
-                    regs(s, &mut r)?;
+                    regs(s, r)?;
                 }
             }
             // GFX10 compares into EXEC write nothing else.
@@ -1761,25 +1829,25 @@ fn effects(
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
-                    indexed(d, &mut w)?;
+                    indexed(d, w)?;
                 } else {
-                    regs(d, &mut w)?;
+                    regs(d, w)?;
                 }
             }
             if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
+                regs(c, w)?;
             }
             match name {
                 "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
+                    regs(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                        regs(d, r)?;
                     }
                 }
                 "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
+                    indexed(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
+                        indexed(d, r)?;
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
@@ -1790,9 +1858,9 @@ fn effects(
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
+            regs(src, r)?;
             r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            regs(dst, w)?;
         }
         Fields::Ds {
             dst,
@@ -1802,10 +1870,10 @@ fn effects(
             ..
         } => {
             for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
             if *gds
                 || name.starts_with("ds_gws")
@@ -1827,24 +1895,24 @@ fn effects(
             ..
         } => {
             if *offen || *idxen {
-                regs(addr, &mut r)?;
+                regs(addr, r)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            regs(rsrc, r)?;
+            regs(soffset, r)?;
             if *lds {
                 r.push(Reg::S(M0));
             }
             if let Some(d) = data {
                 if name.contains("_load_") {
                     if !lds {
-                        regs(d, &mut w)?;
+                        regs(d, w)?;
                     }
                 } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                     if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                        regs(&atomic_result(d, name), w)?;
                     }
                 } else {
                     return Err(unsupported());
@@ -1860,17 +1928,17 @@ fn effects(
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
+                regs(a, r)?;
             }
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    regs(&atomic_result(data, name), w)?;
                 }
             } else {
-                regs(data, &mut w)?;
+                regs(data, w)?;
             }
         }
         Fields::Flat {
@@ -1881,28 +1949,36 @@ fn effects(
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
         }
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
         }
     }
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
-        new
-    });
-    Ok(Some((r, w)))
+    let mut seen: RegSet = [0; REGS.div_ceil(64)];
+    let mut kept = 0usize;
+    for idx in 0..r.len() {
+        let reg = r[idx];
+        let bit = index(reg);
+        let word = &mut seen[bit / 64];
+        let mask = 1u64 << (bit % 64);
+        if *word & mask == 0 {
+            *word |= mask;
+            r[kept] = reg;
+            kept += 1;
+        }
+    }
+    r.truncate(kept);
+    Ok(true)
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
@@ -2497,5 +2573,30 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    #[test]
+    fn without_skips_flat_tables_and_fallthrough_leader_blocks() {
+        let s_cbranch_execz_2 = 0xBF88_0002u32; // +2 dwords from next instruction -> offset 20
+        let words = [
+            0xBE81_0381,       // 0: s_mov_b32 s1, 1
+            0xBE82_0301,       // 4: s_mov_b32 s2, s1
+            s_cbranch_execz_2, // 8: skip next 2 dwords -> block at offset 20
+            0xBE83_0301,       // 12: s_mov_b32 s3, s1
+            0xBE82_0303,       // 16: s_mov_b32 s2, s3
+            0xBE80_0302,       // 20 (join): s_mov_b32 s0, s2
+            S_ENDPGM,          // 24
+        ];
+        let p = build_words(&words, false);
+        assert_eq!(p.blocks.len(), 3);
+        assert_eq!(p.blocks[0].offset, 0);
+        assert_eq!(p.blocks[1].offset, 12);
+        assert_eq!(p.blocks[2].offset, 20);
+        // Fallthrough edge from block 1 into leader block 2 is Exit::Jump(2).
+        assert_eq!(p.blocks[1].exit, Exit::Jump(2));
+        assert!(without_skips(&p, false).is_none());
+        // Deep without_skips follows the scalar copy-through-phi chain and folds the skip.
+        let stripped = without_skips(&p, true).expect("pure scalar-copy skip should fold");
+        assert!(matches!(stripped.blocks[0].exit, Exit::Jump(1)));
     }
 }
