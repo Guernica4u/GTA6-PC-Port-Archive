@@ -8426,9 +8426,14 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
             // (A parked texture too: its piece may have been another's in the
-            // PC's memory, `crate::pool::park_on`.)
+            // PC's memory, `crate::pool::park_on`. The park's table is a global
+            // lock, taken only while the park is on.)
             if *first_upload
-                && (crate::pool::block_of(&copy.texture).is_some() || crate::pool::is_parked(&copy.texture) == Some(true))
+                && crate::pool::first_upload_alias(
+                    crate::pool::block_of(&copy.texture).is_some(),
+                    crate::pool::park_on(),
+                    || crate::pool::is_parked(&copy.texture),
+                )
             {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,

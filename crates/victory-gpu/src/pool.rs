@@ -919,21 +919,56 @@ pub(crate) fn is_parked(texture: &ID3D12Resource) -> Option<bool> {
     PLACED.lock().unwrap_or_else(|e| e.into_inner()).get(&(texture.as_raw() as usize)).map(|&(parked, _)| parked)
 }
 
+/// Whether the first upload of a host copy cut from a block has to lie where
+/// another's piece was (an aliasing barrier): in a card block, or (only while
+/// the park is on, [`park_on`]) in a parked one. The park's table is a global
+/// lock ([`PLACED`]), so `look`, which reads it ([`is_parked`]), is asked only
+/// when the park is on: a first upload of a committed texture takes no park
+/// lock at all while the park is off.
+pub(crate) fn first_upload_alias(
+    in_card_block: bool,
+    park: bool,
+    look: impl FnOnce() -> Option<bool>,
+) -> bool {
+    in_card_block || (park && look() == Some(true))
+}
 
-/// Takes a block's bytes from `headroom` if it has them.
-fn take_headroom(headroom: &AtomicU64) -> bool {
-    headroom
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
-            u64::MAX => Some(u64::MAX),
-            left if left >= block() => Some(left - block()),
-            _ => None,
-        })
-        .is_ok()
+/// A headroom (`CARD_HEADROOM` or `PARK_SHARED_HEADROOM`, in blocks) after a
+/// block's bytes are taken from it: `None` when it has not a block's bytes
+/// left. Unknown (`u64::MAX`: the card's figures are not read yet) stays
+/// unknown.
+fn block_headroom_take(headroom: u64) -> Option<u64> {
+    match headroom {
+        u64::MAX => Some(u64::MAX),
+        left if left >= block() => Some(left - block()),
+        _ => None,
+    }
+}
+
+/// A headroom after a block that was not made gives its bytes back
+/// ([`block_headroom_take`]).
+fn block_headroom_refund(headroom: u64) -> u64 {
+    match headroom {
+        u64::MAX => u64::MAX,
+        left => left.saturating_add(block()),
+    }
+}
+
+/// Takes a block's bytes from `headroom` with `take`; [`give_headroom`] gives
+/// them back when the block is not made.
+fn take_headroom(headroom: &AtomicU64, take: impl Fn(u64) -> Option<u64>) -> bool {
+    headroom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, take).is_ok()
+}
+
+/// Gives back the bytes [`take_headroom`] took, as `refund` says how much the
+/// headroom has then.
+fn give_headroom(headroom: &AtomicU64, refund: impl Fn(u64) -> u64) {
+    let _ = headroom.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(refund(left)));
 }
 
 /// Whether a card block may be made now ([`park_on`]).
 fn card_block_allowed() -> bool {
-    CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM)
+    CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM, block_headroom_take)
 }
 
 /// The bytes texture blocks may take for a pass that found `room`, with the
@@ -1545,8 +1580,11 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let park = park_on();
+    // The card's take, with its pool's lock let go before the park is asked
+    // for anything: a parked block's making is a `CreateHeap`/`MakeResident`
+    // call, slow, and `TEXTURES` must not be held across it.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (taken, parked) = {
+    let card = {
         let mut pool = lock(&TEXTURES);
         if pool.size != block() && pool.blocks() == 0 {
             pool.size = block();
@@ -1555,29 +1593,43 @@ pub(crate) unsafe fn texture(
         pool.grow_aside = ripener_on();
         pool.fullest = fullest_first();
         let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-            if park && !card_block_allowed() {
+            if !park {
+                return texture_block(device);
+            }
+            if !card_block_allowed() {
                 PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            texture_block(device)
+            let heap = texture_block(device);
+            if heap.is_none() {
+                // The block was not made after all: the bytes its making took go
+                // back, or a failed allocation would count against the card's
+                // room for good.
+                give_headroom(&CARD_HEADROOM, block_headroom_refund);
+            }
+            heap
         });
         if std::mem::take(&mut pool.wants_ahead) {
             drop(pool);
             ripen(device);
         }
-        match taken {
-            Some(taken) => {
-                if park && !CARD_ROOM.load(Ordering::Relaxed) {
-                    PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
-                }
-                (Some(taken), false)
+        taken
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (taken, parked) = match card {
+        Some(taken) => {
+            if park && !CARD_ROOM.load(Ordering::Relaxed) {
+                PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
             }
-            // A texture that fits no hole of the card's blocks is made whole in
-            // the PC's memory ([`park_on`]): its slot then shows it, not the
-            // grey stand-in, for as long as the card is full.
-            None if park => (parked_take(device, info.SizeInBytes, info.Alignment.max(1)), true),
-            None => (None, false),
+            (Some(taken), false)
         }
+        // A texture that fits no hole of the card's blocks is made whole in the
+        // PC's memory ([`park_on`]): its slot then shows it, not the grey
+        // stand-in, for as long as the card is full. (`TEXTURES` is let go: the
+        // park's block is a `CreateHeap`/`MakeResident` call of its own, and the
+        // park has locks of its own.)
+        None if park => (parked_take(device, info.SizeInBytes, info.Alignment.max(1)), true),
+        None => (None, false),
     };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = taken?;
@@ -1631,7 +1683,8 @@ pub(crate) unsafe fn texture(
 
 /// A piece of a parked block (the PC's memory, [`park_on`]) for `len` bytes at
 /// a multiple of `align`; a new block only while the PC's memory has room for
-/// it ([`park_shared_room`]).
+/// it ([`park_shared_headroom`]). Called with no other pool's lock held (the
+/// caller lets `TEXTURES` go first): the block's making is a D3D12 call.
 fn parked_take(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D12Heap, bool)> {
     let mut pool = lock(&PARKED);
     if pool.size != block() && pool.blocks() == 0 {
@@ -1642,11 +1695,18 @@ fn parked_take(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID
     let (started, finished) = crate::host::submissions();
     let ripe = Ripe { started, finished, ahead: PARK_AHEAD };
     pool.take_ripe(len, align, now(), ripe, || {
-        if !take_headroom(&PARK_SHARED_HEADROOM) {
+        if !take_headroom(&PARK_SHARED_HEADROOM, block_headroom_take) {
             PARK[PARK_SHARED_REFUSED].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        parked_heap(device)
+        let heap = parked_heap(device);
+        if heap.is_none() {
+            // `CreateHeap`, `MakeResident` or the mapping failed: the block was
+            // not made, so its bytes go back, or every failed attempt would
+            // shrink the park's shared room for good.
+            give_headroom(&PARK_SHARED_HEADROOM, block_headroom_refund);
+        }
+        heap
     })
 }
 
@@ -2175,11 +2235,65 @@ mod tests {
         assert_eq!(card_headroom(true, Some((9500 * MIB, 9000 * MIB))), 0);
         // A block taken from what is left, until less than a block is.
         let left = AtomicU64::new(block() + block() / 2);
-        assert!(take_headroom(&left));
-        assert!(!take_headroom(&left));
+        assert!(take_headroom(&left, block_headroom_take));
+        assert!(!take_headroom(&left, block_headroom_take));
         assert_eq!(left.load(Ordering::Relaxed), block() / 2);
         let unknown = AtomicU64::new(u64::MAX);
-        assert!(take_headroom(&unknown) && take_headroom(&unknown));
+        assert!(
+            take_headroom(&unknown, block_headroom_take) && take_headroom(&unknown, block_headroom_take)
+        );
+        assert_eq!(unknown.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn a_block_that_is_not_made_gives_its_headroom_back() {
+        // The pure accounting: a block's bytes out of a known headroom, and
+        // back when the block is not made; unknown headroom (`u64::MAX`) stays
+        // unknown.
+        assert_eq!(block_headroom_take(u64::MAX), Some(u64::MAX));
+        assert_eq!(block_headroom_refund(u64::MAX), u64::MAX);
+        let left = block() * 2 + block() / 2;
+        assert_eq!(block_headroom_take(left), Some(left - block()));
+        assert_eq!(block_headroom_take(block() - 1), None, "less than a block left");
+        assert_eq!(block_headroom_refund(left - block()), left);
+        // The atomic form the park's block making uses: taken, then given back.
+        let headroom = AtomicU64::new(left);
+        assert!(take_headroom(&headroom, block_headroom_take));
+        assert_eq!(headroom.load(Ordering::Relaxed), left - block());
+        give_headroom(&headroom, block_headroom_refund);
+        assert_eq!(headroom.load(Ordering::Relaxed), left);
+        // A refused take leaves the headroom as it was.
+        let short = AtomicU64::new(block() - 1);
+        assert!(!take_headroom(&short, block_headroom_take));
+        assert_eq!(short.load(Ordering::Relaxed), block() - 1);
+    }
+
+    #[test]
+    fn a_first_upload_asks_the_parks_table_only_while_the_park_is_on() {
+        // The park's table is a global lock: a first upload of a committed
+        // texture must take none of it while the park is off (`VICTORY_TEX_PARK`).
+        let asked = std::cell::Cell::new(0);
+        let look = || {
+            asked.set(asked.get() + 1);
+            Some(true)
+        };
+        assert!(!first_upload_alias(false, false, look));
+        assert_eq!(asked.get(), 0, "no park lock while the park is off");
+        // A card block is enough, and the park is not asked even when on.
+        assert!(first_upload_alias(true, true, || {
+            asked.set(asked.get() + 1);
+            Some(true)
+        }));
+        assert_eq!(asked.get(), 0, "no park lock for a card block");
+        // With the park on and no card block, the park's word decides.
+        assert!(first_upload_alias(false, true, || Some(true)));
+        assert!(!first_upload_alias(false, true, || Some(false)));
+        assert!(!first_upload_alias(false, true, || None));
+        assert!(!first_upload_alias(false, true, || {
+            asked.set(asked.get() + 1);
+            None
+        }));
+        assert_eq!(asked.get(), 1, "the park's table was asked once");
     }
 
     #[test]
