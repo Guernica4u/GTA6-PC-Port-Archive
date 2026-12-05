@@ -296,6 +296,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 
 # Force AMD FSR 3.1 explicitly (also works with -Console series-s at 1080p)
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
+# Frame generation paces FFX with a smoothed frame time; `VICTORY_FRAMEGEN_EMA=0` hands it the title's raw frame time.
 
 # NVIDIA DLSS / DLAA + DLSS Frame Generation (2x / 3x / 4x)
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
@@ -439,3 +440,4 @@ improvements adapted from the wider community (full commit attribution is preser
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party
 redistributables (`bin/fidelityfx-2.4.0/` and `bin/streamline/`) and format tables
 (`crates/victory-formats/src/bcpack-tables.bin`) remain under their respective terms.
+

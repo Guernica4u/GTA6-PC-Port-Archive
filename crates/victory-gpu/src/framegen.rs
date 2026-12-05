@@ -662,6 +662,50 @@ pub(crate) fn submitted_prepare(id: u64) {
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 
+/// Whether the frame time handed to FFX is the wall-clock time between prep
+/// passes, smoothed (`VICTORY_FRAMEGEN_EMA`, on unless `0`; `0` hands the
+/// title's own frame time, as before). The title's frame time can be lumpy (a title
+/// thread stall, a list finished late); FFX paces its generated frames by
+/// this value, so a lumpy one is shown as judder in the generated ones. The
+/// RAZDA4A engine this comes from enables it by default and the launcher
+/// sets it to `1`; the escape is the same `0`.
+fn ema_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ema_requested(std::env::var_os("VICTORY_FRAMEGEN_EMA").as_deref()))
+}
+
+/// Whether the value asks for the smoothing: on unless it is exactly `0`.
+fn ema_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value != "0")
+}
+
+/// The smoothing state of [`ema_step`].
+#[derive(Default)]
+struct Pacing {
+    last: Option<Instant>,
+    ema_ms: f32,
+}
+
+static PACING: Mutex<Pacing> = Mutex::new(Pacing { last: None, ema_ms: 0.0 });
+
+/// One step of the smoothed frame time: the wall-clock time between prepares
+/// when it is plausible (2 to 500 ms), else `raw_ms`, clamped to
+/// [0.5×, 1.75×] of the previous value with a gain of 1/4; `reset` (a camera
+/// cut, a new generator) starts it again from the sample. Returns the value.
+fn ema_step(raw_ms: f32, measured_ms: Option<f32>, reset: bool, ema: &mut f32) -> f32 {
+    let raw = measured_ms
+        .filter(|ms| (2.0..=500.0).contains(ms))
+        .unwrap_or(raw_ms)
+        .clamp(4.0, 200.0);
+    if reset || *ema <= 0.0 {
+        *ema = raw;
+    } else {
+        let bounded = raw.clamp(*ema * 0.5, *ema * 1.75);
+        *ema += 0.25 * (bounded - *ema);
+    }
+    *ema
+}
+
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -799,6 +843,8 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
                 return false;
             }
         }
+        // A new context starts its pacing again.
+        PACING.lock().unwrap_or_else(|e| e.into_inner()).ema_ms = 0.0;
     }
     let Some(generator) = state.current.as_mut() else {
         return false;
@@ -807,6 +853,18 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
+    let frame_time_ms = if ema_enabled() {
+        let mut pacing = PACING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let measured = pacing
+            .last
+            .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
+            .filter(|ms| (2.0..=500.0).contains(ms));
+        pacing.last = Some(now);
+        ema_step(inputs.frame_time_ms, measured, inputs.reset, &mut pacing.ema_ms)
+    } else {
+        inputs.frame_time_ms
+    };
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -815,7 +873,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         render_size: inputs.render_size,
         jitter: inputs.jitter,
         motion_scale: inputs.motion_scale,
-        frame_time_ms: inputs.frame_time_ms,
+        frame_time_ms,
         reset: inputs.reset,
         near: inputs.near,
         far: inputs.far,
@@ -861,7 +919,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             render = ?inputs.render_size,
             jitter = ?inputs.jitter,
             motion_scale = ?inputs.motion_scale,
-            frame_time_ms = inputs.frame_time_ms,
+            frame_time_ms,
             reset = inputs.reset,
             near = inputs.near,
             far = inputs.far,
@@ -1873,6 +1931,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_paced_frame_time_starts_at_the_sample_and_moves_by_quarters() {
+        let mut ema = 0.0;
+        // First sample: the wall clock if plausible, else the title's own time.
+        assert_eq!(ema_step(16.7, Some(16.7), false, &mut ema), 16.7);
+        // A jump is bounded to 1.75x of the previous value before the step.
+        let up = ema_step(100.0, None, false, &mut ema);
+        assert!((up - (16.7 + 0.25 * (16.7 * 1.75 - 16.7))).abs() < 1e-3, "{up}");
+        let before = ema;
+        // A fall is bounded to 0.5x, and the step moves a quarter of the way.
+        let down = ema_step(1.0, None, false, &mut ema);
+        assert!(down < before && down > before * 0.5, "{before} {down}");
+        assert!((down - (before + 0.25 * (before * 0.5 - before))).abs() < 1e-3, "{down}");
+        // A reset (camera cut, new generator) starts it again from the sample.
+        assert_eq!(ema_step(33.3, None, true, &mut ema), 33.3);
+        // An implausible wall-clock gap is not used; the raw time is clamped.
+        assert_eq!(ema_step(16.0, Some(9000.0), true, &mut ema), 16.0);
+        assert_eq!(ema_step(300.0, None, true, &mut ema), 200.0);
+        assert_eq!(ema_step(1.0, None, true, &mut ema), 4.0);
+    }
+
+    #[test]
     fn the_switch_comes_from_the_variable_then_the_menu() {
         assert!(!parse_asked(None, None));
         assert!(parse_asked(Some("1"), None));
@@ -2031,4 +2110,14 @@ mod tests {
         );
         set_status(Status::Off);
     }
+
+    #[test]
+    fn the_ema_is_on_unless_zero() {
+        use std::ffi::OsStr;
+        assert!(ema_requested(None));
+        assert!(ema_requested(Some(OsStr::new("1"))));
+        assert!(ema_requested(Some(OsStr::new("yes"))));
+        assert!(!ema_requested(Some(OsStr::new("0"))));
+    }
 }
+
