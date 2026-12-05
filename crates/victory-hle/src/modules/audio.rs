@@ -42,6 +42,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
+    non_cached: bool,
 }
 
 struct Heap {
@@ -53,6 +55,9 @@ struct Heap {
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    /// The cached and non-cached sizes `ApuCreateHeap` was given (0 for a
+    /// heap made by the first allocation).
+    sizes: [u32; 2],
 }
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap {
@@ -60,6 +65,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
+    sizes: [0; 2],
 });
 
 /// Device addresses start above 0, which means "none" to titles.
@@ -101,7 +107,7 @@ impl Heap {
 }
 
 /// Zeroed host memory and its device address.
-fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
+fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
     let mut heap = lock(&HEAP);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
@@ -112,7 +118,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         return None;
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, non_cached });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -139,7 +145,7 @@ fn heap_free(ptr: *mut u8) {
 /// decide whether the call is valid.
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
-pub(crate) extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HRESULT {
+pub(crate) extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     const ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
     if cached == 0 {
         return E_INVALIDARG;
@@ -149,6 +155,7 @@ pub(crate) extern "system" fn ApuCreateHeap(cached: u32, _non_cached: u32) -> HR
         return ALREADY_ALLOCATED;
     }
     heap.created = true;
+    heap.sizes = [cached, non_cached];
     heap.free.insert(APU_BASE, u32::MAX);
     S_OK
 }
@@ -195,12 +202,13 @@ pub(crate) extern "system" fn ApuAlloc(
     apu: *mut u32,
     size: u32,
     align: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
     if out.is_null() || size == 0 || align < 4 || !align.is_power_of_two() {
         return E_INVALIDARG;
     }
-    let Some((ptr, address)) = heap_alloc(size as usize, align as usize) else {
+    const NON_CACHED: u32 = 2;
+    let Some((ptr, address)) = heap_alloc(size as usize, align as usize, flags & NON_CACHED != 0) else {
         return E_OUTOFMEMORY;
     };
     // SAFETY: checked non-null; optional out parameter checked below.
@@ -210,6 +218,47 @@ pub(crate) extern "system" fn ApuAlloc(
             apu.write(address);
         }
     }
+    S_OK
+}
+
+/// `ApuHeapState`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ApuHeapState {
+    pub(crate) bytes_free: u32,
+    pub(crate) bytes_allocated: u32,
+    pub(crate) bytes_lost: u32,
+    pub(crate) largest_free_block: u32,
+    pub(crate) allocations: u32,
+}
+
+/// `ApuHeapGetState(state out, APU_ALLOC_CACHED or _NONCACHED)`.
+pub(crate) extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT {
+    const NOT_ALLOCATED: HRESULT = 0x8ACA_0002_u32 as i32;
+    let non_cached = match flags {
+        1 => false,
+        2 => true,
+        _ => return E_INVALIDARG,
+    };
+    if state.is_null() {
+        return E_INVALIDARG;
+    }
+    let heap = lock(&HEAP);
+    if !heap.created {
+        return NOT_ALLOCATED;
+    }
+    let mut s = ApuHeapState::default();
+    let mut used = 0u64;
+    for block in heap.blocks.values().filter(|b| b.non_cached == non_cached) {
+        s.allocations += 1;
+        s.bytes_allocated = s.bytes_allocated.saturating_add(block.size as u32);
+        s.bytes_lost = s.bytes_lost.saturating_add((block.layout.size() - block.size) as u32);
+        used += block.layout.size() as u64;
+    }
+    s.bytes_free = u64::from(heap.sizes[usize::from(non_cached)]).saturating_sub(used) as u32;
+    s.largest_free_block = s.bytes_free;
+    // SAFETY: checked non-null.
+    unsafe { state.write(s) };
     S_OK
 }
 
@@ -259,7 +308,7 @@ pub(crate) extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeCo
         if counts[i] == 0 {
             continue;
         }
-        let Some((ptr, apu)) = heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256) else {
+        let Some((ptr, apu)) = heap_alloc(counts[i] as usize * CONTEXT_BYTES[i], 256, false) else {
             arrays.iter().for_each(|&p| heap_free(p.cast()));
             return E_OUTOFMEMORY;
         };
@@ -306,9 +355,13 @@ pub(crate) extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+// The overlap buffer (word 8) is how one voice's consecutive contexts go
+// on from each other: the title copies it from one to the next. A context
+// with one keeps what its decoder carries there when its input runs out
+// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
+// flushing it into the output; a context enabled with one written so goes
+// on from it, so the seam is not decoded from a cold state. Only inside
+// the heap block holding the buffer.
 
 use victory_formats::xma;
 
@@ -322,6 +375,66 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+
+/// The overlap buffer's layout: a tag, the channel count, a byte unused,
+/// each of two channels' last block length, then half a frame per channel,
+/// interleaved.
+const CARRY_TAG: [u8; 4] = *b"VXO1";
+const CARRY_HEADER: usize = 10;
+
+fn carry_bytes(channels: usize) -> usize {
+    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+}
+
+/// Keeps what `decoder` carries in the context's overlap buffer: whether
+/// it was kept (there is a buffer, and its heap block holds all of it).
+fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+    let address = context.get(8);
+    let channels = decoder.channels();
+    if address == 0 {
+        return false;
+    }
+    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+        return false;
+    };
+    let carry = decoder.carry();
+    out[..4].copy_from_slice(&CARRY_TAG);
+    out[4] = channels as u8;
+    out[5] = 0;
+    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
+    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
+    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
+        pair.copy_from_slice(&s.to_le_bytes());
+    }
+    true
+}
+
+/// A decoder that goes on from what the context's overlap buffer holds, if
+/// a context of the same channels kept it there; the tag is cleared, so a
+/// buffer is gone on from once.
+fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+    let address = context.get(8);
+    if address == 0 {
+        return None;
+    }
+    let bytes = heap_bytes(address, carry_bytes(channels))?;
+    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+        return None;
+    }
+    let carry = xma::Carry {
+        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
+        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
+    };
+    bytes[..4].fill(0);
+    let mut decoder = xma::Decoder::new(channels, rate);
+    decoder.resume(&carry).then_some(decoder)
+}
+
+/// The context's sample rate (word 1, bits 27-28).
+fn rate(context: Context) -> u32 {
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    RATES[context.field(1, 27, 2) as usize]
+}
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -422,8 +535,12 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let decoder = resume_carry(context, context.channels(), rate(context));
+        if decoder.is_some() {
+            tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+        }
         *slot = Some(Voice {
-            decoder: None,
+            decoder,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -518,7 +635,16 @@ fn pump(context: Context, voice: &mut Voice) {
         return;
     }
     while context.field(1, 31, 1) == 1 {
-        if voice.pcm.len() < SAMPLES_PER_BLOCK && !decode(context, voice) {
+        // A skipped frame or an input boundary can advance the decoder without
+        // producing samples. Publish only complete blocks, except the final
+        // padded tail. Limit empty steps so a broken looping voice cannot hold
+        // its lock or stall other voices for the whole decoding pass.
+        for _ in 0..8 {
+            if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(context, voice) {
+                break;
+            }
+        }
+        if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
             return;
         }
         // The write block is the title's too: taken modulo the ring before
@@ -548,16 +674,27 @@ fn pump(context: Context, voice: &mut Voice) {
 }
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
     if voice.ended {
-        return false;
+        // The title can refill either input while the context stays enabled.
+        if valid == 0 {
+            return false;
+        }
+        voice.ended = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
-    let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the overlap tail, then nothing.
-            if let Some(decoder) = &mut voice.decoder {
+            // Out of input: what the decoder carries goes to the overlap
+            // buffer for the context after this one; without a buffer, the
+            // overlap tail, then nothing.
+            if let Some(decoder) = &mut voice.decoder
+                && !save_carry(context, decoder)
+            {
                 let mut tail = Vec::new();
                 decoder.flush(&mut tail);
                 voice.pcm.extend(tail);
@@ -589,10 +726,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(context)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -926,6 +1060,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuAlloc),
             hle_export!(ApuCreateHeap),
             hle_export!(ApuFree),
+            hle_export!(ApuHeapGetState),
             hle_export!(ApuIsVirtualAddressValid),
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
@@ -1413,5 +1548,19 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn heap_state_counts_each_heap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
+        let mut state = ApuHeapState::default();
+        assert_eq!(ApuHeapGetState(&mut state, 2), S_OK);
+        assert!(state.allocations >= 1 && state.bytes_allocated >= 100, "{state:?}");
+        assert_eq!(ApuHeapGetState(&mut state, 3), E_INVALIDARG);
+        assert_eq!(ApuHeapGetState(std::ptr::null_mut(), 1), E_INVALIDARG);
+        assert_eq!(size_of::<ApuHeapState>(), 20);
+        ApuFree(ptr);
     }
 }

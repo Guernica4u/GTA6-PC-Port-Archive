@@ -695,6 +695,15 @@ impl Channel {
     }
 }
 
+/// What a [`Decoder`] carries from one frame into the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carry {
+    /// Each channel's last block length (unused channels as new).
+    pub block_len: [u16; 2],
+    /// Half a frame per channel, interleaved.
+    pub samples: Vec<i16>,
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
@@ -818,6 +827,43 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// What this decoder carries into its next frame, for a stream that
+    /// goes on in another decoder (the console's XMA contexts of one voice
+    /// chain through an overlap buffer): each channel's last block length
+    /// and the half frame of overlap still to be added to.
+    pub fn carry(&self) -> Carry {
+        let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
+        for i in 0..FRAME_SAMPLES / 2 {
+            for c in 0..self.channels {
+                samples.push(to_i16(self.ch[c].out[i]));
+            }
+        }
+        Carry {
+            block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16),
+            samples,
+        }
+    }
+
+    /// Goes on from what another decoder of the same channels carried
+    /// ([`Decoder::carry`]); one of other channels is not taken.
+    pub fn resume(&mut self, carry: &Carry) -> bool {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+            return false;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            let len = usize::from(carry.block_len[c]);
+            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
+                return false;
+            }
+            self.ch[c].prev_block_len = len;
+            for i in 0..FRAME_SAMPLES / 2 {
+                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+            }
+        }
+        true
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -2880,5 +2926,35 @@ mod tests {
         };
         assert_eq!(sub_empty.read(&mut bits), 0);
         assert!(bits.overread());
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+
+    #[test]
+    fn carry_and_resume_round_trip_and_validate_inputs() {
+        let mut a = Decoder::new(2, 48_000);
+        a.ch[0].prev_block_len = 256;
+        a.ch[1].prev_block_len = 512;
+        for i in 0..FRAME_SAMPLES / 2 {
+            a.ch[0].out[i] = (i as f32) / 512.0 - 0.25;
+            a.ch[1].out[i] = -((i as f32) / 512.0) + 0.25;
+        }
+        let carried = a.carry();
+        assert_eq!(carried.block_len, [256, 512]);
+        assert_eq!(carried.samples.len(), FRAME_SAMPLES);
+
+        let mut b = Decoder::new(2, 48_000);
+        assert!(b.resume(&carried));
+        assert_eq!(b.carry(), carried);
+
+        // Wrong channel count or non-power-of-two block length is rejected.
+        let mut mono = Decoder::new(1, 48_000);
+        assert!(!mono.resume(&carried));
+        let mut bad = carried.clone();
+        bad.block_len[0] = 300;
+        assert!(!b.resume(&bad));
     }
 }
