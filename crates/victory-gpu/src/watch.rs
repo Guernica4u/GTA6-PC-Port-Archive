@@ -6170,6 +6170,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     if len != 0 {
         note_our_write(at, len);
         crate::recomp_mem::invalidate_synced(at as u64, len as u64);
@@ -6642,3 +6644,13 @@ pub(crate) fn one_test_at_a_time() -> OneTest {
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod watch_tests;
+
+/// Makes title memory `[at, at + len)` a mapping of the host's if the runtime
+/// mapped it lazily, before something the fault handler does not see touches
+/// it (hardware ray tracing asks about vertex pages with `VirtualQuery`).
+/// This layer maps title memory when the title asks: nothing is lazy, so
+/// there is nothing to do. (longroad's runtime has lazy views.)
+#[cfg(windows)]
+pub(crate) fn materialize(_at: usize, _len: usize) -> bool {
+    false
+}

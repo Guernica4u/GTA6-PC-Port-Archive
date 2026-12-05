@@ -202,6 +202,20 @@ impl Drop for StateHold<'_> {
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
+/// Records a hardware ray tracing structure operation on title list `this`,
+/// in its order among the list's other commands (`VICTORY_HW_RT`).
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    if this.is_null() {
+        return;
+    }
+    if thin::on() {
+        thin::record_hwrt(this, op);
+    } else {
+        with_state(this, |list, state| crate::hwrt::execute_op(list, state, op));
+    }
+}
+
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     let (held_this, held_ptr) = HELD_STATE.get();

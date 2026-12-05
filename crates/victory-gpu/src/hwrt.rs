@@ -8,6 +8,12 @@
 //! TLAS `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` addresses on
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
+//!
+//! Ported from longroad (Lesloo/longroad 7076b9d, GPL-3.0-or-later; upstream
+//! VIctory PR #262). Not done here yet: the views of structures in the
+//! shader-visible heap (`crate::descriptor::refresh_tlas_views`), so only
+//! queries whose structure comes from a table are lifted.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +67,7 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
 }
 
 /// Whether hardware RT is both requested and active on the host GPU.
+#[allow(dead_code)]
 pub(crate) fn active() -> bool {
     requested() && manager().is_some()
 }
@@ -2855,7 +2862,7 @@ impl HwRtManager {
                 list.note_op(|| "hardware RT: instance remap".to_owned());
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
-                    list4.ResourceBarrier(&[uav_barrier.clone()]);
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -3480,6 +3487,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
+#[allow(dead_code)]
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
@@ -3671,6 +3679,12 @@ mod tests {
         assert_eq!(transform_bytes(tx.as_ptr() as u64).map(|t| t.to_vec()), Some(tx.clone()));
     }
 
+    /// Whether `dxcompiler.dll` loads (the hardware tests compile with it).
+    fn dxc_there() -> bool {
+        // SAFETY: a plain library load.
+        unsafe { LoadLibraryW(windows::core::w!("dxcompiler.dll")) }.is_ok()
+    }
+
     fn dxc_compile_and_disasm(source: &str, entry: &str, profile: &str) -> (Vec<u8>, String) {
         type Create = unsafe extern "system" fn(
             *const GUID,
@@ -3784,6 +3798,11 @@ mod tests {
 
     #[test]
     fn dxr11_hardware_probe_and_dump() {
+        // Needs DXC (`dxcompiler.dll` on the path) and a DXR 1.1 card: skipped without DXC.
+        if !dxc_there() {
+            eprintln!("dxcompiler.dll not found; skipped");
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3970,6 +3989,11 @@ void main() {
 
     #[test]
     fn dxr11_blas_refit_and_concurrent_batch() {
+        // Needs DXC (`dxcompiler.dll` on the path) and a DXR 1.1 card: skipped without DXC.
+        if !dxc_there() {
+            eprintln!("dxcompiler.dll not found; skipped");
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };

@@ -549,6 +549,15 @@ impl Drop for State {
 }
 
 impl State {
+    /// After a compute pass of ours inside a list (hardware ray tracing's
+    /// instance remap) set the host's compute root signature and pipeline:
+    /// the next dispatch sets the title's again.
+    #[cfg(windows)]
+    pub(crate) fn clobber_compute(&mut self) {
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+    }
+
     /// Before its dynamic slots are given back: those its tables made so are
     /// made null, and what they showed is let go once the submissions
     /// running now have finished (`crate::descriptor::host::Held`).
@@ -2856,6 +2865,26 @@ impl State {
                             // holds.)
                             Some(gpu) => self.set_root_view(list, compute, param, RootKind::Srv, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
+                    {
+                        // Ours (`VICTORY_HW_RT`): the host structure built for the
+                        // console structure whose address the title's table holds.
+                        let console_va = t
+                            .host
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map(|&(_, table_slot, table_dword)| self.view_address(compute, table_slot, table_dword))
+                            .unwrap_or(0);
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu != 0 {
+                            self.set_root_view(list, compute, param, RootKind::Srv, gpu);
+                        } else {
+                            once!(slot, "a hardware-RT shader asked for a structure without an active DXR manager");
                         }
                         continue;
                     }

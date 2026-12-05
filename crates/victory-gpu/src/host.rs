@@ -8851,6 +8851,26 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    /// A mark of a pass of ours on the card's timeline (none in this layer:
+    /// hardware ray tracing's passes call it, as in longroad, where it is empty too).
+    #[allow(dead_code)] // (called from diagnostics builds' passes)
+    pub(crate) fn gpu_breadcrumb(&self, _kind: &'static str, _pipeline: &str, _args: [u32; 3]) {}
+
+    /// An upload buffer of `size` bytes for this list alone, filled by `fill`
+    /// (given its CPU address) now; alive until the list is reset. (longroad
+    /// fills it when the list is sent; here the bytes are ready at once.)
+    /// `_read`: the title memory it copies, unused here.
+    pub(crate) fn plane_upload(
+        &self,
+        size: u64,
+        _read: (usize, usize),
+        fill: impl Fn(usize) + Send + 'static,
+    ) -> Option<ID3D12Resource> {
+        let (buffer, data) = self.upload(host()?, size)?;
+        fill(data as usize);
+        Some(buffer)
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset (and returned to [`LIST_UPLOAD_SPARE`] on reuse).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {

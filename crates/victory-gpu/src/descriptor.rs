@@ -2630,6 +2630,20 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Points the shader-visible heap's views of the console structure at
+/// `console_va` to the host structure now at `host_va`, for programs that pick
+/// it from the heap by index. Not done yet: lifted ray queries bind their
+/// structure as a root view (`HostShader::tlas_srvs`), which is filled per
+/// draw. A program that picks a structure from the heap keeps the console
+/// path (its loop is not lifted without a table binding).
+#[cfg(windows)]
+pub(crate) fn refresh_tlas_views(
+    _console_va: u64,
+    _host_va: u64,
+    _kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

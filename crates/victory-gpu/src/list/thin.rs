@@ -1465,6 +1465,19 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// A hardware ray tracing structure operation (`crate::hwrt`), boxed.
+const HWRT: u64 = after(17);
+
+/// Writes a hardware ray tracing structure operation down in the stream of
+/// title list `this` (`VICTORY_HW_RT`); dropped when the list is not recording.
+#[cfg(windows)]
+pub(super) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return;
+    }
+    front.put(HWRT, &[Box::into_raw(Box::new(op)) as u64]);
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1704,6 +1717,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        #[cfg(windows)]
+        if op == HWRT {
+            // SAFETY: boxed by `record_hwrt`, named once (dropped unrun when skipped).
+            let hw = *unsafe { Box::from_raw(w[0] as *mut crate::hwrt::HwRtOp) };
+            if !skip {
+                super::with_state(list, |host, state| crate::hwrt::execute_op(host, state, hw));
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {

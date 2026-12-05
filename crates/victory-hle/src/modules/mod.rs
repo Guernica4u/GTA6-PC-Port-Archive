@@ -40,6 +40,9 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
+/// The title's BVH builder (`XboxBvhBuilder.dll`) as host DXR 1.1 builds (`VICTORY_HW_RT=1`).
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
@@ -73,6 +76,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
+    }
     #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]
