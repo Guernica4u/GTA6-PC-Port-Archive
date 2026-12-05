@@ -22,6 +22,8 @@ jobs:
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib refit_layout_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee geometry.txt
           test "$(grep -c 'REFIT_LAYOUT_BENCH n=' geometry.txt)" -eq 64
+          cargo test --locked --release -p victory-gpu --lib refit_layout_mixed_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee -a geometry.txt
+          test "$(grep -c 'REFIT_LAYOUT_MIXED n=' geometry.txt)" -eq 96
       - run: cargo check --locked -p victory-gpu --all-targets
       - uses: actions/upload-artifact@v4
         if: always()
