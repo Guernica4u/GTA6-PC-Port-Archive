@@ -89,10 +89,9 @@ static DISPLAY: std::sync::Mutex<Option<Option<[f32; 3]>>> = std::sync::Mutex::n
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `VICTORY_HDR=1` and Windows HDR is on for the display the window is on
-/// (`IDXGIOutput6::GetDesc1`), with fallbacks and an optional
-/// `VICTORY_HDR_MAX_NITS` override. Asked here the first time; after that a
-/// thread of its own sees Windows HDR switched or the window moved to
-/// another display ([`watch_display`]), and this reads what it found.
+/// (`IDXGIOutput6::GetDesc1`), with fallbacks. Asked here the first time;
+/// after that a thread of its own sees Windows HDR switched or the window
+/// moved to another display ([`watch_display`]), and this reads what it found.
 pub(crate) fn hdr_display_info() -> Option<[f32; 3]> {
     if !hdr_enabled() {
         return None;
@@ -132,11 +131,7 @@ fn display_info(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<[f32; 3]> 
         );
         return None;
     }
-    let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .map(|n| n.clamp(200.0, 10_000.0));
-    Some(luminance([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance], override_max))
+    Some(luminance([d.MinLuminance, d.MaxLuminance, d.MaxFullFrameLuminance]))
 }
 
 /// Starts, once, a thread that looks every second whether Windows HDR was
@@ -194,15 +189,11 @@ pub fn hdr_mode() -> Option<[f32; 3]> {
 }
 
 /// `[min, max, max_full_frame]` as the display reports them, with values it
-/// leaves out or gets wrong replaced, and `override_max` over its peak.
-fn luminance([min, max, max_full]: [f32; 3], override_max: Option<f32>) -> [f32; 3] {
+/// leaves out or gets wrong replaced.
+fn luminance([min, max, max_full]: [f32; 3]) -> [f32; 3] {
     let min = if min > 0.0 && min.is_finite() { min } else { 0.001 };
-    let mut max = if max > 100.0 && max.is_finite() { max } else { 1000.0 };
-    let mut max_full = if max_full > 100.0 && max_full.is_finite() { max_full } else { max };
-    if let Some(n) = override_max {
-        max = n;
-        max_full = max_full.min(n);
-    }
+    let max = if max > 100.0 && max.is_finite() { max } else { 1000.0 };
+    let max_full = if max_full > 100.0 && max_full.is_finite() { max_full } else { max };
     [min, max, max_full]
 }
 
@@ -671,10 +662,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_luminance_gets_a_fallback_and_the_override_caps_it() {
-        assert_eq!(luminance([0.0, 0.0, f32::NAN], None), [0.001, 1000.0, 1000.0]);
-        assert_eq!(luminance([0.05, 800.0, 400.0], None), [0.05, 800.0, 400.0]);
-        assert_eq!(luminance([0.05, 800.0, 600.0], Some(500.0)), [0.05, 500.0, 500.0]);
+    fn missing_luminance_gets_a_fallback() {
+        assert_eq!(luminance([0.0, 0.0, f32::NAN]), [0.001, 1000.0, 1000.0]);
+        assert_eq!(luminance([0.05, 800.0, 400.0]), [0.05, 800.0, 400.0]);
     }
 
     #[test]
