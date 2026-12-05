@@ -188,6 +188,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        if kind & (MEM_RESERVE | MEM_WRITE_WATCH) == (MEM_RESERVE | MEM_WRITE_WATCH) {
+            victory_gpu::title_memory_watched(at as usize, size);
+        }
     }
     if !at.is_null() && spanned {
         victory_gpu::um::span(at as usize, size);
@@ -1354,6 +1357,7 @@ fn allocate_unified(size: usize) -> *mut c_void {
     let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
     if !at.is_null() {
         victory_gpu::title_memory_allocated(at as usize, size);
+        victory_gpu::title_memory_watched(at as usize, size);
         victory_gpu::um::span(at as usize, size.next_multiple_of(victory_gpu::um::CELL));
         back(at as usize, size.next_multiple_of(4096), false);
     }
