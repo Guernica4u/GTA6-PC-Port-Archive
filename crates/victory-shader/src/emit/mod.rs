@@ -338,7 +338,7 @@ fn store_floor_given() {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass but the ones below that are opted into (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -348,7 +348,9 @@ fn store_floor_given() {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it),
 ///   128 reuse identical raw SRV loads across dominated blocks within an
-///   unbroken memory region (`191` adds it to the defaults).
+///   unbroken memory region (`191` adds it to the defaults),
+///   512 redundant `dx.op.barrier` calls dropped within a block (`575` adds
+///   it).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).

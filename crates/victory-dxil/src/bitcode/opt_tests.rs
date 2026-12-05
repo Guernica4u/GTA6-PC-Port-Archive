@@ -1215,3 +1215,81 @@ fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
     );
     k.m.write();
 }
+
+/// `BARRIERS`: a barrier whose mode an earlier barrier covers is dropped
+/// across pure arithmetic, while a barrier after an effect, or one that
+/// covers more bits than the earlier one, stays.
+#[test]
+fn barriers_drops_covered_barriers_only_across_pure_arithmetic() {
+    fn barrier_count(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"))
+            .count()
+    }
+    // The kit's `writes` call is a buffer store: an effect that orders memory.
+    let mut k = kit();
+    let void = k.m.void();
+    let i32t = k.m.int(32);
+    let bty = k.m.func_ty(void, vec![i32t, i32t]);
+    k.m.ptr(bty);
+    let barrier =
+        k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+    let (op80, m1, m8, m9) = (k.m.i32(80), k.m.i32(1), k.m.i32(8), k.m.i32(9));
+    let one = k.m.i32(1);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.bin(k.b, Bin::Add, one, one);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    k.m.call(k.b, barrier, vec![op80, m8]);
+    // A store between two barriers: neither may be dropped.
+    k.m.call(k.b, k.writes, vec![one, one]);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(BARRIERS);
+    assert_eq!(
+        barrier_count(&k.m, k.b),
+        2,
+        "one of each covered pair stays; the store breaks the coverage"
+    );
+    k.m.write();
+}
+
+/// `BARRIERS`: a barrier between two reads of thread-group memory is dropped
+/// where a group+TGSM barrier bounds each read phase and the block returns.
+#[test]
+fn barriers_drops_the_middle_barrier_between_two_lds_read_phases() {
+    fn barrier_count(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"))
+            .count()
+    }
+    let mut k = kit();
+    let void = k.m.void();
+    let i32t = k.m.int(32);
+    let bty = k.m.func_ty(void, vec![i32t, i32t]);
+    k.m.ptr(bty);
+    let barrier =
+        k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+    let (op80, m1, m9, zero) = (k.m.i32(80), k.m.i32(1), k.m.i32(9), k.m.i32(0));
+    let arr = k.m.array(4, i32t);
+    let lds = k.m.global("lds", arr, 3);
+    let p = k.m.element(k.b, lds, zero);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    let a = k.m.load(k.b, p);
+    k.m.call(k.b, barrier, vec![op80, m1]);
+    let b = k.m.load(k.b, p);
+    k.m.bin(k.b, Bin::Add, a, b);
+    k.m.call(k.b, barrier, vec![op80, m9]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(BARRIERS);
+    assert_eq!(
+        barrier_count(&k.m, k.b),
+        2,
+        "the group+TGSM anchors stay, the group-only barrier between the reads goes"
+    );
+    k.m.write();
+}

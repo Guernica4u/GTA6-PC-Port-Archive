@@ -28,6 +28,14 @@
 //!   cannot tell which).
 //! - [`DOM_LOADS`]: extends this to raw SRV loads across dominated blocks
 //!   when every path from the first load is free of writes and barriers.
+//! - [`BARRIERS`]: a `dx.op.barrier` whose mode bits an earlier barrier in
+//!   the same block already covers is dropped where nothing that it orders
+//!   ran between them, and a barrier between two read phases of thread-group
+//!   memory (`space 3`) is dropped where a covering barrier bounds each
+//!   phase. From sixmoon 1.3.0 (same file, GPL-3.0-or-later).
+//!
+//! [`BARRIERS`] is opt-in: [`DEFAULT`] leaves it out until replay timings
+//! on a target card say otherwise.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -66,13 +74,17 @@ pub const WIDE: u32 = 64;
 /// every path preserves its memory. Opt in (`VICTORY_SHADER_OPT=191`) until
 /// replay timings are verified.
 pub const DOM_LOADS: u32 = 128;
+/// Redundant `dx.op.barrier` calls dropped within a block (from sixmoon
+/// 1.3.0). Opt in: `VICTORY_SHADER_OPT=575` with the established passes.
+pub const BARRIERS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes (`63`). [`WIDE`] (`127`) and [`DOM_LOADS`] (`191`)
-/// can be opted into separately via `VICTORY_SHADER_OPT`.
-pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+/// The established passes (`63`). [`WIDE`] (`127`), [`DOM_LOADS`] (`191`)
+/// and [`BARRIERS`] (`575`) can be opted into separately via
+/// `VICTORY_SHADER_OPT`; every pass is `767`.
+pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | BARRIERS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -117,6 +129,125 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+}
+
+/// The memory a load reads, for [`BARRIERS`] (a conservative trace through
+/// one `getelementptr`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrRoot {
+    /// An immutable constant table: never stored to.
+    ConstGlobal,
+    /// An invocation's own `space 0` memory.
+    Private,
+    /// Thread-group shared memory (`space 3`, LDS).
+    Shared,
+    /// Anything else, or a pointer not traced.
+    Unknown,
+}
+
+/// What a call with an effect does, for [`BARRIERS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    /// Stage outputs and mesh output counts: never thread-group memory.
+    OutputOnly,
+    /// Buffer and texture stores and atomics.
+    ResourceMemory,
+    /// `dx.op.barrier`.
+    Barrier,
+    /// A discard or any other write.
+    All,
+}
+
+/// [`WriteKind`] of a call, from its `dx.op.` name.
+fn write_kind(short: &str) -> WriteKind {
+    if short == "barrier" {
+        WriteKind::Barrier
+    } else if short.starts_with("storeOutput")
+        || short.starts_with("storeVertexOutput")
+        || short.starts_with("storePrimitiveOutput")
+        || matches!(
+            short,
+            "emitIndices" | "setMeshOutputCounts" | "emitStream" | "cutStream"
+        )
+    {
+        WriteKind::OutputOnly
+    } else if short.starts_with("bufferStore")
+        || short.starts_with("rawBufferStore")
+        || short.starts_with("textureStore")
+        || short.starts_with("atomicBinOp")
+        || short.starts_with("atomicCompareExchange")
+    {
+        WriteKind::ResourceMemory
+    } else {
+        WriteKind::All
+    }
+}
+
+/// `dx.op.barrier` state within one block, for [`BARRIERS`]: the last
+/// barrier's mode when only pure arithmetic has run since, and the
+/// read-after-read state machine for thread-group memory (LDS).
+#[derive(Default)]
+struct BarrierState {
+    /// Mode of the last barrier when no memory or lane op has run since it.
+    adj: Option<u64>,
+    rar: RarState,
+}
+
+#[derive(Default, Clone, Copy)]
+enum RarState {
+    #[default]
+    None,
+    /// Saw a barrier with `(mode & 9) == 9` (group + TGSM fences).
+    AfterAnchor {
+        anchor_mode: u64,
+        saw_lds_load: bool,
+    },
+    /// Saw anchor -> at least one LDS load -> another barrier at `mid_pos`.
+    AfterMid {
+        anchor_mode: u64,
+        mid_mode: u64,
+        mid_pos: usize,
+        saw_lds_load: bool,
+    },
+    /// Saw the mid barrier followed by LDS loads and by stores that cannot
+    /// touch LDS, with the block ending in `Term::Ret`.
+    TailBeforeRet { mid_pos: usize },
+}
+
+impl BarrierState {
+    fn reset(&mut self) {
+        self.adj = None;
+        self.rar = RarState::None;
+    }
+
+    fn on_load(&mut self, root: PtrRoot) {
+        self.adj = None;
+        match root {
+            PtrRoot::ConstGlobal | PtrRoot::Private => {}
+            PtrRoot::Shared => match &mut self.rar {
+                RarState::AfterAnchor { saw_lds_load, .. }
+                | RarState::AfterMid { saw_lds_load, .. } => *saw_lds_load = true,
+                RarState::TailBeforeRet { .. } | RarState::None => {}
+            },
+            PtrRoot::Unknown => self.rar = RarState::None,
+        }
+    }
+
+    fn on_non_lds_sink_store(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterMid {
+                mid_mode,
+                mid_pos,
+                saw_lds_load: true,
+                ..
+            } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
+                RarState::TailBeforeRet { mid_pos }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -237,7 +368,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -245,10 +376,17 @@ impl Module {
                 // (What is finite is looked at again once a round has joined
                 // the values it made the same.)
                 self.nonfinite_cache = None;
-                let mut changed = self.merge(passes);
+                let mut changed = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
+                    changed |= self.merge(passes);
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                     changed |= self.simplify_cfg();
+                }
+                // Fewer barriers let LOADS and REUSE see more next round.
+                if passes & BARRIERS != 0 {
+                    changed |= self.drop_barriers();
                 }
                 if !changed {
                     break;
@@ -364,6 +502,203 @@ impl Module {
             children,
             preds,
         }
+    }
+
+    /// The memory a load reads, for [`BARRIERS`]: traced through one
+    /// `getelementptr` to a global's address space. A pointer that cannot be
+    /// traced is [`PtrRoot::Unknown`], which is the safe answer.
+    fn load_root(&self, p: V) -> PtrRoot {
+        let base = match p {
+            V::Inst(g) => match &self.insts[g as usize].op {
+                Op::Gep(_, base, _) => *base,
+                _ => p,
+            },
+            _ => p,
+        };
+        let V::Global(g) = base else {
+            return PtrRoot::Unknown;
+        };
+        let gl = &self.globals[g as usize];
+        if gl.init.is_some() && !gl.writable {
+            PtrRoot::ConstGlobal
+        } else if gl.space == 3 {
+            PtrRoot::Shared
+        } else if gl.space == 0 {
+            PtrRoot::Private
+        } else {
+            PtrRoot::Unknown
+        }
+    }
+
+    /// [`BARRIERS`]: drops a `dx.op.barrier` whose mode an earlier barrier in
+    /// the same block covers where nothing it orders ran between them, and a
+    /// barrier between two read phases of thread-group memory when a covering
+    /// barrier bounds each phase. Returns whether anything was dropped.
+    fn drop_barriers(&mut self) -> bool {
+        let effects = self.effects();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut st = BarrierState::default();
+            let mut kept: Vec<u32> = Vec::with_capacity(body.len());
+            let mut dropped = false;
+            for &i in &body {
+                let class = self.class(&effects, i);
+                match &self.insts[i as usize].op {
+                    Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Cmp(..)
+                    | Op::Select(..)
+                    | Op::Extract(..)
+                    | Op::Gep(..) => {}
+                    Op::Load(p) => {
+                        let root = if class == Effect::Pure {
+                            PtrRoot::ConstGlobal
+                        } else {
+                            self.load_root(*p)
+                        };
+                        st.on_load(root);
+                    }
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => st.reset(),
+                    Op::Phi(_) => st.reset(),
+                    Op::Call(f, args) => match class {
+                        Effect::Reads | Effect::Lanes => st.reset(),
+                        Effect::Writes => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                            match write_kind(short) {
+                                WriteKind::Barrier => {
+                                    let mode = if args.len() == 2
+                                        && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                                    {
+                                        self.int_k(args[1]).map(|(_, m)| m)
+                                    } else {
+                                        None
+                                    };
+                                    if self.is_void(self.insts[i as usize].ty) {
+                                        if let (Some(prev), Some(m)) = (st.adj, mode)
+                                            && (prev & m) == m
+                                        {
+                                            dropped = true;
+                                            changed = true;
+                                            continue;
+                                        }
+                                        if let Some(m) = mode {
+                                            let next_pos = kept.len();
+                                            st.rar = match st.rar {
+                                                RarState::AfterAnchor {
+                                                    anchor_mode,
+                                                    saw_lds_load: true,
+                                                } if (m & 9) != 0 && (anchor_mode & m) == m => {
+                                                    RarState::AfterMid {
+                                                        anchor_mode,
+                                                        mid_mode: m,
+                                                        mid_pos: next_pos,
+                                                        saw_lds_load: false,
+                                                    }
+                                                }
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode,
+                                                    mid_pos,
+                                                    saw_lds_load: true,
+                                                } => {
+                                                    if (m & 9) == 9 && (m & mid_mode) == mid_mode {
+                                                        kept[mid_pos] = u32::MAX;
+                                                        dropped = true;
+                                                        changed = true;
+                                                        if (anchor_mode & m) == m {
+                                                            RarState::AfterMid {
+                                                                anchor_mode,
+                                                                mid_mode: m,
+                                                                mid_pos: next_pos,
+                                                                saw_lds_load: false,
+                                                            }
+                                                        } else {
+                                                            RarState::AfterAnchor {
+                                                                anchor_mode: m,
+                                                                saw_lds_load: false,
+                                                            }
+                                                        }
+                                                    } else if (mid_mode & 9) == 9
+                                                        && (m & 9) != 0
+                                                        && (mid_mode & m) == m
+                                                    {
+                                                        RarState::AfterMid {
+                                                            anchor_mode: mid_mode,
+                                                            mid_mode: m,
+                                                            mid_pos: next_pos,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    } else if (m & 9) == 9 {
+                                                        RarState::AfterAnchor {
+                                                            anchor_mode: m,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    } else {
+                                                        RarState::None
+                                                    }
+                                                }
+                                                _ if (m & 9) == 9 => RarState::AfterAnchor {
+                                                    anchor_mode: m,
+                                                    saw_lds_load: false,
+                                                },
+                                                _ => RarState::None,
+                                            };
+                                            st.adj = Some(m);
+                                        } else {
+                                            st.reset();
+                                        }
+                                    } else {
+                                        st.reset();
+                                    }
+                                }
+                                WriteKind::OutputOnly => st.on_non_lds_sink_store(),
+                                WriteKind::ResourceMemory => {
+                                    if short.starts_with("atomic") {
+                                        st.reset();
+                                    } else {
+                                        st.on_non_lds_sink_store();
+                                    }
+                                }
+                                WriteKind::All => st.reset(),
+                            }
+                        }
+                        Effect::Pure => {
+                            if self.funcs[*f as usize].attr != Some(Attr::ReadNone) {
+                                st.reset();
+                            }
+                        }
+                    },
+                }
+                kept.push(i);
+            }
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                match st.rar {
+                    RarState::AfterMid {
+                        mid_mode,
+                        mid_pos,
+                        saw_lds_load: true,
+                        ..
+                    } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped = true;
+                        changed = true;
+                    }
+                    RarState::TailBeforeRet { mid_pos } => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped = true;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if dropped {
+                kept.retain(|&i| i != u32::MAX);
+            }
+            self.blocks[b].body = kept;
+        }
+        changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
