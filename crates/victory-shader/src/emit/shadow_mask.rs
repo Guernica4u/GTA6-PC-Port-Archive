@@ -35,7 +35,7 @@ pub fn applies_to(container: &[u8]) -> bool {
 /// whose back-edge value is the result of `s_add_u32/s_add_i32 sN, sN, step`
 /// (step a positive constant) in `l`; and `l` ends in `s_cbranch_scc1` (resp.
 /// `scc0`) back to `b` after `s_cmp_lt_u32 next, K` (resp. `s_cmp_ge_u32`),
-/// with K a constant. Everything else keeps its counter. Not compiled.
+/// with K a constant. Everything else keeps its counter.
 pub(super) fn counted_loop(p: &crate::ir::Program, b: usize, limit: u32) -> bool {
     use crate::gfx10::{Fields, Operand};
     use crate::ir::{Exit, Reg};
