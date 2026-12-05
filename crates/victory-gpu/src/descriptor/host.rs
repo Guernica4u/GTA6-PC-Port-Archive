@@ -5445,7 +5445,10 @@ fn claim_idle_dynamic(
             taken[at] = true;
             claimed.push(at);
         }
-        at = (at + 1) % taken.len();
+        at += 1;
+        if at == taken.len() {
+            at = 0;
+        }
         if claimed.len() == limit {
             break;
         }
@@ -6473,6 +6476,40 @@ mod tests {
         assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free);
         heap.release(live, 1);
         eprintln!("device reclamation executed");
+    }
+
+    #[test]
+    #[ignore = "native device reclamation cost"]
+    fn idle_dynamic_reclamation_benchmark() {
+        let Some(host) = host() else {
+            eprintln!("IDLE_RECLAIM_UNSUPPORTED no host device");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("IDLE_RECLAIM_UNSUPPORTED no host heap");
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(4096).expect("buffer");
+        let mut samples = Vec::new();
+        const N: u32 = 128;
+        for _ in 0..16 {
+            let first = heap.dynamic(N).expect("dynamic range");
+            for index in first..first + N {
+                heap.raw_at(index, &buffer, 0, 4096);
+            }
+            heap.release(first, N);
+            assert!((first..first + N).all(|index| heap.kept_in(index).is_some()));
+            heap.reclaim_cursor.store(first - heap.count, std::sync::atomic::Ordering::Relaxed);
+            let free = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let reclaimed = heap.reclaim_free_dynamic();
+            samples.push(started.elapsed().as_nanos());
+            assert_eq!(reclaimed, N as usize);
+            assert!((first..first + N).all(|index| heap.kept_in(index).is_none()));
+            assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free);
+        }
+        // References are retired, not immediately freed; this is not a VRAM-byte measurement.
+        eprintln!("IDLE_RECLAIM_BENCH retained_slots=128 -> 0 sweep_ns={samples:?}");
     }
 
     #[test]
