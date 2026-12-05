@@ -128,7 +128,7 @@ fn write_icon_res(ico_path: &Path, res_path: &Path) {
         buf.extend_from_slice(&0u32.to_le_bytes()); // Version
         buf.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
         buf.extend_from_slice(data);
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     };

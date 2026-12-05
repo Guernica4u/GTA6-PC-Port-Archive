@@ -460,11 +460,9 @@ fn phone_youtube_message(
     const VK_F7: usize = 0x76;
     const VK_ESCAPE: usize = 0x1B;
 
-    if message == wm::WM_KEYDOWN && wparam == VK_F7 && (lparam & (1 << 30)) == 0 {
-        if phone_screen::feature_enabled() {
-            phone_screen::toggle_youtube_via_f7("wm_keydown");
-            return Some(0);
-        }
+    if message == wm::WM_KEYDOWN && wparam == VK_F7 && (lparam & (1 << 30)) == 0 && phone_screen::feature_enabled() {
+        phone_screen::toggle_youtube_via_f7("wm_keydown");
+        return Some(0);
     }
     if !phone_screen::is_capturing_input() {
         return None;

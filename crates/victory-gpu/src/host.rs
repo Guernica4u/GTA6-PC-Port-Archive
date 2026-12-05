@@ -10258,7 +10258,7 @@ pub(crate) fn load_app_icon(small: bool) -> HICON {
         };
         LoadImageW(
             Some(module.into()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             cx,
             cy,

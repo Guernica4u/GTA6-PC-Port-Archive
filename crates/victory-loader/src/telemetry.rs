@@ -56,7 +56,7 @@ pub struct Site {
 pub const SITES: [Site; 6] = [
     Site {
         name: "CNetworkTelemetry::AppendMetric",
-        rva: 0x0bb9_650,
+        rva: 0x0bb_9650,
         // cmp qword ptr [rip+...], 0 ; jne +2 ; ret ; int3
         expected: [
             0x48, 0x83, 0x3d, 0x40, 0xb7, 0x26, 0x09, 0x00, 0x0f, 0x85, 0x02, 0x00, 0x00, 0x00,
@@ -67,7 +67,7 @@ pub const SITES: [Site; 6] = [
     },
     Site {
         name: "rlTelemetry::AppendMetric",
-        rva: 0x0bb9_680,
+        rva: 0x0bb_9680,
         // push r15 ; push r14 ; push r12 ; push rsi ; push rdi ; push rbx ; sub rsp, 0x48 ; mov rax, [rdx]
         expected: [
             0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x48, 0x48,
@@ -78,7 +78,7 @@ pub const SITES: [Site; 6] = [
     },
     Site {
         name: "rlTelemetry::IsEnabled",
-        rva: 0x3da9_300,
+        rva: 0x3da_9300,
         // cmp dword ptr [rip+...], 0 ; setne al ; and al, [rip+...]
         expected: [
             0x83, 0x3d, 0xc1, 0x89, 0xae, 0x05, 0x00, 0x0f, 0x95, 0xc0, 0x22, 0x05, 0x38, 0x8a,
@@ -89,7 +89,7 @@ pub const SITES: [Site; 6] = [
     },
     Site {
         name: "rlTelemetryCache::CreateFile",
-        rva: 0x1dec_9c0,
+        rva: 0x1de_c9c0,
         // push rsi ; push rdi ; sub rsp, 0x148 ; vxorps xmm0, xmm0, xmm0 ; mov ecx, 0x200000
         expected: [
             0x56, 0x57, 0x48, 0x81, 0xec, 0x48, 0x01, 0x00, 0x00, 0xc5, 0xf8, 0x57, 0xc0, 0xb9,
@@ -100,7 +100,7 @@ pub const SITES: [Site; 6] = [
     },
     Site {
         name: "rlTelemetryCache::IsEnabled",
-        rva: 0x3dac_4e0,
+        rva: 0x3da_c4e0,
         // cmp dword ptr [rip+...], 0 ; setne al ; and al, [rip+...]
         expected: [
             0x83, 0x3d, 0xb1, 0x12, 0xb0, 0x05, 0x00, 0x0f, 0x95, 0xc0, 0x22, 0x05, 0x00, 0x14,
@@ -111,7 +111,7 @@ pub const SITES: [Site; 6] = [
     },
     Site {
         name: "Breakpad::UploadMinidump",
-        rva: 0x2214_040,
+        rva: 0x221_4040,
         // push rbp ; push r15 ; push r14 ; push r13 ; push r12 ; push rsi ; push rdi ; push rbx ; sub rsp, ...
         expected: [
             0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81,

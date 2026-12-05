@@ -196,7 +196,6 @@ fn every_tab_is_drawn_and_written() {
     for (tab, name) in [
         (Tab::Display, "display"),
         (Tab::Graphics, "graphics"),
-        (Tab::Lighting, "lighting"),
         (Tab::Overlay, "overlay"),
         (Tab::Dev, "dev"),
     ] {

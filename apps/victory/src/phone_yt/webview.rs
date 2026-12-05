@@ -313,6 +313,7 @@ const ANTI_PAUSE_SCRIPT: &str = r#"(function(){
   } catch (_) {}
 })();"#;
 
+#[allow(clippy::upper_case_acronyms)]
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = -2147467262;
@@ -453,6 +454,7 @@ static ENV_OPTIONS_VTBL: EnvOptionsVtbl = EnvOptionsVtbl {
 };
 
 impl EnvOptions {
+    #[allow(clippy::new_ret_no_self)]
     fn new(target_version: String) -> *mut c_void {
         Box::into_raw(Box::new(EnvOptions {
             vtable: &ENV_OPTIONS_VTBL,
@@ -606,6 +608,7 @@ static CB_VTBL: ComCallbackVtbl = ComCallbackVtbl {
 };
 
 impl ComCallback {
+    #[allow(clippy::new_ret_no_self)]
     fn new() -> (*mut c_void, mpsc::Receiver<(HRESULT, *mut c_void)>) {
         let (tx, rx) = mpsc::channel();
         let boxed = Box::new(ComCallback {

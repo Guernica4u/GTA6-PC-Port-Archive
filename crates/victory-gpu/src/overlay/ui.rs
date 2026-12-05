@@ -1289,6 +1289,7 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
 
 /// Draws crisp text with a dark outline and subtle drop shadow matching the
 /// in-game HUD typography (e.g. cash readout and map clock).
+#[allow(clippy::too_many_arguments)]
 fn draw_outlined_text(
     painter: &egui::Painter,
     pos: Pos2,
@@ -1317,6 +1318,7 @@ fn draw_outlined_text(
 
 /// Appends a filled circular arc band (`r_inner..r_outer`) from `a0` to `a1`
 /// radians (screen coords: `0` = right, `+PI/2` = down, clockwise).
+#[allow(clippy::too_many_arguments)]
 fn paint_arc_band(
     painter: &egui::Painter,
     center: Pos2,
@@ -5088,8 +5090,7 @@ pub(crate) mod tests {
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
             let ctx = egui::Context::default();
             apply_style(&ctx);
-            let mut state = MenuState::default();
-            state.tab = Tab::Dev;
+            let mut state = MenuState { tab: Tab::Dev, ..Default::default() };
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
             let drawer = compute_menu_rect(screen, crate::live::menu_layout());
             let min_x = drawer.left();
