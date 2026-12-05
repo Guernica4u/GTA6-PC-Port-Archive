@@ -7217,15 +7217,15 @@ impl Batch {
             {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                let total = refreshes.len();
+                refresh_group(refreshes, |r| r.2.saturating_sub(r.1), move |(shadow, from, to)| {
+                    if (total > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     Self::update(shadow, *from, *to);
-                });
+                }, true);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(
@@ -7239,6 +7239,115 @@ impl Batch {
         }
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+    }
+}
+
+/// Avoid nested pool contention only when a single large refresh dominates
+/// the batch. Equal-sized large jobs keep the existing parallel path.
+fn dominant_refresh<T>(jobs: &[T], bytes: impl Fn(&T) -> usize) -> Option<usize> {
+    let (mut biggest, mut second, mut index) = (0usize, 0usize, 0usize);
+    for (i, job) in jobs.iter().enumerate() {
+        let n = bytes(job);
+        if n > biggest {
+            second = biggest;
+            biggest = n;
+            index = i;
+        } else {
+            second = second.max(n);
+        }
+    }
+    (jobs.len() >= 4 && biggest >= 4 << 20 && biggest >= second.saturating_mul(4))
+        .then_some(index)
+}
+
+fn refresh_group<T: Send + Sync + 'static>(
+    mut jobs: Vec<T>,
+    bytes: impl Fn(&T) -> usize,
+    update: impl Fn(&T) + Send + Sync + 'static,
+    split: bool,
+) {
+    if split && let Some(i) = dominant_refresh(&jobs, bytes) {
+        // The large refresh can use its existing inner wide pool without
+        // competing with all the outer jobs. Join before processing the rest.
+        let job = jobs.remove(i);
+        update(&job);
+    }
+    crate::shadow::wide_each(jobs.len(), move |i| update(&jobs[i]));
+}
+
+#[cfg(test)]
+mod dominant_refresh_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn dominant_refresh_keeps_balanced_batches_parallel() {
+        let mb = 1 << 20;
+        assert_eq!(dominant_refresh(&[mb, 8*mb, mb, mb], |n| *n), Some(1));
+        assert_eq!(dominant_refresh(&[8*mb, 8*mb, mb, mb], |n| *n), None);
+        assert_eq!(dominant_refresh(&[mb; 4], |n| *n), None);
+        assert_eq!(dominant_refresh(&[8*mb, mb], |n| *n), None);
+    }
+
+    fn fixture(split: bool, balanced: bool, clean: bool) -> (u128, Vec<u64>) {
+        const PART: usize = 256 << 10;
+        let sizes = if balanced { vec![4 << 20; 4] }
+            else { vec![8 << 20, PART, PART, PART, PART, PART, PART, PART] };
+        let data: Arc<Vec<Vec<u64>>> = Arc::new(sizes.iter().enumerate().map(|(i, n)|
+            (0..n / 8).map(|j| (j as u64).wrapping_mul(0x9e37_79b9).wrapping_add(i as u64)).collect()
+        ).collect());
+        let output = Arc::new((0..sizes.len()).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+        let jobs = sizes.iter().copied().enumerate().collect::<Vec<_>>();
+        let dest = output.clone();
+        let started = std::time::Instant::now();
+        refresh_group(jobs, |job| job.1, move |&(i, n)| {
+            if clean && i == 0 { return; }
+            let data = data.clone();
+            let dest = dest.clone();
+            let part = move |p: usize| {
+                let from = p * (PART / 8);
+                let to = (from + PART / 8).min(data[i].len());
+                let sum = data[i][from..to].iter().fold(0u64, |s, &x| s.wrapping_add(std::hint::black_box(x)));
+                dest[i].fetch_add(sum, Relaxed);
+            };
+            if n >= 1 << 20 {
+                crate::shadow::wide_each(n.div_ceil(PART), part);
+            } else {
+                part(0);
+            }
+        }, split);
+        let elapsed = started.elapsed().as_nanos();
+        let actual: Vec<_> = output.iter().map(|x| x.load(Relaxed)).collect();
+        let expected = sizes.iter().enumerate().map(|(i,n)| {
+            if clean && i == 0 { return 0; }
+            (0..n/8).fold(0u64, |s,j| s.wrapping_add((j as u64).wrapping_mul(0x9e37_79b9).wrapping_add(i as u64)))
+        }).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        (elapsed, actual)
+    }
+
+    #[test]
+    #[ignore = "native worker-pool scheduling model; not GPU copy timing"]
+    fn dominant_refresh_benchmark() {
+        for (label, balanced, clean) in [("dominant",false,false),("balanced",true,false),("clean",false,true)] {
+            let expected = fixture(false, balanced, clean).1;
+            assert_eq!(fixture(true, balanced, clean).1, expected);
+            let mut samples = [Vec::new(), Vec::new()];
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+                for arm in order {
+                    let mut sum = 0u128;
+                    for _ in 0..4 {
+                        let (ns, result) = fixture(arm == 1, balanced, clean);
+                        assert_eq!(result, expected);
+                        sum += ns;
+                    }
+                    samples[arm].push(sum);
+                }
+            }
+            eprintln!("DOMINANT_REFRESH_BENCH workload={label} base_ns={:?} candidate_ns={:?}", samples[0],samples[1]);
         }
     }
 }
