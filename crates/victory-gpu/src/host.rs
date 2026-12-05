@@ -7540,6 +7540,11 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    #[cfg(test)]
+    pub(crate) fn test_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().expect("timestamp frequency") }
+    }
+
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
