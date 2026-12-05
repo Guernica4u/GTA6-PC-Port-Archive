@@ -84,7 +84,7 @@ const WHEEL_QUEUE_MAX: usize = 16;
 pub(crate) const DEFAULT_SENSITIVITY: f32 = 0.135;
 
 /// The file written on the first start: the README's defaults (sixmoon's).
-pub(crate) const DEFAULT_BINDINGS: &str = include_str!("../../../../../bindings.ini");
+pub(crate) const DEFAULT_BINDINGS: &str = include_str!("../../../../../bindings.example.txt");
 
 /// The player's bindings: the keys and mouse buttons that drive each of the
 /// stand-in pad's controls, and the mouse's sensitivity.
@@ -631,5 +631,3 @@ mod tests {
         assert_eq!(wheel.queue.len(), WHEEL_QUEUE_MAX);
     }
 }
-
-

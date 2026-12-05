@@ -417,30 +417,30 @@ impl MouseLook {
     }
 }
 
-/// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
-/// chrome or in another app and dragging into the client area never fires
-/// triggers or buttons.
+/// Edge-captured state for `[LMB, RMB, MMB, XBUTTON1, XBUTTON2]` so holding a
+/// button on window chrome or in another app and dragging into the client area
+/// never fires triggers or buttons.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseButtons {
     seeded: bool,
-    prev: [bool; 3],
-    captured: [bool; 3],
+    prev: [bool; 5],
+    captured: [bool; 5],
 }
 
 #[cfg(any(windows, test))]
 impl MouseButtons {
     fn reset(&mut self) {
         self.seeded = false;
-        self.prev = [false; 3];
-        self.captured = [false; 3];
+        self.prev = [false; 5];
+        self.captured = [false; 5];
     }
 
-    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+    fn update(&mut self, down: [bool; 5], eligible: bool) -> [bool; 5] {
         if !self.seeded {
             self.seeded = true;
             self.prev = down;
-            self.captured = [false; 3];
+            self.captured = [false; 5];
             return self.captured;
         }
         for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
@@ -453,6 +453,30 @@ impl MouseButtons {
         }
         self.captured
     }
+}
+
+/// The lock the automatic choice asks for: on while no physical pad is in use
+/// and the pause menu has not let the cursor go; `F2`/`` ` ``'s own choice
+/// over it.
+#[cfg(any(windows, test))]
+fn wanted_lock(user_lock: Option<bool>, pause_unlocked: bool, pad: bool) -> bool {
+    user_lock.unwrap_or(!pause_unlocked && !pad)
+}
+
+/// Lets the cursor go and forgets `F2`/`` ` ``'s lock choice, so
+/// [`wanted_lock`] cannot lock it again in the same poll. `Esc`/`P` use it
+/// with the pause menu; a failed cursor recenter uses it alone.
+#[cfg(any(windows, test))]
+fn forget_lock(user_lock: &mut Option<bool>) {
+    *user_lock = None;
+}
+
+/// Whether a mouse position is inside the window's client area
+/// (`(left, top, right, bottom)` in screen coordinates): only there does a
+/// press belong to the game, not to the title bar or a border.
+#[cfg(any(windows, test))]
+fn in_client_area((left, top, right, bottom): (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -498,7 +522,9 @@ trait Source: Send {
     /// The virtual keys held on the mouse: its buttons (`0x01`, `0x02`,
     /// `0x04`, `0x05`, `0x06`) and the wheel's pseudo keys
     /// ([`bindings::WHEEL_UP`], [`bindings::WHEEL_DOWN`]), for the player's
-    /// bindings. None while the title's window lacks focus.
+    /// bindings. A button counts only while the cursor is inside the window's
+    /// client area and the press began there. None while the title's window
+    /// lacks focus.
     fn mouse_keys(&mut self) -> Vec<u8> {
         Vec::new()
     }
@@ -1867,16 +1893,37 @@ mod host {
         }
 
         fn mouse_keys(&mut self) -> Vec<u8> {
-            if !focused() {
+            // The buttons count only inside the window's client area, and only
+            // when the press began there ([`MouseButtons`]): a click on the
+            // title bar or a border, or one held from another window, is not
+            // the game's and must not fire a bound trigger or button.
+            let Some(hwnd) = foreground_window() else {
+                self.mouse_buttons.reset();
+                return Vec::new();
+            };
+            let Some(rect) = client_rect_screen(hwnd) else {
+                self.mouse_buttons.reset();
+                return Vec::new();
+            };
+            let mut pos = POINT::default();
+            // SAFETY: valid pointer to our initialized POINT.
+            if unsafe { GetCursorPos(&mut pos) } == 0 {
+                self.mouse_buttons.reset();
                 return Vec::new();
             }
             let key_down = |vk: i32| {
                 // SAFETY: plain async key state query.
                 unsafe { GetAsyncKeyState(vk) < 0 }
             };
+            let captured = self.mouse_buttons.update(
+                [key_down(0x01), key_down(0x02), key_down(0x04), key_down(0x05), key_down(0x06)],
+                in_client_area(rect, pos.x, pos.y),
+            );
             let mut held: Vec<u8> = [0x01u8, 0x02, 0x04, 0x05, 0x06]
                 .into_iter()
-                .filter(|&vk| key_down(i32::from(vk)))
+                .zip(captured)
+                .filter(|&(_, down)| down)
+                .map(|(vk, _)| vk)
                 .collect();
             // A wheel notch is a short press of its pseudo key, not a state.
             if let Some(wheel) = super::wheel_pulse() {
@@ -1952,10 +1999,9 @@ mod host {
                 mouse_sens(),
             );
 
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+            let in_client = in_client_area((c_left, c_top, c_right, c_bottom), pos.x, pos.y);
+            let [lmb, rmb, mmb, _, _] = self.mouse_buttons.update(
+                [key_down(0x01), key_down(0x02), key_down(0x04), false, false],
                 self.mouse_locked || in_client,
             );
             let mut pad = PadState {
@@ -2044,9 +2090,11 @@ mod host {
             self.toggle_was_down = toggle_down;
 
             // Esc (0x1B) or P opens the pause menu and frees the mouse, so the
-            // user is never trapped in mouse-look mode; F2 takes it back.
+            // user is never trapped in mouse-look mode; F2 takes it back. The
+            // user's own choice is forgotten, or it would lock again at once.
             if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
                 self.pause_unlocked = true;
+                forget_lock(&mut self.user_lock);
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
                 self.mouse_look.reset();
@@ -2054,9 +2102,7 @@ mod host {
             }
 
             let pad = self.pad_slots.iter().any(|&in_use| in_use);
-            let want = self
-                .user_lock
-                .unwrap_or(!self.pause_unlocked && !pad);
+            let want = wanted_lock(self.user_lock, self.pause_unlocked, pad);
             if want != self.mouse_locked {
                 self.set_mouse_locked(want, Some(hwnd));
                 self.just_locked = want;
@@ -2093,6 +2139,7 @@ mod host {
                     self.anchor = anchor;
                 } else {
                     self.set_mouse_locked(false, Some(hwnd));
+                    forget_lock(&mut self.user_lock);
                     self.mouse_look.reset();
                     tracing::warn!("mouse look unlocked (cursor warp failed)");
                 }
@@ -2106,6 +2153,7 @@ mod host {
                         (dx, dy)
                     } else {
                         self.set_mouse_locked(false, Some(hwnd));
+                        forget_lock(&mut self.user_lock);
                         self.mouse_look.reset();
                         tracing::warn!("mouse look unlocked (cursor warp failed)");
                         (0, 0)
@@ -2760,21 +2808,58 @@ mod tests {
         // Dragging a held button from outside (chrome / another app) into the
         // client area must not fire triggers until released and pressed fresh.
         let mut buttons = MouseButtons::default();
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], false), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
         assert_eq!(
-            buttons.update([true, false, true], true),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], true),
+            [true, false, true, false, true]
         );
         assert_eq!(
-            buttons.update([true, false, true], false),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], false),
+            [true, false, true, false, true]
         );
-        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+        assert_eq!(buttons.update([false, false, false, false, false], false), [false; 5]);
+    }
+
+    /// `Esc`/`P` with the pause menu, and a failed cursor recenter, both forget
+    /// `F2`/`` ` ``'s lock choice: the automatic choice decides from then on,
+    /// so the stale choice cannot lock the cursor again in the same poll.
+    /// `Esc`/`P` set `pause_unlocked` too, which keeps the cursor free.
+    #[test]
+    fn a_menu_or_recenter_unlock_forgets_the_lock_choice() {
+        let mut user_lock = Some(true);
+        assert!(wanted_lock(user_lock, false, false), "F2's choice wins");
+        // Esc/P: the pause menu has the cursor and the user's choice is gone.
+        let pause_unlocked = true;
+        forget_lock(&mut user_lock);
+        assert_eq!(user_lock, None);
+        assert!(!wanted_lock(user_lock, pause_unlocked, false));
+        // A failed recenter forgets it too.
+        let mut user_lock = Some(true);
+        forget_lock(&mut user_lock);
+        assert_eq!(user_lock, None);
+        // The automatic choice: on while no pad is in use and not paused.
+        assert!(wanted_lock(None, false, false));
+        assert!(!wanted_lock(None, false, true), "a pad keeps the look off");
+        assert!(!wanted_lock(None, true, false), "the pause menu keeps it off");
+        assert!(!wanted_lock(Some(false), false, false), "F2's off wins");
+    }
+
+    /// A mouse press belongs to the game only inside the window's client area;
+    /// a click on the title bar or a border is not the game's.
+    #[test]
+    fn mouse_presses_count_inside_the_client_area_only() {
+        let rect = (100, 100, 900, 700);
+        assert!(in_client_area(rect, 100, 100));
+        assert!(in_client_area(rect, 899, 699));
+        assert!(!in_client_area(rect, 99, 400), "left border");
+        assert!(!in_client_area(rect, 900, 400), "right border");
+        assert!(!in_client_area(rect, 400, 99), "title bar");
+        assert!(!in_client_area(rect, 400, 700), "bottom border");
     }
 
     #[test]
@@ -2852,4 +2937,3 @@ mod tests {
         }
     }
 }
-
