@@ -2146,6 +2146,21 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    /// A `loops_wave` retry may need no wider waves than the plain
+    /// translation, and never upgrades a wave-agnostic one into a fixed wave.
+    #[test]
+    fn a_wave_agnostic_translation_is_not_upgraded_to_a_fixed_wave() {
+        use super::wave_no_wider;
+        // (plain: None = it failed, Some(None) = wave-agnostic, Some(Some(n)) = wave n)
+        assert!(wave_no_wider(Some(Some(64)), None, 32));
+        assert!(wave_no_wider(Some(Some(64)), Some(32), 32));
+        assert!(!wave_no_wider(Some(Some(32)), Some(64), 64));
+        assert!(!wave_no_wider(Some(None), Some(32), 64));
+        assert!(wave_no_wider(Some(None), None, 64));
+        assert!(!wave_no_wider(Some(Some(32)), Some(64), 32));
+        // A plain translation that failed may be fixed by a fixed-wave retry.
+        assert!(wave_no_wider(None, Some(32), 64));
+    }
     /// The translation's `SFI0` features and `ISG1` rows.
     fn parts(shader: &HostShader) -> (u64, Vec<SigElement>) {
         let c = Container::parse(&shader.dxil).unwrap();

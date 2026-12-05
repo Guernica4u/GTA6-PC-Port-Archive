@@ -1523,6 +1523,19 @@ mod tests {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
     }
 
+    /// `structure_wide_host` keeps the branches each host wave takes on its
+    /// own (`host_wide`) apart from the whole wave's (`wide`), even when the
+    /// caller passes them together.
+    #[test]
+    fn structure_wide_host_records_wide_and_host_wide_apart() {
+        use std::collections::HashSet;
+        let p = build(&[S_ENDPGM], true);
+        let both: HashSet<usize> = [0].into_iter().collect();
+        let same = structure_wide_host(&p, &both, &both).expect("the same branch in both sets");
+        assert!(same.wide.contains(&0) && same.host_wide.is_empty());
+        let host = structure_wide_host(&p, &HashSet::new(), &both).expect("a host-only branch");
+        assert!(host.wide.contains(&0) && host.host_wide.contains(&0));
+    }
     /// The search of [`Bools::meet`] with every case split made anew, as it
     /// was before [`Meets`].
     fn meet_anew(b: &Bools, mut all: Vec<(Bool, bool)>, budget: &mut usize) -> bool {

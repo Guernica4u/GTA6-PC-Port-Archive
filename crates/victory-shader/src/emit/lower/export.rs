@@ -662,7 +662,10 @@ impl<'a> Lower<'a> {
                             && self.mask_data == MaskData::Console
                             && st.scc_some.contains_key(&arg) =>
                     {
-                        let per_lane = !st.wide.contains(&q)
+                        // (A branch taken by each host wave on its own is not
+                        // wave-wide for the whole wave: `host_wide`.)
+                        let wave_wide = super::wave_plan::wide_for_the_wave(&st.wide, &st.host_wide, q);
+                        let per_lane = !wave_wide
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
