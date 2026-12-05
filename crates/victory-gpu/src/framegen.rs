@@ -88,6 +88,9 @@ mod ffi {
     pub const SWAPCHAIN_DX12_VERSION: u32 = 4 << 22;
 
     // Creation flags of frame generation (bits 1 to 4 are the upscaler's).
+    /// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: the context may
+    /// run generation on async compute when a configuration allows it.
+    pub const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
     pub const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
     pub const MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1 << 2;
     pub const DEPTH_INVERTED: u32 = 1 << 3;
@@ -583,7 +586,10 @@ fn create_flags(upscaler: u32, format: DXGI_FORMAT) -> u32 {
     } else {
         0
     };
-    (upscaler & shared) | hdr
+    // Made able to run on async compute, so that the menu's switch
+    // (`live::FRAMEGEN_ASYNC`) can move generation there from one present to
+    // the next; with the switch off it runs in line as before.
+    (upscaler & shared) | hdr | ffi::ASYNC_WORKLOAD_SUPPORT
 }
 
 /// What a frame generation context is made for.
@@ -998,7 +1004,7 @@ fn configuration(
         generate: Some(generate),
         generate_context: context,
         enabled,
-        allow_async: false,
+        allow_async: crate::live::FRAMEGEN_ASYNC.get(),
         hudless: Resource::EMPTY,
         flags: debug_flags(),
         only_generated: false,
@@ -1906,15 +1912,15 @@ mod tests {
         // motion vectors at display resolution.
         assert_eq!(
             create_flags(0x29, DXGI_FORMAT_R8G8B8A8_UNORM),
-            ffi::DEPTH_INVERTED
+            ffi::DEPTH_INVERTED | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(
             create_flags(0x2b, DXGI_FORMAT_R10G10B10A2_UNORM),
-            ffi::DEPTH_INVERTED | ffi::DISPLAY_RESOLUTION_MOTION_VECTORS
+            ffi::DEPTH_INVERTED | ffi::DISPLAY_RESOLUTION_MOTION_VECTORS | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(
             create_flags(0x14, DXGI_FORMAT_R16G16B16A16_FLOAT),
-            ffi::DEPTH_INFINITE | ffi::MOTION_VECTORS_JITTER_CANCELLATION | ffi::HIGH_DYNAMIC_RANGE
+            ffi::DEPTH_INFINITE | ffi::MOTION_VECTORS_JITTER_CANCELLATION | ffi::HIGH_DYNAMIC_RANGE | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(10));
         assert_eq!(surface_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(14));
