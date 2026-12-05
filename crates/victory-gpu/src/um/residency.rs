@@ -177,6 +177,84 @@ pub(crate) fn adaptive() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_ADAPTIVE"))
 }
 
+const HYSTERESIS_MIN_SAMPLES: u64 = 64;
+
+fn parse_residency_budget_us(raw: Option<&str>) -> Option<u64> {
+    let ms = raw?.trim().parse::<f64>().ok()?;
+    if !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
+    Some((ms.clamp(0.2, 50.0) * 1000.0).round() as u64)
+}
+
+/// Optional wall-time cap for the prepare+place loop of each residency pass
+/// (`VICTORY_RESIDENCY_BUDGET_MS`, e.g. `2.0`). Off by default (`None`).
+fn residency_budget_us() -> Option<u64> {
+    static BUDGET: OnceLock<Option<u64>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let us = parse_residency_budget_us(
+            std::env::var("VICTORY_RESIDENCY_BUDGET_MS").ok().as_deref(),
+        );
+        if let Some(us) = us {
+            tracing::info!(
+                budget_ms = us as f64 / 1000.0,
+                "page residency pass wall-time cap enabled (VICTORY_RESIDENCY_BUDGET_MS)"
+            );
+        }
+        us
+    })
+}
+
+/// Optional per-pool CPU-touch-back hysteresis (`VICTORY_RESIDENCY_HYSTERESIS=1`).
+/// Skips speculative `seen_untouched` promotion and watch-retiring on pools
+/// whose CPU re-touch rate exceeds 50%.
+fn residency_hysteresis_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_RESIDENCY_HYSTERESIS");
+        if on {
+            tracing::info!(
+                "page residency per-pool CPU-touch-back hysteresis enabled (VICTORY_RESIDENCY_HYSTERESIS=1)"
+            );
+        }
+        on
+    })
+}
+
+fn pool_touchback_throttled(watched_or_promoted: u64, cpu_touchbacks: u64) -> bool {
+    watched_or_promoted >= HYSTERESIS_MIN_SAMPLES
+        && cpu_touchbacks.saturating_mul(2) > watched_or_promoted
+}
+
+fn decay_hysteresis(watched_or_promoted: &AtomicU64, cpu_touchbacks: &AtomicU64) {
+    let w = watched_or_promoted.load(Ordering::Relaxed);
+    let t = cpu_touchbacks.load(Ordering::Relaxed);
+    if w >= 256 || pool_touchback_throttled(w, t) {
+        watched_or_promoted.store(w / 2, Ordering::Relaxed);
+        cpu_touchbacks.store(t / 2, Ordering::Relaxed);
+    }
+}
+
+/// Executes items in order, stopping early once `elapsed_us()` reaches
+/// `budget_us` (after at least 1 item so forward progress is always made).
+/// Returns `(executed_count, stopped_early)`.
+fn runs_within_budget<T>(
+    items: impl IntoIterator<Item = T>,
+    budget_us: Option<u64>,
+    mut elapsed_us: impl FnMut() -> u64,
+    mut f: impl FnMut(T),
+) -> (usize, bool) {
+    let mut done = 0usize;
+    for item in items {
+        if done > 0 && budget_us.is_some_and(|cap| elapsed_us() >= cap) {
+            return (done, true);
+        }
+        f(item);
+        done += 1;
+    }
+    (done, false)
+}
+
 pub(crate) fn present_interval(interval: Duration) {
     let us = interval.as_micros() as u64;
     // Long gaps also include paused or occluded windows.
@@ -201,6 +279,9 @@ struct Paged {
     bytes: u64,
     opened: u64,
     combined: AtomicBool,
+    watched_or_promoted: AtomicU64,
+    cpu_touchbacks: AtomicU64,
+    hysteresis_logged: AtomicBool,
     age: Box<[AtomicU8]>,
     hits: Box<[AtomicU8]>,
     flags: Box<[AtomicU8]>,
@@ -275,6 +356,9 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         bytes,
         opened: BUSY_TICKS.load(Ordering::Relaxed),
         combined: AtomicBool::new(combined),
+        watched_or_promoted: AtomicU64::new(0),
+        cpu_touchbacks: AtomicU64::new(0),
+        hysteresis_logged: AtomicBool::new(false),
         age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
         hits: bytes_of(pages),
         flags: (0..pages)
@@ -539,6 +623,9 @@ fn strike(paged: &Paged, index: usize) {
         (u32::from(PROBATION) << strikes.min(5)).min(255) as u8,
         Ordering::Release,
     );
+    if residency_hysteresis_on() {
+        paged.cpu_touchbacks.fetch_add(1, Ordering::Relaxed);
+    }
     count(STRUCK, 1);
 }
 
@@ -633,6 +720,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                     }
                 }
             }
+            if residency_hysteresis_on() && busy_ticks.is_multiple_of(128) {
+                decay_hysteresis(&paged.watched_or_promoted, &paged.cpu_touchbacks);
+            }
         }
     }
     for (paged, index) in warm {
@@ -668,8 +758,29 @@ fn tick(ticks: u64, budget: &mut usize) {
     let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
+    let hysteresis = residency_hysteresis_on();
     for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
+        let pool_throttled = if hysteresis && !combined {
+            let watched_or_promoted = paged.watched_or_promoted.load(Ordering::Relaxed);
+            let cpu_touchbacks = paged.cpu_touchbacks.load(Ordering::Relaxed);
+            let throttled = pool_touchback_throttled(watched_or_promoted, cpu_touchbacks);
+            if throttled {
+                if !paged.hysteresis_logged.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        pool = id,
+                        watched_or_promoted,
+                        cpu_touchbacks,
+                        "page residency: throttling watch-retire and speculative seen promotion on high CPU touch-back pool (VICTORY_RESIDENCY_HYSTERESIS=1)"
+                    );
+                }
+            } else {
+                paged.hysteresis_logged.store(false, Ordering::Relaxed);
+            }
+            throttled
+        } else {
+            false
+        };
         let settled = BUSY_TICKS
             .load(Ordering::Relaxed)
             .saturating_sub(paged.opened)
@@ -703,6 +814,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                 }
                 if want_seen
                     && !combined
+                    && !pool_throttled
                     && seen.len() < *budget
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
@@ -734,7 +846,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                     continue;
                 }
                 if real {
-                    if retires != 0 && flags & STRIKES != STRIKES && moves() {
+                    if !pool_throttled && retires != 0 && flags & STRIKES != STRIKES && moves() {
                         retires -= 1;
                         let views: Vec<usize> = paged.views_of(index).collect();
                         if views.iter().all(|&view| {
@@ -742,6 +854,9 @@ fn tick(ticks: u64, budget: &mut usize) {
                         }) {
                             paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
                             paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                            if hysteresis {
+                                paged.watched_or_promoted.fetch_add(1, Ordering::Relaxed);
+                            }
                             count(RETIRINGS, 1);
                         }
                     }
@@ -823,79 +938,164 @@ fn tick(ticks: u64, budget: &mut usize) {
         }
     }
     let started = Instant::now();
+    let pass_budget_us = residency_budget_us();
     let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
     let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
-    for (runs, card, _) in &plan {
-        for &(id, first, n) in runs {
-            let Some(paged) = by_id(id) else {
-                continue;
-            };
-            for index in first..first + n {
-                let views: Vec<usize> = paged
-                    .views_of(index)
-                    .filter(|&view| lazy::state(view) == lazy::Kind::Real)
-                    .collect();
-                if !views.is_empty()
-                    && views.iter().all(|&view| crate::watch::retire(view))
-                    && !card
-                {
-                    paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
-                    paged.quiet[index].store(PROBATION, Ordering::Relaxed);
-                }
-                for view in paged.views_of(index) {
-                    lazy::moves(view);
-                }
-            }
-        }
-    }
     let mut moved = 0u64;
-    let pass_ms = crate::host::now_ms() + 1;
-    let moving = lazy::moving();
-    for (runs, card, what) in plan {
-        for (id, first, n) in runs {
-            let Some(paged) = by_id(id) else {
-                continue;
-            };
-            if !place(paged, first, n, card, true) {
-                continue;
-            }
-            moved += n as u64;
-            count(what, n as u64);
-            for index in first..first + n {
-                if card {
-                    paged.promoted[index].store(pass_ms, Ordering::Relaxed);
-                    let origin = origin_of(
-                        paged.combined.load(Ordering::Relaxed),
-                        paged.flags[index].load(Ordering::Relaxed),
-                    );
-                    paged.note[index].store(origin, Ordering::Relaxed);
-                    UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
-                } else {
-                    returned(paged, index, pass_ms, what == DOWN_TOUCHED);
-                    if what == DOWN_TOUCHED {
-                        strike(paged, index);
+    let budget_stopped;
+    if let Some(cap_us) = pass_budget_us {
+        let pass_ms = crate::host::now_ms() + 1;
+        // Prepare and place one run at a time under the wall-time cap so no run
+        // is retired or zapped unless it is immediately attempted for placement.
+        let flat_plan = plan.into_iter().flat_map(|(runs, card, what)| {
+            runs.into_iter()
+                .map(move |(id, first, n)| (id, first, n, card, what))
+        });
+        let (_, stopped) = runs_within_budget(
+            flat_plan,
+            Some(cap_us),
+            || started.elapsed().as_micros() as u64,
+            |(id, first, n, card, what)| {
+                let Some(paged) = by_id(id) else {
+                    return;
+                };
+                for index in first..first + n {
+                    let views: Vec<usize> = paged
+                        .views_of(index)
+                        .filter(|&view| lazy::state(view) == lazy::Kind::Real)
+                        .collect();
+                    if !views.is_empty()
+                        && views.iter().all(|&view| crate::watch::retire(view))
+                        && !card
+                    {
+                        paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
+                        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                    }
+                    for view in paged.views_of(index) {
+                        lazy::moves(view);
                     }
                 }
-            }
-            if card && !paged.combined.load(Ordering::Relaxed) {
+                let moving = lazy::moving();
+                if place(paged, first, n, card, true) {
+                    moved += n as u64;
+                    count(what, n as u64);
+                    if hysteresis && card {
+                        paged
+                            .watched_or_promoted
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    for index in first..first + n {
+                        if card {
+                            paged.promoted[index].store(pass_ms, Ordering::Relaxed);
+                            let origin = origin_of(
+                                paged.combined.load(Ordering::Relaxed),
+                                paged.flags[index].load(Ordering::Relaxed),
+                            );
+                            paged.note[index].store(origin, Ordering::Relaxed);
+                            UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                            if what == DOWN_TOUCHED {
+                                strike(paged, index);
+                            }
+                        }
+                    }
+                    if card && !paged.combined.load(Ordering::Relaxed) {
+                        for index in first..first + n {
+                            paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+                            if touched_by_processor(paged, index)
+                                && place(paged, index, 1, false, true)
+                            {
+                                count(DOWN_TOUCHED, 1);
+                                returned(paged, index, pass_ms, true);
+                                strike(paged, index);
+                            }
+                        }
+                    }
+                }
+                drop(moving);
+            },
+        );
+        budget_stopped = stopped;
+    } else {
+        for (runs, card, _) in &plan {
+            for &(id, first, n) in runs {
+                let Some(paged) = by_id(id) else {
+                    continue;
+                };
                 for index in first..first + n {
-                    paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-                    if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
-                        count(DOWN_TOUCHED, 1);
-                        returned(paged, index, pass_ms, true);
-                        strike(paged, index);
+                    let views: Vec<usize> = paged
+                        .views_of(index)
+                        .filter(|&view| lazy::state(view) == lazy::Kind::Real)
+                        .collect();
+                    if !views.is_empty()
+                        && views.iter().all(|&view| crate::watch::retire(view))
+                        && !card
+                    {
+                        paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
+                        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                    }
+                    for view in paged.views_of(index) {
+                        lazy::moves(view);
                     }
                 }
             }
         }
+        let pass_ms = crate::host::now_ms() + 1;
+        let moving = lazy::moving();
+        for (runs, card, what) in plan {
+            for (id, first, n) in runs {
+                let Some(paged) = by_id(id) else {
+                    continue;
+                };
+                if !place(paged, first, n, card, true) {
+                    continue;
+                }
+                moved += n as u64;
+                count(what, n as u64);
+                if hysteresis && card {
+                    paged
+                        .watched_or_promoted
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                }
+                for index in first..first + n {
+                    if card {
+                        paged.promoted[index].store(pass_ms, Ordering::Relaxed);
+                        let origin = origin_of(
+                            paged.combined.load(Ordering::Relaxed),
+                            paged.flags[index].load(Ordering::Relaxed),
+                        );
+                        paged.note[index].store(origin, Ordering::Relaxed);
+                        UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        returned(paged, index, pass_ms, what == DOWN_TOUCHED);
+                        if what == DOWN_TOUCHED {
+                            strike(paged, index);
+                        }
+                    }
+                }
+                if card && !paged.combined.load(Ordering::Relaxed) {
+                    for index in first..first + n {
+                        paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+                        if touched_by_processor(paged, index) && place(paged, index, 1, false, true)
+                        {
+                            count(DOWN_TOUCHED, 1);
+                            returned(paged, index, pass_ms, true);
+                            strike(paged, index);
+                        }
+                    }
+                }
+            }
+        }
+        // Every placement of the pass is told and every view it retired is
+        // marked: the guard goes before the kick. The kick is where the kernel
+        // moves the pages (and waits up to a second for that): under the guard,
+        // every title thread that touched a page for the first time meanwhile
+        // (`lazy::materialize`), any page, waited for the whole move. Now only
+        // a thread that touches a page being moved waits, in the kernel.
+        drop(moving);
+        budget_stopped = false;
     }
-    // Every placement of the pass is told and every view it retired is
-    // marked: the guard goes before the kick. The kick is where the kernel
-    // moves the pages (and waits up to a second for that): under the guard,
-    // every title thread that touched a page for the first time meanwhile
-    // (`lazy::materialize`), any page, waited for the whole move. Now only
-    // a thread that touches a page being moved waits, in the kernel.
-    drop(moving);
     if moved != 0 {
         kick();
     }
@@ -908,13 +1108,19 @@ fn tick(ticks: u64, budget: &mut usize) {
         moved,
         pass_us,
         move_us,
+        budget_stopped,
         quick_returns,
         interval_us,
         pages = *budget,
         "page residency pass"
     );
     if adaptive() {
-        *budget = next_budget(*budget, most(), move_us, interval_us);
+        let effective_move_us = if budget_stopped {
+            move_us.max(pass_budget_us.unwrap_or(0).saturating_add(1))
+        } else {
+            move_us
+        };
+        *budget = next_budget(*budget, most(), effective_move_us, interval_us);
     }
 }
 
@@ -971,6 +1177,92 @@ mod tests {
         assert_eq!(next_budget(256, 512, 500, 33_000), 288);
         assert_eq!(next_budget(512, 512, 500, 33_000), 512);
         assert_eq!(next_budget(256, 512, 500, 0), 256);
+    }
+
+    #[test]
+    fn residency_budget_breaks_out_of_runs_after_cap() {
+        assert_eq!(parse_residency_budget_us(None), None);
+        assert_eq!(parse_residency_budget_us(Some("0")), None);
+        assert_eq!(parse_residency_budget_us(Some("2.0")), Some(2_000));
+        assert_eq!(parse_residency_budget_us(Some("0.05")), Some(200));
+
+        // 32 runs (512 pages), each simulated at 700 us -> budget 2000 us stops
+        // after 3 runs (2100 us) without preparing any dropped runs.
+        let elapsed = std::cell::Cell::new(0u64);
+        let mut prepared = Vec::new();
+        let mut placed = Vec::new();
+        let (done, stopped) = runs_within_budget(
+            0..32usize,
+            Some(2_000),
+            || elapsed.get(),
+            |i| {
+                prepared.push(i);
+                placed.push(i);
+                elapsed.set(elapsed.get() + 700);
+            },
+        );
+        assert!(stopped);
+        assert_eq!(done, 3);
+        assert_eq!(prepared, vec![0, 1, 2]);
+        assert_eq!(placed, prepared);
+
+        // Uncapped (`None`) runs all 32 runs.
+        let mut count_all = 0usize;
+        let (done_all, stopped_all) =
+            runs_within_budget(0..32usize, None, || 999_999, |_| count_all += 1);
+        assert!(!stopped_all);
+        assert_eq!(done_all, 32);
+        assert_eq!(count_all, 32);
+
+        // Even if elapsed already exceeds budget before the first run, 1 run executes for forward progress.
+        let (done_one, stopped_one) = runs_within_budget(0..4usize, Some(1_000), || 5_000, |_| {});
+        assert!(stopped_one);
+        assert_eq!(done_one, 1);
+    }
+
+    #[test]
+    fn pool_hysteresis_throttles_above_fifty_percent_touchback() {
+        // Below minimum sample count (64): never throttled yet.
+        assert!(!pool_touchback_throttled(63, 63));
+        // Exactly 50% (32/64): not throttled (strictly > 50%).
+        assert!(!pool_touchback_throttled(64, 32));
+        // 51.6% (33/64): throttled.
+        assert!(pool_touchback_throttled(64, 33));
+        // High touch-back pool (~93% CPU re-touch) -> throttled.
+        assert!(pool_touchback_throttled(11_069, 10_265));
+        // Low touch-back GPU pool (5 / 500 = 1%) -> not throttled.
+        assert!(!pool_touchback_throttled(500, 5));
+
+        // Exponential decay preserves ratio while keeping counts bounded.
+        let watched = AtomicU64::new(300);
+        let touched = AtomicU64::new(270);
+        decay_hysteresis(&watched, &touched);
+        assert_eq!(watched.load(Ordering::Relaxed), 150);
+        assert_eq!(touched.load(Ordering::Relaxed), 135);
+        assert!(pool_touchback_throttled(
+            watched.load(Ordering::Relaxed),
+            touched.load(Ordering::Relaxed)
+        ));
+
+        // Throttled pools between 64 and 255 samples also decay so they can
+        // age below HYSTERESIS_MIN_SAMPLES and re-probe when workload changes.
+        let low_w = AtomicU64::new(100);
+        let low_t = AtomicU64::new(70);
+        assert!(pool_touchback_throttled(100, 70));
+        decay_hysteresis(&low_w, &low_t);
+        assert_eq!(low_w.load(Ordering::Relaxed), 50);
+        assert_eq!(low_t.load(Ordering::Relaxed), 35);
+        assert!(!pool_touchback_throttled(
+            low_w.load(Ordering::Relaxed),
+            low_t.load(Ordering::Relaxed)
+        ));
+
+        // Unthrottled pools below 256 samples keep their accumulated counts.
+        let ok_w = AtomicU64::new(100);
+        let ok_t = AtomicU64::new(10);
+        decay_hysteresis(&ok_w, &ok_t);
+        assert_eq!(ok_w.load(Ordering::Relaxed), 100);
+        assert_eq!(ok_t.load(Ordering::Relaxed), 10);
     }
 
     #[test]

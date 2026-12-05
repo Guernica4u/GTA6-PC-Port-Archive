@@ -326,6 +326,19 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Cadence in ms between slices of an already-open time-sliced texture sweep
+/// (`VICTORY_SWEEP_BUDGET_MS`): 50 ms under VRAM pressure, 200 ms otherwise.
+fn sweep_lap_cadence_ms(emergency: bool) -> u64 {
+    if emergency { 50 } else { 200 }
+}
+
+/// Pure pre-check before probing live `vram_emergency()` (`QueryVideoMemoryInfo`)
+/// while a `RetireLap` is open: caps emergency probes to `<= 20 Hz` (`50 ms`
+/// minimum spacing) instead of querying DXGI on every submission.
+fn lap_may_probe_emergency(now: u64, last_probe: u64) -> bool {
+    now >= last_probe.saturating_add(50)
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -351,8 +364,77 @@ fn sweep_steps(all: bool) {
         [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OTHER_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static OTHER_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAP_EMG_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let spaced = 1000 / STEPS as u64;
+    if !all && crate::resource::sweep_budget_us().is_some() && crate::resource::lap_open() {
+        // Keep once-a-second non-texture maintenance running unconditionally on
+        // schedule while a budgeted multi-slice texture sweep lap is open (so
+        // staging reclaim and idle texture release are never starved under
+        // emergency), spacing non-texture steps so two never share a submit.
+        if now >= OTHER_AT.load(Ordering::Relaxed) + spaced {
+            let start = OTHER_STEP.load(Ordering::Relaxed) % (STEPS - 1);
+            for offset in 0..(STEPS - 1) {
+                let other_step = (start + offset) % (STEPS - 1);
+                let other_last = LAST[other_step].load(Ordering::Relaxed);
+                if now >= other_last + 1000
+                    && LAST[other_step]
+                        .compare_exchange(other_last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    OTHER_STEP.store(other_step + 1, Ordering::Relaxed);
+                    OTHER_AT.store(now, Ordering::Relaxed);
+                    let began = crate::clock::Instant::now();
+                    let _span = crate::timeline::span(NAMES[other_step]);
+                    match other_step {
+                        0 => {
+                            // The in-place probe and census, if asked for.
+                            #[cfg(feature = "diagnostics")]
+                            crate::book::check();
+                            crate::pool::room(host().and_then(|h| h.video_memory()));
+                        }
+                        1 => crate::pipeline::trim_library(),
+                        2 => crate::shadow::let_go_idle(),
+                        _ => crate::texture::let_go_idle(),
+                    }
+                    sweep_step_timed(NAMES[other_step], began.elapsed());
+                    return;
+                }
+            }
+        }
+        // Check the 50 ms floor and rate-cap `vram_emergency()` via `LAP_EMG_AT`
+        // BEFORE querying DXGI so non-emergency calls between `lap_at + 50` and
+        // `lap_at + 200` never hammer `QueryVideoMemoryInfo` on every submit.
+        let lap_at = LAP_AT.load(Ordering::Relaxed);
+        if !lap_may_probe_emergency(now, lap_at) {
+            return;
+        }
+        let lap_emg_at = LAP_EMG_AT.load(Ordering::Relaxed);
+        if !lap_may_probe_emergency(now, lap_emg_at)
+            || LAP_EMG_AT
+                .compare_exchange(lap_emg_at, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let lap_spaced = sweep_lap_cadence_ms(crate::resource::vram_emergency());
+        if now >= lap_at.saturating_add(lap_spaced)
+            && LAP_AT
+                .compare_exchange(lap_at, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            STEP_AT.store(now, Ordering::Relaxed);
+            LAST[STEPS - 1].store(now, Ordering::Relaxed);
+            let began = crate::clock::Instant::now();
+            let _span = crate::timeline::span(NAMES[STEPS - 1]);
+            crate::resource::let_go_idle();
+            sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
+        }
+        return;
+    }
     // A look at the textures for the card's memory spread over looks
     // (`resource::lap_open`) goes on at every other turn until it is done.
     static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -415,7 +497,12 @@ fn sweep_steps(all: bool) {
             1 => crate::pipeline::trim_library(),
             2 => crate::shadow::let_go_idle(),
             3 => crate::texture::let_go_idle(),
-            _ => crate::resource::let_go_idle(),
+            _ => {
+                crate::resource::let_go_idle();
+                if crate::resource::sweep_budget_us().is_some() && crate::resource::lap_open() {
+                    LAP_AT.store(now, Ordering::Relaxed);
+                }
+            }
         }
         sweep_step_timed(NAMES[step], began.elapsed());
         if !all {
@@ -1086,6 +1173,14 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sweep_lap_cadence_speeds_up_on_emergency() {
+        assert_eq!(super::sweep_lap_cadence_ms(false), 200);
+        assert_eq!(super::sweep_lap_cadence_ms(true), 50);
+        assert!(!super::lap_may_probe_emergency(1_049, 1_000));
+        assert!(super::lap_may_probe_emergency(1_050, 1_000));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]

@@ -2210,17 +2210,23 @@ static LAP: std::sync::Mutex<Option<(usize, Vec<Idle>)>> = std::sync::Mutex::new
 #[cfg(windows)]
 static LAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a look is half done (the sweep then comes back sooner).
+/// Whether a look (or budgeted retirement lap) is half done (the sweep then comes back sooner).
 #[cfg(windows)]
 pub(crate) fn lap_open() -> bool {
-    LAP_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+    use std::sync::atomic::Ordering::Relaxed;
+    LAP_OPEN.load(Relaxed) || RETIRE_OPEN.load(Relaxed)
 }
 
 #[cfg(windows)]
 fn end_lap() {
-    if lap_open() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if LAP_OPEN.load(Relaxed) {
         *LAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        LAP_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+        LAP_OPEN.store(false, Relaxed);
+    }
+    if RETIRE_OPEN.load(Relaxed) {
+        *RETIRE_LAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        RETIRE_OPEN.store(false, Relaxed);
     }
 }
 
@@ -2373,15 +2379,18 @@ fn pool_move_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
 }
 
+#[cfg(windows)]
 fn pool_move_bytes() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("VICTORY_POOL_MOVE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(128)
-            .clamp(8, 4096)
-    }) << 20
+    *MB.get_or_init(|| parse_pool_move_mb(std::env::var("VICTORY_POOL_MOVE_MB").ok().as_deref()))
+        << 20
+}
+
+#[cfg(any(windows, test))]
+fn parse_pool_move_mb(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(128)
+        .clamp(8, 4096)
 }
 
 /// Since the start: textures moved out of waited-out blocks ([`move_out`]), their bytes, passes.
@@ -2532,6 +2541,347 @@ fn take_idle(
     Some(host)
 }
 
+/// Parse optional per-slice wall-time cap for `let_go_idle()` in milliseconds
+/// (`VICTORY_SWEEP_BUDGET_MS`, e.g. `1.5`), clamped to `0.1..=50.0` ms.
+#[cfg(any(windows, test))]
+fn parse_sweep_budget_us(raw: Option<&str>) -> Option<u128> {
+    let ms = raw?.trim().parse::<f64>().ok()?;
+    if !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
+    Some((ms.clamp(0.1, 50.0) * 1000.0).round() as u128)
+}
+
+/// Per-slice wall-time cap for `let_go_idle()` (`VICTORY_SWEEP_BUDGET_MS`),
+/// opt-in (`None` = legacy unbounded sweep).
+#[cfg(windows)]
+pub(crate) fn sweep_budget_us() -> Option<u128> {
+    static BUDGET: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let us = parse_sweep_budget_us(std::env::var("VICTORY_SWEEP_BUDGET_MS").ok().as_deref());
+        if let Some(us) = us {
+            tracing::info!(
+                budget_ms = us as f64 / 1000.0,
+                "texture sweep wall-time cap enabled (VICTORY_SWEEP_BUDGET_MS)"
+            );
+        }
+        us
+    })
+}
+
+/// Whether VRAM is currently at or past the admission/emergency reclaim line.
+#[cfg(windows)]
+pub(crate) fn vram_emergency() -> bool {
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    !room(memory)
+        || memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget / 100 * 90)
+}
+
+/// Walks `set.range(*cursor..)` without cloning its keys, invoking `visit` on
+/// each element until `should_stop(visited)` returns `true` (after at least 1
+/// element so forward progress is guaranteed) or the set ends.
+/// Returns `true` if the sweep completed a full pass (resetting `*cursor = 0`),
+/// or `false` if paused mid-pass (storing the next resume address in `*cursor`).
+#[cfg(any(windows, test))]
+fn slice_btree_range(
+    set: &std::collections::BTreeSet<usize>,
+    cursor: &mut usize,
+    mut should_stop: impl FnMut(usize) -> bool,
+    mut visit: impl FnMut(usize),
+) -> bool {
+    for (visited, &at) in set.range(*cursor..).enumerate() {
+        if visited > 0 && should_stop(visited) {
+            *cursor = at;
+            return false;
+        }
+        visit(at);
+    }
+    *cursor = 0;
+    true
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetirePhase {
+    Emptied,
+    Unpooled,
+    Room,
+    MoveOut,
+}
+
+/// Maximum wall-clock lifetime of a single open [`RetireLap`] snapshot before
+/// unwinding and clearing `pool::drain(&[])` so stale block-fate snapshots
+/// cannot linger across multi-second streaming bursts.
+#[cfg(any(windows, test))]
+const RETIRE_LAP_MAX_AGE_LIMIT_MS: u64 = 4_000;
+
+#[cfg(any(windows, test))]
+fn retire_lap_expired(started_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(started_ms) >= RETIRE_LAP_MAX_AGE_LIMIT_MS
+}
+
+#[cfg(windows)]
+struct RetireLap {
+    started_ms: u64,
+    idle: Vec<Idle>,
+    fate: Vec<Fate>,
+    waited: Vec<usize>,
+    do_move_out: bool,
+    move_cursor: usize,
+    phase: RetirePhase,
+    cursor: usize,
+    idle_ms: u64,
+    room_ms: u64,
+    age: u64,
+    keep_back: u64,
+    keep_room: u64,
+    back: u64,
+    room: u64,
+    grace: u64,
+    went: u64,
+    bytes: u64,
+    first: Option<usize>,
+    emptied: u64,
+    waiting: u64,
+    looked: usize,
+    sorted: usize,
+}
+
+#[cfg(windows)]
+static RETIRE_LAP: std::sync::Mutex<Option<RetireLap>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+static RETIRE_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a retirement slice should pause to check/enforce its wall-time
+/// budget. Called for every visited candidate (including skipped entries) so
+/// non-matching lists cannot scan past `limit_us`.
+#[cfg(any(windows, test))]
+fn retire_slice_should_pause(visited: usize, elapsed_us: u128, limit_us: u128) -> bool {
+    visited > 0 && (visited & 15 == 0) && elapsed_us >= limit_us
+}
+
+/// Incremental scan of `sweep_members()` capped at `limit_us` per call
+/// (`VICTORY_SWEEP_BUDGET_MS`). Collects candidate pointers under
+/// `sweep_members()`, drops `sweep_members()`, and only then locks `r.host.made`
+/// (preserving strict lock ordering with `want_level()`, which locks `made`
+/// before `sweep_members()`).
+#[cfg(windows)]
+fn gather_lap_budgeted(
+    idle_ms: u64,
+    age: u64,
+    began: crate::clock::Instant,
+    limit_us: u128,
+) -> Option<Vec<Idle>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CHUNK: usize = 256;
+    const SCAN_MASK: usize = 63;
+    let mut lap = LAP.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, idle) = lap.get_or_insert_with(|| (0, Vec::new()));
+    let mut cursor = *from;
+    let mut stopped = None;
+    let mut candidates = Vec::with_capacity(CHUNK);
+    let mut processed_any = false;
+    loop {
+        candidates.clear();
+        let mut reached_end = true;
+        {
+            let members = sweep_members();
+            for (n, &at) in members.range(cursor..).enumerate() {
+                if n >= CHUNK
+                    || ((n & SCAN_MASK == SCAN_MASK) && began.elapsed().as_micros() >= limit_us)
+                {
+                    cursor = at;
+                    reached_end = false;
+                    break;
+                }
+                // SAFETY: caller holds `textures()`.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                {
+                    candidates.push(at);
+                }
+            }
+        }
+        for (idx, &at) in candidates.iter().enumerate() {
+            if (processed_any || idx > 0)
+                && (idx & 15 == 0)
+                && began.elapsed().as_micros() >= limit_us
+            {
+                stopped = Some(at);
+                break;
+            }
+            processed_any = true;
+            // SAFETY: caller still holds `textures()`.
+            let r = unsafe { &*(at as *const Resource) };
+            if crate::texture::host_wrote(at) {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if !sole_idle(r, &made, idle_ms) {
+                continue;
+            }
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let second = r.host.protect_to.load(Relaxed) > age;
+            let used = r.host.used.load(Relaxed);
+            idle.push(Idle {
+                order: (u64::from(second) << 32) | (used & 0xffff_ffff),
+                at,
+                bytes: host.bytes,
+                piece: host.piece,
+            });
+        }
+        if stopped.is_some() || reached_end {
+            break;
+        }
+        if began.elapsed().as_micros() >= limit_us {
+            stopped = Some(cursor);
+            break;
+        }
+    }
+    if let Some(next) = stopped {
+        *from = next;
+        LAP_OPEN.store(true, Relaxed);
+        None
+    } else {
+        LAP_OPEN.store(false, Relaxed);
+        Some(lap.take().map_or_else(Vec::new, |(_, v)| v))
+    }
+}
+
+/// Time-sliced, cursor-resumable version of [`move_out`] used when
+/// `VICTORY_SWEEP_BUDGET_MS` is active. Scans resident filled textures in
+/// `sweep_members()` in small chunks (dropping `sweep_members()` before
+/// locking `r.host.made`) and respects both the 1-second `VICTORY_POOL_MOVE_MB`
+/// byte cap and the per-slice wall-time `budget_us`.
+/// Returns `true` when finished for this sweep (either budget exhausted, rate
+/// limited, or reached end of table), or `false` if paused on wall-time cap.
+#[cfg(windows)]
+fn move_out_slice(
+    waited: &[usize],
+    all: &std::collections::BTreeSet<usize>,
+    cursor: &mut usize,
+    began: crate::clock::Instant,
+    budget_us: u128,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static WINDOW_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WINDOW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let budget = pool_move_bytes();
+    if now >= WINDOW_END.load(Relaxed) {
+        WINDOW_END.store(now + 1000, Relaxed);
+        WINDOW_BYTES.store(0, Relaxed);
+    }
+    let already = WINDOW_BYTES.load(Relaxed);
+    if already >= budget {
+        *cursor = 0;
+        return true;
+    }
+    let remaining = budget.saturating_sub(already);
+    const CHUNK: usize = 256;
+    let mut candidates = Vec::with_capacity(CHUNK);
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    let mut paused = false;
+    let mut cur = *cursor;
+    loop {
+        candidates.clear();
+        let mut reached_end = true;
+        {
+            let members = sweep_members();
+            for (k, &at) in members.range(cur..).enumerate() {
+                if k >= CHUNK {
+                    cur = at;
+                    reached_end = false;
+                    break;
+                }
+                candidates.push(at);
+            }
+        }
+        for (idx, &at) in candidates.iter().enumerate() {
+            if bytes >= remaining {
+                break;
+            }
+            if idx > 0 && (idx & 31 == 0) && began.elapsed().as_micros() >= budget_us {
+                cur = at;
+                paused = true;
+                break;
+            }
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: as in `take_idle` (the caller holds `textures()`).
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let Ok(mut made) = r.host.made.try_lock() else {
+                continue;
+            };
+            if r.host.copy_destination.load(Relaxed) {
+                continue;
+            }
+            let inside = made.as_ref().is_some_and(|(host, twin)| {
+                twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
+            });
+            if !inside {
+                continue;
+            }
+            crate::texture::unstage(at as This);
+            r.host.grown.store(true, Relaxed);
+            if let Some(old) = made.take() {
+                bytes += old.0.bytes;
+                if old.0.filled {
+                    sweep_members().remove(&at);
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+            }
+            n += 1;
+            starts.push(r.data() as u64);
+        }
+        if bytes >= remaining || paused || reached_end {
+            break;
+        }
+        if began.elapsed().as_micros() >= budget_us {
+            paused = true;
+            break;
+        }
+    }
+    if n > 0 {
+        WINDOW_BYTES.fetch_add(bytes, Relaxed);
+        MOVED[0].fetch_add(n, Relaxed);
+        MOVED[1].fetch_add(bytes, Relaxed);
+        let passes = MOVED[2].fetch_add(1, Relaxed) + 1;
+        crate::descriptor::host::moved(starts);
+        if passes == 1 || passes.is_multiple_of(10) {
+            tracing::info!(
+                frame = crate::frame::current(),
+                moved = n,
+                mb = bytes >> 20,
+                blocks = waited.len(),
+                total = MOVED[0].load(Relaxed),
+                total_mb = MOVED[1].load(Relaxed) >> 20,
+                given_back = crate::pool::drains()[3],
+                "texture pool: textures in use moved out of blocks being emptied (VICTORY_POOL_MOVE)"
+            );
+        }
+    }
+    if paused && bytes < remaining {
+        *cursor = cur;
+        false
+    } else {
+        *cursor = 0;
+        true
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2610,6 +2960,7 @@ pub(crate) fn let_go_idle() {
     let mut sorted = 0;
     let age = KINDS[3].load(Relaxed);
     let began = crate::clock::Instant::now();
+    let budget_us = sweep_budget_us();
     let all = textures();
     let mut gone = |host: std::sync::Arc<HostTexture>, at: usize, why: usize| {
         LET_GO_FOR[why].fetch_add(1, Relaxed);
@@ -2628,104 +2979,342 @@ pub(crate) fn let_go_idle() {
         // the next one at the next: a play has over 100,000.
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let part = if idle_ms < 60_000 { usize::MAX } else { PART };
-        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-        for at in all.range(from..).take(part).copied() {
-            looked += 1;
-            if part == PART {
-                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-            }
-            if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
-                gone(host, at, 2);
+        if let Some(limit_us) = budget_us {
+            let mut from = FROM.load(Relaxed);
+            slice_btree_range(
+                &all,
+                &mut from,
+                |n| (n & 63 == 0) && began.elapsed().as_micros() >= limit_us,
+                |at| {
+                    looked += 1;
+                    if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
+                        gone(host, at, 2);
+                    }
+                },
+            );
+            FROM.store(from, Relaxed);
+        } else {
+            let part = if idle_ms < 60_000 { usize::MAX } else { PART };
+            let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+            for at in all.range(from..).take(part).copied() {
+                looked += 1;
+                if part == PART {
+                    FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+                }
+                if let Some(host) = take_idle(at, idle_ms, age, &mut 0) {
+                    gone(host, at, 2);
+                }
             }
         }
     } else if lap_open() || !quiet(open && keep.room == 0) {
-        // The look at every texture that may go is spread over looks
-        // (`gather_lap`): ~60,000 of them took the submitting thread 25-66
-        // ms at once with the card at 87 % of its budget. Until the lap is
-        // done nothing is let go here.
-        let Some(mut idle) = gather_lap(idle_ms, age) else {
-            return lap_goes_on(began);
-        };
-        idle.sort_unstable_by_key(|i| i.order);
-        looked = idle.len();
-        sorted = idle.len();
-        waiting = idle.iter().map(|i| i.bytes).sum();
-        LET_GO_FOR[4].store(waiting, Relaxed);
-        let mut idle_in = vec![0u64; blocks.len()];
-        for piece in idle.iter().filter_map(|i| i.piece) {
-            if let Some(sum) = idle_in.get_mut(piece.block()) {
-                *sum += piece.bytes();
+        if let Some(limit_us) = budget_us {
+            let mut retire_guard = RETIRE_LAP.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = retire_guard.as_ref()
+                && retire_lap_expired(existing.started_ms, crate::host::now_ms())
+            {
+                *retire_guard = None;
+                RETIRE_OPEN.store(false, Relaxed);
+                crate::pool::drain(&[]);
             }
-        }
-        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
-        emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
-        let draining: Vec<usize> = (0..blocks.len())
-            .filter(|&block| fate[block] != Fate::Kept)
-            .collect();
-        crate::pool::drain(&draining);
-        let fate_of = |i: &Idle| {
-            i.piece
-                .and_then(|p| fate.get(p.block()).copied())
-                .unwrap_or(Fate::Kept)
-        };
-        for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
-            if !all.contains(&i.at) {
-                continue;
+            if retire_guard.is_none() {
+                let Some(mut idle) = gather_lap_budgeted(idle_ms, age, began, limit_us) else {
+                    drop(retire_guard);
+                    drop(all);
+                    return lap_goes_on(began);
+                };
+                idle.retain(|i| all.contains(&i.at));
+                idle.sort_unstable_by_key(|i| i.order);
+                let init_looked = idle.len();
+                let init_sorted = idle.len();
+                let init_waiting: u64 = idle.iter().map(|i| i.bytes).sum();
+                LET_GO_FOR[4].store(init_waiting, Relaxed);
+                let mut idle_in = vec![0u64; blocks.len()];
+                for piece in idle.iter().filter_map(|i| i.piece) {
+                    if let Some(sum) = idle_in.get_mut(piece.block()) {
+                        *sum += piece.bytes();
+                    }
+                }
+                let (fate, init_back) = block_fates(&blocks, &idle_in, keep.back);
+                let init_emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
+                let draining: Vec<usize> = (0..blocks.len())
+                    .filter(|&block| fate[block] != Fate::Kept)
+                    .collect();
+                crate::pool::drain(&draining);
+                let grace = if open
+                    && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * 90)
+                {
+                    KINDS[1].load(Relaxed) / 4
+                } else {
+                    0
+                };
+                let do_move_out = pool_move_on()
+                    && (!open
+                        || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90));
+                let waited: Vec<usize> = if do_move_out {
+                    (0..blocks.len())
+                        .filter(|&b| fate[b] == Fate::WaitedOut)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                *retire_guard = Some(RetireLap {
+                    started_ms: crate::host::now_ms(),
+                    idle,
+                    fate,
+                    waited,
+                    do_move_out,
+                    move_cursor: 0,
+                    phase: RetirePhase::Emptied,
+                    cursor: 0,
+                    idle_ms,
+                    room_ms: keep.room_ms,
+                    age,
+                    keep_back: keep.back,
+                    keep_room: keep.room,
+                    back: init_back,
+                    room: 0,
+                    grace,
+                    went: 0,
+                    bytes: 0,
+                    first: None,
+                    emptied: init_emptied,
+                    waiting: init_waiting,
+                    looked: init_looked,
+                    sorted: init_sorted,
+                });
+                RETIRE_OPEN.store(true, Relaxed);
+                if began.elapsed().as_micros() >= limit_us {
+                    drop(retire_guard);
+                    drop(all);
+                    return lap_goes_on(began);
+                }
             }
-            if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
-                gone(host, i.at, 0);
+            let lap = retire_guard.as_mut().unwrap();
+            let mut paused = false;
+            let mut slice_work = 0usize;
+            // Across slices of an open lap, `fate`/`waited` stay pinned to the
+            // lap's snapshot; `take_idle()` re-checks live idleness and
+            // `move_out_slice()` enforces the byte cap if pool blocks shift.
+            while !paused {
+                match lap.phase {
+                    RetirePhase::Emptied => {
+                        while lap.cursor < lap.idle.len() {
+                            if retire_slice_should_pause(
+                                slice_work,
+                                began.elapsed().as_micros(),
+                                limit_us,
+                            ) {
+                                paused = true;
+                                break;
+                            }
+                            let i = &lap.idle[lap.cursor];
+                            lap.cursor += 1;
+                            slice_work += 1;
+                            let f = i
+                                .piece
+                                .and_then(|p| lap.fate.get(p.block()).copied())
+                                .unwrap_or(Fate::Kept);
+                            if f != Fate::Emptied || !all.contains(&i.at) {
+                                continue;
+                            }
+                            if let Some(host) = take_idle(i.at, lap.idle_ms, lap.age, &mut 0) {
+                                let cost = gone(host, i.at, 0);
+                                lap.went += 1;
+                                lap.bytes += cost;
+                                lap.first.get_or_insert(i.at);
+                            }
+                        }
+                        if !paused {
+                            lap.phase = RetirePhase::Unpooled;
+                            lap.cursor = 0;
+                        }
+                    }
+                    RetirePhase::Unpooled => {
+                        while lap.cursor < lap.idle.len() && lap.back < lap.keep_back {
+                            if retire_slice_should_pause(
+                                slice_work,
+                                began.elapsed().as_micros(),
+                                limit_us,
+                            ) {
+                                paused = true;
+                                break;
+                            }
+                            let i = &lap.idle[lap.cursor];
+                            lap.cursor += 1;
+                            slice_work += 1;
+                            if i.piece.is_some() || !all.contains(&i.at) {
+                                continue;
+                            }
+                            if let Some(host) = take_idle(i.at, lap.idle_ms, lap.age, &mut 0) {
+                                let cost = gone(host, i.at, 0);
+                                lap.back += cost;
+                                lap.went += 1;
+                                lap.bytes += cost;
+                                lap.first.get_or_insert(i.at);
+                            }
+                        }
+                        if !paused {
+                            lap.phase = RetirePhase::Room;
+                            lap.cursor = 0;
+                        }
+                    }
+                    RetirePhase::Room => {
+                        while lap.cursor < lap.idle.len() && lap.room < lap.keep_room {
+                            if retire_slice_should_pause(
+                                slice_work,
+                                began.elapsed().as_micros(),
+                                limit_us,
+                            ) {
+                                paused = true;
+                                break;
+                            }
+                            let i = &lap.idle[lap.cursor];
+                            lap.cursor += 1;
+                            slice_work += 1;
+                            let f = i
+                                .piece
+                                .and_then(|p| lap.fate.get(p.block()).copied())
+                                .unwrap_or(Fate::Kept);
+                            if f != Fate::Kept || !all.contains(&i.at) {
+                                continue;
+                            }
+                            if let Some(host) =
+                                take_idle(i.at, lap.room_ms, lap.age, &mut lap.grace)
+                            {
+                                let cost = gone(host, i.at, 2);
+                                lap.room += cost;
+                                lap.went += 1;
+                                lap.bytes += cost;
+                                lap.first.get_or_insert(i.at);
+                            }
+                        }
+                        if !paused {
+                            lap.phase = RetirePhase::MoveOut;
+                            lap.cursor = 0;
+                        }
+                    }
+                    RetirePhase::MoveOut => {
+                        if lap.do_move_out
+                            && !lap.waited.is_empty()
+                            && !move_out_slice(
+                                &lap.waited,
+                                &all,
+                                &mut lap.move_cursor,
+                                began,
+                                limit_us,
+                            )
+                        {
+                            paused = true;
+                            break;
+                        }
+                        break;
+                    }
+                }
             }
-        }
-        for i in idle.iter().filter(|i| i.piece.is_none()) {
-            if back >= keep.back {
-                break;
+            if paused {
+                drop(retire_guard);
+                drop(all);
+                return lap_goes_on(began);
             }
-            if !all.contains(&i.at) {
-                continue;
-            }
-            if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
-                back += gone(host, i.at, 0);
-            }
-        }
-        // Reserve-driven trimming may start while admissions are still open.
-        // Give quickly reused contents one further turn only with real and
-        // policy headroom. At a closed admission line all unpinned entries
-        // remain candidates in cold -> refault order. Never pin a new byte.
-        let mut grace = if open && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * 90)
-        {
-            KINDS[1].load(Relaxed) / 4
+            let finished = retire_guard.take().unwrap();
+            RETIRE_OPEN.store(false, Relaxed);
+            drop(retire_guard);
+            went = finished.went;
+            bytes = finished.bytes;
+            first = finished.first;
+            emptied = finished.emptied;
+            waiting = finished.waiting;
+            looked = finished.looked;
+            sorted = finished.sorted;
+            QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
         } else {
-            0
-        };
-        let mut room = 0u64;
-        for i in idle.iter().filter(|i| fate_of(i) == Fate::Kept) {
-            if room >= keep.room {
-                break;
+            // The look at every texture that may go is spread over looks
+            // (`gather_lap`): ~60,000 of them took the submitting thread 25-66
+            // ms at once with the card at 87 % of its budget. Until the lap is
+            // done nothing is let go here.
+            let Some(mut idle) = gather_lap(idle_ms, age) else {
+                return lap_goes_on(began);
+            };
+            idle.sort_unstable_by_key(|i| i.order);
+            looked = idle.len();
+            sorted = idle.len();
+            waiting = idle.iter().map(|i| i.bytes).sum();
+            LET_GO_FOR[4].store(waiting, Relaxed);
+            let mut idle_in = vec![0u64; blocks.len()];
+            for piece in idle.iter().filter_map(|i| i.piece) {
+                if let Some(sum) = idle_in.get_mut(piece.block()) {
+                    *sum += piece.bytes();
+                }
             }
-            // For room, only what was idle as long as the textures' own
-            // share of the card asks (`host::vram_plan`): the list is in
-            // the order of the last use, the longest idle first.
-            if !all.contains(&i.at) {
-                continue;
-            }
-            if let Some(host) = take_idle(i.at, keep.room_ms, age, &mut grace) {
-                room += gone(host, i.at, 2);
-            }
-        }
-        // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
-        // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
-        if pool_move_on()
-            && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
-        {
-            let waited: Vec<usize> = (0..blocks.len())
-                .filter(|&b| fate[b] == Fate::WaitedOut)
+            let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+            emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
+            let draining: Vec<usize> = (0..blocks.len())
+                .filter(|&block| fate[block] != Fate::Kept)
                 .collect();
-            if !waited.is_empty() {
-                move_out(&waited, &all);
+            crate::pool::drain(&draining);
+            let fate_of = |i: &Idle| {
+                i.piece
+                    .and_then(|p| fate.get(p.block()).copied())
+                    .unwrap_or(Fate::Kept)
+            };
+            for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
+                if !all.contains(&i.at) {
+                    continue;
+                }
+                if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
+                    gone(host, i.at, 0);
+                }
             }
+            for i in idle.iter().filter(|i| i.piece.is_none()) {
+                if back >= keep.back {
+                    break;
+                }
+                if !all.contains(&i.at) {
+                    continue;
+                }
+                if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
+                    back += gone(host, i.at, 0);
+                }
+            }
+            // Reserve-driven trimming may start while admissions are still open.
+            // Give quickly reused contents one further turn only with real and
+            // policy headroom. At a closed admission line all unpinned entries
+            // remain candidates in cold -> refault order. Never pin a new byte.
+            let mut grace =
+                if open && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * 90) {
+                    KINDS[1].load(Relaxed) / 4
+                } else {
+                    0
+                };
+            let mut room = 0u64;
+            for i in idle.iter().filter(|i| fate_of(i) == Fate::Kept) {
+                if room >= keep.room {
+                    break;
+                }
+                // For room, only what was idle as long as the textures' own
+                // share of the card asks (`host::vram_plan`): the list is in
+                // the order of the last use, the longest idle first.
+                if !all.contains(&i.at) {
+                    continue;
+                }
+                if let Some(host) = take_idle(i.at, keep.room_ms, age, &mut grace) {
+                    room += gone(host, i.at, 2);
+                }
+            }
+            // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
+            // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
+            if pool_move_on()
+                && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
+            {
+                let waited: Vec<usize> = (0..blocks.len())
+                    .filter(|&b| fate[b] == Fate::WaitedOut)
+                    .collect();
+                if !waited.is_empty() {
+                    move_out(&waited, &all);
+                }
+            }
+            QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
         }
-        QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
     }
     drop(all);
     if let Some(start) = measured {
@@ -6058,5 +6647,64 @@ float4 lit() : SV_Target { return 1.0; }
         // Non-alias copy targets keep main's exact behavior.
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
+    }
+
+    #[test]
+    fn resumable_sweep_slicing_visits_every_key_once_and_wraps() {
+        let mut set: std::collections::BTreeSet<usize> = (1..=25).map(|i| i * 64).collect();
+        let mut cursor = 0usize;
+        let mut seen = Vec::new();
+        let mut slices = 0usize;
+        loop {
+            slices += 1;
+            let done = slice_btree_range(&set, &mut cursor, |n| n >= 6, |at| seen.push(at));
+            if slices == 2 {
+                // Simulate concurrent eviction/insertion between slices.
+                set.remove(&(15 * 64));
+                set.insert(26 * 64);
+            }
+            if done {
+                break;
+            }
+            assert!(cursor > 0, "paused slice must store a non-zero resume cursor");
+        }
+        assert_eq!(cursor, 0, "completed pass resets cursor to 0");
+        assert!(slices >= 4, "25 keys at 6/slice requires multiple slices");
+        let expected: Vec<usize> = set.iter().copied().collect();
+        assert_eq!(seen, expected, "every surviving key visited exactly once in order");
+
+        // Skipped retirement candidates must still advance the budget check.
+        let mut paused_at = None;
+        for idx in 0..64usize {
+            if retire_slice_should_pause(idx, 2_000, 1_500) {
+                paused_at = Some(idx);
+                break;
+            }
+        }
+        assert_eq!(paused_at, Some(16));
+        assert!(!retire_slice_should_pause(16, 1_499, 1_500));
+        assert!(!retire_slice_should_pause(0, 9_999, 1_500));
+
+        // Open RetireLap age bound unwinds stale snapshots at 4,000 ms.
+        assert!(!retire_lap_expired(1_000, 1_000));
+        assert!(!retire_lap_expired(1_000, 4_999));
+        assert!(retire_lap_expired(1_000, 5_000));
+    }
+
+    #[test]
+    fn sweep_budget_and_pool_move_mb_parsing() {
+        assert_eq!(parse_sweep_budget_us(None), None);
+        assert_eq!(parse_sweep_budget_us(Some("")), None);
+        assert_eq!(parse_sweep_budget_us(Some("0")), None);
+        assert_eq!(parse_sweep_budget_us(Some("-1.0")), None);
+        assert_eq!(parse_sweep_budget_us(Some("1.5")), Some(1_500));
+        assert_eq!(parse_sweep_budget_us(Some("0.01")), Some(100));
+        assert_eq!(parse_sweep_budget_us(Some("200")), Some(50_000));
+        assert_eq!(parse_pool_move_mb(None), 128);
+        assert_eq!(parse_pool_move_mb(Some("16")), 16);
+        assert_eq!(parse_pool_move_mb(Some("32")), 32);
+        assert_eq!(parse_pool_move_mb(Some("128")), 128);
+        assert_eq!(parse_pool_move_mb(Some("2")), 8);
+        assert_eq!(parse_pool_move_mb(Some("9999")), 4096);
     }
 }
