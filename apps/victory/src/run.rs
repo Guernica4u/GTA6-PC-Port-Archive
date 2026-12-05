@@ -109,7 +109,7 @@ fn use_fsr(
         preset = preset.name(),
         expected_render = ?preset.render_size_for([output.0, output.1]),
         output = ?[output.0, output.1],
-        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S); the scene sides are multiples of VICTORY_FFX_RENDER_ALIGN"
+        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S); the scene sides are made multiples of VICTORY_FFX_RENDER_ALIGN when it is set"
     );
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
