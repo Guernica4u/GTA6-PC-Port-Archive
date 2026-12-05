@@ -41,6 +41,12 @@ pub fn is_enabled() -> bool {
     enabled()
 }
 
+/// Whether a card for an achievement just reached is on the picture
+/// (`crate::achieve`); the title keeps its input.
+pub(crate) fn achievement_shown() -> bool {
+    enabled() && crate::achieve::toast_active()
+}
+
 /// The overlay's settings kept from run to run: `key=value` lines in
 /// `%LOCALAPPDATA%\revictory\overlay.txt`.
 fn settings_file() -> Option<std::path::PathBuf> {

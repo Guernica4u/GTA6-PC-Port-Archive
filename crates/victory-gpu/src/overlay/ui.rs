@@ -330,26 +330,29 @@ pub(crate) enum Tab {
     Display,
     Graphics,
     Overlay,
+    Achievements,
     Cheats,
     Tunables,
     Dev,
 }
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 7] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
+    (Tab::Achievements, "Achievements"),
     (Tab::Cheats, "Cheats"),
     (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
 ];
 
-/// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`), plus opt-in
-/// `Cheats` and Dev (`Tunables`, `Dev`) tabs.
+/// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`, `Achievements`),
+/// plus opt-in `Cheats` and Dev (`Tunables`, `Dev`) tabs.
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
     let dev = crate::live::DEV_MODE.get();
     TABS.into_iter().filter(move |(t, _)| match t {
+        Tab::Achievements => crate::achieve::enabled(),
         Tab::Cheats => cheats,
         Tab::Tunables | Tab::Dev => dev,
         _ => true,
@@ -1763,6 +1766,46 @@ pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
         });
 }
 
+/// An achievement just reached (`crate::achieve`): a card at the top right of
+/// the picture for a few seconds, its chime already played.
+pub(crate) fn achievement_toast(ctx: &egui::Context) {
+    let Some(toast) = crate::achieve::toast() else { return };
+    let entry = &toast.entry;
+    let width = if entry.platinum { 430.0 } else { 370.0 };
+    egui::Area::new(egui::Id::new("victory achievement"))
+        .anchor(Align2::RIGHT_TOP, vec2(-18.0, 18.0))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let resp = egui::Frame::new()
+                .fill(GLASS_PANEL)
+                .stroke(Stroke::new(1.0f32, ROSE_BORDER))
+                .corner_radius(2.0)
+                .inner_margin(Margin { left: 13, right: 12, top: 9, bottom: 9 })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                    ui.horizontal(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(vec2(3.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(mark, 0.0, ROSE);
+                        let heading = if entry.platinum { "PLATINUM · EVERY ACHIEVEMENT" } else { "ACHIEVEMENT UNLOCKED" };
+                        ui.label(RichText::new(heading).size(9.5).strong().monospace().color(ROSE_TEXT));
+                        if !entry.platinum && entry.points > 0 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{} PTS", entry.points)).size(9.5).strong().monospace().color(ROSE_TEXT));
+                            });
+                        }
+                    });
+                    ui.label(RichText::new(&entry.name).size(14.0).strong().color(TEXT));
+                    if !entry.about.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&entry.about).size(10.5).color(DIM)).wrap());
+                    }
+                })
+                .response;
+            ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(2.0, resp.rect.height())), 0.0, ROSE);
+        });
+}
+
 // ============================================================================
 // Live Entry Row Helper
 // ============================================================================
@@ -2487,6 +2530,75 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 menu is open", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 menu", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev & Tunables tabs (telemetry, tools & live tunables)", DIM)), inspector);
+}
+
+// ============================================================================
+// Tab 4: Achievements (kept on this PC from the title's own updates)
+// ============================================================================
+
+/// The achievements the title sent, kept on this PC (`crate::achieve`): what
+/// was unlocked when, and what is left. The names, the points and the
+/// descriptions are the service's, so they come from the player's own
+/// `achievements-list.txt` when there is one; none ships here.
+fn achievements_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    let list = crate::achieve::all();
+    let (got, total, points, most) = crate::achieve::totals();
+    section_label(ui, "Achievements Kept on This PC");
+    egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let colour = if total > 0 && got == total { ROSE } else { TEXT };
+            kv(ui, "Unlocked", format!("{got} of {total}"), colour);
+            kv(ui, "Points", format!("{points} of {most}"), TEXT);
+            ui.label(
+                RichText::new(
+                    "Kept in %LOCALAPPDATA%\\revictory\\achievements.txt. Names and points come from \
+                     achievements-list.txt beside it (none ships with ReVIctory).",
+                )
+                .size(10.0)
+                .color(FAINT),
+            );
+        });
+    if list.is_empty() {
+        ui.add_space(4.0);
+        note(
+            ui,
+            "No achievements yet: each one the game unlocks appears here, with a card and a chime \
+             at the moment it is reached.",
+            DIM,
+        );
+        return;
+    }
+    section_label(ui, "The List");
+    for (entry, at) in &list {
+        let key = format!("achievements.{}", entry.id);
+        let label = format!("{}  {}", if at.is_some() { "★" } else { "☆" }, entry.name);
+        let subtitle = if entry.about.is_empty() { "No description on this PC".to_owned() } else { entry.about.clone() };
+        let points = (entry.points > 0).then(|| format!("{} PTS", entry.points));
+        let date = at.map(crate::achieve::format_date).unwrap_or_else(|| "—".to_owned());
+        let earned = at.is_some();
+        let active = glass_row(
+            ui,
+            state,
+            &key,
+            &label,
+            Some((subtitle.as_str(), if earned { DIM } else { FAINT })),
+            points.as_deref().map(|p| (p, ROSE_SOFT, ROSE)),
+            false,
+            |ui| {
+                ui.label(RichText::new(&date).size(10.0).monospace().color(if earned { ROSE_TEXT } else { FAINT }));
+            },
+        );
+        if active {
+            let when = if earned { format!("Unlocked on {date}.") } else { "Not unlocked yet.".to_owned() };
+            *inspector = InspectorInfo { title: entry.name.clone(), body: format!("{subtitle} {when}"), reset_entry: None };
+        }
+    }
 }
 
 // ============================================================================
@@ -4606,6 +4718,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                         Tab::Display => display_tab(ui, stats, state, &mut inspector),
                         Tab::Graphics => graphics_tab(ui, state, &mut inspector),
                         Tab::Overlay => overlay_tab(ui, state, &mut inspector),
+                        Tab::Achievements => achievements_tab(ui, state, &mut inspector),
                         Tab::Cheats => cheats_tab(ui, state, &mut inspector),
                         Tab::Tunables => tunables_tab(ui, state, &mut inspector),
                         Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
@@ -5008,6 +5121,7 @@ pub(crate) mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut insp = InspectorInfo::default();
                 let mut actions = Vec::new();
+                achievements_tab(ui, &mut state, &mut insp);
                 cheats_tab(ui, &mut state, &mut insp);
                 tunables_tab(ui, &mut state, &mut insp);
                 dev_tab(ui, &stats, &mut actions, &mut state, true, &mut insp);
@@ -5015,6 +5129,7 @@ pub(crate) mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
     }

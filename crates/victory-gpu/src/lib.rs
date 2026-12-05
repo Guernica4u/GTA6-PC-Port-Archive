@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
+pub mod achieve;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;

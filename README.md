@@ -225,6 +225,7 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
 
 ---
 
@@ -276,6 +277,15 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 | **Cheats** | Opt-in story-mode tools (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
 
 Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
+
+**Achievements are kept on this PC.** When the title reports one reached — its
+`achievements.xboxlive.com` update, whose token this layer answers offline — ReVIctory stores
+it in `%LOCALAPPDATA%\revictory\achievements.txt`, shows a card with a chime at that moment,
+and lists it under the F1 menu's **Achievements** tab. Nothing goes to any service and no
+achievement list ships with ReVIctory: the names, points and descriptions come from your own
+`achievements-list.txt` beside that file when you put one there (`<id>\t<points>\t<flags>\t<name>\t<about>` per line;
+the `sixmoon` layer's seven-field file is read too). `VICTORY_ACHIEVEMENTS=0` turns it off,
+and `VICTORY_ACHIEVEMENT_SOUND=0` keeps it silent.
 
 ---
 
