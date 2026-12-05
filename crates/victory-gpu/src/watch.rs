@@ -1040,7 +1040,7 @@ fn watch_reservation_cut(
 ) -> Option<usize> {
     let first = pieces.first()?.0;
     let (_, &end) = hints.range(..=first).next_back()?;
-    if first >= end {
+    if first >= end || pieces.last()?.0 < end {
         return None;
     }
     // A piece crossing the boundary still takes the existing fallback.
@@ -1080,9 +1080,14 @@ fn ask_run_with(
     // recursive stack when many small, adjacent reservations are known.
     let mut pending = Vec::new();
     let mut current = pieces;
+    let mut check_hint = true;
     loop {
         if current.len() >= 2 {
-            let cut = hint(current).filter(|&cut| cut > 0 && cut < current.len());
+            let cut = if check_hint {
+                hint(current).filter(|&cut| cut > 0 && cut < current.len())
+            } else {
+                None
+            };
             let mut split = true;
             if cut.is_none() {
                 let first = current[0].0;
@@ -1095,13 +1100,18 @@ fn ask_run_with(
             }
             if split {
                 let (a, b) = current.split_at(cut.unwrap_or(current.len() / 2));
-                pending.push(b);
+                pending.push((b, check_hint));
                 current = a;
+                // A known cut puts all left starts in the same reservation.
+                // Its kernel query (and any fallback subdivisions) need no
+                // repeated reservation lookup. Hints never certify success.
+                check_hint &= cut.is_none();
                 continue;
             }
         }
-        let Some(next) = pending.pop() else { break };
+        let Some((next, check)) = pending.pop() else { break };
         current = next;
+        check_hint = check;
     }
 }
 
@@ -3312,6 +3322,22 @@ mod tests {
         assert_eq!(a.0, b.0);
         assert_eq!(a.1, b.1);
         assert_eq!((a.2, b.2), (7, 4));
+        let hints = BTreeMap::from([(0, 16), (16, 32), (32, 48), (48, 64)]);
+        let pieces: Vec<_> = (0..64).step_by(2).map(|p| (p, p + 1)).collect();
+        let mut calls = 0;
+        let mut asked = Vec::new();
+        let mut written = Vec::new();
+        ask_run_with(&pieces, &mut asked, &mut written,
+            &mut |first, last| {
+                let (_, &end) = hints.range(..=first).next_back()?;
+                (last <= end).then(Vec::new)
+            },
+            &mut |pieces| {
+                calls += 1;
+                watch_reservation_cut(pieces, &hints)
+            });
+        assert_eq!(calls, 4, "one lookup per reservation, not per subtree");
+        assert_eq!(asked, a.0);
         let mut hints = BTreeMap::from([(10, 20), (20, 30), (40, 50)]);
         remove_watch_hints(&mut hints, 15, 21);
         assert_eq!(hints, BTreeMap::from([(40, 50)]));
