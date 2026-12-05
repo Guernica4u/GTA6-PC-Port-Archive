@@ -956,18 +956,6 @@ impl Recording {
         }
     }
 
-    /// Waits for translator threads to finish this recording without running
-    /// translation on the calling thread (safe on the title thread at `Present`
-    /// without touching lane-0 / title-thread TLS or risking re-entrant drain).
-    pub(crate) fn wait_passive(&self) {
-        while !self.done() {
-            let inner = held(&self.inner);
-            if !self.done() {
-                drop(self.moved.wait(inner).unwrap_or_else(|e| e.into_inner()));
-            }
-        }
-    }
-
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
@@ -1209,48 +1197,10 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
-/// Whether `Present` waits for the frame's submitted thin recordings to finish
-/// translating before returning to the title (`VICTORY_THIN_FINISH_AT_PRESENT`,
-/// on; `0` disables). Prevents the next frame from overwriting title descriptor
-/// slots before `VICTORY_SNAPSHOT_UAV_TABLES` / thin translators read them,
-/// without blocking on `victory-submit` or the GPU (unlike `VICTORY_SUBMIT_FRAMES=0`).
-fn finish_at_present() -> bool {
-    crate::toggled!("VICTORY_THIN_FINISH_AT_PRESENT")
-}
-
-/// Submitted recordings not yet confirmed translated before the frame's `Present`.
-static FRAME_SUBMITTED: Mutex<Vec<Arc<Recording>>> = Mutex::new(Vec::new());
-/// Since the last line: recordings waited for at `Present` and microseconds spent waiting.
-static PRESENT_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Waits for all thin recordings submitted so far to finish translating
-/// (called at `Present` before the title begins recording the next frame).
-pub(crate) fn wait_submitted() {
-    if !on() || !finish_at_present() {
-        return;
-    }
-    let pending = std::mem::take(&mut *held(&FRAME_SUBMITTED));
-    if pending.is_empty() {
-        return;
-    }
-    let began = std::time::Instant::now();
-    let mut waited = 0u64;
-    for r in pending {
-        if !r.done() {
-            waited += 1;
-            r.wait_passive();
-        }
-    }
-    if waited > 0 {
-        PRESENT_WAIT[0].fetch_add(waited, Relaxed);
-        PRESENT_WAIT[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-    }
-}
-
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    let out: Arc<[Arc<Recording>]> = lists
+    lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -1277,16 +1227,7 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             }
             recording
         })
-        .collect();
-    if finish_at_present() && out.iter().any(|r| !r.done()) {
-        let mut pending = held(&FRAME_SUBMITTED);
-        for r in out.iter() {
-            if !r.done() {
-                pending.push(r.clone());
-            }
-        }
-    }
-    out
+        .collect()
 }
 
 /// For the frame-rate line.
@@ -1297,12 +1238,10 @@ pub(crate) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
     let queued = [QUEUED[0].swap(0, Relaxed), QUEUED[1].swap(0, Relaxed), QUEUED[2].swap(0, Relaxed)];
-    let present_wait = [PRESENT_WAIT[0].swap(0, Relaxed), PRESENT_WAIT[1].swap(0, Relaxed)];
     let longest = std::mem::take(&mut *held(&LONGEST));
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
          submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         present translation wait (VICTORY_THIN_FINISH_AT_PRESENT={}): {:.1} lists in {:.2} ms; \
          of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end; {} pieces, at most {} queued behind its thread, {} pieces taken with {} or more behind, from piece {}), \
          {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; split check (VICTORY_THIN_SPLIT_CHECK): {}; split (VICTORY_THIN_SPLIT): {}; \
          on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
@@ -1319,9 +1258,6 @@ pub(crate) fn line(frames: f64) {
         late[1] as f64 / 1000.0 / frames,
         late[2] as f64 / 1000.0,
         HURRIED.swap(0, Relaxed) as f64 / frames,
-        if finish_at_present() { "on" } else { "off" },
-        present_wait[0] as f64 / frames,
-        present_wait[1] as f64 / 1000.0 / frames,
         queued[1] as f64 / 1000.0 / frames,
         queued[2] as f64 / 1000.0,
         longest.busy as f64 / 1000.0,
@@ -2111,23 +2047,5 @@ mod tests {
             f2.fetch_add(10, Relaxed);
         });
         assert_eq!(fired.load(Relaxed), 11);
-    }
-
-    #[test]
-    fn wait_passive_unblocks_when_recording_completes() {
-        let rec = Arc::new(Recording::new(0));
-        let waiter = rec.clone();
-        let handle = std::thread::spawn(move || {
-            waiter.wait_passive();
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        {
-            let mut inner = held(&rec.inner);
-            inner.closed = true;
-            rec.done.store(true, Release);
-            rec.moved.notify_all();
-        }
-        handle.join().expect("wait_passive must unblock once recording completes");
-        assert!(rec.done());
     }
 }

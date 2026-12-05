@@ -1287,6 +1287,463 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
         });
 }
 
+/// Draws crisp text with a dark outline and subtle drop shadow matching the
+/// in-game HUD typography (e.g. cash readout and map clock).
+fn draw_outlined_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    outline: Color32,
+    offset: f32,
+) {
+    for (dx, dy) in [
+        (-offset, 0.0),
+        (offset, 0.0),
+        (0.0, -offset),
+        (0.0, offset),
+        (-offset * 0.72, -offset * 0.72),
+        (offset * 0.72, -offset * 0.72),
+        (-offset * 0.72, offset * 0.72),
+        (offset * 0.72, offset * 0.72),
+        (0.0, offset * 1.45),
+    ] {
+        painter.text(pos + vec2(dx, dy), align, text, font.clone(), outline);
+    }
+    painter.text(pos, align, text, font, color);
+}
+
+/// Appends a filled circular arc band (`r_inner..r_outer`) from `a0` to `a1`
+/// radians (screen coords: `0` = right, `+PI/2` = down, clockwise).
+fn paint_arc_band(
+    painter: &egui::Painter,
+    center: Pos2,
+    r_inner: f32,
+    r_outer: f32,
+    a0: f32,
+    a1: f32,
+    steps: usize,
+    color: Color32,
+) {
+    if steps == 0 || (a1 - a0).abs() < 1e-4 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    for i in 0..=steps {
+        let f = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * f;
+        let (sin, cos) = a.sin_cos();
+        let p_in = pos2(center.x + cos * r_inner, center.y + sin * r_inner);
+        let p_out = pos2(center.x + cos * r_outer, center.y + sin * r_outer);
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(p_in, color);
+        mesh.colored_vertex(p_out, color);
+        if i > 0 {
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base + 1, base);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Draws a smooth circular arc stroke from `a0` to `a1` radians.
+fn paint_arc_stroke(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    a0: f32,
+    a1: f32,
+    steps: usize,
+    stroke: Stroke,
+) {
+    if steps == 0 || (a1 - a0).abs() < 1e-4 {
+        return;
+    }
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let f = i as f32 / steps as f32;
+            let a = a0 + (a1 - a0) * f;
+            let (sin, cos) = a.sin_cos();
+            pos2(center.x + cos * radius, center.y + sin * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Renders the bottom-right frameless circular open-arc Vehicle Speedometer HUD
+/// (Forza-style open-arc tachometer + game HUD palette: dark charcoal medallions,
+/// Vice Mint `#68F0D4`, Vice Pastel Pink `#F5A2C2`, Vice Hot Pink `#F04480`, and
+/// bold black-outlined white speed numerals). Only invoked when the F1 toggle is
+/// enabled AND the player is currently seated inside a vehicle.
+pub(crate) fn vehicle_speedo(ctx: &egui::Context, t: &super::feed::VehicleTelemetry, metric: bool) {
+    let opacity = crate::live::HUD_OPACITY.get().clamp(0.30, 1.0);
+    let alpha = |a: f32| (a * opacity).clamp(0.0, 1.0);
+
+    // Game HUD color tokens (matched to status bars, medallions & map icons)
+    let hud_outline = rgba_f(16, 18, 24, alpha(0.95));
+    let hud_medallion = rgba_f(34, 36, 44, alpha(0.92));
+    let hud_mint = rgba_f(104, 240, 212, alpha(1.0));
+    let hud_mint_soft = rgba_f(104, 240, 212, alpha(0.32));
+    let hud_pastel_pink = rgba_f(245, 162, 194, alpha(1.0));
+    let hud_hot_pink = rgba_f(240, 68, 128, alpha(1.0));
+    let hud_white = rgba_f(250, 251, 253, alpha(1.0));
+    let hud_white_dim = rgba_f(220, 224, 234, alpha(0.34));
+    let hud_muted = rgba_f(198, 204, 216, alpha(0.76));
+
+    let speed = if metric { t.speed_mps * 3.6 } else { t.speed_mps * 2.236_936_3 };
+    let speed_disp = speed.round().clamp(0.0, 999.0) as u32;
+    let unit = if metric { "KM/H" } else { "MPH" };
+
+    // Determine dynamic RPM scale (e.g. 0..9 for an 8.5k car, 0..7 for a 6.5k car).
+    let max_k = if t.has_rpm && t.redline_rpm > 1000.0 {
+        ((t.redline_rpm / 1000.0).ceil() as u32).clamp(4, 12)
+    } else {
+        8
+    };
+    let scale_max_rpm = max_k as f32 * 1000.0;
+    let redline_start_frac = if t.has_rpm && scale_max_rpm > 0.0 {
+        ((t.redline_rpm * 0.86) / scale_max_rpm).clamp(0.72, 0.90)
+    } else {
+        0.84
+    };
+    let dial_frac = if t.has_rpm && scale_max_rpm > 0.0 {
+        (t.rpm / scale_max_rpm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let redlining = t.has_rpm && t.rpm_frac >= 0.88;
+    let shift_warn = t.has_rpm && t.rpm_frac >= 0.82;
+    let reversing = t.gear == -1 || t.forward_speed_mps < -0.5;
+
+    // Arc geometry in screen coordinates (0 rad = 3 o'clock, +PI/2 = 6 o'clock).
+    // Sweep 226° clockwise from 130° (bottom-left) over the top to 356° (right),
+    // leaving the bottom-right quadrant cleanly open for the big digital speed.
+    let a_start = 130.0_f32.to_radians();
+    let a_end = 356.0_f32.to_radians();
+    let a_span = a_end - a_start;
+    let angle_for = |frac: f32| a_start + a_span * frac.clamp(0.0, 1.0);
+
+    egui::Area::new(egui::Id::new("victory vehicle speedo"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-28.0, -24.0))
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            let canvas_size = vec2(226.0, 206.0);
+            let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
+            let p = ui.painter();
+
+            // Dial center sits slightly upper-left inside the canvas so the
+            // bottom-right speed readout fits naturally inside the open arc cutout.
+            let center = pos2(rect.min.x + 102.0, rect.min.y + 102.0);
+            let r_outer = 84.0;
+            let r_band_in = 73.0;
+            let r_ticks_in = 69.0;
+            let r_nums = 57.5;
+            let r_hub = 23.0;
+
+            // 1. Soft frameless radial dark scrim behind the dial for universal
+            //    day/night readability (zero box borders).
+            p.circle_filled(center, r_outer + 8.0, rgba_f(14, 16, 22, alpha(0.28)));
+            p.circle_filled(center, r_outer - 2.0, rgba_f(14, 16, 22, alpha(0.38)));
+
+            // 2. Tachometer arc track + redline zone + live sweeping fill.
+            let a_red = angle_for(redline_start_frac);
+            let a_cur = angle_for(dial_frac);
+
+            // Base track (midnight charcoal matching HUD bars)
+            paint_arc_band(p, center, r_band_in, r_outer, a_start, a_red, 44, rgba_f(32, 34, 42, alpha(0.76)));
+            // Redline zone track (Vice Hot Pink)
+            paint_arc_band(
+                p,
+                center,
+                r_band_in,
+                r_outer,
+                a_red,
+                a_end,
+                16,
+                if redlining { hud_hot_pink } else { rgba_f(240, 68, 128, alpha(0.58)) },
+            );
+
+            // Live RPM sweep fill along the arc band
+            if t.has_rpm && dial_frac > 0.005 {
+                let sweep_normal_end = a_cur.min(a_red);
+                if sweep_normal_end > a_start {
+                    // Two-tone sweep: clean luminous white-mint climbing into Vice Mint
+                    let a_mid = a_start + (a_red - a_start) * 0.65;
+                    let seg1 = sweep_normal_end.min(a_mid);
+                    paint_arc_band(p, center, r_band_in + 1.0, r_outer - 1.0, a_start, seg1, 28, rgba_f(232, 238, 244, alpha(0.88)));
+                    if sweep_normal_end > a_mid {
+                        paint_arc_band(p, center, r_band_in + 1.0, r_outer - 1.0, a_mid, sweep_normal_end, 18, hud_mint);
+                    }
+                }
+                if a_cur > a_red {
+                    paint_arc_band(p, center, r_band_in + 0.5, r_outer - 0.5, a_red, a_cur, 14, hud_hot_pink);
+                }
+            }
+
+            // Crisp dark outer perimeter border + subtle inner rim hairline
+            paint_arc_stroke(p, center, r_outer + 0.8, a_start, a_end, 64, Stroke::new(2.0_f32, hud_outline));
+            paint_arc_stroke(p, center, r_band_in, a_start, a_end, 56, Stroke::new(1.0_f32, rgba_f(16, 18, 24, alpha(0.80))));
+
+            // 3. Major & minor tick marks + radial RPM numerals (`0..=max_k`)
+            let total_half_steps = max_k * 2;
+            for step in 0..=total_half_steps {
+                let f = step as f32 / total_half_steps as f32;
+                let a = angle_for(f);
+                let (sin, cos) = a.sin_cos();
+                let is_major = step % 2 == 0;
+                let in_red = f >= redline_start_frac - 0.005;
+                let lit = t.has_rpm && f <= dial_frac + 0.01;
+
+                let tick_inner = if is_major { r_ticks_in } else { r_band_in + 2.0 };
+                let tick_outer = r_outer - 0.5;
+                let tick_w = if is_major { 1.8_f32 } else { 1.1_f32 };
+                let tick_col = if in_red {
+                    if lit || redlining { hud_white } else { hud_hot_pink }
+                } else if lit {
+                    hud_outline
+                } else if is_major {
+                    rgba_f(235, 239, 246, alpha(0.82))
+                } else {
+                    rgba_f(180, 188, 202, alpha(0.45))
+                };
+                p.line_segment(
+                    [
+                        pos2(center.x + cos * tick_inner, center.y + sin * tick_inner),
+                        pos2(center.x + cos * tick_outer, center.y + sin * tick_outer),
+                    ],
+                    Stroke::new(tick_w, tick_col),
+                );
+
+                if is_major {
+                    let k = step / 2;
+                    let num_pos = pos2(center.x + cos * r_nums, center.y + sin * r_nums);
+                    let num_col = if in_red {
+                        hud_hot_pink
+                    } else if lit {
+                        hud_white
+                    } else {
+                        hud_muted
+                    };
+                    draw_outlined_text(
+                        p,
+                        num_pos,
+                        Align2::CENTER_CENTER,
+                        &k.to_string(),
+                        FontId::proportional(11.0),
+                        num_col,
+                        rgba_f(12, 14, 18, alpha(0.85)),
+                        0.9,
+                    );
+                }
+            }
+
+            // 4. Tapered glowing RPM needle (from center hub rim to outer arc)
+            if t.has_rpm {
+                let (sin, cos) = a_cur.sin_cos();
+                let (nx, ny) = (-sin, cos); // perpendicular normal
+                let r_base = r_hub + 2.0;
+                let r_tip = r_outer + 2.5;
+                let w_base = 2.4;
+                let w_tip = 0.7;
+
+                let needle_quad = |dx: f32, dy: f32, inflate: f32| {
+                    let wb = w_base + inflate;
+                    let wt = w_tip + inflate * 0.5;
+                    vec![
+                        pos2(center.x + cos * r_base + nx * wb + dx, center.y + sin * r_base + ny * wb + dy),
+                        pos2(center.x + cos * r_tip + nx * wt + dx, center.y + sin * r_tip + ny * wt + dy),
+                        pos2(center.x + cos * r_tip - nx * wt + dx, center.y + sin * r_tip - ny * wt + dy),
+                        pos2(center.x + cos * r_base - nx * wb + dx, center.y + sin * r_base - ny * wb + dy),
+                    ]
+                };
+                // Dark drop shadow / outline
+                p.add(egui::Shape::convex_polygon(needle_quad(0.0, 1.5, 0.9), rgba_f(10, 12, 16, alpha(0.85)), Stroke::NONE));
+                // Needle body (bright white, tinted Vice Hot Pink glow on redline)
+                let needle_col = if redlining { hud_pastel_pink } else { hud_white };
+                p.add(egui::Shape::convex_polygon(needle_quad(0.0, 0.0, 0.0), needle_col, Stroke::NONE));
+            }
+
+            // 5. Curved Throttle (right, Vice Mint) & Brake (left, Vice Hot Pink)
+            //    micro-arcs hugging the center gear medallion (like the game's
+            //    circular wallet progress ring in the top-right HUD!).
+            let r_pedal_arc = r_hub + 5.5;
+            // Right arc: bottom-right (62°) up to top-right (-62°) for Throttle
+            let thr_a0 = 58.0_f32.to_radians();
+            let thr_a1 = -58.0_f32.to_radians();
+            paint_arc_stroke(p, center, r_pedal_arc, thr_a1, thr_a0, 18, Stroke::new(2.5_f32, rgba_f(34, 36, 44, alpha(0.55))));
+            if t.throttle > 0.01 {
+                let a_fill = thr_a0 + (thr_a1 - thr_a0) * t.throttle.clamp(0.0, 1.0);
+                paint_arc_stroke(p, center, r_pedal_arc, a_fill, thr_a0, 18, Stroke::new(2.8_f32, hud_mint));
+            }
+            // Left arc: bottom-left (122°) up to top-left (238°) for Brake
+            let brk_a0 = 122.0_f32.to_radians();
+            let brk_a1 = 238.0_f32.to_radians();
+            paint_arc_stroke(p, center, r_pedal_arc, brk_a0, brk_a1, 18, Stroke::new(2.5_f32, rgba_f(34, 36, 44, alpha(0.55))));
+            if t.brake > 0.01 {
+                let a_fill = brk_a0 + (brk_a1 - brk_a0) * t.brake.clamp(0.0, 1.0);
+                paint_arc_stroke(p, center, r_pedal_arc, brk_a0, a_fill, 18, Stroke::new(2.8_f32, hud_hot_pink));
+            }
+
+            // 6. Center Circular Gear Medallion (matched directly to the game's
+            //    circular HUD medallions + Forza glowing center gear ring).
+            let gear_ring_col = if reversing || redlining {
+                hud_hot_pink
+            } else if shift_warn {
+                hud_pastel_pink
+            } else {
+                hud_mint
+            };
+            // Subtle outer halo glow
+            p.circle_filled(center, r_hub + 2.5, rgba_f(14, 16, 22, alpha(0.85)));
+            // Medallion charcoal disc with dark border
+            p.circle_filled(center, r_hub, hud_medallion);
+            p.circle_stroke(center, r_hub, Stroke::new(2.0_f32, hud_outline));
+            // Inner glowing colored ring
+            p.circle_stroke(center, r_hub - 4.0, Stroke::new(2.0_f32, gear_ring_col));
+
+            let gear_text = if t.has_gear {
+                match t.gear {
+                    -1 => "R".to_owned(),
+                    0 => "N".to_owned(),
+                    g => g.to_string(),
+                }
+            } else if reversing {
+                "R".to_owned()
+            } else {
+                "D".to_owned()
+            };
+            let gear_text_col = if t.has_gear && t.gear == 0 { hud_muted } else { gear_ring_col };
+            draw_outlined_text(
+                p,
+                center + vec2(0.0, 0.5),
+                Align2::CENTER_CENTER,
+                &gear_text,
+                FontId::proportional(21.0),
+                gear_text_col,
+                hud_outline,
+                1.2,
+            );
+
+            // 7. Compact status badges tucked cleanly inside the left side of the
+            //    dial (inspired by Forza's ABS/TCR indicators: HB & BRK).
+            let draw_badge = |pos: Pos2, label: &str, active: bool, active_col: Color32| {
+                let b_rect = Rect::from_center_size(pos, vec2(24.0, 12.5));
+                let fill = if active {
+                    active_col.gamma_multiply(0.28)
+                } else {
+                    rgba_f(22, 24, 30, alpha(0.52))
+                };
+                let stroke_col = if active { active_col } else { rgba_f(160, 168, 182, alpha(0.32)) };
+                let text_col = if active { active_col } else { rgba_f(168, 176, 190, alpha(0.42)) };
+                p.rect_filled(b_rect, 3.0, fill);
+                p.rect_stroke(b_rect, 3.0, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+                p.text(b_rect.center(), Align2::CENTER_CENTER, label, FontId::monospace(8.0), text_col);
+            };
+            draw_badge(center + vec2(-42.5, -7.5), "HB", t.handbrake, hud_hot_pink);
+            draw_badge(center + vec2(-42.5, 8.5), "BRK", t.brake > 0.05, hud_pastel_pink);
+
+            // 8. Big Bold Digital Speed Readout in the open bottom-right cutout
+            //    (Forza 3-digit layout with muted leading zeroes + GTA VI bold
+            //    black-outlined white numerals).
+            let unit_pos = pos2(rect.max.x - 10.0, center.y + 12.0);
+            let unit_label = if reversing { format!("REV · {unit}") } else { unit.to_owned() };
+            draw_outlined_text(
+                p,
+                unit_pos,
+                Align2::RIGHT_CENTER,
+                &unit_label,
+                FontId::proportional(11.5),
+                if reversing { hud_hot_pink } else { hud_muted },
+                hud_outline,
+                1.0,
+            );
+
+            // Render 3 fixed-width monospace slots right-aligned so digits never jump
+            let d0 = (speed_disp / 100) % 10;
+            let d1 = (speed_disp / 10) % 10;
+            let d2 = speed_disp % 10;
+            let digits = [
+                (d0, speed_disp >= 100),
+                (d1, speed_disp >= 10),
+                (d2, true),
+            ];
+            let digit_font = FontId::monospace(44.0);
+            let digit_step = 28.0;
+            let base_x = rect.max.x - 22.0;
+            let speed_y = center.y + 49.0;
+            for (i, (val, active)) in digits.into_iter().enumerate() {
+                let x = base_x - (2 - i) as f32 * digit_step;
+                let col = if active { hud_white } else { hud_white_dim };
+                let out = if active { hud_outline } else { rgba_f(14, 16, 22, alpha(0.42)) };
+                draw_outlined_text(
+                    p,
+                    pos2(x, speed_y),
+                    Align2::CENTER_CENTER,
+                    &val.to_string(),
+                    digit_font.clone(),
+                    col,
+                    out,
+                    1.8,
+                );
+            }
+
+            // 9. Game-HUD-style bordered Vehicle Health bar tucked cleanly below
+            //    the bottom-left of the dial (exact pastel-pink + white pip +
+            //    dark border style matching the top-left player health bar!).
+            let hp_rect = Rect::from_min_size(pos2(rect.min.x + 16.0, rect.max.y - 16.0), vec2(74.0, 7.5));
+            let hp_frac = t.health_frac.clamp(0.0, 1.0);
+            let hp_fill_col = if hp_frac >= 0.35 { hud_pastel_pink } else { hud_hot_pink };
+            // Background track
+            p.rect_filled(hp_rect, 1.0, rgba_f(92, 72, 84, alpha(0.72)));
+            let fill_w = hp_rect.width() * hp_frac;
+            if fill_w > 1.0 {
+                p.rect_filled(Rect::from_min_size(hp_rect.min, vec2(fill_w, hp_rect.height())), 1.0, hp_fill_col);
+                // Crisp vertical white edge pip matching the in-game health bar
+                if hp_frac < 0.995 {
+                    let pip_x = hp_rect.min.x + fill_w;
+                    p.line_segment(
+                        [pos2(pip_x, hp_rect.min.y), pos2(pip_x, hp_rect.max.y)],
+                        Stroke::new(1.5_f32, hud_white),
+                    );
+                }
+            }
+            p.rect_stroke(hp_rect, 1.0, Stroke::new(1.6_f32, hud_outline), StrokeKind::Outside);
+
+            // Subtle RPM digital micro-readout right above the health bar when engine has RPM
+            if t.has_rpm {
+                let rpm_label = format!("{} RPM", t.rpm.round() as u32);
+                let rpm_col = if redlining { hud_hot_pink } else { hud_muted };
+                draw_outlined_text(
+                    p,
+                    pos2(hp_rect.min.x, hp_rect.min.y - 4.0),
+                    Align2::LEFT_BOTTOM,
+                    &rpm_label,
+                    FontId::monospace(9.5),
+                    rpm_col,
+                    hud_outline,
+                    0.9,
+                );
+            }
+
+            // Subtle mint accent pip at top of center ring when engine is off
+            if t.has_rpm && !t.engine_on {
+                draw_outlined_text(
+                    p,
+                    center + vec2(0.0, -r_hub - 12.0),
+                    Align2::CENTER_CENTER,
+                    "ENGINE OFF",
+                    FontId::monospace(8.5),
+                    hud_mint_soft,
+                    hud_outline,
+                    0.8,
+                );
+            }
+        });
+}
+
 /// The frame recording's mark in the upper right corner (diagnostics builds).
 pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
     egui::Area::new(egui::Id::new("victory recording"))
@@ -1901,6 +2358,60 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HUD_GRAPH", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_CPU_RAM", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_DEV", Some(("Submit ms & Late command lists", DIM)), inspector);
+
+    section_label(ui, "Vehicle Speedometer");
+
+    let mut speedo_on = super::speedo_enabled();
+    let speedo_active = glass_row(
+        ui,
+        state,
+        "overlay.vehicle_speedo",
+        "Show Vehicle Speedometer",
+        Some(("Bottom-right RPM, speed, gear & pedals · Only shown in vehicles", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        speedo_on,
+        |ui| {
+            if vice_toggle(ui, &mut speedo_on).changed() {
+                super::set_speedo(speedo_on);
+            }
+        },
+    );
+    if speedo_active {
+        *inspector = InspectorInfo {
+            title: "Vehicle Speedometer HUD".to_owned(),
+            body: "Displays a live automotive telemetry cluster in the bottom-right corner with speed, real RPM tachometer, gear indicator, throttle/brake/steering bars, handbrake status, vehicle health, and model name. Off by default and automatically hidden whenever you are on foot.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let speedo_metric = super::speedo_metric();
+    let unit_active = glass_row(
+        ui,
+        state,
+        "overlay.vehicle_speedo_unit",
+        "Speedometer units",
+        Some(("Switch between miles per hour and kilometers per hour", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        speedo_metric,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.selectable_label(!speedo_metric, RichText::new("MPH").size(11.0).strong()).clicked() {
+                    super::set_speedo_metric(false);
+                }
+                if ui.selectable_label(speedo_metric, RichText::new("KM/H").size(11.0).strong()).clicked() {
+                    super::set_speedo_metric(true);
+                }
+            });
+        },
+    );
+    if unit_active {
+        *inspector = InspectorInfo {
+            title: "Speedometer Units".to_owned(),
+            body: "Choose whether the bottom-right vehicle speedometer displays speed in MPH or KM/H. Saved in overlay.txt.".to_owned(),
+            reset_entry: None,
+        };
+    }
 
     section_label(ui, "F1 Menu Layout");
 

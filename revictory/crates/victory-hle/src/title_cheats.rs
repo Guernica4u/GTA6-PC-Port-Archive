@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use victory_gpu::overlay::feed::{
     self, Cheat, ClothingCatalog, ClothingEntry, Outcome, TunableEdit, TunableField, TunableGroup, TunableValue,
-    VehicleEntry, WeaponEntry, WeatherEntry,
+    VehicleEntry, VehicleTelemetry, WeaponEntry, WeatherEntry,
 };
 
 use crate::title_settings::peek;
@@ -214,11 +214,41 @@ const AT_HASH_NS_FIND: usize = 0x4da_8040;
 const AT_HASH_NS_TABLES: usize = 0x99f_ed10;
 const AT_HASH_NS_INFO: usize = 0x99f_ed18;
 
+// Live Vehicle Speedometer / Telemetry (`ECS_GetComponent47PayloadIfBit20`, velocity, drivetrain, controls)
+/// `ECS_GetComponent47PayloadIfBit20(ped_id) -> CVehicle*` (non-null only while seated in vehicle).
+const PED_VEHICLE_IF_SEATED: usize = 0x4dd_7510;
+/// `ECS_GetDynamicComponentKind52(veh_id) -> physics_comp*` (used for live 3D velocity).
+const ECS_DYN_KIND52: usize = 0x50b_b780;
+/// `FUN_144e409c0(dyn52, &out_vec4)`: writes vehicle linear velocity (`m/s`).
+const ENTITY_GET_VELOCITY: usize = 0x4e4_09c0;
+/// `FUN_145056860(veh_id) -> trans*` (ECS vehicle slot `0x10`: gears `+0xd4/+0xe4/+0xe8/+0xf4/+0xf8`).
+const VEH_TRANSMISSION: usize = 0x505_6860;
+/// `VEH_GetVehiclePhysicsComponent12(veh_id) -> ctrl*` (ECS vehicle slot `0x0c`: pedal/steer inputs).
+const VEH_CONTROLS: usize = 0x4ec_2d10;
+/// `FUN_144ec2d60(ctrl) -> f32` (control hash `0xea0151dc` = `"throttle"`).
+const VEH_GET_THROTTLE: usize = 0x4ec_2d60;
+/// `FUN_144ec2f00(ctrl) -> f32` (control hash `0x0e83633c` = `"brake"`).
+const VEH_GET_BRAKE: usize = 0x4ec_2f00;
+/// `FUN_144fcf9d0(ctrl) -> bool` (control hash `0x281e61a5` = `"handbrake"` > 0).
+const VEH_IS_HANDBRAKE: usize = 0x4fc_f9d0;
+/// `FUN_144fe3410(ctrl) -> f32` (control hash `0x74d5e091` = `"steering"`).
+const VEH_GET_STEERING: usize = 0x4fe_3410;
+/// `FUN_14524fbf0(veh_id) -> f32`: normalized vehicle health (`1.0` = full, `0.0` = wrecked).
+const VEH_GET_HEALTH_FRAC: usize = 0x524_fbf0;
+/// `VEH_GetDisplayNameHashByModel(model_hash) -> u32`.
+const VEH_GET_DISPLAY_NAME_HASH: usize = 0x4aa_b050;
+/// `VEH_GetMakeNameHashByModel(model_hash) -> u32`.
+const VEH_GET_MAKE_NAME_HASH: usize = 0x4aa_af60;
+
 /// Periodic tick interval for active toggle cheats (God mode, Never wanted,
 /// Vehicle god mode, Infinite ammo, Infinite stamina).
 const TICK_EVERY: Duration = Duration::from_millis(120);
 /// Sentinel closure ticket for the periodic tick.
 const TICK_SENTINEL: u32 = 0xffff_fffe;
+/// Target sampling interval for the Vehicle Speedometer (~60 Hz when enabled).
+const SPEEDO_EVERY_MS: u64 = 16;
+/// Sentinel closure ticket for the Vehicle Speedometer sampler.
+const SPEEDO_SENTINEL: u32 = 0xffff_fffd;
 
 /// Fallback cheat vehicle hashes (the 8 dormant game cheat vehicles).
 const FALLBACK_VEHICLES: [(u64, &str); 8] = [
@@ -239,7 +269,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 92] = [
+const CHECKS: [Check; 104] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -650,6 +680,89 @@ const CHECKS: [Check; 92] = [
         at: WEAPON_MAX_AMMO,
         hex: "56574881ec98000000488d051084710989d648c74424200000000048894424284d85c075174889cf89f131d2e89fb9e9014889f94989c04885c0745b488d7c24",
     },
+    // Vehicle Speedometer / Telemetry
+    Check {
+        what: "ped vehicle if seated",
+        at: PED_VEHICLE_IF_SEATED,
+        hex: "4883ec28e8270000004885c0740ff640",
+    },
+    Check {
+        what: "ecs dynamic kind 52",
+        at: ECS_DYN_KIND52,
+        hex: "b811050000488d15243cb005c4e278f7",
+    },
+    Check {
+        what: "entity velocity",
+        at: ENTITY_GET_VELOCITY,
+        hex: "56574883ec484889d6488d5424304889",
+    },
+    Check {
+        what: "vehicle transmission",
+        at: VEH_TRANSMISSION,
+        hex: "89c82500003e003d00000400753a81e1",
+    },
+    Check {
+        what: "vehicle controls",
+        at: VEH_CONTROLS,
+        hex: "89c82500003e003d00000400753a81e1",
+    },
+    Check {
+        what: "vehicle throttle",
+        at: VEH_GET_THROTTLE,
+        hex: "4883ec28488d54242049b800000000dc",
+    },
+    Check {
+        what: "vehicle brake",
+        at: VEH_GET_BRAKE,
+        hex: "4883ec28488d54242049b8000000003c",
+    },
+    Check {
+        what: "vehicle handbrake",
+        at: VEH_IS_HANDBRAKE,
+        hex: "564883ec30488d74242849b800000000",
+    },
+    Check {
+        what: "vehicle steering",
+        at: VEH_GET_STEERING,
+        hex: "564883ec40c5f829742430488d542428",
+    },
+    Check {
+        what: "vehicle health frac",
+        at: VEH_GET_HEALTH_FRAC,
+        hex: "4883ec28e8877fb6ff4885c0740ac5fa",
+    },
+    Check {
+        what: "vehicle display name hash",
+        at: VEH_GET_DISPLAY_NAME_HASH,
+        hex: "56574883ec284c8b05d37ee7054d85c0",
+    },
+    Check {
+        what: "vehicle make name hash",
+        at: VEH_GET_MAKE_NAME_HASH,
+        hex: "56574883ec284c8b05c37fe7054d85c0",
+    },
+];
+
+/// Checks required for live Vehicle Speedometer telemetry.
+const SPEEDO_CHECKS: [&str; 18] = [
+    "task queue",
+    "closure copy",
+    "empty function",
+    "player ped",
+    "vehicle parts",
+    "localized text",
+    "ped vehicle if seated",
+    "ecs dynamic kind 52",
+    "entity velocity",
+    "vehicle transmission",
+    "vehicle controls",
+    "vehicle throttle",
+    "vehicle brake",
+    "vehicle handbrake",
+    "vehicle steering",
+    "vehicle health frac",
+    "vehicle display name hash",
+    "vehicle make name hash",
 ];
 
 /// The checks every cheat needs (the queue and the player).
@@ -826,6 +939,8 @@ fn verify(base: usize) -> Vec<(Cheat, Result<(), String>)> {
             differ.push(c.what);
         }
     }
+    let speedo_ok = SPEEDO_CHECKS.iter().all(|n| !differ.contains(n));
+    SPEEDO_VERIFIED.store(speedo_ok, Relaxed);
     Cheat::ALL
         .iter()
         .map(|&cheat| {
@@ -1267,6 +1382,10 @@ static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
 static CATALOGS_LOADED: AtomicBool = AtomicBool::new(false);
 static LAST_CATALOG_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
+/// Live Vehicle Speedometer verification & sampling state.
+static SPEEDO_VERIFIED: AtomicBool = AtomicBool::new(false);
+static SPEEDO_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SPEEDO_VEH_NAME: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 fn any_ticking() -> bool {
     GOD.load(Relaxed)
@@ -1294,6 +1413,7 @@ pub(crate) fn start(base: usize) {
     }
     BASE.store(base, Relaxed);
     feed::set_cheat_thread_point(thread_point);
+    feed::set_speedo_thread_point(speedo_thread_point);
     sync_camera_hook_state();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -1344,7 +1464,14 @@ fn thread_point() {
     point(false);
 }
 
+fn speedo_thread_point() {
+    sample_vehicle_telemetry_point(false);
+}
+
 pub(crate) fn update_point() {
+    if feed::speedo_enabled() {
+        sample_vehicle_telemetry_point(true);
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("VICTORY_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
         && (feed::cheats_pending() || any_ticking() || !feed::cheats_enabled())
@@ -1354,7 +1481,8 @@ pub(crate) fn update_point() {
 }
 
 pub(crate) fn queue_point(_phase: i32, _closure: usize) {
-    if !feed::cheat_wants_thread() {
+    let want_speedo = feed::speedo_enabled();
+    if !feed::cheat_wants_thread() && !want_speedo {
         return;
     }
     thread_local! {
@@ -1363,8 +1491,42 @@ pub(crate) fn queue_point(_phase: i32, _closure: usize) {
     if INSIDE.with(|i| i.replace(true)) {
         return;
     }
-    let _ = std::panic::catch_unwind(|| point(false));
+    let _ = std::panic::catch_unwind(|| {
+        if want_speedo {
+            sample_vehicle_telemetry_point(false);
+        }
+        if feed::cheat_wants_thread() {
+            point(false);
+        }
+    });
     INSIDE.with(|i| i.set(false));
+}
+
+fn sample_vehicle_telemetry_point(on_update: bool) {
+    if !feed::speedo_enabled() || !SPEEDO_VERIFIED.load(Relaxed) {
+        return;
+    }
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    let has_queues = thread_has_queues();
+    if !has_queues && !on_update {
+        return;
+    }
+    let now = millis_since_start();
+    let prev = SPEEDO_LAST_MS.load(Relaxed);
+    if now.saturating_sub(prev) < SPEEDO_EVERY_MS {
+        return;
+    }
+    if SPEEDO_LAST_MS.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    if has_queues {
+        hand_to_game(base, SPEEDO_SENTINEL);
+    } else {
+        let _ = std::panic::catch_unwind(|| sample_vehicle_telemetry(base));
+    }
 }
 
 fn say_queues(on_update: bool, has: bool) {
@@ -1534,6 +1696,10 @@ extern "system" fn run(ticket: *const u32) {
     let base = BASE.load(Relaxed);
     if ticket == TICK_SENTINEL {
         let _ = std::panic::catch_unwind(|| periodic_tick(base));
+        return;
+    }
+    if ticket == SPEEDO_SENTINEL {
+        let _ = std::panic::catch_unwind(|| sample_vehicle_telemetry(base));
         return;
     }
     let Some(cheat) = take_stashed(ticket) else { return };
@@ -4959,6 +5125,216 @@ fn add_cash(base: usize) -> Result<String, String> {
     }
 }
 
+/// Decodes the transmission component's internal gear indices (`+0xd4`, `+0xf4`,
+/// `+0xf8`, `+0xe8`, `+0xe4`) into human-readable `(gear, max_gear)` where
+/// `-1` = Reverse (`R`), `0` = Neutral (`N`), and `1..=N` = Forward gears.
+fn decode_gear(cur_idx: i32, rev_idx: i32, first_fwd: i32, top_fwd: i32, num_fwd: i32) -> (i16, u16) {
+    let max_gear = if first_fwd >= 0 && top_fwd >= first_fwd {
+        (top_fwd - first_fwd + 1).clamp(1, 20) as u16
+    } else {
+        num_fwd.clamp(0, 20) as u16
+    };
+    let gear = if rev_idx >= 0 && cur_idx == rev_idx {
+        -1
+    } else if first_fwd >= 0 && cur_idx >= first_fwd {
+        (cur_idx - first_fwd + 1).clamp(1, 20) as i16
+    } else {
+        0
+    };
+    (gear, max_gear)
+}
+
+/// Resolves and caches the localized `"Make Model"` display name for `model_hash`.
+fn resolve_vehicle_display_name(base: usize, model_hash: u64) -> String {
+    if model_hash == 0 {
+        return String::new();
+    }
+    let mut cache = LAST_SPEEDO_VEH_NAME.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.0 == model_hash {
+        return cache.1.clone();
+    }
+    type NameHashFn = unsafe extern "system" fn(u64) -> u32;
+    // SAFETY: verified at load against retail binary bytes (`SPEEDO_CHECKS`).
+    let disp_hash = unsafe { game::<NameHashFn>(base, VEH_GET_DISPLAY_NAME_HASH)(model_hash) };
+    let make_hash = unsafe { game::<NameHashFn>(base, VEH_GET_MAKE_NAME_HASH)(model_hash) };
+    let name = localized_string(base, disp_hash).unwrap_or_default();
+    let make = localized_string(base, make_hash).unwrap_or_default();
+    let label = if name.is_empty() {
+        make
+    } else if make.is_empty() || name.to_ascii_lowercase().starts_with(&make.to_ascii_lowercase()) {
+        name
+    } else {
+        format!("{make} {name}")
+    };
+    *cache = (model_hash, label.clone());
+    label
+}
+
+/// Samples live local-player vehicle telemetry on the game's simulation thread
+/// (`PHASE = 4`) and publishes it to `victory_gpu::overlay::feed`.
+fn sample_vehicle_telemetry(base: usize) {
+    if !feed::speedo_enabled() {
+        return;
+    }
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if ped == 0 {
+        feed::publish_vehicle_telemetry(VehicleTelemetry::default());
+        return;
+    }
+    let ped_id = peek(ped + ENTITY_ID, 4).unwrap_or(0) as u32;
+    if ped_id == 0 {
+        feed::publish_vehicle_telemetry(VehicleTelemetry::default());
+        return;
+    }
+    // SAFETY: `ECS_GetComponent47PayloadIfBit20` verified at load; returns
+    // non-null `CVehicle*` only while the ped is currently seated in a vehicle.
+    let veh = unsafe { game::<EntityToComponent>(base, PED_VEHICLE_IF_SEATED)(ped_id) };
+    if veh == 0 {
+        feed::publish_vehicle_telemetry(VehicleTelemetry::default());
+        return;
+    }
+    let veh_id = peek(veh + ENTITY_ID, 4).unwrap_or(0) as u32;
+    if veh_id == 0 {
+        feed::publish_vehicle_telemetry(VehicleTelemetry::default());
+        return;
+    }
+
+    let peek_f32 = |addr: usize| -> Option<f32> {
+        let v = f32::from_bits(peek(addr, 4)? as u32);
+        v.is_finite().then_some(v)
+    };
+
+    // 1. Live 3D linear velocity & signed forward velocity (`m/s`).
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut vel = Vec4([0.0; 4]);
+    // SAFETY: verified at load; runs on game update thread with game TLS.
+    let dyn52 = unsafe { game::<EntityToComponent>(base, ECS_DYN_KIND52)(veh_id) };
+    if dyn52 != 0 {
+        type GetVel = unsafe extern "system" fn(usize, *mut Vec4);
+        unsafe { game::<GetVel>(base, ENTITY_GET_VELOCITY)(dyn52, &mut vel) };
+    }
+    let vx = if vel.0[0].is_finite() { vel.0[0] } else { 0.0 };
+    let vy = if vel.0[1].is_finite() { vel.0[1] } else { 0.0 };
+    let vz = if vel.0[2].is_finite() { vel.0[2] } else { 0.0 };
+    let speed_mps = (vx * vx + vy * vy + vz * vz).sqrt();
+    let fwd_x = peek_f32(veh + 0x50).unwrap_or(0.0);
+    let fwd_y = peek_f32(veh + 0x54).unwrap_or(1.0);
+    let fwd_z = peek_f32(veh + 0x58).unwrap_or(0.0);
+    let forward_speed_mps = vx * fwd_x + vy * fwd_y + vz * fwd_z;
+
+    // 2. Engine RPM (`rad/s * 60/(2*pi)` = actual RPM), redline, idle, ignition.
+    const RAD_TO_RPM: f32 = 9.549_296;
+    let mut has_rpm = false;
+    let mut rpm = 0.0f32;
+    let mut redline_rpm = 0.0f32;
+    let mut idle_rpm = 0.0f32;
+    let mut rpm_frac = 0.0f32;
+    let mut engine_on = false;
+    let parts = unsafe { game::<EntityToComponent>(base, VEHICLE_PARTS)(veh_id) };
+    if parts != 0 {
+        let eng_count = peek(parts + 0xec, 4).unwrap_or(0) as usize;
+        let eng_ptr = peek(parts + 0xf0, 8).unwrap_or(0) as usize;
+        if eng_count > 0 && eng_ptr != 0 {
+            let mut best_eng = eng_ptr;
+            let mut best_rad = -1.0f32;
+            for i in 0..eng_count.min(4) {
+                let eng = eng_ptr + i * 0x120;
+                let cur = peek_f32(eng + 0x34).unwrap_or(0.0);
+                if cur > best_rad {
+                    best_rad = cur;
+                    best_eng = eng;
+                }
+            }
+            let cur_rad = peek_f32(best_eng + 0x34).unwrap_or(0.0).max(0.0);
+            let max_rad = peek_f32(best_eng + 0x70).unwrap_or(0.0).max(0.0);
+            let min_rad = peek_f32(best_eng + 0x74).unwrap_or(0.0).max(0.0);
+            engine_on = peek(best_eng + 0xec, 1).unwrap_or(0) != 0;
+            if max_rad > 10.0 {
+                has_rpm = true;
+                redline_rpm = (max_rad * RAD_TO_RPM).clamp(1_000.0, 25_000.0);
+                idle_rpm = (min_rad * RAD_TO_RPM).clamp(0.0, redline_rpm);
+                rpm = (cur_rad * RAD_TO_RPM).clamp(0.0, redline_rpm * 1.05);
+                rpm_frac = (cur_rad / max_rad).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    // 3. Transmission gear (`R` / `N` / `1..N`) & max forward gear.
+    let mut has_gear = false;
+    let mut gear = 0i16;
+    let mut max_gear = 0u16;
+    let trans = unsafe { game::<EntityToComponent>(base, VEH_TRANSMISSION)(veh_id) };
+    if trans != 0 {
+        let cur_idx = peek(trans + 0xd4, 4).map(|v| v as u32 as i32).unwrap_or(0);
+        let num_fwd = peek(trans + 0xe4, 4).map(|v| v as u32 as i32).unwrap_or(0);
+        let top_fwd = peek(trans + 0xe8, 4).map(|v| v as u32 as i32).unwrap_or(0);
+        let rev_idx = peek(trans + 0xf4, 4).map(|v| v as u32 as i32).unwrap_or(-1);
+        let first_fwd = peek(trans + 0xf8, 4).map(|v| v as u32 as i32).unwrap_or(1);
+        let (g, mg) = decode_gear(cur_idx, rev_idx, first_fwd, top_fwd, num_fwd);
+        if mg > 0 || rev_idx >= 0 {
+            has_gear = true;
+            gear = g;
+            max_gear = mg;
+        }
+    }
+
+    // 4. Controls: throttle, brake, handbrake, steering.
+    let mut throttle = 0.0f32;
+    let mut brake = 0.0f32;
+    let mut handbrake = false;
+    let mut steering = 0.0f32;
+    let ctrl = unsafe { game::<EntityToComponent>(base, VEH_CONTROLS)(veh_id) };
+    if ctrl != 0 {
+        type CtrlF32 = unsafe extern "system" fn(usize) -> f32;
+        type CtrlBool = unsafe extern "system" fn(usize) -> u8;
+        let raw_t = unsafe { game::<CtrlF32>(base, VEH_GET_THROTTLE)(ctrl) };
+        let raw_b = unsafe { game::<CtrlF32>(base, VEH_GET_BRAKE)(ctrl) };
+        let raw_s = unsafe { game::<CtrlF32>(base, VEH_GET_STEERING)(ctrl) };
+        if raw_t.is_finite() {
+            throttle = raw_t.abs().clamp(0.0, 1.0);
+        }
+        if raw_b.is_finite() {
+            brake = raw_b.abs().clamp(0.0, 1.0);
+        }
+        if raw_s.is_finite() {
+            steering = raw_s.clamp(-1.0, 1.0);
+        }
+        handbrake = unsafe { game::<CtrlBool>(base, VEH_IS_HANDBRAKE)(ctrl) } != 0;
+    }
+
+    // 5. Normalized vehicle health (`FUN_14524fbf0` returns damage fraction: `0.0` = undamaged, `1.0` = wrecked).
+    type DamageFrac = unsafe extern "system" fn(u32) -> f32;
+    let raw_damage = unsafe { game::<DamageFrac>(base, VEH_GET_HEALTH_FRAC)(veh_id) };
+    let health_frac = if raw_damage.is_finite() { (1.0 - raw_damage).clamp(0.0, 1.0) } else { 1.0 };
+
+    // 6. Localized vehicle make & model name (cached per model hash).
+    let model_info = peek(veh + 0x20, 8).unwrap_or(0) as usize;
+    let model_hash = if model_info != 0 { peek(model_info + 0x60, 8).unwrap_or(0) } else { 0 };
+    let vehicle_name = resolve_vehicle_display_name(base, model_hash);
+
+    feed::publish_vehicle_telemetry(VehicleTelemetry {
+        in_vehicle: true,
+        speed_mps,
+        forward_speed_mps,
+        has_rpm,
+        rpm,
+        redline_rpm,
+        idle_rpm,
+        rpm_frac,
+        has_gear,
+        gear,
+        max_gear,
+        throttle,
+        brake,
+        handbrake,
+        steering,
+        health_frac,
+        engine_on,
+        vehicle_name,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4974,6 +5350,9 @@ mod tests {
             for n in ALWAYS.iter().chain(needs(cheat)) {
                 assert!(CHECKS.iter().any(|c| c.what == *n), "{n}");
             }
+        }
+        for n in SPEEDO_CHECKS {
+            assert!(CHECKS.iter().any(|c| c.what == n), "missing speedo check: {n}");
         }
         let target = |at: usize, disp_at: usize, next: usize| {
             let b = bytes(CHECKS.iter().find(|c| c.at == at).unwrap().hex);
@@ -5216,5 +5595,23 @@ mod tests {
         assert!((gravity_jump_height_scale(-1.62) - (9.8 / 1.62)).abs() < 1e-3);
         assert_eq!(gravity_jump_height_scale(0.0), 120.0);
         assert_eq!(gravity_jump_height_scale(9.8), 8.0);
+    }
+
+    #[test]
+    fn decode_gear_maps_reverse_neutral_and_forward_indices() {
+        // Layout A: 0=R, 1=1st..6=6th
+        assert_eq!(decode_gear(0, 0, 1, 6, 6), (-1, 6));
+        assert_eq!(decode_gear(1, 0, 1, 6, 6), (1, 6));
+        assert_eq!(decode_gear(6, 0, 1, 6, 6), (6, 6));
+        // Layout B: 0=R, 1=N, 2=1st..7=6th
+        assert_eq!(decode_gear(0, 0, 2, 7, 6), (-1, 6));
+        assert_eq!(decode_gear(1, 0, 2, 7, 6), (0, 6));
+        assert_eq!(decode_gear(2, 0, 2, 7, 6), (1, 6));
+        assert_eq!(decode_gear(5, 0, 2, 7, 6), (4, 6));
+        // Layout C: 0=P, 1=R, 2=N, 3=1st..10=8th
+        assert_eq!(decode_gear(1, 1, 3, 10, 8), (-1, 8));
+        assert_eq!(decode_gear(2, 1, 3, 10, 8), (0, 8));
+        assert_eq!(decode_gear(3, 1, 3, 10, 8), (1, 8));
+        assert_eq!(decode_gear(10, 1, 3, 10, 8), (8, 8));
     }
 }

@@ -16,7 +16,7 @@
 //!   what the game did is said back ([`cheat_outcome`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 struct Section {
@@ -132,6 +132,11 @@ pub fn title_thread_point() {
     }
     if (CHEAT_PENDING.load(Relaxed) || CHEAT_TICKING.load(Relaxed))
         && let Some(f) = CHEAT_THREAD_POINT.get()
+    {
+        f();
+    }
+    if SPEEDO_ENABLED.load(Relaxed)
+        && let Some(f) = SPEEDO_THREAD_POINT.get()
     {
         f();
     }
@@ -1077,6 +1082,121 @@ pub fn take_title_settings_request() -> Option<Vec<(&'static str, u32)>> {
     FORCE.store(false, Relaxed);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Live vehicle telemetry sampled on the game's simulation thread while the
+/// overlay's Vehicle Speedometer toggle is enabled.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VehicleTelemetry {
+    /// True only while the local player ped is currently seated in a vehicle.
+    pub in_vehicle: bool,
+    /// 3D speed magnitude in meters per second (`m/s`).
+    pub speed_mps: f32,
+    /// Signed velocity projected onto the vehicle's forward axis (`m/s`).
+    pub forward_speed_mps: f32,
+    /// True if the vehicle has an engine telemetry block with valid redline RPM.
+    pub has_rpm: bool,
+    /// Current engine speed in revolutions per minute (e.g. `850..8500`).
+    pub rpm: f32,
+    /// Engine redline / max RPM (e.g. `7200`).
+    pub redline_rpm: f32,
+    /// Engine idle RPM (e.g. `800`).
+    pub idle_rpm: f32,
+    /// Normalized RPM relative to redline (`0.0..=1.0`).
+    pub rpm_frac: f32,
+    /// True if the vehicle has a transmission component with gears.
+    pub has_gear: bool,
+    /// Current gear: `-1` = Reverse (`R`), `0` = Neutral (`N`), `1..=N` = Forward.
+    pub gear: i16,
+    /// Top forward gear count (e.g. `5`, `6`, `7`, `8`).
+    pub max_gear: u16,
+    /// Throttle input magnitude (`0.0..=1.0`).
+    pub throttle: f32,
+    /// Brake pedal input (`0.0..=1.0`).
+    pub brake: f32,
+    /// Handbrake / e-brake engaged.
+    pub handbrake: bool,
+    /// Steering angle (`-1.0..=1.0`, left to right).
+    pub steering: f32,
+    /// Normalized vehicle health (`0.0..=1.0`, `1.0` = undamaged).
+    pub health_frac: f32,
+    /// True when the engine is currently running.
+    pub engine_on: bool,
+    /// Localized vehicle display name (make + model when available).
+    pub vehicle_name: String,
+}
+
+static SPEEDO_ENABLED: AtomicBool = AtomicBool::new(false);
+static SPEEDO_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+static VEHICLE_TELEMETRY_SEQ: AtomicU64 = AtomicU64::new(0);
+static VEHICLE_TELEMETRY: Mutex<VehicleTelemetry> = Mutex::new(VehicleTelemetry {
+    in_vehicle: false,
+    speed_mps: 0.0,
+    forward_speed_mps: 0.0,
+    has_rpm: false,
+    rpm: 0.0,
+    redline_rpm: 0.0,
+    idle_rpm: 0.0,
+    rpm_frac: 0.0,
+    has_gear: false,
+    gear: 0,
+    max_gear: 0,
+    throttle: 0.0,
+    brake: 0.0,
+    handbrake: false,
+    steering: 0.0,
+    health_frac: 1.0,
+    engine_on: false,
+    vehicle_name: String::new(),
+});
+static SPEEDO_THREAD_POINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets the HLE sampler invoked from [`title_thread_point`] when the
+/// Vehicle Speedometer toggle is enabled.
+pub fn set_speedo_thread_point(f: fn()) {
+    let _ = SPEEDO_THREAD_POINT.set(f);
+}
+
+/// Whether the user has enabled the Vehicle Speedometer HUD in the F1 menu.
+#[inline]
+pub fn speedo_enabled() -> bool {
+    SPEEDO_ENABLED.load(Relaxed)
+}
+
+/// Updates whether the Vehicle Speedometer HUD is enabled. Turning it off
+/// clears any stale vehicle telemetry immediately.
+pub(crate) fn set_speedo_enabled(enabled: bool) {
+    let prev = SPEEDO_ENABLED.swap(enabled, Relaxed);
+    if prev && !enabled {
+        SPEEDO_IN_VEHICLE.store(false, Relaxed);
+        *VEHICLE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = VehicleTelemetry::default();
+        VEHICLE_TELEMETRY_SEQ.fetch_add(1, Relaxed);
+    }
+}
+
+/// Fast lock-free check for whether the speedometer is both enabled and has
+/// live in-vehicle telemetry to render this frame.
+#[inline]
+pub(crate) fn speedo_active() -> bool {
+    SPEEDO_ENABLED.load(Relaxed) && SPEEDO_IN_VEHICLE.load(Relaxed)
+}
+
+/// Monotonic sequence counter bumped every time new vehicle telemetry arrives.
+#[inline]
+pub(crate) fn vehicle_telemetry_seq() -> u64 {
+    VEHICLE_TELEMETRY_SEQ.load(Relaxed)
+}
+
+/// Publishes a fresh vehicle telemetry sample from the HLE simulation thread.
+pub fn publish_vehicle_telemetry(telemetry: VehicleTelemetry) {
+    SPEEDO_IN_VEHICLE.store(telemetry.in_vehicle, Relaxed);
+    *VEHICLE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()) = telemetry;
+    VEHICLE_TELEMETRY_SEQ.fetch_add(1, Relaxed);
+}
+
+/// Snapshot of the latest vehicle telemetry for the overlay renderer.
+pub(crate) fn vehicle_telemetry() -> VehicleTelemetry {
+    VEHICLE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]

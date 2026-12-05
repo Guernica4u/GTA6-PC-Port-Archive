@@ -79,6 +79,10 @@ pub(crate) fn save(key: &str, value: &str) {
 
 /// The HUD is shown.
 static HUD: AtomicBool = AtomicBool::new(false);
+/// The bottom-right vehicle speedometer is enabled (default off; only drawn in vehicles).
+static SPEEDO: AtomicBool = AtomicBool::new(false);
+/// Speedometer display unit: `false` = MPH (default), `true` = KM/H.
+static SPEEDO_METRIC: AtomicBool = AtomicBool::new(false);
 /// The menu is open (and has the input).
 static MENU: AtomicBool = AtomicBool::new(false);
 
@@ -147,6 +151,57 @@ pub(crate) fn toggle_hud() {
     let shown = !HUD.fetch_xor(true, Relaxed);
     save("hud_shown", if shown { "1" } else { "0" });
     tracing::info!(shown, "overlay: the HUD (F3)");
+}
+
+fn speedo_at_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let on = saved("vehicle_speedo")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        SPEEDO.store(on, Relaxed);
+        feed::set_speedo_enabled(enabled() && on);
+        let metric = saved("vehicle_speedo_unit")
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "kmh" | "kph" | "metric" | "1"));
+        SPEEDO_METRIC.store(metric, Relaxed);
+    });
+}
+
+/// Whether the bottom-right vehicle speedometer toggle is enabled (default off).
+pub(crate) fn speedo_enabled() -> bool {
+    speedo_at_start();
+    enabled() && SPEEDO.load(Relaxed)
+}
+
+/// Whether the bottom-right vehicle speedometer should be drawn this frame
+/// (enabled AND player is currently inside a vehicle).
+pub(crate) fn speedo_shown() -> bool {
+    speedo_enabled() && feed::speedo_active()
+}
+
+/// Enables or disables the bottom-right vehicle speedometer and persists the
+/// choice to `overlay.txt`.
+pub(crate) fn set_speedo(shown: bool) {
+    speedo_at_start();
+    if SPEEDO.swap(shown, Relaxed) != shown {
+        save("vehicle_speedo", if shown { "1" } else { "0" });
+        tracing::info!(shown, "overlay: vehicle speedometer");
+    }
+    feed::set_speedo_enabled(enabled() && shown);
+}
+
+/// Whether the vehicle speedometer uses KM/H (`true`) instead of MPH (`false`).
+pub(crate) fn speedo_metric() -> bool {
+    speedo_at_start();
+    SPEEDO_METRIC.load(Relaxed)
+}
+
+/// Sets the vehicle speedometer display unit (`false` = MPH, `true` = KM/H)
+/// and persists it to `overlay.txt`.
+pub(crate) fn set_speedo_metric(metric: bool) {
+    speedo_at_start();
+    if SPEEDO_METRIC.swap(metric, Relaxed) != metric {
+        save("vehicle_speedo_unit", if metric { "kmh" } else { "mph" });
+    }
 }
 
 pub(crate) fn set_menu(open: bool) {
