@@ -315,7 +315,7 @@ pub struct Applied {
     pub alloc_replaced: usize,
     /// LOD scale & multiplier functions replaced (out of 2).
     pub lod_replaced: usize,
-    /// Spatial culling kernels replaced (out of 2).
+    /// Spatial culling kernels replaced (out of 3).
     pub spatial_replaced: usize,
     /// Core RAGE runtime helpers replaced (out of 11).
     pub core_rt_replaced: usize,
@@ -721,7 +721,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { spatial::apply(base, size, &mut pool) };
         applied.spatial_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [spatial]: {replaced} of 2 SIMD spatial culling & grid-iterator functions replaced in Rust");
+            println!("surgical recomp [spatial]: {replaced} of 3 SIMD spatial culling & grid-iterator functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [spatial]: active");
         }
     }
@@ -871,6 +871,35 @@ mod tests {
         );
     }
 
+    /// The spatial switch (`VICTORY_RECOMP_SPATIAL`, parsed into
+    /// `Config::spatial`) is off by default, can be turned on alone, and an
+    /// explicit off still wins over the master switch.
+    #[test]
+    fn spatial_switch_defaults_off_and_can_be_enabled_alone() {
+        let off = Config::parse(None, None, None, None, None, None, None, None, None, None, None, None, None, None);
+        assert!(!off.spatial);
+        assert!(!off.any());
+
+        let on = Config::parse(None, None, None, None, None, None, None, None, None, Some("1"), None, None, None, None);
+        assert!(on.spatial);
+        // The spatial switch alone must not turn on a sibling subsystem.
+        assert!(!on.tables);
+        assert!(!on.ring);
+        assert_eq!(on.readback, 0);
+        assert!(!on.sync);
+        assert!(!on.render);
+        assert!(!on.lookup);
+        assert!(!on.alloc);
+        assert!(!on.lod);
+        assert!(!on.core_rt);
+        assert!(!on.jobs);
+        assert!(!on.stream_gc);
+
+        let off_wins = Config::parse(Some("1"), None, None, None, None, None, None, None, None, Some("0"), None, None, None, None);
+        assert!(!off_wins.spatial);
+        assert!(off_wins.tables);
+    }
+
     #[test]
     fn tail_jump_stub_encoding() {
         let addr = 0x1122_3344_5566_7788usize;
@@ -1009,6 +1038,7 @@ mod tests {
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
             ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
+            ("vic_SpatialSegmentCullAvx2", spatial::SPATIAL_SEGMENT_CULL_RVA, spatial::SPATIAL_SEGMENT_CULL_PROLOGUE),
             ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
             ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),
