@@ -713,6 +713,29 @@ struct Pacing {
 
 static PACING: Mutex<Pacing> = Mutex::new(Pacing { last: None, ema_ms: 0.0 });
 
+impl Pacing {
+    /// Starts the smoothing again from scratch: the next prepare is not
+    /// measured against the one before, so the gap a teardown or a recreate
+    /// left is never handed to FFX as a frame time.
+    fn reset(&mut self) {
+        self.last = None;
+        self.ema_ms = 0.0;
+    }
+
+    /// One prepare's frame time: the wall-clock time since the last prepare
+    /// when it is plausible, else the title's `raw_ms`, smoothed by
+    /// [`ema_step`].
+    fn step(&mut self, raw_ms: f32, reset: bool) -> f32 {
+        let now = Instant::now();
+        let measured = self
+            .last
+            .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
+            .filter(|ms| (2.0..=500.0).contains(ms));
+        self.last = Some(now);
+        ema_step(raw_ms, measured, reset, &mut self.ema_ms)
+    }
+}
+
 /// One step of the smoothed frame time: the wall-clock time between prepares
 /// when it is plausible (2 to 500 ms), else `raw_ms`, clamped to
 /// [0.5×, 1.75×] of the previous value with a gain of 1/4; `reset` (a camera
@@ -868,8 +891,9 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
                 return false;
             }
         }
-        // A new context starts its pacing again.
-        PACING.lock().unwrap_or_else(|e| e.into_inner()).ema_ms = 0.0;
+        // A new context starts its pacing again, including the measured gap:
+        // a recreate within 500 ms would otherwise seed from the stale one.
+        PACING.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
     let Some(generator) = state.current.as_mut() else {
         return false;
@@ -879,14 +903,10 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
     let frame_time_ms = if ema_enabled() {
-        let mut pacing = PACING.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let measured = pacing
-            .last
-            .map(|prev| now.duration_since(prev).as_secs_f32() * 1000.0)
-            .filter(|ms| (2.0..=500.0).contains(ms));
-        pacing.last = Some(now);
-        ema_step(inputs.frame_time_ms, measured, inputs.reset, &mut pacing.ema_ms)
+        PACING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(inputs.frame_time_ms, inputs.reset)
     } else {
         inputs.frame_time_ms
     };
@@ -2025,6 +2045,20 @@ mod tests {
         assert_eq!(ema_step(1.0, None, true, &mut ema), 4.0);
     }
 
+    /// A generator recreated soon after the last prepare leaves a plausible
+    /// looking gap; the recreate's reset must start from the title's own time,
+    /// not measure that teardown gap as a frame.
+    #[test]
+    fn a_quick_recreate_does_not_seed_from_the_teardown_gap() {
+        let mut pacing = Pacing::default();
+        assert_eq!(pacing.step(16.7, false), 16.7);
+        // The last prepare was 300 ms ago: plausible as a frame time, so only
+        // the reset forgetting it keeps it out of the smoothed value.
+        pacing.last = Some(Instant::now() - std::time::Duration::from_millis(300));
+        pacing.reset();
+        assert_eq!(pacing.step(16.7, false), 16.7);
+    }
+
     #[test]
     fn the_switch_comes_from_the_variable_then_the_menu() {
         assert!(!parse_asked(None, None));
@@ -2185,4 +2219,3 @@ mod tests {
         set_status(Status::Off);
     }
 }
-
