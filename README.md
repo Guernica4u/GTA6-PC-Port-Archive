@@ -225,6 +225,7 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_DRIVER_TRIM = '1'` | **Opt-in, default off** (`0` explicit off): let Windows drop the mapped pages of this adapter's own GPU driver shader cache (NVIDIA `DXCache`, AMD `DxCache`, Intel `ShaderCache`) once pipelines have been quiet for 5 s. Every 64 MiB step is re-validated as the same committed mapped file, pages the driver locked are skipped, and each pass is bounded; not yet verified in game |
 
 ---
 

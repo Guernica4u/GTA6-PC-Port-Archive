@@ -920,6 +920,14 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// Milliseconds since pipeline loading or compilation last completed, or
+/// `None` while any pipeline call is in flight or before the first call
+/// completes (for the driver caches' trim, [`crate::drivercache`]).
+#[cfg(windows)]
+pub(crate) fn quiet_ms() -> Option<u64> {
+    library::quiet_ms()
+}
+
 /// For the overlay: host pipelines made, loaded and started early since the
 /// start, and the early list's length; and by where they came from (count,
 /// us in all, longest us).

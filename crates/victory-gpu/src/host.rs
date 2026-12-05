@@ -708,6 +708,11 @@ fn sweep() {
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
+    // The driver's own mapped shader caches (NVIDIA `DXCache\*.nvph`, ...) in
+    // the process's working set, let go the same way, on a thread of theirs
+    // once no pipeline has loaded or been made for a while; off unless asked
+    // for (`VICTORY_DRIVER_TRIM=1`).
+    crate::drivercache::trim();
     // On `victory-later` (`VICTORY_SWEEP_ASIDE`, on; `0`: here): over the
     // policy's line every sweep went through every idle texture and its
     // pool block, a tenth of the submitting thread's time in a profile
@@ -1273,6 +1278,16 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The host adapter's PCI vendor id and name, once the device is up: for
+/// matching a mapped driver cache to the driver of the adapter this process
+/// runs on (never creates the device; [`crate::drivercache`]).
+pub(crate) fn adapter_identity() -> Option<(u32, String)> {
+    let adapter = made_host()?.adapter.as_ref()?;
+    // SAFETY: a plain read-only DXGI adapter description query.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    Some((desc.VendorId, String::from_utf16_lossy(&desc.Description)))
 }
 
 fn create() -> windows::core::Result<Host> {
