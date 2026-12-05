@@ -394,7 +394,7 @@ pub(crate) struct Prepared {
     pipeline: &'static DetilerPipeline,
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE").is_some_and(|v| v == "1"))
 }

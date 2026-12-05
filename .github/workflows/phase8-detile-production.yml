@@ -15,4 +15,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --release -p victory-gpu --lib gpudetile_exhaustive_byte_exact_warp_and_hardware -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib gpudetile_exhaustive_byte_exact_warp_and_hardware -- --nocapture --test-threads=1 | tee detile.txt
+          grep -q 'GPU_DETILE_WARP_EXACT' detile.txt
+          grep -q 'test result: ok. 1 passed' detile.txt
