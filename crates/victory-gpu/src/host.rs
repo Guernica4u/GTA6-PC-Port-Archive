@@ -7271,7 +7271,11 @@ mod dominant_refresh_tests {
                 dest[i].fetch_add(sum, Relaxed);
             };
             if n >= 1 << 20 {
-                crate::shadow::wide_each_ordered(n.div_ceil(PART), part, split);
+                crate::shadow::wide_each_ordered(
+                    n.div_ceil(PART),
+                    part,
+                    crate::shadow::refresh_priority(n, split),
+                );
             } else {
                 part(0);
             }
@@ -7284,6 +7288,14 @@ mod dominant_refresh_tests {
         }).collect::<Vec<_>>();
         assert_eq!(actual, expected);
         (elapsed, actual)
+    }
+
+    #[test]
+    fn refresh_priority_matches_production_threshold() {
+        for bytes in [0, (1 << 20), (4 << 20) - 1, 4 << 20, (4 << 20) + 1] {
+            assert!(!crate::shadow::refresh_priority(bytes, false));
+            assert_eq!(crate::shadow::refresh_priority(bytes, true), bytes >= 4 << 20);
+        }
     }
 
     #[test]
