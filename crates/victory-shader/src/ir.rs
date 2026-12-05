@@ -169,14 +169,11 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
             exit: Exit::End,
         })
         .collect();
-    let mut list_iter = list.into_iter().zip(flows).enumerate().peekable();
-    let (mut r_buf, mut w_buf) = (Vec::new(), Vec::new());
-    let mut b = 0usize;
-    while let Some((n, (machine, flow))) = list_iter.next() {
-        while b + 1 < leaders.len() && leaders[b + 1] <= machine.offset {
-            b += 1;
-        }
-        let next = list_iter.peek().map(|(_, (m, _))| m.offset);
+    let next_offsets: Vec<Option<usize>> = (0..list.len())
+        .map(|i| list.get(i + 1).map(|n| n.offset))
+        .collect();
+    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
+        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -204,8 +201,7 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
             blocks[b].exit = Exit::Jump(fallthrough()?);
             continue;
         }
-        let ends =
-            flow != Flow::Next || next.is_none_or(|n| leaders.get(b + 1).copied() == Some(n));
+        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
         if ends {
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
@@ -218,27 +214,22 @@ pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, Sh
                 Flow::Stop => Exit::End,
             };
         }
-        if effects_into(
-            &machine, &fields, name, lanes, vgprs, &mut r_buf, &mut w_buf,
-        )? {
+        // Keep the original allocation lifetime in build: reusing these buffers
+        // across instructions regressed large CFGs in mixed-corpus replay.
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        if effects_into(&machine, &fields, name, lanes, vgprs, &mut reads, &mut writes)? {
             // Lanes disabled in EXEC keep the old value.
-            let extra = w_buf
-                .iter()
-                .filter(|w| matches!(w, Reg::V(_)) && !r_buf.contains(w))
-                .count();
-            let mut reads = Vec::with_capacity(r_buf.len() + extra);
-            reads.extend(r_buf.iter().map(|&r| (r, NONE)));
-            for &w in &w_buf {
-                if matches!(w, Reg::V(_)) && !r_buf.contains(&w) {
-                    reads.push((w, NONE));
+            for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
+                if !reads.contains(w) {
+                    reads.push(*w);
                 }
             }
-            let writes = w_buf.iter().map(|&r| (r, NONE)).collect();
+            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads,
-                writes,
+                reads: unset(reads),
+                writes: unset(writes),
             });
         }
     }
