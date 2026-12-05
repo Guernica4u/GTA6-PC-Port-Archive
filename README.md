@@ -336,6 +336,12 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 - **Light bar:** Dynamic light bar colours (USB and Bluetooth).
 - **Haptics:** Routes the `PadHaptics` submix to the DualSense USB audio endpoint
   (*Speakers (DualSense Wireless Controller)*; USB required).
+- **Speaker:** `VICTORY_DUALSENSE_SPEAKER = '1'` (off by default) recreates the PS5
+  build's controller-speaker routing: the title's own controller-speaker effects
+  (phone, GPS, cop radio, mini-game audio) play on the pad's built-in speaker, on
+  the same USB audio endpoint (USB required). With no DualSense connected they stay
+  on the TV; `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` adds the cop scanner (the TV
+  keeps it).
 - **Rumble curve:** Splits single-strength rumble across the DualSense actuators.
 
 `-DualShock` (`VICTORY_DUALSHOCK = '1'`) enables dynamic light bar colours on a DualShock 4.
@@ -343,6 +349,9 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 | Setting | What it does |
 |---|---|
 | `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics gain in dB (default `8`) |
+| `VICTORY_DUALSENSE_SPEAKER = '1'` | The title's controller-speaker effects play on the pad's speaker (off by default) |
+| `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` | The cop scanner also plays on the pad's speaker (the TV keeps it) |
+| `VICTORY_DUALSENSE_SPEAKER_GAIN_DB = '10'` | Speaker gain in dB (default `10`) |
 | `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`) |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Disable rumble output on Sony HID pads |
 | `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Log pad effect events or the haptics audio stream |
