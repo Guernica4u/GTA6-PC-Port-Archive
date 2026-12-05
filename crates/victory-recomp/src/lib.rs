@@ -668,7 +668,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { spatial::apply(base, size, &mut pool) };
         applied.spatial_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [spatial]: {replaced} of 1 SIMD spatial culling kernel replaced in Rust");
+            println!("surgical recomp [spatial]: {replaced} of 2 SIMD spatial culling kernels replaced in Rust");
             tracing::info!(replaced, "surgical recomp [spatial]: active");
         }
     }
@@ -881,6 +881,7 @@ mod tests {
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
+            ("vic_SpatialSegmentCullAvx2", spatial::SPATIAL_SEGMENT_CULL_RVA, spatial::SPATIAL_SEGMENT_CULL_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");
