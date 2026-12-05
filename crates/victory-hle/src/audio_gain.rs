@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -205,6 +206,64 @@ static STREAMS: RwLock<Vec<(usize, Option<Sample>)>> = RwLock::new(Vec::new());
 thread_local! {
     /// The buffers handed out since this thread's update began.
     static PENDING: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// What this thread's updates sent out since its last report.
+    static METER: RefCell<Meter> = RefCell::new(Meter::new());
+}
+
+/// The level of scaled samples, as a fraction of full scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Level {
+    peak: f32,
+    /// Samples over full scale.
+    over: u64,
+    samples: u64,
+}
+
+impl Level {
+    fn add(&mut self, other: Level) {
+        self.peak = self.peak.max(other.peak);
+        self.over += other.over;
+        self.samples += other.samples;
+    }
+}
+
+/// Reports the level once a second, as a warning when samples went over.
+struct Meter {
+    level: Level,
+    since: Instant,
+}
+
+impl Meter {
+    fn new() -> Self {
+        Meter {
+            level: Level::default(),
+            since: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, level: Level) {
+        self.level.add(level);
+        if self.since.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let Level {
+            peak,
+            over,
+            samples,
+        } = self.level;
+        let peak_db = 20.0 * peak.max(1e-6).log10();
+        if over > 0 {
+            tracing::warn!(
+                peak_db,
+                over,
+                samples,
+                "audio gain: samples over full scale"
+            );
+        } else {
+            tracing::debug!(peak_db, samples, "audio gain: level");
+        }
+        *self = Meter::new();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,10 +460,12 @@ unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
     PENDING.with(|p| {
         let mut pending = p.borrow_mut();
         if let (Some(sample), Some(gain)) = (sample, gain()) {
+            let mut level = Level::default();
             for &(at, len) in pending.iter() {
                 // SAFETY: buffers `GetBuffer` handed out for the update this call ends.
-                unsafe { scale(sample, gain, at as *mut u8, len) };
+                level.add(unsafe { scale(sample, gain, at as *mut u8, len) });
             }
+            METER.with(|m| m.borrow_mut().add(level));
         }
         pending.clear();
     });
@@ -480,26 +541,41 @@ unsafe fn wave_sample(format: *const u8) -> Option<Sample> {
     }
 }
 
-/// Multiplies the samples of `bytes` bytes at `at` by `gain`.
+/// Multiplies the samples of `bytes` bytes at `at` by `gain`; their level
+/// after.
 ///
 /// # Safety
 /// `at` points at `bytes` writable bytes no one else touches meanwhile.
-unsafe fn scale(sample: Sample, gain: f32, at: *mut u8, bytes: usize) {
+unsafe fn scale(sample: Sample, gain: f32, at: *mut u8, bytes: usize) -> Level {
+    let mut level = Level::default();
+    let mut meet = |v: f32| {
+        let v = v.abs();
+        level.peak = level.peak.max(v);
+        level.over += u64::from(v > 1.0);
+        level.samples += 1;
+    };
     match sample {
         Sample::F32 if at.align_offset(4) == 0 => {
             // SAFETY: as the caller says, aligned.
             let all = unsafe { std::slice::from_raw_parts_mut(at.cast::<f32>(), bytes / 4) };
-            all.iter_mut().for_each(|s| *s *= gain);
+            for s in all {
+                *s *= gain;
+                meet(*s);
+            }
         }
         Sample::I16 if at.align_offset(2) == 0 => {
             // SAFETY: as the caller says, aligned.
             let all = unsafe { std::slice::from_raw_parts_mut(at.cast::<i16>(), bytes / 2) };
-            // (`as` saturates.)
-            all.iter_mut()
-                .for_each(|s| *s = (f32::from(*s) * gain) as i16);
+            for s in all {
+                let v = f32::from(*s) * gain;
+                meet(v / 32767.0);
+                // (`as` saturates.)
+                *s = v as i16;
+            }
         }
         _ => {}
     }
+    level
 }
 
 #[cfg(test)]
@@ -580,12 +656,21 @@ mod tests {
     fn samples_are_scaled() {
         let mut f = [0.25f32, -0.5, 0.8];
         // SAFETY: the array's own bytes.
-        unsafe { scale(Sample::F32, 2.0, f.as_mut_ptr().cast(), size_of_val(&f)) };
+        let level = unsafe { scale(Sample::F32, 2.0, f.as_mut_ptr().cast(), size_of_val(&f)) };
         assert_eq!(f, [0.5, -1.0, 1.6]);
+        assert_eq!(
+            level,
+            Level {
+                peak: 1.6,
+                over: 1,
+                samples: 3
+            }
+        );
         let mut i = [1000i16, -1000, 30000, -30000];
         // SAFETY: as above.
-        unsafe { scale(Sample::I16, 1.5, i.as_mut_ptr().cast(), size_of_val(&i)) };
+        let level = unsafe { scale(Sample::I16, 1.5, i.as_mut_ptr().cast(), size_of_val(&i)) };
         assert_eq!(i, [1500, -1500, i16::MAX, i16::MIN]);
+        assert_eq!((level.over, level.samples), (2, 4));
     }
 
     unsafe extern "system" fn host_get(_: *mut c_void) -> u32 {
