@@ -440,4 +440,3 @@ improvements adapted from the wider community (full commit attribution is preser
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party
 redistributables (`bin/fidelityfx-2.4.0/` and `bin/streamline/`) and format tables
 (`crates/victory-formats/src/bcpack-tables.bin`) remain under their respective terms.
-
