@@ -112,7 +112,7 @@ mod texlate;
 #[cfg(windows)]
 #[cfg(windows)]
 mod texture;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 mod gpudetile;
 #[cfg(windows)]
 pub mod timeline;

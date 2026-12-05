@@ -1,12 +1,14 @@
 //! Experimental kernel and byte-exact native tests adapted from ReTerryDavis/ReVIctory#89 (GPL-3.0).
-//! The production staging and flight lifecycle remain unchanged until this port passes.
-#![cfg(test)]
+//! The first production path is restricted to fully copied single-level 2D textures.
 use std::sync::OnceLock;
-use victory_formats::texture::{Layout, Swizzle};
+use victory_formats::texture::{Dimension, Layout};
+#[cfg(test)]
+use victory_formats::texture::Swizzle;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::{Interface, s};
 use crate::host::transition;
+#[cfg(test)]
 const FOOTPRINT_ALIGN: u64 = 512;
 
 const MICRO: [[&[u8; 16]; 5]; 3] = [
@@ -353,6 +355,7 @@ impl DetilerPipeline {
     }
 }
 
+#[cfg(test)]
 unsafe fn emit_buffer_barrier(
     l7: &ID3D12GraphicsCommandList7,
     buffer: &ID3D12Resource,
@@ -382,6 +385,90 @@ unsafe fn emit_buffer_barrier(
     unsafe { l7.Barrier(&group) };
 }
 
+/// The immutable tiled snapshot and a distinct linear UAV for this refresh.
+/// Both are kept by the submitting HostList until its last execution.
+pub(crate) struct Prepared {
+    source: ID3D12Resource,
+    linear: ID3D12Resource,
+    constants: DispatchConsts,
+    pipeline: &'static DetilerPipeline,
+}
+
+fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE").is_some_and(|v| v == "1"))
+}
+
+fn plan(layout: &Layout, tiled_len: usize, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<(DispatchConsts, u64)> {
+    let d = layout.desc;
+    let m = layout.mips.first()?;
+    // First production stage: no array, tail, XOR, MSAA, depth or partial mip.
+    // The full layout must be available; the CPU path owns every other case.
+    if d.dimension != Dimension::Tex2d || d.depth != 1 || d.mips != 1 || layout.slices != 1
+        || d.samples != 1 || layout.thick || layout.pipe_bank_xor != 0
+        || !matches!(d.swizzle.0, 1 | 2 | 5 | 6 | 9 | 10)
+        || !matches!(d.element_bytes, 1 | 2 | 4 | 8 | 16)
+        || m.tail.is_some() || m.depth != 1 || rows != m.height
+        || fp.Footprint.Depth != 1 || fp.Offset != 0
+        || layout.size < (512 << 10) || layout.size > (64 << 20)
+        || layout.size > tiled_len as u64
+    { return None; }
+    let pitch = fp.Footprint.RowPitch;
+    let row_bytes = m.width.checked_mul(d.element_bytes)?.checked_add(3)? & !3;
+    if pitch < row_bytes || !pitch.is_multiple_of(256) { return None; }
+    let bytes = u64::from(pitch).checked_mul(u64::from(rows))?;
+    if bytes == 0 || bytes > (64 << 20) { return None; }
+    let c = DispatchConsts::from_layout(layout, 0, 0, 0, pitch, u32::try_from(bytes).ok()?, false)?;
+    let (x,y,z) = c.groups();
+    if x == 0 || y == 0 || z != 1 || x > 65535 || y > 65535 { return None; }
+    Some((c, bytes))
+}
+
+impl Prepared {
+    pub(crate) fn prepare(layout: &Layout, tiled: &[u8], fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<Self> {
+        if !enabled() { return None; }
+        let (constants, bytes) = plan(layout, tiled.len(), fp, rows)?;
+        let host = crate::host::host()?;
+        static PIPELINE: OnceLock<Option<DetilerPipeline>> = OnceLock::new();
+        let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
+        let (source, ptr) = host.upload_buffer(layout.size)?;
+        let linear = host.uav_buffer(bytes)?;
+        // SAFETY: immutable source copy, checked length, private upload allocation.
+        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr, layout.size as usize) };
+        Some(Self { source, linear, constants, pipeline })
+    }
+
+    pub(crate) fn keep(&self, list: &crate::host::HostList) {
+        list.keep(&self.source);
+        list.keep(&self.linear);
+    }
+
+    /// The prelude owns this compute state. Return the linear buffer in
+    /// COPY_SOURCE; the caller copies the texture and restores COMMON.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) -> &ID3D12Resource {
+        let c = &self.constants;
+        let (x,y,z) = c.groups();
+        // SAFETY: prelude is open, snapshot and UAV retained through its flight.
+        unsafe {
+            list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetComputeRootSignature(&self.pipeline.root);
+            list.SetPipelineState(&self.pipeline.pso);
+            list.SetComputeRoot32BitConstants(0, 16, std::ptr::from_ref(c).cast(), 0);
+            list.SetComputeRootShaderResourceView(1, self.source.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, self.linear.GetGPUVirtualAddress());
+            list.Dispatch(x,y,z);
+            list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        &self.linear
+    }
+
+    pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: matching record and copy, before any future reuse.
+        unsafe { list.ResourceBarrier(&[transition(&self.linear, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]) };
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use victory_formats::texture::{Desc, Dimension};

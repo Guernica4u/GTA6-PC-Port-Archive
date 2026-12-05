@@ -5696,6 +5696,7 @@ impl HostList {
                         .then(|| rtstamps::port(|| list, "port: texture uploads"))
                         .flatten();
                     for (upload, (_, levels)) in uploads {
+                        upload.keep_gpu_detile(self);
                         upload.record(list, *levels);
                     }
                 }

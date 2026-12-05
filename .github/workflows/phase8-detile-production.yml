@@ -1,0 +1,18 @@
+name: Phase 8 GPU detile production
+on:
+  push:
+    branches: [perf/phase8-gpu-detile-20261205]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Native exact detile and texture copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib gpudetile_exhaustive_byte_exact_warp_and_hardware -- --ignored --nocapture --test-threads=1

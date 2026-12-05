@@ -48,6 +48,7 @@ pub(crate) struct Staging {
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
     data: *mut u8,
+    gpu_detile: Mutex<Option<Arc<crate::gpudetile::Prepared>>>,
     from_recheck: std::sync::atomic::AtomicBool,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
@@ -1263,6 +1264,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         _placed: crate::resource::Placed::for_upload(resource),
         spared: 0,
+        gpu_detile: None,
     });
 }
 
@@ -1476,6 +1478,7 @@ pub(crate) struct PreludeUpload {
     /// lists submitted before its own copied into
     /// ([`PreludeUpload::finish_refresh`], which sets it).
     spared: u64,
+    gpu_detile: Option<Arc<crate::gpudetile::Prepared>>,
 }
 
 impl PreludeUpload {
@@ -1550,7 +1553,14 @@ impl PreludeUpload {
                 return None;
             }
         }
+        // Capture the exact version selected by this submission, not the
+        // mutable staging object's next refresh.
+        self.gpu_detile = self.staging.gpu_detile.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((first_upload, levels))
+    }
+
+    pub(crate) fn keep_gpu_detile(&self, list: &HostList) {
+        if let Some(gpu) = &self.gpu_detile { gpu.keep(list); }
     }
 
     /// Whether [`PreludeUpload::record`] copies the staging buffer's part
@@ -1588,7 +1598,10 @@ impl PreludeUpload {
                 .sum();
             ledger::recorded(ledger::STAGED, bytes, copies);
         }
-        let (buffer, base) = (&self.staging.buffer, self.staging.base);
+        let (buffer, base) = match &self.gpu_detile {
+            Some(gpu) => (gpu.record(cmd_list), 0),
+            None => (&self.staging.buffer, self.staging.base),
+        };
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             if !self.sent(i, levels) {
                 continue;
@@ -1614,6 +1627,14 @@ impl PreludeUpload {
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if let Some(gpu) = &self.gpu_detile {
+            gpu.finish(cmd_list);
+            static UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(n, "GPU detile: production texture upload recorded");
+            }
         }
     }
 }
@@ -2021,6 +2042,13 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        if self.first == 0 && self.level0 == 0 && self.mips == 1
+            && self.footprints.len() == 1 && self.rows.len() == 1
+            && let Some(gpu) = crate::gpudetile::Prepared::prepare(&self.layout, tiled, self.footprints[0], self.rows[0])
+        {
+            *self.gpu_detile.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(gpu));
+            return;
+        }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             if !self.detile_part(tiled, i, footprint, rows) {
                 return;
@@ -2035,6 +2063,10 @@ impl Staging {
         footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         rows: u32,
     ) -> bool {
+        // Any partial or CPU fallback refresh supersedes a prior GPU snapshot.
+        let mut gpu = self.gpu_detile.lock().unwrap_or_else(|e| e.into_inner());
+        *gpu = None;
+        drop(gpu);
         let _cost = cost(3);
         let (mip, slice) = self.part(i);
         let f = footprint.Footprint;
@@ -2534,6 +2566,7 @@ fn staging(
         from_recheck: Default::default(),
         _piece: piece,
         data,
+        gpu_detile: Mutex::default(),
         footprints,
         rows,
         layout,
