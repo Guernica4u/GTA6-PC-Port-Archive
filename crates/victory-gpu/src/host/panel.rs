@@ -775,6 +775,22 @@ impl Panel {
                 tracing::info!("menu: saving the pipeline library");
                 crate::pipeline::save_pipeline_cache();
             }
+            Action::ZipLogs => {
+                // Deflate's level 9 over a long play log takes a moment: on a
+                // thread of its own, so the game keeps drawing meanwhile.
+                let zipping = std::thread::Builder::new()
+                    .name("victory-log-zip".to_owned())
+                    .spawn(|| match crate::log_zip::make_for_run() {
+                        Ok((zip, names)) => {
+                            tracing::info!(zip = %zip.display(), files = ?names, "menu: logs zipped for a bug report");
+                            crate::log_zip::show(&zip);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "menu: logs not zipped"),
+                    });
+                if let Err(e) = zipping {
+                    tracing::warn!(error = %e, "menu: log zip thread not started");
+                }
+            }
             Action::Record => {
                 let Some(folder) = std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty()) else {
                     return;

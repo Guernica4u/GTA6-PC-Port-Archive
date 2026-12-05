@@ -316,6 +316,8 @@ pub(crate) enum Action {
     LogVideoMemory,
     /// The pipeline library saved now.
     SavePipelines,
+    /// The play and crash logs zipped for a bug report.
+    ZipLogs,
     /// A frame recorded (`VICTORY_RECORD`'s trigger file).
     Record,
     /// Close the title's window, letting its own shutdown run.
@@ -4233,6 +4235,10 @@ fn dev_tab(
                         actions.push(act);
                         state.note = Some((format!("{label} — written to log."), stats.now));
                     }
+                }
+                if chip_button(ui, "Zip Logs for a Bug Report", false, true).clicked() {
+                    actions.push(Action::ZipLogs);
+                    state.note = Some(("Zipping the logs for a bug report…".to_owned(), stats.now));
                 }
                 if cfg!(feature = "diagnostics") && chip_button(ui, "Record Frame", false, record_enabled).clicked() {
                     actions.push(Action::Record);

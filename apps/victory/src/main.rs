@@ -188,6 +188,17 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Zip the logs a bug report needs (the newest play log, `crashes.log` and
+    /// the newest crash logs) into `reports` in `%LOCALAPPDATA%\revictory` and
+    /// print the zip: attach that zip to the issue. No saves, settings or game
+    /// files go in it. F1's Dev tab, DIAGNOSTIC TOOLS, does the same in the
+    /// game.
+    #[cfg(windows)]
+    ZipLogs {
+        /// Open File Explorer on the zip.
+        #[arg(long)]
+        show: bool,
+    },
     /// Find shader containers in files or directories (also inside engine
     /// archives, if uncompressed) and report their layout.
     ShaderInfo {
@@ -457,8 +468,38 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
+        #[cfg(windows)]
+        Command::ZipLogs { show } => zip_logs(show),
         Command::Config => show_config(),
     }
+}
+
+/// `victory zip-logs`: the logs for a report in one zip (`victory_gpu::log_zip`).
+#[cfg(windows)]
+fn zip_logs(show: bool) -> Result<()> {
+    use anyhow::Context;
+    use victory_gpu::log_zip;
+    let home = log_zip::home().context("no %LOCALAPPDATA% to find the logs in")?;
+    let data = victory_core::Config::load()?.data_dir;
+    let current = log_zip::current_log();
+    let (zip, names) = log_zip::make(&home, &log_zip::titles_in(&data), current.as_deref())
+        .with_context(|| {
+            format!(
+                "zipping the logs in {} and {}",
+                home.join("logs").display(),
+                data.display()
+            )
+        })?;
+    for name in &names {
+        println!("in the zip: {name}");
+    }
+    let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
+    println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
+    println!("Attach this zip to your bug report.");
+    if show {
+        log_zip::show(&zip);
+    }
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
