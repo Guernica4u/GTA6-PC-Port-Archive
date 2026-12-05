@@ -51,6 +51,18 @@ A connected controller works, as does the keyboard while the window has focus.
 - Light bar and trigger output goes through `/dev/hidrawN`, which **must be
   writable by you** (Steam's udev rules do this).
 - Haptics use channels 3 and 4 of the controller's USB audio device.
+- The speaker uses channels 1 and 2. The PS5 build sends effect route 6 to a
+  mono `Pad` mix group (phone, GPS, cop radio and some mini-game audio); this
+  build never creates that group, and its mixer also turns a route-6 voice into
+  `SFX Mix` (the TV) before it looks the route up. With `VICTORY_SPEAKER` (on
+  by default) the loader creates the same `Pad` group, patches both the route
+  lookup and that `SFX Mix` fallback, and plays `Pad` on the speaker. This is
+  the title's own routing, so the sounds move off the TV instead of being
+  copied. `VICTORY_SPEAKER_GAIN_DB` sets the speaker gain.
+- `VICTORY_SPEAKER_SCANNER=1` plays the cop scanner on the controller speaker
+  too; it captures the scanner's own `ScannerPos`/`ScannerFE` buses, so the TV
+  keeps the scanner and the speaker gets a copy. Unset or `0` leaves the
+  scanner on the TV only.
 - `VICTORY_DUALSENSE_ICONS_PATH` points at PlayStation button prompts and a
   DualSense controller picture built from your own copies with
   [`tools/dualsense-icons.py`](../tools/dualsense-icons.py). See

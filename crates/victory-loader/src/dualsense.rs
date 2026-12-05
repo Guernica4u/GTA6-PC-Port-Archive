@@ -7,8 +7,11 @@
 //! (USB report 0x02 for a DualSense, 0x05 for a DualShock 4, or Bluetooth
 //! reports 0x31/0x11 with their CRC). Only the light bar and trigger fields are
 //! flagged as valid in our reports, so rumble keeps coming through the usual
-//! XInput path. A DualShock 4 has no adaptive triggers or actuator haptics;
-//! only its light bar is used.
+//! XInput path. On a DualSense over USB, opening the pad also sends the audio
+//! report that routes its right audio channel to the internal speaker and
+//! unmutes it (unless `VICTORY_SPEAKER=0`); without that report the speaker
+//! sink stays muted. A DualShock 4 has no adaptive triggers or actuator
+//! haptics; only its light bar is used.
 //!
 //! The trigger effect encodings are the controller's own (as documented by
 //! Nielk1's TriggerEffectGenerator); the effects themselves are the ones the
@@ -194,6 +197,54 @@ pub fn usb_report(out: &Output) -> [u8; 63] {
     r
 }
 
+/// DualSense output report flags and values for the internal speaker, from
+/// the controller's report layout (the same fields Linux's hid-playstation
+/// driver sets when no headphones are plugged in).
+const VALID_FLAG0_SPEAKER_VOLUME: u8 = 0x20;
+const VALID_FLAG0_AUDIO_CONTROL: u8 = 0x80;
+const VALID_FLAG1_AUDIO_CONTROL2: u8 = 0x80;
+/// Output path 3: mute the headphone sinks and route the right source
+/// channel to the internal speaker.
+const AUDIO_CONTROL_SPEAKER: u8 = 0x30;
+/// Speaker volume 100% (the accepted maximum).
+const SPEAKER_VOLUME: u8 = 0x64;
+/// Speaker preamp gain +6 dB.
+const AUDIO_CONTROL2_SPEAKER_GAIN: u8 = 0x02;
+
+/// Sets the audio fields that route audio to and unmute the controller's
+/// internal speaker. The flags are ORed so the caller's light bar and trigger
+/// fields stay valid.
+fn apply_speaker(r: &mut [u8; 63]) {
+    // Common report: valid_flag0, valid_flag1, ..., speaker_volume at +5,
+    // audio_control at +7, ..., audio_control2 at +37.
+    r[1] |= VALID_FLAG0_SPEAKER_VOLUME | VALID_FLAG0_AUDIO_CONTROL;
+    r[2] |= VALID_FLAG1_AUDIO_CONTROL2;
+    r[6] = SPEAKER_VOLUME;
+    r[8] = AUDIO_CONTROL_SPEAKER;
+    r[38] = AUDIO_CONTROL2_SPEAKER_GAIN;
+}
+
+/// USB output report 0x02 that routes audio to and unmutes the controller's
+/// internal speaker. Only the audio fields are flagged as valid, so light
+/// bar, trigger effects and rumble keep their state.
+pub fn usb_speaker_report() -> [u8; 63] {
+    let mut r = [0u8; 63];
+    r[0] = 0x02;
+    apply_speaker(&mut r);
+    r
+}
+
+/// USB output report 0x02 carrying `out` and, when `speaker`, the audio
+/// routing as well. Every report repeats the routing so a later light bar or
+/// trigger report can never leave the speaker muted.
+pub fn usb_report_with_speaker(out: &Output, speaker: bool) -> [u8; 63] {
+    let mut r = usb_report(out);
+    if speaker {
+        apply_speaker(&mut r);
+    }
+    r
+}
+
 /// Bluetooth output report 0x31 (78 bytes) with sequence number `seq` (0-15).
 pub fn bluetooth_report(out: &Output, seq: u8) -> [u8; 78] {
     let mut r = [0u8; 78];
@@ -332,17 +383,38 @@ pub fn show(out: Output) {
 }
 
 /// How long to wait for an output change before looking for the controller
-/// again while none is open.
+/// again while none is open, and how often to repeat the speaker enable while
+/// one is open (the audio stack can reset the controller's routing).
 const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+const SPEAKER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the controller's internal speaker should be enabled (`VICTORY_SPEAKER`,
+/// on unless it is `0`).
+fn speaker_enabled() -> bool {
+    match std::env::var_os("VICTORY_SPEAKER") {
+        None => true,
+        Some(v) => v != "0",
+    }
+}
 
 /// Opens the first Sony pad, if one is connected.
 fn open() -> Option<(Device, std::fs::File)> {
+    use std::io::Write;
     let d = find()?;
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&d.path)
         .ok()?;
+    // The controller starts with the speaker sink muted (audio routed to the
+    // headphone sinks); ask it to route the right channel to the speaker and
+    // unmute it. Bluetooth audio is not supported, so only do this over USB.
+    if matches!(d.kind, Kind::DualSense) && !d.bluetooth && speaker_enabled() {
+        match file.write_all(&usb_speaker_report()) {
+            Ok(()) => tracing::info!("Sony pad: internal speaker enabled"),
+            Err(e) => tracing::warn!(error = %e, "Sony pad: could not enable the internal speaker"),
+        }
+    }
     tracing::info!(
         path = %d.path,
         kind = ?d.kind,
@@ -350,6 +422,25 @@ fn open() -> Option<(Device, std::fs::File)> {
         "Sony pad: writing light bar and trigger effects to it"
     );
     Some((d, file))
+}
+
+/// Sends the speaker routing report once, opening the pad just for it. The
+/// speaker player calls this when its stream starts, so the routing is set
+/// again if opening the audio interface reset it.
+pub fn enable_speaker_once() {
+    use std::io::Write;
+    if !speaker_enabled() {
+        return;
+    }
+    let Some(d) = find() else {
+        return;
+    };
+    if !matches!(d.kind, Kind::DualSense) || d.bluetooth {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&d.path) {
+        let _ = file.write_all(&usb_speaker_report());
+    }
 }
 
 /// Starts the thread that writes the controller's output reports. It finds
@@ -377,7 +468,21 @@ pub fn start() {
                             break;
                         }
                     } else {
-                        wanted = CHANGED.wait(wanted).unwrap_or_else(|e| e.into_inner());
+                        let (next, timeout) = CHANGED
+                            .wait_timeout(wanted, SPEAKER_RETRY)
+                            .unwrap_or_else(|e| e.into_inner());
+                        wanted = next;
+                        if timeout.timed_out() {
+                            if let Some((d, file)) = device.as_mut() {
+                                if matches!(d.kind, Kind::DualSense)
+                                    && !d.bluetooth
+                                    && speaker_enabled()
+                                {
+                                    let _ = file.write_all(&usb_speaker_report());
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
                 wanted.1 = true;
@@ -396,7 +501,9 @@ pub fn start() {
                         seq = (seq + 1) & 0x0f;
                         file.write_all(&bluetooth_report(&out, seq))
                     }
-                    (Kind::DualSense, false) => file.write_all(&usb_report(&out)),
+                    (Kind::DualSense, false) => {
+                        file.write_all(&usb_report_with_speaker(&out, speaker_enabled()))
+                    }
                     (Kind::DualShock4, true) => file.write_all(&dualshock4_bluetooth_report(&out)),
                     (Kind::DualShock4, false) => file.write_all(&dualshock4_usb_report(&out)),
                 };
@@ -508,6 +615,17 @@ mod tests {
         assert_eq!(crc32(&[b"123456789"]), 0xcbf4_3926);
         let crc = u32::from_le_bytes(bt[74..].try_into().unwrap());
         assert_eq!(crc, crc32(&[&[0xa2], &bt[..74]]));
+
+        // Enabling the internal speaker only flags the audio fields.
+        let audio = usb_speaker_report();
+        assert_eq!((audio[0], audio[1], audio[2]), (0x02, 0xa0, 0x80));
+        assert_eq!((audio[6], audio[8], audio[38]), (0x64, 0x30, 0x02));
+        assert_eq!(audio[45..48], [0, 0, 0]);
+        // A light bar report can carry the routing too, keeping its own fields.
+        let with_speaker = usb_report_with_speaker(&out, true);
+        assert_eq!((with_speaker[1], with_speaker[2]), (0xa4, 0x84));
+        assert_eq!(with_speaker[45..48], [255, 0, 255]);
+        assert_eq!(usb_report_with_speaker(&out, false), usb);
     }
 
     #[test]

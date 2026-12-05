@@ -372,6 +372,22 @@ VICTORY_DUALSENSE_RUMBLE=
 # label: Haptics strength
 VICTORY_HAPTICS_GAIN_DB=8
 
+# Play the title's pad-speaker effects (effect route 6: phone, GPS, cop radio
+# and some mini-game audio) on the DualSense speaker. 0 turns the speaker off
+# and leaves those sounds on the TV.
+# label: Controller speaker
+VICTORY_SPEAKER=
+
+# Controller-speaker gain in dB. 10dB matched a tested PS5. Games volume affects 
+# controller speaker volume.
+# label: Speaker gain
+VICTORY_SPEAKER_GAIN_DB=10
+
+# Play the cop scanner on the DualSense speaker too when set to 1. The TV keeps
+# the scanner. Unset or 0 leaves it on the TV only.
+# label: Controller cop scanner
+VICTORY_SPEAKER_SCANNER=
+
 # No sound.
 # label: Mute sound
 MUTE=
