@@ -228,7 +228,22 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }
+    // Geometry semantics have their own revision, so fixes to GS do not
+    // invalidate vertex, pixel, mesh or compute cache keys.
+    if is_geometry_container(container) {
+        let mut data = [0u8; 36];
+        data[..32].copy_from_slice(&key);
+        data[32..].copy_from_slice(&victory_shader::GEOMETRY_TRANSLATOR_VERSION.to_le_bytes());
+        key = blake3::derive_key("victory geometry translator version", &data);
+    }
     [&key[..], container].concat()
+}
+
+fn is_geometry_container(bytes: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(bytes) else { return false; };
+    let Some(psv) = c.part(victory_shader::FourCC(*b"PSV0")) else { return false; };
+    let Some(size) = psv.data.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false; };
+    size >= 28 && psv.data.get(4..).is_some_and(|data| data.len() >= size && data[24] == 2)
 }
 
 pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
@@ -558,6 +573,25 @@ mod tests {
             }],
             half_views: vec![(0, 8), (4, 0)],
         }
+    }
+
+    #[test]
+    fn geometry_revision_changes_only_geometry_cache_keys() {
+        let build = [7u8; 32];
+        let mut psv = vec![0u8; 32];
+        psv[..4].copy_from_slice(&28u32.to_le_bytes());
+        psv[28] = 2;
+        let gs = victory_shader::dxbc::build(&[(victory_shader::FourCC(*b"PSV0"), &psv)]);
+        assert!(is_geometry_container(&gs));
+        assert_ne!(&shader_input(&build, &gs)[..32], &build);
+        psv[28] = 1;
+        let vs = victory_shader::dxbc::build(&[(victory_shader::FourCC(*b"PSV0"), &psv)]);
+        assert!(!is_geometry_container(&vs));
+        assert_eq!(&shader_input(&build, &vs)[..32], &build);
+        psv[..4].copy_from_slice(&100u32.to_le_bytes());
+        psv[28] = 2;
+        let truncated = victory_shader::dxbc::build(&[(victory_shader::FourCC(*b"PSV0"), &psv)]);
+        assert!(!is_geometry_container(&truncated));
     }
 
     #[test]

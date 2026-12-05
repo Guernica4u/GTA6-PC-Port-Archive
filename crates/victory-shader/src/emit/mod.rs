@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod geometry;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -541,19 +542,24 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
-    let p = crate::spill::build(&native)?;
+    geometry::attach(&mut native, &c)?;
+    let original = crate::spill::build(&native)?;
+    let p = if native.stage == HwStage::Gs {
+        let (normalized, _) = geometry::prepare(&c, &native, &original)?;
+        crate::spill::build(&normalized)?
+    } else { original };
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
@@ -886,6 +892,11 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let geometry = if native.stage == HwStage::Gs {
+        let original = crate::spill::build(native)?;
+        let (_, plan) = geometry::prepare(c, native, &original)?;
+        Some(plan)
+    } else { None };
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -917,10 +928,18 @@ fn emit_program(
         };
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    if matches!(native.stage, HwStage::Vs | HwStage::Gs)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    if native.stage == HwStage::Gs {
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4, (0 | 6 | 7, 9) => 2, (0, _) => 1, _ => 0,
+            };
+        }
+        if let Some(psv) = c.part(FourCC::PSV0) { geometry_input_interpolation(psv.data, &mut inputs)?; }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -981,6 +1000,7 @@ fn emit_program(
             outputs,
             prims,
             mesh_stride,
+            geometry: geometry.as_ref(),
         },
         shadow_mask::applies_to(c.bytes),
         write_pages::applies_to(c.bytes),
@@ -1020,9 +1040,18 @@ fn emit_program(
 /// The title's vertex output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+fn vertex_output_interpolation(data: &[u8], outputs: &mut [container::SigElement]) -> Result<(), ShaderError> {
+    psv_signature_interpolation(data, outputs, false)
+}
+
+fn geometry_input_interpolation(data: &[u8], inputs: &mut [container::SigElement]) -> Result<(), ShaderError> {
+    psv_signature_interpolation(data, inputs, true)
+}
+
+fn psv_signature_interpolation(
     mut data: &[u8],
-    outputs: &mut [container::SigElement],
+    signature: &mut [container::SigElement],
+    input: bool,
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
         ShaderError::Malformed("truncated vertex pipeline validation data");
@@ -1038,7 +1067,9 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || !matches!(info[24], 1 | 2) || (input && info[24] != 2)
+        || (if input { info[28] } else { info[29] }) == 0
+    {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1056,7 +1087,9 @@ fn vertex_output_interpolation(
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let skip = if input { 0 } else { usize::from(info[28]) };
+    let count = usize::from(if input { info[28] } else { info[29] });
+    for record in elements.chunks_exact(stride).skip(skip).take(count) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
@@ -1068,7 +1101,7 @@ fn vertex_output_interpolation(
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for output in signature.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
@@ -3048,6 +3081,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            geometry: None,
         })
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
@@ -3221,6 +3255,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            geometry: None,
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -3960,4 +3995,384 @@ mod barycentric_tests {
         assert!(!super::container::signature(&zw, false).is_empty());
         assert!(!super::container::signature(&xw, false).is_empty());
     }
+}
+
+#[cfg(test)]
+mod geometry_translation_fixture {
+    use super::*;
+
+    #[test]
+    fn geometry_psv_preserves_explicit_flat_input_interpolation() {
+        let mut info = [0u8; 36]; info[24] = 2; info[28] = 1;
+        let mut psv = Vec::new(); psv.extend(36u32.to_le_bytes()); psv.extend(info);
+        psv.extend(0u32.to_le_bytes()); psv.extend(0u32.to_le_bytes()); psv.extend(0u32.to_le_bytes()); psv.extend(16u32.to_le_bytes());
+        let mut row = [0u8; 16]; row[8] = 1; row[9] = 0; row[10] = 0x44; row[11] = 0; row[13] = 1; psv.extend(row);
+        let mut input = vec![container::SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        geometry_input_interpolation(&psv, &mut input).unwrap();
+        assert_eq!(input[0].interp, 1, "GS float input explicitly marked flat must remain flat");
+    }
+
+    #[test]
+    fn geometry_psv_preserves_explicit_flat_output_interpolation() {
+        let mut info = [0u8; 36];
+        info[24] = 2; // geometry stage
+        info[29] = 1; // one output signature record
+        let mut psv = Vec::new();
+        psv.extend(36u32.to_le_bytes()); psv.extend(info);
+        psv.extend(0u32.to_le_bytes()); // no resource records
+        psv.extend(0u32.to_le_bytes()); // no name table
+        psv.extend(0u32.to_le_bytes()); // no semantic-index table
+        psv.extend(16u32.to_le_bytes()); // signature record size
+        let mut row = [0u8; 16]; row[8] = 1; row[9] = 0; row[10] = 0x44; row[11] = 0; row[13] = 1;
+        psv.extend(row);
+        let mut output = vec![container::SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false }];
+        vertex_output_interpolation(&psv, &mut output).unwrap();
+        assert_eq!(output[0].interp, 1, "GS float output explicitly marked flat must remain flat");
+    }
+
+    #[test]
+    #[ignore = "requires VICTORY_GS_FIXTURE pointing to a local console shader"]
+    fn user_gs_sample_translates_to_geometry_dxil() {
+        let path = std::env::var_os("VICTORY_GS_FIXTURE").expect("set VICTORY_GS_FIXTURE");
+        let bytes = std::fs::read(path).expect("read GS fixture");
+        let out = translate(&bytes).expect("translate Xbox geometry shader");
+        #[cfg(windows)]
+        {
+            let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("load DXIL validator");
+            validator.validate(&mut out.dxil.clone()).expect("validate translated GS DXIL");
+        }
+        eprintln!("GS user data: {:?}, CBV {:?}, SRV {:?}, UAV {:?}, indexed {:?}", out.user_data, out.root_cbvs, out.root_srvs, out.root_uavs, out.root_indexed_views);
+        assert_eq!(out.stage, crate::HwStage::Gs);
+        eprintln!("GS DXIL hash {}", &blake3::hash(&out.dxil).to_hex()[..16]);
+        eprintln!("GS shader hash {}", &blake3::hash(format!("{out:?}").as_bytes()).to_hex()[..16]);
+        let c = crate::Container::parse(&out.dxil).expect("parse generated DXIL container");
+        eprintln!("GS inputs: {:?}; outputs: {:?}", signature(c.part(crate::FourCC::ISG1).unwrap().data).unwrap(), signature(c.part(crate::FourCC::OSG1).unwrap().data).unwrap());
+        let dxil = c.part(crate::FourCC::DXIL).expect("DXIL part");
+        let version = u32::from_le_bytes(dxil.data[..4].try_into().unwrap());
+        assert_eq!(version >> 16, 2, "DXIL program must be a geometry shader");
+    }
+    #[test]
+    #[ignore = "requires VICTORY_GS_CORPUS with local console shaders"]
+    fn every_local_gs_container_translates() {
+        let bytes = std::fs::read(std::env::var_os("VICTORY_GS_CORPUS").unwrap()).unwrap();
+        let (mut at, mut passed) = (0usize, 0usize);
+        let mut failures = Vec::new();
+        while at < bytes.len() {
+            let size = u32::from_le_bytes(bytes[at+24..at+28].try_into().unwrap()) as usize;
+            match translate(&bytes[at..at+size]) {
+                Ok(out) if out.stage == HwStage::Gs => passed += 1,
+                Ok(out) => failures.push((at, format!("wrong stage {:?}", out.stage))),
+                Err(e) => failures.push((at, e.to_string())),
+            }
+            at += size;
+        }
+        eprintln!("GS translations passed={passed} failed={failures:?}");
+        assert_eq!(at, bytes.len());
+        assert_eq!(passed, 195);
+        assert!(failures.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires VICTORY_GS_FIXTURE and a D3D12 GPU"]
+    fn real_geometry_creates_a_host_pipeline() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let bytes = std::fs::read(std::env::var_os("VICTORY_GS_FIXTURE").unwrap()).unwrap();
+        let gs = translate(&bytes).unwrap();
+        let vs = host::stub_vs(&gs).unwrap();
+        let ps = host::stub_ps();
+        let host = host::Host::new(false).expect("create hardware D3D12 device");
+        eprintln!("GS pipeline adapter: {}", host.adapter_name().unwrap_or_default());
+        let root = host.root_signature_for(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (&gs, D3D12_SHADER_VISIBILITY_GEOMETRY), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)]).unwrap();
+        host.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)
+            .expect("create host pipeline with translated GS");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires VICTORY_GS_FIXTURE and a D3D12 GPU"]
+    fn real_geometry_draws_expected_interpolants() {
+        use super::bitcode::{Attr, Cast, Term};
+        use super::host::{Draw, Host, Root};
+        use super::shader::Shader;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let bytes = std::fs::read(std::env::var_os("VICTORY_GS_FIXTURE").unwrap()).unwrap();
+        let topology = std::env::var("VICTORY_GS_TEST_OUTPUT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(5);
+        let primitive = std::env::var("VICTORY_GS_TEST_INPUT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(3);
+        let flat = std::env::var("VICTORY_GS_TEST_FLAT").as_deref() == Ok("1");
+        let branch = std::env::var("VICTORY_GS_TEST_BRANCH").unwrap_or_default();
+        let linear = std::env::var("VICTORY_GS_TEST_LINEAR").as_deref() == Ok("1");
+        let primitive_id = std::env::var("VICTORY_GS_TEST_PRIMITIVE_ID").as_deref() == Ok("1");
+        let split = std::env::var("VICTORY_GS_TEST_SPLIT").as_deref() == Ok("1");
+        let emit_cut = std::env::var("VICTORY_GS_TEST_EMITCUT").as_deref() == Ok("1");
+        let gs = if matches!(branch.as_str(), "phi" | "write" | "cull") {
+            geometry::fixture_uniform_branch(&bytes, &branch).unwrap()
+        } else if flat {
+            geometry::fixture_flat_output(&bytes).unwrap()
+        } else if linear {
+            geometry::fixture_linear_jump(&bytes).unwrap()
+        } else if primitive_id {
+            geometry::fixture_primitive_id(&bytes).unwrap()
+        } else if matches!(primitive, 6 | 7) {
+            geometry::fixture_adjacency(&bytes, primitive, topology).unwrap()
+        } else if primitive != 3 {
+            geometry::fixture_input_primitive(&bytes, primitive, topology).unwrap()
+        } else if topology != 5 {
+            geometry::fixture_output_topology(&bytes, topology).unwrap()
+        } else if split {
+            geometry::fixture_split_strip(&bytes).unwrap()
+        } else if emit_cut {
+            geometry::fixture_emit_cut(&bytes).unwrap()
+        } else if std::env::var("VICTORY_GS_TEST_MAX").as_deref() == Ok("4") {
+            geometry::fixture_max_four(&bytes).unwrap()
+        } else { translate(&bytes).unwrap() };
+        if split || emit_cut || topology != 5 || primitive != 3 || primitive_id || linear || flat || !branch.is_empty() {
+            let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).unwrap();
+            validator.validate(&mut gs.dxil.clone()).expect("validate multiple GS strips");
+        }
+        let c = crate::Container::parse(&gs.dxil).unwrap();
+        let input = signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+        let output = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        let uv = input.iter().any(|e| e.name == "TEXCOORD");
+        let plane = std::env::var("VICTORY_GS_TEST_PLANE").unwrap_or_else(|_| "z".into());
+        let attr = if primitive_id { "axis".into() } else { std::env::var("VICTORY_GS_TEST_ATTR").unwrap_or_else(|_| if uv { "uv".into() } else { "normal".into() }) };
+        let index = match attr.as_str() { "axis" => 0, "box" => 1, "uv" if uv => 2, "normal" => 3, _ => panic!("unknown or unavailable attribute {attr}") };
+        let varying = output.iter().find(|e| e.name == "TEXCOORD" && e.index == index).unwrap().clone();
+        let mut vs = Shader::new(false);
+        vs.outputs = input.clone();
+        for e in &mut vs.outputs {
+            e.interp = if e.kind == 3 { 4 } else { 2 };
+            e.usage = (1 << e.cols) - 1;
+        }
+        vs.inputs = input.clone();
+        for e in &mut vs.inputs {
+            if e.kind == 3 { e.kind = 0; e.name = "POSITION".into(); }
+            e.interp = 0;
+            e.usage = (1 << e.cols) - 1;
+        }
+        let b = vs.entry;
+        for id in 0..vs.inputs.len() {
+            for col in 0..vs.inputs[id].cols {
+                let args = [vs.m.i32(id as u32), vs.m.i32(0), vs.m.i8(col), vs.m.undef(vs.t.i32)];
+                let x = vs.op(b, "loadInput.f32", Attr::ReadNone, vs.t.f32, 4, &args);
+                let args = [vs.m.i32(id as u32), vs.m.i32(0), vs.m.i8(col), x];
+                vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &args);
+            }
+        }
+        vs.m.terminate(b, Term::Ret);
+        let mut ps = Shader::new(true);
+        let mut varying = varying;
+        varying.interp = if flat { 1 } else if varying.comp == 9 { 2 } else { 1 };
+        varying.usage = (1 << varying.cols) - 1;
+        ps.inputs = vec![varying];
+        ps.outputs = vec![super::container::SigElement {
+            name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        }];
+        let b = ps.entry;
+        for col in 0..4 {
+            let x = if col < ps.inputs[0].cols {
+                let args = [ps.m.i32(0), ps.m.i32(0), ps.m.i8(col), ps.m.undef(ps.t.i32)];
+                if ps.inputs[0].comp == 9 {
+                    ps.op(b, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &args)
+                } else {
+                    let x = ps.op(b, "loadInput.i32", Attr::ReadNone, ps.t.i32, 4, &args);
+                    ps.m.cast(b, Cast::UiToFp, x, ps.t.f32)
+                }
+            } else { ps.m.f32(if col == 3 { 1.0f32.to_bits() } else { 0 }) };
+            let args = [ps.m.i32(0), ps.m.i32(0), ps.m.i8(col), x];
+            ps.op(b, "storeOutput.f32", Attr::NoUnwind, ps.t.void, 5, &args);
+        }
+        ps.m.terminate(b, Term::Ret);
+        let host_shader = |stage, s: Shader| HostShader { stage, dxil: s.finish(), user_data: vec![], samplers: vec![], static_samplers: vec![], root_cbvs: vec![], root_srvs: vec![], root_uavs: vec![], root_indexed_views: vec![], half_views: vec![] };
+        let real_vs_bytes = std::env::var_os("VICTORY_VS_FIXTURE").map(|p| std::fs::read(p).unwrap());
+        let real_vs = real_vs_bytes.is_some();
+        let vertex_id = real_vs && std::env::var("VICTORY_VS_TEST_VERTEXID").as_deref() == Ok("1");
+        let transformed = real_vs && std::env::var("VICTORY_VS_TEST_TRANSFORM").as_deref() == Ok("1");
+        let vs_base = if real_vs && std::env::var("VICTORY_VS_TEST_BASE").as_deref() == Ok("1") { 32u32 } else { 0 };
+        let vs = match real_vs_bytes { Some(ref bytes) => translate(bytes).expect("translate real game VS"), None => host_shader(HwStage::Vs, vs) };
+        let ps = host_shader(HwStage::Ps, ps);
+        let host = Host::new(false).expect("create hardware D3D12 device");
+        let root = host.root_signature_for(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX), (&gs, D3D12_SHADER_VISIBILITY_GEOMETRY), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)]).unwrap();
+        let pso = host.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil).unwrap();
+        if primitive_id {
+            let mut vertices = Vec::new();
+            for (x, y) in [(-0.9, -0.8), (-0.1, -0.8), (-0.9, 0.8), (0.1, -0.8), (0.9, -0.8), (0.1, 0.8)] {
+                vertices.extend([x, y, 0.0, 1.0]);
+                if uv { vertices.extend([0.0, 0.0]); }
+            }
+            let mut cb = [0u32; 20];
+            cb[16..19].fill(1.0f32.to_bits());
+            let data = vec![0u32; gs.user_data_dwords() as usize];
+            let draw = Draw { roots: vec![(1, Root::Constants(data))], textures: &[], cbvs: &[(73, &cb)], buffers: &[], samplers: &[], vertices: &vertices, stride: if uv {24} else {16}, size: (16, 16), input_primitive: 3, vertex_count: Some(6), mesh_groups: 0 };
+            let image = host.draw(&root, &pso, &draw).unwrap();
+            let left = image[10 * 16 + 2];
+            let right = image[10 * 16 + 10];
+            assert_eq!(left, [0.0, 0.0, 0.0, 1.0], "first primitive ID");
+            assert_eq!(right, [1.0, 0.0, 0.0, 1.0], "second primitive ID");
+            return;
+        }
+        let triangle_data = matches!(primitive, 3 | 6 | 7);
+        for reverse in [false, true] {
+            if !triangle_data && reverse { continue; }
+            let mut corners = if triangle_data {
+                [(-0.8, -0.8, 0.0, 0.0), (0.8, -0.8, 1.0, 0.0), (-0.8, 0.8, 0.0, 1.0)]
+            } else {
+                [(-0.8, -0.8, 0.0, 0.0), (0.2, -0.8, 1.0, 0.0), (-0.8, 0.2, 0.0, 1.0)]
+            };
+            if reverse { corners.swap(1, 2); }
+            let mut vertices = Vec::new();
+            let padding = match primitive { 6 => 1, 7 => 3, _ => 0 };
+            for _ in 0..padding {
+                vertices.extend([0.93, 0.93, 0.7, 1.0]);
+                if uv { vertices.extend([9.0, 9.0]); }
+            }
+            for (x, y, u, v) in corners {
+                let position = match plane.as_str() {
+                    "x" => [0.0, y, x],
+                    "y" => [x, 0.0, y],
+                    "z" => [x, y, 0.0],
+                    _ => panic!("unknown plane {plane}"),
+                };
+                vertices.extend(position);
+                if !real_vs { vertices.push(1.0); }
+                if uv { vertices.extend([u, v]); }
+            }
+            for (scale, shift) in [(1.0f32, 0u32), (0.5, 0), (1.0, 1), (0.5, 1)] {
+                let mut cb = [0u32; 20];
+                cb[16..19].fill((scale * (1u32 << shift) as f32).to_bits());
+                let mut gs_data = vec![0u32; gs.user_data_dwords() as usize];
+                let shift_index = gs.user_data.iter().find(|u| u.root == crate::RootType::Constants && u.dword == 0)
+                    .expect("GS scale shift root constant").index as usize;
+                gs_data[shift_index] = shift;
+                let mut matrix = [0u32; 16];
+                for i in [0usize, 5, 10, 15] { matrix[i] = 1.0f32.to_bits(); }
+                if transformed {
+                    assert_eq!(plane, "z", "transformed fixture uses the XY plane");
+                    matrix[0] = 0.9f32.to_bits(); matrix[5] = 0.8f32.to_bits();
+                    matrix[12] = 0.05f32.to_bits(); matrix[13] = (-0.05f32).to_bits(); matrix[14] = 0.2f32.to_bits();
+                }
+                let table_index = if vertex_id { 2 } else { 3 };
+                let vs_buffers = [((table_index + vs_base / 32) as usize, &matrix[..])];
+                let buffers = if real_vs { &vs_buffers[..] } else { &[][..] };
+                let mut roots = vec![(1, Root::Constants(gs_data))];
+                if real_vs {
+                    let mut vs_data = vec![0; vs.user_data_dwords() as usize];
+                    if vs_base != 0 { vs_data[9] = vs_base; }
+                    roots.push((0, Root::Constants(vs_data)));
+                }
+                if vertex_id {
+                    assert_eq!((plane.as_str(), primitive), ("z", 3));
+                    // The real VS reads a packed 24/24/16-bit position and
+                    // raw float UVs through its root SRV, indexed by vertex ID.
+                    let mut data = vec![0u32; 96];
+                    data[0] = (0x100 << 7) | (8 << 3);
+                    data[3] = (0x140 << 7) | (8 << 3) | 2;
+                    // This game's packed path feeds its decoded z/y/x into
+                    // the matrix's first/second/third columns, respectively.
+                    data[25] = (-0.8f32).to_bits(); data[26] = (-0.8f32).to_bits();
+                    data[28] = 1.0f32.to_bits(); data[29] = 1.6f32.to_bits(); data[30] = 1.6f32.to_bits();
+                    for (i, &(x, y, u, v)) in corners.iter().enumerate() {
+                        let px = u32::from(x > 0.0); let py = u32::from(y > 0.0);
+                        data[64 + 2*i] = py;
+                        data[65 + 2*i] = px << 16;
+                        data[80 + 2*i] = (u as f32).to_bits(); data[81 + 2*i] = (v as f32).to_bits();
+                    }
+                    roots.push((3, Root::View { srv: true, data }));
+                }
+                let stride = match (real_vs, uv) { (true, true) => 20, (true, false) => 12, (false, true) => 24, (false, false) => 16 };
+                let draw = Draw { roots, textures: &[], cbvs: &[(73, &cb)], buffers, samplers: &[], vertices: &vertices, stride, size: (16,16), input_primitive: primitive, vertex_count: None, mesh_groups: 0 };
+                let image = host.draw(&root, &pso, &draw).unwrap();
+                if branch == "cull" && shift == 0 {
+                    assert!(image.iter().all(|p| *p == [0.0; 4]), "culled branch must not draw");
+                    continue;
+                }
+                if split {
+                    assert!(image.iter().all(|p| *p == [0.0; 4]), "a cut after vertex one must prevent a triangle");
+                    continue;
+                }
+                if topology != 5 {
+                    let lit = image.iter().filter(|p| p[3] > 0.5).count();
+                    if topology == 1 {
+                        assert_eq!(lit, 3, "point output must rasterize three vertices");
+                        let lo = ((1.0 - 0.8 * scale) * 8.0) as usize;
+                        let hi = ((1.0 + 0.8 * scale) * 8.0) as usize;
+                        let extent = if triangle_data { 0.8 } else { 0.2 };
+                        let right = ((1.0 + extent * scale) * 8.0) as usize;
+                        let top = ((1.0 - extent * scale) * 8.0) as usize;
+                        let u1 = if primitive == 1 { 0.0 } else { 1.0 };
+                        let v2 = if triangle_data { 1.0 } else { 0.0 };
+                        for (x, y, u, v) in [(lo, hi, 0.0, 0.0), (right, hi, u1, 0.0), (lo, top, 0.0, v2)] {
+                            let p = image[y * 16 + x];
+                            assert!(p[3] > 0.5, "missing point at ({x},{y}): {p:?}");
+                            if attr == "uv" { assert!((p[0]-u).abs() < 0.015 && (p[1]-v).abs() < 0.015, "point UV: {p:?}"); }
+                        }
+                    } else {
+                        assert!(lit >= 6 && lit < 80, "line strip pixel count: {lit}");
+                        let interior = if triangle_data { image[8 * 16 + 5] } else { image[11 * 16 + 3] };
+                        assert_eq!(interior, [0.0; 4], "line output must not fill the triangle");
+                    }
+                    continue;
+                }
+                let x = 5usize; let y = if triangle_data { 8usize } else { 10usize };
+                let p = image[y * 16 + x];
+                let width = if triangle_data { 1.6 } else { 1.0 };
+                let px = ((x as f32 + 0.5) / 16.0 * 2.0 - 1.0) / scale;
+                let py = (1.0 - (y as f32 + 0.5) / 16.0 * 2.0) / scale;
+                let px = if transformed { (px - 0.05) / 0.9 } else { px };
+                let py = if transformed { (py + 0.05) / 0.8 } else { py };
+                let u = if primitive == 1 { 0.0 } else { (px + 0.8) / width };
+                let v = if triangle_data { (py + 0.8) / width } else { 0.0 };
+                let sign = if reverse { -1.0 } else { 1.0 };
+                let normal = match plane.as_str() { "x" => [-sign, 0.0, 0.0, 1.0], "y" => [0.0, -sign, 0.0, 1.0], _ => [0.0, 0.0, sign, 1.0] };
+                let axis = match plane.as_str() { "x" => if reverse { 0.0 } else { 1.0 }, "y" => if reverse { 2.0 } else { 3.0 }, _ => if reverse { 5.0 } else { 4.0 } };
+                let expected = match attr.as_str() {
+                    "uv" if flat => [0.0, 0.0, 0.0, 1.0],
+                    "uv" => [u, v, 0.0, 1.0],
+                    "normal" => normal,
+                    "axis" if branch == "write" && shift == 0 => [1065353216.0, 0.0, 0.0, 1.0],
+                    "axis" => [axis, 0.0, 0.0, 1.0],
+                    "box" => [-1.0, -1.0, 1.0, 1.0],
+                    _ => unreachable!(),
+                };
+                eprintln!("attr={attr} plane={plane} input={primitive} UV={uv} reverse={reverse} scale={scale} shift={shift} output={p:?}, expected={expected:?}");
+                for k in 0..4 { assert!((p[k] - expected[k]).abs() < 0.015, "component {k}: {p:?} vs {expected:?}"); }
+                let edge = image[10 * 16 + 3];
+                let expected_alpha = if scale == 1.0 { 1.0 } else { 0.0 };
+                assert!((edge[3] - expected_alpha).abs() < 0.001, "scale={scale}: coverage pixel {edge:?}");
+                assert_eq!(image[2 * 16 + 13], [0.0; 4], "outside the triangle");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires VICTORY_GS_CORPUS, DXIL validator and a D3D12 GPU"]
+    fn every_local_gs_validates_and_creates_pipeline() {
+        let bytes = std::fs::read(std::env::var_os("VICTORY_GS_CORPUS").unwrap()).unwrap();
+        let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).unwrap();
+        let host = host::Host::new(false).expect("create hardware D3D12 device");
+        eprintln!("GS corpus adapter: {}", host.adapter_name().unwrap_or_default());
+        let (mut at, mut passed) = (0usize, 0usize);
+        let mut failed = Vec::new();
+        while at < bytes.len() {
+            let size = u32::from_le_bytes(bytes[at+24..at+28].try_into().unwrap()) as usize;
+            let result = (|| -> Result<(), String> {
+                let gs = translate(&bytes[at..at+size]).map_err(|e| e.to_string())?;
+                validator.validate(&mut gs.dxil.clone())?;
+                host.geometry_pipeline(&gs)?;
+                Ok(())
+            })();
+            match result { Ok(()) => passed += 1, Err(e) => failed.push((at, e)) }
+            at += size;
+        }
+        eprintln!("GS validator and pipeline passed={passed} failed={failed:?}");
+        assert_eq!(at, bytes.len());
+        assert_eq!(passed, 195);
+        assert!(failed.is_empty());
+    }
+
 }

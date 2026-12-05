@@ -114,6 +114,7 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    pub geometry: Option<&'a super::geometry::GeometryPlan>,
 }
 
 /// An image descriptor's synthesized dword 1 read for more than its width bits
@@ -2397,6 +2398,9 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if let StageIo::Gs(gs) = &x.native.io {
+            s.geometry = Some(super::shader::Geometry { max_vertices: u32::from(gs.max_vertices), input_primitive: gs.input_primitive, output_topology: gs.output_topology });
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -3584,6 +3588,7 @@ impl<'a> Lower<'a> {
                 }
                 Reg::S(n) => match io_inputs.get(&v) {
                     Some(&input) => self.input(input),
+                    None if self.x.native.stage == HwStage::Gs => Val::Missing("an unrecognized geometry hardware input"),
                     // Above the SGPRs the hardware initializes, a register
                     // holds what the last wave left, so no program depends
                     // on it: a read the paths only seem to allow (a branch
@@ -3671,6 +3676,10 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            Input::PrimitiveId if self.x.native.stage == HwStage::Gs => {
+                let v = self.s.op(self.s.entry, "primitiveID.i32", Attr::ReadNone, self.s.t.i32, 108, &[]);
+                return Val::I32(v);
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
@@ -8091,10 +8100,50 @@ impl<'a> Lower<'a> {
     // ---- instructions ----
     // ---- instructions ----
 
+    fn geometry_op(&mut self, inst: &Inst, op: &super::geometry::GeometryOp) -> Result<(), Why> {
+        use super::geometry::GeometryOp;
+        match op {
+            GeometryOp::Read { dst, words } => {
+                for (k, word) in words.iter().enumerate() {
+                    let e = self.s.inputs.get_mut(word.element).ok_or("geometry input element")?;
+                    e.usage |= 1 << word.column;
+                    let float = e.comp == 9;
+                    let ty = if float { self.s.t.f32 } else { self.s.t.i32 };
+                    let args = [self.s.m.i32(word.element as u32), self.s.m.i32(0), self.s.m.i8(word.column), self.s.m.i32(u32::from(word.vertex))];
+                    let value = self.s.op(self.cur, if float { "loadInput.f32" } else { "loadInput.i32" }, Attr::ReadNone, ty, 4, &args);
+                    let bits = if float { self.s.m.cast(self.cur, Cast::Bitcast, value, self.s.t.i32) } else { value };
+                    self.write(inst, Reg::V(*dst + k as u8), bits, None);
+                }
+            }
+            GeometryOp::Write(words) => {
+                let Fields::Ds { data, .. } = &inst.fields else { return Err("geometry output instruction"); };
+                for word in words {
+                    let bits = self.operand(inst, data.get(word.source).ok_or("geometry output source")?)?;
+                    let e = self.s.outputs.get_mut(word.element).ok_or("geometry output element")?;
+                    e.usage |= 1 << word.column;
+                    let float = e.comp == 9;
+                    let value = if float { self.s.m.cast(self.cur, Cast::Bitcast, bits, self.s.t.f32) } else { bits };
+                    let args = [self.s.m.i32(word.element as u32), self.s.m.i32(0), self.s.m.i8(word.column), value];
+                    self.s.op(self.cur, if float { "storeOutput.f32" } else { "storeOutput.i32" }, Attr::NoUnwind, self.s.t.void, 5, &args);
+                }
+            }
+            GeometryOp::Emit | GeometryOp::EmitCut | GeometryOp::Cut => {
+                let stream = self.s.m.i8(0);
+                if matches!(op, GeometryOp::Emit | GeometryOp::EmitCut) { self.s.op(self.cur, "emitStream", Attr::NoUnwind, self.s.t.void, 97, &[stream]); }
+                if matches!(op, GeometryOp::Cut | GeometryOp::EmitCut) { self.s.op(self.cur, "cutStream", Attr::NoUnwind, self.s.t.void, 98, &[stream]); }
+            }
+            GeometryOp::Done => {}
+        }
+        Ok(())
+    }
+
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        if let Some(op) = self.x.geometry.and_then(|p| p.ops.get(&offset)) {
+            return self.geometry_op(inst, op).map_err(|why| unsupported(offset, why));
+        }
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -19365,6 +19414,7 @@ mod tests {
                 let lowered = lower(&Parts {
                     native: &native, p: &p, st: &st, res: &res, io: &io,
                     inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+                    geometry: None,
                 });
                 TEST_CLUSTER_GUEST_LOADS.set(None);
                 let lowered = lowered.unwrap();
@@ -19602,6 +19652,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
         .map(|_| ())
     }
@@ -19662,6 +19713,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
     }
 
@@ -19775,6 +19827,7 @@ mod tests {
             outputs,
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
     }
 
@@ -19835,6 +19888,7 @@ mod tests {
             outputs,
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         });
         super::super::bitcode::EVAL_INPUTS.with(|i| *i.borrow_mut() = None);
         l
@@ -20727,6 +20781,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
         .unwrap();
 
@@ -21275,6 +21330,7 @@ mod tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0,
+                geometry: None,
             })
         };
 
@@ -21558,6 +21614,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
     }
 
@@ -21603,6 +21660,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
     }
 
@@ -21741,6 +21799,7 @@ mod tests {
                     outputs: vec![],
                     prims: vec![],
                     mesh_stride: 0,
+                    geometry: None,
                 })
             };
 

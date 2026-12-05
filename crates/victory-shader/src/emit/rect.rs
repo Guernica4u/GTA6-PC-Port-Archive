@@ -92,6 +92,8 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
         max_vertices: VERTICES,
+        input_primitive: 3,
+        output_topology: 5,
     });
     s.inputs = outputs.clone();
     // The primitive id the pixel shader declares, as one more output.
@@ -456,11 +458,15 @@ mod tests {
                     .unwrap();
                 let d = Draw {
                     roots: Vec::new(),
+                    cbvs: &[],
+                    buffers: &[],
                     textures: &[],
                     samplers: &[],
                     vertices: &vertices,
                     stride: 32,
                     size: (8, 8),
+                    input_primitive: 3,
+                    vertex_count: None,
                     mesh_groups: 0,
                 };
                 host.draw(&root, &pso, &d).unwrap()

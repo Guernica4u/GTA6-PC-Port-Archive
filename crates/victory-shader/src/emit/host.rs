@@ -451,6 +451,16 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// Check a translated geometry shader with signature-matched stub stages.
+    pub fn geometry_pipeline(&self, gs: &HostShader) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let vs = stub_vs(gs)?;
+        let ps = stub_ps();
+        let root = self.root_signature_for(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A graphics pipeline with the given root signature; vertex inputs
     /// packed in register order.
     pub(crate) fn pipeline_with(
@@ -491,6 +501,21 @@ impl Host {
             })
             .collect();
         let outputs = sig(ps, FourCC::OSG1)?;
+        let input_primitive = match gs {
+            Some(bytes) => {
+                let c = Container::parse(bytes).map_err(|e| e.to_string())?;
+                let psv = c.part(FourCC::PSV0).ok_or("GS has no PSV")?;
+                super::geometry::parse_psv(psv.data).map_err(|e| e.to_string())?.input_primitive
+            }
+            None => 3,
+        };
+        let topology = match input_primitive {
+            1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            2 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+            3 | 7 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            6 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+            _ => return Err("unsupported GS input primitive".into()),
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
@@ -519,7 +544,7 @@ impl Host {
                 pInputElementDescs: layout.as_ptr(),
                 NumElements: layout.len() as u32,
             },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            PrimitiveTopologyType: topology,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -778,12 +803,20 @@ pub struct Draw<'a> {
     pub roots: Vec<(u32, Root)>,
     /// RGBA32F textures (width, height, texels) at view-heap indices 0..
     pub textures: &'a [(u32, u32, &'a [[f32; 4]])],
+    /// CBV descriptors at explicit heap slots; data are zero-padded to 256 bytes.
+    pub cbvs: &'a [(usize, &'a [u32])],
+    /// Raw buffer SRVs at explicit view-heap slots.
+    pub buffers: &'a [(usize, &'a [u32])],
     /// Samplers at sampler-heap indices 0..
     pub samplers: &'a [D3D12_SAMPLER_DESC],
     /// Three vertices of stride bytes (none for position-free layouts).
     pub vertices: &'a [f32],
     pub stride: u32,
     pub size: (u32, u32),
+    /// D3D input primitive: 1 point, 2 line, 3 triangle, 6/7 adjacency.
+    pub input_primitive: u32,
+    /// Override the default vertex count, for multi-primitive tests.
+    pub vertex_count: Option<u32>,
     /// Mesh thread groups to dispatch instead of drawing (0: draw).
     pub mesh_groups: u32,
 }
@@ -882,7 +915,7 @@ impl Host {
             let views: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: d.textures.len().max(1) as u32,
+                    NumDescriptors: d.textures.len().max(d.cbvs.iter().chain(d.buffers.iter()).map(|(i, _)| i + 1).max().unwrap_or(0)).max(1) as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
@@ -962,6 +995,45 @@ impl Host {
                 keep.push(tex);
                 keep.push(upload);
             }
+            for &(index, words) in d.cbvs {
+                if index < d.textures.len() { return Err("CBV overlaps a texture descriptor".into()); }
+                let bytes = (words.len() * 4).max(1).next_multiple_of(256);
+                let cb = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(bytes as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                let mut p = std::ptr::null_mut();
+                cb.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, bytes);
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), p.cast::<u8>(), words.len() * 4);
+                cb.Unmap(0, None);
+                let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr += index * view_size;
+                dev.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: cb.GetGPUVirtualAddress(), SizeInBytes: bytes as u32,
+                }), at);
+                keep.push(cb);
+            }
+            for &(index, words) in d.buffers {
+                if index < d.textures.len() || d.cbvs.iter().any(|(i, _)| *i == index) { return Err("buffer SRV overlaps another descriptor".into()); }
+                if words.is_empty() { return Err("empty buffer SRV".into()); }
+                let bytes = words.len() * 4;
+                let buffer = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(bytes as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                let mut p = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut p)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), p.cast::<u8>(), bytes);
+                buffer.Unmap(0, None);
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0, NumElements: words.len() as u32, StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    } },
+                };
+                let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                at.ptr += index * view_size;
+                dev.CreateShaderResourceView(&buffer, Some(&desc), at);
+                keep.push(buffer);
+            }
             for (i, s) in d.samplers.iter().enumerate() {
                 let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * sampler_size;
@@ -1007,10 +1079,22 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { srv, data } => {
+                        let bytes = (data.len() * 4).max(1).next_multiple_of(256);
+                        let buffer = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(bytes as u64), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                        let mut p = std::ptr::null_mut();
+                        buffer.Map(0, None, Some(&mut p)).map_err(err)?;
+                        std::ptr::write_bytes(p.cast::<u8>(), 0, bytes);
+                        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), p.cast::<u8>(), data.len() * 4);
+                        buffer.Unmap(0, None);
+                        if *srv { list.SetGraphicsRootShaderResourceView(*param, buffer.GetGPUVirtualAddress()); }
+                        else { list.SetGraphicsRootConstantBufferView(*param, buffer.GetGPUVirtualAddress()); }
+                        keep.push(buffer);
+                    },
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: w as f32,
                 Height: h as f32,
@@ -1022,7 +1106,15 @@ impl Host {
                 bottom: h as i32,
                 ..Default::default()
             }]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            let topology = match d.input_primitive {
+                1 => D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
+                2 => D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+                3 => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                6 => D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ,
+                7 => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ,
+                _ => return Err("unsupported input primitive".into()),
+            };
+            list.IASetPrimitiveTopology(topology);
             if let Some(vb) = &vb {
                 list.IASetVertexBuffers(
                     0,
@@ -1037,7 +1129,8 @@ impl Host {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
-                list.DrawInstanced(3, 1, 0, 0);
+                let count = match d.input_primitive { 6 => 4, 7 => 6, n => n };
+                list.DrawInstanced(d.vertex_count.unwrap_or(count), 1, 0, 0);
             }
             list.ResourceBarrier(&[transition(
                 &target,

@@ -1089,11 +1089,15 @@ fn translated_shaders_draw_as_pc_ones() {
     let textures: [(u32, u32, &[[f32; 4]]); 2] = [(1, 1, &dummy), (4, 4, &texels)];
     let draw = |roots| Draw {
         roots,
+        cbvs: &[],
+        buffers: &[],
         textures: &textures,
         samplers: &samplers,
         vertices: &vertices,
         stride: 24,
         size: (16, 16),
+        input_primitive: 3,
+        vertex_count: None,
         mesh_groups: 0,
     };
     let mut failures = Vec::new();
@@ -1211,11 +1215,15 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let draw = |roots, mesh_groups| Draw {
         roots,
+        cbvs: &[],
+        buffers: &[],
         textures: &[],
         samplers: &[],
         vertices: &[],
         stride: 0,
         size: (16, 16),
+        input_primitive: 3,
+        vertex_count: None,
         mesh_groups,
     };
     let mut failures = Vec::new();

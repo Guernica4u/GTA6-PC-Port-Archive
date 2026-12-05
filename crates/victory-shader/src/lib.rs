@@ -29,6 +29,9 @@ pub mod structure;
 /// how many came out different: if any did, the bump was due.
 pub const TRANSLATOR_VERSION: u32 = 20;
 
+/// Revision of native GFX10 geometry-stage translation semantics.
+pub const GEOMETRY_TRANSLATOR_VERSION: u32 = 1;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{

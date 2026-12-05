@@ -563,14 +563,18 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh" | "geometry"))
         {
             return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
+                "only vertex, geometry, mesh, pixel and compute stages are translated",
                 shaders,
             );
         }
         let mesh = find("mesh");
+        let geometry = find("geometry");
+        if mesh.is_some() && geometry.is_some() {
+            return refuse("geometry and mesh stages cannot be combined", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -580,6 +584,7 @@ impl HostPipeline {
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
+            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
@@ -758,6 +763,8 @@ impl HostPipeline {
                 },
             )
         };
+        let stage_code = |name| stages.iter().position(|(s, _)| s.stage == name)
+            .map_or(D3D12_SHADER_BYTECODE::default(), |i| code(i));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -831,14 +838,14 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &code_bytes(&stage_code("pixel"))],
                 &state,
             );
             let pso = match mesh_pipeline(
                 &host.device,
                 &root,
                 code(0),
-                code(1),
+                stage_code("pixel"),
                 g,
                 depth_bounds,
                 &name,
@@ -874,7 +881,10 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            if geometry.is_some() {
+                return refuse("rectangle topology with a title geometry stage", shaders);
+            }
+            let ps = find("pixel").and_then(|s| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match super::prepared::rectangle(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -885,10 +895,10 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
+            PS: stage_code("pixel"),
             GS: rect_gs
                 .as_ref()
-                .map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                .map_or_else(|| stage_code("geometry"), |gs| {
                     D3D12_SHADER_BYTECODE {
                         pShaderBytecode: gs.as_ptr().cast(),
                         BytecodeLength: gs.len(),
@@ -921,13 +931,19 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), &code_bytes(&stage_code("pixel")), &gs[..]],
+                &state,
+            ),
+            None if geometry.is_some() => super::library::name(
+                "graphics geometry",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&stage_code("pixel")), &code_bytes(&stage_code("geometry"))],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &code_bytes(&stage_code("pixel"))],
                 &state,
             ),
         };
@@ -1343,6 +1359,135 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires VICTORY_GS_FIXTURE and a D3D12 GPU"]
+    fn real_gs_is_bound_by_the_title_pipeline_path() {
+        use crate::pipeline::{Shader, Translated};
+        use std::sync::{Arc, OnceLock};
+        let bytes = std::fs::read(std::env::var_os("VICTORY_GS_FIXTURE").unwrap()).unwrap();
+        let gs = super::super::shader("geometry", &bytes);
+        let gs_host = victory_shader::emit::translate(&bytes).unwrap();
+        let vs_host = victory_shader::emit::host::stub_vs(&gs_host).unwrap();
+        let ps_host = victory_shader::emit::host::stub_ps();
+        let prepared = |stage, host| {
+            let t = Translated { host, threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]), stores: false, stores_by_address: false };
+            Arc::new(Shader { stage, hash: format!("test-{stage}"), material_fields: None, container: Vec::new(), ambient: None, probe: None, bake: false, translated: OnceLock::from(Some(t)) })
+        };
+        let vs = prepared("vertex", vs_host);
+        let ps = prepared("pixel", ps_host);
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let p = HostPipeline::new(&[vs.clone(), ps.clone(), gs.clone()], Some(&g)).expect("title pipeline with GS");
+        assert_eq!(p.stages.iter().map(|s| s.shader.stage).collect::<Vec<_>>(), ["vertex", "geometry", "pixel"]);
+        assert!(p.stages[1].user_data.is_some(), "GS user data must be bound");
+        assert!(!p.stages[1].translated().used.is_empty(), "GS resources must be tracked");
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        assert!(HostPipeline::new(&[vs, ps, gs], Some(&g)).is_none(), "rectangle emulation must not discard the title GS");
+    }
+
+    #[test]
+    #[ignore = "requires VICTORY_GS_FIXTURE, VICTORY_VS_FIXTURE and a D3D12 GPU"]
+    fn real_vertex_and_geometry_shaders_form_a_pipeline() {
+        use crate::pipeline::{Shader, Translated};
+        use std::sync::{Arc, OnceLock};
+        let vs_bytes = std::fs::read(std::env::var_os("VICTORY_VS_FIXTURE").unwrap()).unwrap();
+        let gs_bytes = std::fs::read(std::env::var_os("VICTORY_GS_FIXTURE").unwrap()).unwrap();
+        let vs = super::super::shader("vertex", &vs_bytes);
+        let gs = super::super::shader("geometry", &gs_bytes);
+        let vs_translated = vs.translated().expect("translate the game's VS");
+        let _ = gs.translated().expect("translate the game's GS");
+        let ps_host = victory_shader::emit::host::stub_ps();
+        let ps = Arc::new(Shader {
+            stage: "pixel", hash: "test-stub-ps".into(), material_fields: None, container: Vec::new(),
+            ambient: None, probe: None, bake: false,
+            translated: OnceLock::from(Some(Translated { host: ps_host, threads: None, used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]), stores: false, stores_by_address: false })),
+        });
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        g.names.push(CString::new("POSITION").unwrap());
+        g.names.push(CString::new("TEXCOORD").unwrap());
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(g.names[0].as_ptr().cast()), SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT, InputSlot: 0, AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, InstanceDataStepRate: 0 });
+        let expects_uv = victory_shader::Container::parse(&vs_translated.host.dxil).ok()
+            .and_then(|c| c.part(victory_shader::FourCC(*b"ISG1")).map(|p| p.data.windows(8).any(|w| w == b"TEXCOORD")))
+            .unwrap_or(false);
+        if expects_uv {
+            g.inputs.push(D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(g.names[1].as_ptr().cast()), SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32_FLOAT, InputSlot: 0, AlignedByteOffset: 12,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, InstanceDataStepRate: 0 });
+        }
+        let p = HostPipeline::new(&[vs, ps, gs], Some(&g)).expect("link the game's VS and GS");
+        assert_eq!(p.stages.iter().map(|s| s.shader.stage).collect::<Vec<_>>(), ["vertex", "geometry", "pixel"]);
+    }
+
+    #[test]
+    #[ignore = "requires VICTORY_VS_CORPUS, VICTORY_GS_CORPUS and a D3D12 GPU"]
+    fn all_local_vertex_geometry_pairs_form_pipelines() {
+        use crate::pipeline::{Shader, Translated};
+        use std::sync::{Arc, OnceLock};
+        fn split(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+            let mut out = Vec::new();
+            let mut at = 0usize;
+            while at < bytes.len() {
+                let len = u32::from_le_bytes(bytes.get(at+24..at+28)?.try_into().ok()?) as usize;
+                if len < 32 { return None; }
+                let end = at.checked_add(len)?;
+                out.push(bytes.get(at..end)?);
+                at = end;
+            }
+            Some(out)
+        }
+        let vs_bytes = std::fs::read(std::env::var_os("VICTORY_VS_CORPUS").unwrap()).unwrap();
+        let gs_bytes = std::fs::read(std::env::var_os("VICTORY_GS_CORPUS").unwrap()).unwrap();
+        let vs = split(&vs_bytes).unwrap();
+        let gs = split(&gs_bytes).unwrap();
+        assert_eq!((vs.len(), gs.len()), (195, 195));
+        let ps_host = victory_shader::emit::host::stub_ps();
+        let ps = Arc::new(Shader {
+            stage: "pixel", hash: "test-stub-ps".into(), material_fields: None, container: Vec::new(),
+            ambient: None, probe: None, bake: false,
+            translated: OnceLock::from(Some(Translated { host: ps_host, threads: None, used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]), stores: false, stores_by_address: false })),
+        });
+        let mut failed = Vec::new();
+        for (index, (vs_bytes, gs_bytes)) in vs.into_iter().zip(gs).enumerate() {
+            let vs = super::super::shader("vertex", vs_bytes);
+            let gs = super::super::shader("geometry", gs_bytes);
+            let Some(vs_translated) = vs.translated() else { failed.push((index, "VS translation")); continue; };
+            if gs.translated().is_none() { failed.push((index, "GS translation")); continue; }
+            let c = victory_shader::Container::parse(&vs_translated.host.dxil).unwrap();
+            let sig = c.part(victory_shader::FourCC(*b"ISG1")).map(|p| p.data).unwrap_or_default();
+            let mut g = GraphicsState::default();
+            g.depth.DepthEnable = false.into();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            g.names.push(CString::new("POSITION").unwrap());
+            g.names.push(CString::new("TEXCOORD").unwrap());
+            if sig.windows(8).any(|w| w == b"POSITION") {
+                g.inputs.push(D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(g.names[0].as_ptr().cast()), SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32B32_FLOAT, InputSlot: 0, AlignedByteOffset: 0,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, InstanceDataStepRate: 0 });
+            }
+            if sig.windows(8).any(|w| w == b"TEXCOORD") {
+                g.inputs.push(D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(g.names[1].as_ptr().cast()), SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT, InputSlot: 0, AlignedByteOffset: 12,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, InstanceDataStepRate: 0 });
+            }
+            if HostPipeline::new(&[vs, ps.clone(), gs], Some(&g)).is_none() { failed.push((index, "host pipeline")); }
+        }
+        eprintln!("actual VS+GS pairs: {} passed, {} failed: {failed:?}", 195 - failed.len(), failed.len());
+        assert!(failed.is_empty());
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

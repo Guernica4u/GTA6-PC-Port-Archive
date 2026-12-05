@@ -71,6 +71,11 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Geometry program results.
+    gs_programs: usize,
+    gs_emitted: usize,
+    gs_validated: usize,
+    gs_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +137,10 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.gs_programs += other.gs_programs;
+        self.gs_emitted += other.gs_emitted;
+        self.gs_validated += other.gs_validated;
+        self.gs_pipelines += other.gs_pipelines;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -371,10 +380,10 @@ pub fn run(
         t.translated, t.programs, t.instructions
     );
     println!(
-        "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
+        "structured   {} of {} non-geometry programs ({} vector instructions, {} guarded, {} on opaque masks; \
          branches {} per lane, {} uniform)",
         t.structured,
-        t.translated,
+        t.translated.saturating_sub(t.gs_emitted),
         t.vector,
         t.guarded,
         t.opaque,
@@ -382,9 +391,9 @@ pub fn run(
         t.uniform_branches
     );
     println!(
-        "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
+        "resources    {} of {} non-geometry programs tracked (descriptors {} loaded, {} built, {} constant; \
          {} scalar accesses; {} with a computed term)",
-        t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
+        t.tracked, t.translated.saturating_sub(t.gs_emitted), t.loaded, t.built, t.constant, t.scalar, t.dynamic
     );
     println!(
         "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
@@ -409,6 +418,10 @@ pub fn run(
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
+    );
+    println!(
+        "             {} emitted of {} geometry programs; {} validated, {} pipelines",
+        t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
     );
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -620,7 +633,7 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump
         .as_ref()
         .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&bytes, &container, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -641,6 +654,7 @@ fn translate(
 }
 
 fn translate_programs(
+    bytes: &[u8],
     container: &Container,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
@@ -649,6 +663,25 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
+        if p.stage == HwStage::Gs {
+            // Geometry needs its console ring ABI analysed before resource
+            // tracking. Use the same complete path as runtime translation.
+            let label = || format!("{} {:?}", example(), p.stage);
+            *counter(t, p.stage, 0) += 1;
+            match emit::translate(bytes) {
+                Ok(shader) if shader.stage == HwStage::Gs => {
+                    t.translated += 1;
+                    if let Ok(program) = victory_shader::spill::build(&p) {
+                        t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+                    }
+                    *counter(t, p.stage, 1) += 1;
+                    check(shader, t, checks, label);
+                }
+                Ok(shader) => t.fail(format!("geometry: container selected {:?} instead", shader.stage), label),
+                Err(e) => t.fail(format!("geometry: {e}"), label),
+            }
+            continue;
+        }
         match victory_shader::spill::build(&p) {
             Ok(program) => {
                 t.translated += 1;
@@ -824,6 +857,7 @@ fn check(
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            HwStage::Gs => h.geometry_pipeline(&shader).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
@@ -882,6 +916,12 @@ fn check(
 /// 3 pipelines.
 fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
     let [a, b, c, d] = match stage {
+        HwStage::Gs => [
+            &mut t.gs_programs,
+            &mut t.gs_emitted,
+            &mut t.gs_validated,
+            &mut t.gs_pipelines,
+        ],
         HwStage::Cs => [
             &mut t.cs_programs,
             &mut t.cs_emitted,

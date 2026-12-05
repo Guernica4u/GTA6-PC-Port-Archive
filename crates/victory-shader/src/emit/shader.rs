@@ -336,6 +336,8 @@ pub(crate) struct Mesh {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Geometry {
     pub max_vertices: u32,
+    pub input_primitive: u32,
+    pub output_topology: u32,
 }
 
 /// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
@@ -1077,7 +1079,8 @@ impl Shader {
             // Input primitive (3: triangles), maximum vertices, stream
             // mask, output topology (5: triangle strips), instances.
             props.push(i32c(&mut self, 1));
-            let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
+            let state = [g.input_primitive, g.max_vertices, 1, g.output_topology, 1]
+                .map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
         if let Some(threads) = self.threads {
@@ -1203,7 +1206,7 @@ impl Shader {
             outputs: &self.outputs,
             prims: &self.prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
-            geometry: self.geometry.map(|g| g.max_vertices),
+            geometry: self.geometry,
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,

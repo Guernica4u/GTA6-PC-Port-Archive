@@ -227,6 +227,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
             (loaded, &[][..], &outputs[..])
         }
+        // Vertex offsets are raised through the proved ES-to-GS ring. v2
+        // is the primitive ID; map it only if its incoming SSA value is an
+        // explicit operand (an inactive-lane preservation read is not one).
+        (StageIo::Gs(gs), HwStage::Gs)
+            if gs.native_layout.is_some() && matches!(gs.input_primitive, 1 | 2 | 3 | 6 | 7) => {
+            let id = p.inputs.iter().find_map(|&(r, v)| (r == Reg::V(2)).then_some(v));
+            let used = id.is_some_and(|id| p.blocks.iter().flat_map(|b| &b.insts).any(|i|
+                i.read(Reg::V(2)) == Some(id) && operand_reads(p, i).contains(&Reg::V(2))));
+            let loaded = if used { vec![(Reg::V(2), Input::PrimitiveId)] } else { Vec::new() };
+            (loaded, &[][..], &[][..])
+        },
         // Compute: thread ids in v0-v2, group ids and the group info in the
         // SGPRs after the user data.
         (StageIo::Cs(cs), HwStage::Cs) => {

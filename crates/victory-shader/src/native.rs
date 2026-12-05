@@ -265,6 +265,27 @@ pub struct ExportPatch {
     pub code: Vec<u32>,
 }
 
+/// Native FSSM output layout for one GS invocation, measured in dwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeGsLayout {
+    /// Unconfirmed E+0x280 field. Only value 1 has been observed in our GS corpus.
+    pub candidate_e280: u32,
+    pub primitive_dwords: u32,
+    pub max_vertices: u32,
+    pub vertex_dwords: u32,
+}
+
+/// Geometry-stage pipeline properties from PSV and native FSSM metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryIo {
+    pub input_primitive: u32,
+    pub output_topology: u32,
+    pub stream_mask: u32,
+    pub writes_position: bool,
+    pub max_vertices: u16,
+    pub native_layout: Option<NativeGsLayout>,
+}
+
 /// Inputs and outputs, for the stages whose stage data is read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StageIo {
@@ -286,6 +307,7 @@ pub enum StageIo {
         formats: Option<ExportFormats>,
     },
     Cs(ComputeIo),
+    Gs(GeometryIo),
     Ms(MeshIo),
 }
 
@@ -1984,6 +2006,51 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+            HwStage::Gs => {
+                // FSSM GS layout offsets cross-checked against
+                // ReTerryDavis/ReVIctory at 8f78f14a7bb6199b6cf59ccb2a529d7c05549f43.
+                // A GS's fixed stage data must end before its code or either
+                // resource table; do not read those as stage metadata.
+                let begin = (start + RECORD_SIZE) as usize;
+                let required_end = begin.checked_add(0x290).ok_or(Malformed("GS stage data bound"))?;
+                let mut end = payload.len();
+                for (offset, len) in [
+                    (u64_at(record, 0)?, u64_at(record, 8)?),
+                    (u64_at(record, RECORD_LAYOUT)?, u64::from(u32_at(record, RECORD_COUNTS)?) * ENTRY_SIZE),
+                    (u64_at(record, RECORD_USED)?, u64::from(u32_at(record, RECORD_COUNTS + 4)?) * ENTRY_SIZE),
+                ] {
+                    if len == 0 { continue; }
+                    let section_end = offset.checked_add(len).ok_or(Malformed("GS section bound"))?;
+                    if offset < required_end as u64 && section_end > begin as u64 {
+                        return Err(Malformed("GS metadata overlaps code or resource table"));
+                    }
+                    if offset >= begin as u64 {
+                        end = end.min(usize::try_from(offset).map_err(|_| Malformed("GS stage data bound"))?);
+                    }
+                }
+                for (_, slot) in SLOTS {
+                    let other = u64_at(payload, slot)?;
+                    if other == ABSENT || other == start { continue; }
+                    let other_end = other.checked_add(RECORD_SIZE).ok_or(Malformed("GS record bound"))?;
+                    if other < required_end as u64 && other_end > begin as u64 {
+                        return Err(Malformed("GS metadata overlaps another stage record"));
+                    }
+                    if other >= begin as u64 {
+                        end = end.min(usize::try_from(other).map_err(|_| Malformed("GS record bound"))?);
+                    }
+                }
+                let data = payload.get(begin..end).ok_or(Malformed("GS stage data bounds"))?;
+                StageIo::Gs(GeometryIo {
+                    input_primitive: 0, output_topology: 0, stream_mask: 0,
+                    writes_position: false, max_vertices: 0,
+                    native_layout: Some(NativeGsLayout {
+                        primitive_dwords: u32_at(data, 0x27c)?,
+                        candidate_e280: u32_at(data, 0x280)?,
+                        max_vertices: u32_at(data, 0x284)?,
+                        vertex_dwords: u32_at(data, 0x28c)?,
+                    }),
+                })
+            }
             _ => StageIo::None,
         };
         out.push(NativeProgram {
@@ -2246,6 +2313,30 @@ mod tests {
         let size = part.len() as u32;
         part[12..16].copy_from_slice(&size.to_le_bytes());
         part
+    }
+
+    #[test]
+    fn geometry_native_stage_exposes_declared_ring_layout() {
+        let mut blob = fssm(&[(HwStage::Gs, &VS_CODE)]);
+        let e = stage_data_at(&blob, HwStage::Gs);
+        for (offset, value) in [(0x27c, 60u32), (0x280, 1), (0x284, 3), (0x28c, 20)] {
+            blob[e + offset..e + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let programs = programs(&blob).unwrap();
+        let StageIo::Gs(gs) = &programs[0].io else { panic!("native GS layout not read"); };
+        let layout = gs.native_layout.expect("native GS ring layout");
+        assert_eq!(layout.candidate_e280, 1);
+        let empty = crate::ir::Program { wave64: true, vgprs: 0, blocks: Vec::new(), inputs: Vec::new() };
+        assert!(matches!(crate::io::raise(&empty, &programs[0]), Err(ShaderError::Unsupported { what: "I/O of this stage", .. })), "native layout alone is not complete GS stage metadata");
+        assert_eq!((layout.primitive_dwords, layout.max_vertices, layout.vertex_dwords), (60, 3, 20));
+        // A code section beginning before the three GS fields cannot serve
+        // as stage metadata, even if the enclosing FSSM has more bytes.
+        let record = FSSM_HEADER + u64_at(&blob, FSSM_HEADER + slot(HwStage::Gs)).unwrap() as usize;
+        let stage_in_payload = (record + RECORD_SIZE as usize - FSSM_HEADER) as u64;
+        blob[record..record + 8].copy_from_slice(&(stage_in_payload + 0x288).to_le_bytes());
+        assert!(super::programs(&blob).is_err(), "overlapping GS metadata and code must be refused");
+        blob[record..record + 8].copy_from_slice(&(stage_in_payload - 4).to_le_bytes());
+        assert!(super::programs(&blob).is_err(), "code beginning before GS metadata cannot overlap it");
     }
 
     #[test]
