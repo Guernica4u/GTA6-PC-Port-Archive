@@ -667,11 +667,22 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 // Main Analysis Entry Point
 // ---------------------------------------------------------------------------
 
+/// Whether traversal loops are lifted at all (`VICTORY_HW_RT_LIFT=0`: the
+/// host structures are still built, the shaders keep their software walk;
+/// for telling a fault in the builds from one in the lifted shaders). Part
+/// of the translation (the shader cache keys on `VICTORY_HW_RT` only, so
+/// clear the cache when switching it).
+fn lift_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_LIFT").is_none_or(|v| v != "0"))
+}
+
 /// Analyzes `parts` and builds a [`Plan`] lifting every fully-verified BVH
 /// traversal loop into DXIL `RayQuery`.
 pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
     if !super::super::hw_rt()
+        || !lift_on()
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
     {
