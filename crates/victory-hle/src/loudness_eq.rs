@@ -94,9 +94,9 @@ fn preset() -> Option<Preset> {
 fn parse_preset(text: &str) -> Result<Option<Preset>, ()> {
     let (max_boost_db, target_db) = match text.trim().to_ascii_lowercase().as_str() {
         "" | "off" => return Ok(None),
-        "low" => (6.0, -24.0),
-        "medium" => (9.0, -20.0),
-        "high" => (12.0, -18.0),
+        "low" => (2.0, -24.0),
+        "medium" => (4.0, -20.0),
+        "high" => (6.0, -18.0),
         _ => return Err(()),
     };
     Ok(Some(Preset {
@@ -754,7 +754,7 @@ mod tests {
     use super::*;
 
     const HIGH: Preset = Preset {
-        max_boost_db: 12.0,
+        max_boost_db: 6.0,
         target_db: -18.0,
     };
 
@@ -885,9 +885,9 @@ mod tests {
         // -40 dBFS: 22 dB under the target.
         run(&mut l, 1e-4, 0.01, 10.0);
         assert!((l.gain_db - HIGH.max_boost_db).abs() < 0.1, "{}", l.gain_db);
-        // -24 dBFS: 6 dB under the target.
-        run(&mut l, 10f32.powf(-2.4), 0.1, 2.0);
-        assert!((l.gain_db - 6.0).abs() < 0.1, "{}", l.gain_db);
+        // -20 dBFS: 2 dB under the target.
+        run(&mut l, 0.01, 0.1, 2.0);
+        assert!((l.gain_db - 2.0).abs() < 0.1, "{}", l.gain_db);
     }
 
     #[test]
