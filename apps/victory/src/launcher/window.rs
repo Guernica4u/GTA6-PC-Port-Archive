@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
 use super::choices::{
-    AUDIO_GAINS, CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
+    CAPS, Choices, INPLACE_MODES, LOUDNESS_EQ, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
     thread_counts, threads_for,
 };
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -230,7 +230,7 @@ enum What {
     Prepare,
     Prompts,
     PhoneYoutube,
-    AudioGain,
+    LoudnessEq,
     Shaders,
     Warm,
     WarmAll,
@@ -344,7 +344,7 @@ const WIDGETS: [Widget; 58] = [
     Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 166, 418, 44] },
     Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 418, 46] },
     Widget { what: What::PhoneYoutube, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Phone web apps", help: "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default.", at: [698, 218, 418, 46] },
-    Widget { what: What::AudioGain, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Audio boost", help: "Makes all of the game's sound louder than its own maximum. High boosts can distort loud sounds (VICTORY_AUDIO_GAIN).", at: [260, 270, 418, 46] },
+    Widget { what: What::LoudnessEq, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Loudness equalization", help: "Raises quiet sound such as speech toward a steady level, without making loud sound louder (VICTORY_LOUDNESS_EQ).", at: [260, 270, 418, 46] },
     button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 466, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
     button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 466, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
     button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 466, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
@@ -627,9 +627,9 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             let names: Vec<String> = PROMPT_STYLES.iter().map(|(_, label)| (*label).to_owned()).collect();
             (names, c.prompts.min(PROMPT_STYLES.len() - 1))
         }
-        What::AudioGain => {
-            let names: Vec<String> = AUDIO_GAINS.iter().map(|(_, label)| (*label).to_owned()).collect();
-            (names, c.audio_gain.min(AUDIO_GAINS.len() - 1))
+        What::LoudnessEq => {
+            let names: Vec<String> = LOUDNESS_EQ.iter().map(|(_, label)| (*label).to_owned()).collect();
+            (names, c.loudness_eq.min(LOUDNESS_EQ.len() - 1))
         }
         What::HomeProfile => {
             if save_profiles.is_empty() {
@@ -726,7 +726,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
-        What::AudioGain => c.audio_gain = at.min(AUDIO_GAINS.len() - 1),
+        What::LoudnessEq => c.loudness_eq = at.min(LOUDNESS_EQ.len() - 1),
         What::HomeProfile => {
             if let Some(p) = save_profiles.get(at) {
                 c.save_profile = if p.is_default { String::new() } else { p.name.clone() };
@@ -1689,9 +1689,9 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             };
             ("ICONS", val.into(), col)
         }
-        What::AudioGain => match AUDIO_GAINS.get(s.choices.audio_gain) {
-            Some(&(key, _)) if !key.is_empty() => ("GAIN", format!("VICTORY_AUDIO_GAIN={key}"), GOOD),
-            _ => ("GAIN", "Game's own volume (default)".into(), DIM),
+        What::LoudnessEq => match LOUDNESS_EQ.get(s.choices.loudness_eq) {
+            Some(&(key, _)) if !key.is_empty() => ("LEVEL", format!("VICTORY_LOUDNESS_EQ={key}"), GOOD),
+            _ => ("LEVEL", "Game's own levels (default)".into(), DIM),
         },
         What::ToolsPagefile => (
             "ACTIVE",
@@ -3129,7 +3129,7 @@ fn act(window: HWND, what: What) {
                     adapter: cur.adapter,
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
-                    audio_gain: cur.audio_gain,
+                    loudness_eq: cur.loudness_eq,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -3871,7 +3871,7 @@ mod tests {
             What::Inplace,
             What::Threads,
             What::Prompts,
-            What::AudioGain,
+            What::LoudnessEq,
         ] {
             let all = values(what, &c).0.len();
             for at in 0..all {

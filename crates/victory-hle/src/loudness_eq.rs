@@ -1,5 +1,9 @@
-//! `VICTORY_AUDIO_GAIN`: the title's sound made louder (or softer) on its
-//! way out, a factor such as `1.5`; unset, `0` or `1` leave it as it is.
+//! `VICTORY_LOUDNESS_EQ`: loudness equalization of the title's sound on its
+//! way out, `low`, `medium` or `high`; unset or `off` leave it as it is.
+//!
+//! Quiet sound is raised toward the preset's target level, by at most its
+//! boost. Loud sound is not raised past a ceiling just below full scale,
+//! and nothing is made softer than the title made it.
 //!
 //! The title mixes by itself and hands its mix to the host's Spatial Audio
 //! API through COM: `CoCreateInstance` gives it the `MMDeviceEnumerator`,
@@ -8,8 +12,9 @@
 //! per audio object between `BeginUpdatingAudioObjects` and
 //! `EndUpdatingAudioObjects`. `ISpatialAudioObject::SetVolume` stops at 1.0,
 //! so the samples themselves are scaled: every buffer `GetBuffer` handed out
-//! on a thread is scaled when that thread ends the update. What then goes
-//! over full scale is left to the host audio engine's limiter.
+//! on a thread is scaled when that thread ends the update, all of one update
+//! by the same gain so the objects keep their balance. What the host's mix
+//! of them still puts over full scale is left to its audio engine's limiter.
 //!
 //! The hooks are slots of the host's vtables, patched in place as the title
 //! first meets each interface. A vtable is shared by every object of its
@@ -19,7 +24,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Memory::{
@@ -29,8 +34,16 @@ use windows_sys::Win32::System::Memory::{
 
 type Hresult = i32;
 
-/// Larger factors are cut to this.
-const MAX_GAIN: f32 = 4.0;
+/// Peaks are kept below this, -1 dBFS.
+const CEILING: f32 = 0.891;
+/// Below this level, in dBFS, the gain is held: silence and hiss are not raised.
+const GATE_DB: f32 = -60.0;
+/// Time constants in seconds: of the level going up and down, and of the
+/// gain going down and up.
+const LEVEL_ATTACK_TIME: f32 = 0.01;
+const LEVEL_RELEASE_TIME: f32 = 0.3;
+const ATTACK_TIME: f32 = 0.05;
+const RELEASE_TIME: f32 = 1.5;
 
 /// A GUID as it lies in memory.
 const fn guid(value: u128) -> [u8; 16] {
@@ -57,30 +70,45 @@ const STREAM_END_UPDATING_AUDIO_OBJECTS: usize = 9;
 const STREAM_ACTIVATE_SPATIAL_AUDIO_OBJECT: usize = 10;
 const OBJECT_GET_BUFFER: usize = 3;
 
-/// The factor asked for, `None` when the sound is left as it is.
-fn gain() -> Option<f32> {
-    static GAIN: OnceLock<Option<f32>> = OnceLock::new();
-    *GAIN.get_or_init(|| {
-        let text = std::env::var("VICTORY_AUDIO_GAIN").ok()?;
-        let gain = parse_gain(&text);
-        if gain.is_err() {
-            tracing::warn!(value = %text, "VICTORY_AUDIO_GAIN: expected a factor such as 1.5");
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Preset {
+    /// The most quiet sound is raised by, in dB.
+    max_boost_db: f32,
+    /// The level quiet sound is raised toward, in dBFS.
+    target_db: f32,
+}
+
+/// The preset asked for, `None` when the sound is left as it is.
+fn preset() -> Option<Preset> {
+    static PRESET: OnceLock<Option<Preset>> = OnceLock::new();
+    *PRESET.get_or_init(|| {
+        let text = std::env::var("VICTORY_LOUDNESS_EQ").ok()?;
+        let preset = parse_preset(&text);
+        if preset.is_err() {
+            tracing::warn!(value = %text, "VICTORY_LOUDNESS_EQ: expected low, medium or high");
         }
-        gain.ok().flatten()
+        preset.ok().flatten()
     })
 }
 
-fn parse_gain(text: &str) -> Result<Option<f32>, ()> {
-    match text.trim().parse::<f32>() {
-        Ok(g) if g.is_finite() && g >= 0.0 => Ok((g != 0.0 && g != 1.0).then_some(g.min(MAX_GAIN))),
-        _ => Err(()),
-    }
+fn parse_preset(text: &str) -> Result<Option<Preset>, ()> {
+    let (max_boost_db, target_db) = match text.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => return Ok(None),
+        "low" => (6.0, -24.0),
+        "medium" => (9.0, -20.0),
+        "high" => (12.0, -18.0),
+        _ => return Err(()),
+    };
+    Ok(Some(Preset {
+        max_boost_db,
+        target_db,
+    }))
 }
 
 /// What a title import of `name`, bound to the host's `address`, is bound
 /// to instead.
 pub(crate) fn import(name: &str, address: usize) -> usize {
-    if name != "CoCreateInstance" || gain().is_none() {
+    if name != "CoCreateInstance" || preset().is_none() {
         return address;
     }
     if *REAL_CO_CREATE_INSTANCE.get_or_init(|| address) != address {
@@ -142,7 +170,7 @@ impl Hook {
         // SAFETY: the slot is in the vtable, readable memory of a loaded module.
         match unsafe { swap(at, ours) } {
             Some(original) => all.push((vtable, original)),
-            None => tracing::warn!(index, "audio gain: could not hook a vtable slot"),
+            None => tracing::warn!(index, "loudness eq: could not hook a vtable slot"),
         }
     }
 
@@ -200,14 +228,36 @@ static STREAM_END_HOOK: Hook = Hook::new();
 static STREAM_OBJECT_HOOK: Hook = Hook::new();
 static OBJECT_BUFFER_HOOK: Hook = Hook::new();
 
-/// The object sample format of each render stream, by stream.
-static STREAMS: RwLock<Vec<(usize, Option<Sample>)>> = RwLock::new(Vec::new());
+/// The loudness equalization of each render stream, by stream: `None` for
+/// one of a sample format left as it is.
+static STREAMS: Mutex<Vec<(usize, Option<Leveler>)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The buffers handed out since this thread's update began.
     static PENDING: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    /// What this thread's updates sent out since its last report.
-    static METER: RefCell<Meter> = RefCell::new(Meter::new());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sample {
+    F32,
+    I16,
+}
+
+impl Sample {
+    fn bytes(self) -> usize {
+        match self {
+            Sample::F32 => 4,
+            Sample::I16 => 2,
+        }
+    }
+}
+
+/// The object format of a render stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Format {
+    sample: Sample,
+    channels: u16,
+    rate: u32,
 }
 
 /// The level of scaled samples, as a fraction of full scale.
@@ -241,7 +291,7 @@ impl Meter {
         }
     }
 
-    fn add(&mut self, level: Level) {
+    fn add(&mut self, level: Level, gain_db: f32) {
         self.level.add(level);
         if self.since.elapsed() < Duration::from_secs(1) {
             return;
@@ -255,21 +305,113 @@ impl Meter {
         if over > 0 {
             tracing::warn!(
                 peak_db,
+                gain_db,
                 over,
                 samples,
-                "audio gain: samples over full scale"
+                "loudness eq: samples over full scale"
             );
         } else {
-            tracing::debug!(peak_db, samples, "audio gain: level");
+            tracing::debug!(peak_db, gain_db, samples, "loudness eq: level");
         }
         *self = Meter::new();
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sample {
-    F32,
-    I16,
+/// The part of the way to a new value taken in `seconds`, for a time
+/// constant of `time` seconds.
+fn smoothing(seconds: f32, time: f32) -> f32 {
+    1.0 - (-seconds / time).exp()
+}
+
+/// The loudness equalization of one render stream.
+struct Leveler {
+    format: Format,
+    preset: Preset,
+    /// The level: a smoothed mean square, summed over the objects.
+    power: f32,
+    /// The gain, in dB.
+    gain_db: f32,
+    meter: Meter,
+}
+
+impl Leveler {
+    fn new(format: Format, preset: Preset) -> Self {
+        Leveler {
+            format,
+            preset,
+            power: 0.0,
+            gain_db: 0.0,
+            meter: Meter::new(),
+        }
+    }
+
+    /// Moves the gain on by `seconds` of sound of mean square `power` whose
+    /// samples reach `peak`; the linear gains to go from and to over them.
+    fn step(&mut self, power: f32, peak: f32, seconds: f32) -> (f32, f32) {
+        let level_time = if power > self.power {
+            LEVEL_ATTACK_TIME
+        } else {
+            LEVEL_RELEASE_TIME
+        };
+        self.power += smoothing(seconds, level_time) * (power - self.power);
+        let level_db = 10.0 * self.power.max(1e-12).log10();
+        let wanted = if level_db < GATE_DB {
+            self.gain_db
+        } else {
+            (self.preset.target_db - level_db).clamp(0.0, self.preset.max_boost_db)
+        };
+        let time = if wanted < self.gain_db {
+            ATTACK_TIME
+        } else {
+            RELEASE_TIME
+        };
+        let mut gain_db = self.gain_db + smoothing(seconds, time) * (wanted - self.gain_db);
+        if peak > 0.0 {
+            gain_db = gain_db.min(20.0 * (CEILING / peak).log10());
+        }
+        let gain_db = gain_db.max(0.0);
+        let linear = |db: f32| 10f32.powf(db / 20.0);
+        // Down at once, so no sample of these passes the ceiling; up gradually.
+        let from = if gain_db < self.gain_db {
+            gain_db
+        } else {
+            self.gain_db
+        };
+        self.gain_db = gain_db;
+        (linear(from), linear(gain_db))
+    }
+
+    /// Scales the buffers of one update.
+    ///
+    /// # Safety
+    /// Each buffer is `(address, bytes)` of writable bytes no one else
+    /// touches meanwhile.
+    unsafe fn update(&mut self, buffers: &[(usize, usize)]) {
+        let Format {
+            sample,
+            channels,
+            rate,
+        } = self.format;
+        let (mut power, mut peak, mut frames) = (0.0, 0.0f32, 0);
+        for &(at, len) in buffers {
+            // SAFETY: as the caller says.
+            let (sum, p, count) = unsafe { measure(sample, at as *const u8, len) };
+            power += sum;
+            peak = peak.max(p);
+            frames = frames.max(count / usize::from(channels.max(1)));
+        }
+        if frames == 0 {
+            return;
+        }
+        let seconds = frames as f32 / rate.max(1) as f32;
+        let (from, to) = self.step(power / frames as f32, peak, seconds);
+        let mut level = Level::default();
+        for &(at, len) in buffers {
+            // SAFETY: as the caller says.
+            level.add(unsafe { scale(sample, from, to, at as *mut u8, len) });
+        }
+        self.meter.add(level, self.gain_db);
+    }
 }
 
 unsafe extern "system" fn co_create_instance(
@@ -384,21 +526,22 @@ unsafe extern "system" fn client_activate_stream(
     unsafe {
         if hr >= 0 && is(iid, &IID_SPATIAL_AUDIO_RENDER_STREAM) && !(*out).is_null() {
             let stream = *out;
-            let sample = stream_sample(params.cast());
-            match sample {
-                Some(sample) => tracing::info!(
-                    ?sample,
-                    gain = gain(),
-                    "audio gain on a spatial audio stream"
+            let format = stream_format(params.cast());
+            match format {
+                Some(format) => tracing::info!(
+                    ?format,
+                    preset = ?preset(),
+                    "loudness eq on a spatial audio stream"
                 ),
                 None => tracing::warn!(
-                    "audio gain: a spatial audio stream of another sample format is left as it is"
+                    "loudness eq: a spatial audio stream of another sample format is left as it is"
                 ),
             }
+            let leveler = format.and_then(|f| preset().map(|p| Leveler::new(f, p)));
             {
-                let mut all = STREAMS.write().unwrap_or_else(|e| e.into_inner());
+                let mut all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
                 all.retain(|&(s, _)| s != stream as usize);
-                all.push((stream as usize, sample));
+                all.push((stream as usize, leveler));
             }
             let end = stream_end_updating as *const () as usize;
             STREAM_END_HOOK.install(stream, STREAM_END_UPDATING_AUDIO_OBJECTS, end);
@@ -451,21 +594,12 @@ unsafe extern "system" fn object_get_buffer(
 
 unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
     type Real = unsafe extern "system" fn(*mut c_void) -> Hresult;
-    let sample = {
-        let all = STREAMS.read().unwrap_or_else(|e| e.into_inner());
-        all.iter()
-            .find(|&&(s, _)| s == this as usize)
-            .and_then(|&(_, f)| f)
-    };
     PENDING.with(|p| {
         let mut pending = p.borrow_mut();
-        if let (Some(sample), Some(gain)) = (sample, gain()) {
-            let mut level = Level::default();
-            for &(at, len) in pending.iter() {
-                // SAFETY: buffers `GetBuffer` handed out for the update this call ends.
-                level.add(unsafe { scale(sample, gain, at as *mut u8, len) });
-            }
-            METER.with(|m| m.borrow_mut().add(level));
+        let mut all = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, Some(leveler))) = all.iter_mut().find(|(s, _)| *s == this as usize) {
+            // SAFETY: buffers `GetBuffer` handed out for the update this call ends.
+            unsafe { leveler.update(&pending) };
         }
         pending.clear();
     });
@@ -475,13 +609,13 @@ unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
     unsafe { real(this) }
 }
 
-/// The object sample format a stream activation asks for, from its
+/// The object format a stream activation asks for, from its
 /// `PROPVARIANT` (a blob of `SpatialAudioObjectRenderStreamActivationParams`,
 /// whose first field is the `WAVEFORMATEX`).
 ///
 /// # Safety
 /// `params` is null or a valid `PROPVARIANT`.
-unsafe fn stream_sample(params: *const u8) -> Option<Sample> {
+unsafe fn stream_format(params: *const u8) -> Option<Format> {
     const VT_BLOB: u16 = 65;
     if params.is_null() {
         return None;
@@ -500,13 +634,13 @@ unsafe fn stream_sample(params: *const u8) -> Option<Sample> {
     // SAFETY: the blob's first field.
     let format = unsafe { data.cast::<*const u8>().read_unaligned() };
     // SAFETY: the stream's `WAVEFORMATEX`, as the API takes it.
-    unsafe { wave_sample(format) }
+    unsafe { wave_format(format) }
 }
 
 /// # Safety
 /// `format` is null or a valid `WAVEFORMATEX` (with its extension when it
 /// says it has one).
-unsafe fn wave_sample(format: *const u8) -> Option<Sample> {
+unsafe fn wave_format(format: *const u8) -> Option<Format> {
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
@@ -514,9 +648,11 @@ unsafe fn wave_sample(format: *const u8) -> Option<Sample> {
         return None;
     }
     // SAFETY: as the caller says.
-    let (tag, bits, extra) = unsafe {
+    let (tag, channels, rate, bits, extra) = unsafe {
         (
             format.cast::<u16>().read_unaligned(),
+            format.add(2).cast::<u16>().read_unaligned(),
+            format.add(4).cast::<u32>().read_unaligned(),
             format.add(14).cast::<u16>().read_unaligned(),
             format.add(16).cast::<u16>().read_unaligned(),
         )
@@ -534,19 +670,52 @@ unsafe fn wave_sample(format: *const u8) -> Option<Sample> {
         },
         tag => tag,
     };
-    match (tag, bits) {
-        (WAVE_FORMAT_IEEE_FLOAT, 32) => Some(Sample::F32),
-        (WAVE_FORMAT_PCM, 16) => Some(Sample::I16),
-        _ => None,
-    }
+    let sample = match (tag, bits) {
+        (WAVE_FORMAT_IEEE_FLOAT, 32) => Sample::F32,
+        (WAVE_FORMAT_PCM, 16) => Sample::I16,
+        _ => return None,
+    };
+    Some(Format {
+        sample,
+        channels,
+        rate,
+    })
 }
 
-/// Multiplies the samples of `bytes` bytes at `at` by `gain`; their level
-/// after.
+/// The sum of squares, the peak and the count of the samples of `bytes`
+/// bytes at `at`, as fractions of full scale.
+///
+/// # Safety
+/// `at` points at `bytes` readable bytes.
+unsafe fn measure(sample: Sample, at: *const u8, bytes: usize) -> (f32, f32, usize) {
+    let (mut sum, mut peak, mut count) = (0.0f32, 0.0f32, 0);
+    let mut meet = |v: f32| {
+        sum += v * v;
+        peak = peak.max(v.abs());
+        count += 1;
+    };
+    match sample {
+        Sample::F32 if at.align_offset(4) == 0 => {
+            // SAFETY: as the caller says, aligned.
+            let all = unsafe { std::slice::from_raw_parts(at.cast::<f32>(), bytes / 4) };
+            all.iter().for_each(|&s| meet(s));
+        }
+        Sample::I16 if at.align_offset(2) == 0 => {
+            // SAFETY: as the caller says, aligned.
+            let all = unsafe { std::slice::from_raw_parts(at.cast::<i16>(), bytes / 2) };
+            all.iter().for_each(|&s| meet(f32::from(s) / 32768.0));
+        }
+        _ => {}
+    }
+    (sum, peak, count)
+}
+
+/// Multiplies the samples of `bytes` bytes at `at` by a gain going from
+/// `from` to `to` over them; their level after.
 ///
 /// # Safety
 /// `at` points at `bytes` writable bytes no one else touches meanwhile.
-unsafe fn scale(sample: Sample, gain: f32, at: *mut u8, bytes: usize) -> Level {
+unsafe fn scale(sample: Sample, from: f32, to: f32, at: *mut u8, bytes: usize) -> Level {
     let mut level = Level::default();
     let mut meet = |v: f32| {
         let v = v.abs();
@@ -554,21 +723,23 @@ unsafe fn scale(sample: Sample, gain: f32, at: *mut u8, bytes: usize) -> Level {
         level.over += u64::from(v > 1.0);
         level.samples += 1;
     };
+    let n = (bytes / sample.bytes()).max(1) as f32;
+    let gain = |i: usize| from + (to - from) * (i + 1) as f32 / n;
     match sample {
         Sample::F32 if at.align_offset(4) == 0 => {
             // SAFETY: as the caller says, aligned.
             let all = unsafe { std::slice::from_raw_parts_mut(at.cast::<f32>(), bytes / 4) };
-            for s in all {
-                *s *= gain;
+            for (i, s) in all.iter_mut().enumerate() {
+                *s *= gain(i);
                 meet(*s);
             }
         }
         Sample::I16 if at.align_offset(2) == 0 => {
             // SAFETY: as the caller says, aligned.
             let all = unsafe { std::slice::from_raw_parts_mut(at.cast::<i16>(), bytes / 2) };
-            for s in all {
-                let v = f32::from(*s) * gain;
-                meet(v / 32767.0);
+            for (i, s) in all.iter_mut().enumerate() {
+                let v = f32::from(*s) * gain(i);
+                meet(v / 32768.0);
                 // (`as` saturates.)
                 *s = v as i16;
             }
@@ -582,17 +753,19 @@ unsafe fn scale(sample: Sample, gain: f32, at: *mut u8, bytes: usize) -> Level {
 mod tests {
     use super::*;
 
+    const HIGH: Preset = Preset {
+        max_boost_db: 12.0,
+        target_db: -18.0,
+    };
+
     #[test]
-    fn the_factor_is_read() {
-        assert_eq!(parse_gain("1.5"), Ok(Some(1.5)));
-        assert_eq!(parse_gain(" 2 "), Ok(Some(2.0)));
-        assert_eq!(parse_gain("0.5"), Ok(Some(0.5)));
-        assert_eq!(parse_gain("9"), Ok(Some(MAX_GAIN)));
-        assert_eq!(parse_gain("1"), Ok(None));
-        assert_eq!(parse_gain("0"), Ok(None));
-        assert_eq!(parse_gain("-1"), Err(()));
-        assert_eq!(parse_gain("loud"), Err(()));
-        assert_eq!(parse_gain("inf"), Err(()));
+    fn the_preset_is_read() {
+        assert_eq!(parse_preset("high"), Ok(Some(HIGH)));
+        assert_eq!(parse_preset(" Low "), Ok(parse_preset("low").unwrap()));
+        assert!(parse_preset("medium").unwrap().is_some());
+        assert_eq!(parse_preset(""), Ok(None));
+        assert_eq!(parse_preset("off"), Ok(None));
+        assert_eq!(parse_preset("2"), Err(()));
     }
 
     #[test]
@@ -609,6 +782,7 @@ mod tests {
         let mut w = vec![0u8; 40];
         w[0..2].copy_from_slice(&tag.to_le_bytes());
         w[2..4].copy_from_slice(&2u16.to_le_bytes());
+        w[4..8].copy_from_slice(&48000u32.to_le_bytes());
         w[14..16].copy_from_slice(&bits.to_le_bytes());
         if let Some(sub) = sub {
             w[16..18].copy_from_slice(&22u16.to_le_bytes());
@@ -620,7 +794,16 @@ mod tests {
     #[test]
     fn sample_formats_are_told() {
         // SAFETY: a whole extensible format.
-        let f = |w: Vec<u8>| unsafe { wave_sample(w.as_ptr()) };
+        let f = |w: Vec<u8>| unsafe { wave_format(w.as_ptr()) }.map(|f| f.sample);
+        assert_eq!(
+            // SAFETY: as above.
+            unsafe { wave_format(wave(3, 32, None).as_ptr()) },
+            Some(Format {
+                sample: Sample::F32,
+                channels: 2,
+                rate: 48000
+            })
+        );
         assert_eq!(f(wave(3, 32, None)), Some(Sample::F32));
         assert_eq!(f(wave(1, 16, None)), Some(Sample::I16));
         assert_eq!(f(wave(1, 24, None)), None);
@@ -631,7 +814,7 @@ mod tests {
         assert_eq!(f(wave(0xfffe, 16, Some(SUBTYPE_PCM))), Some(Sample::I16));
         assert_eq!(f(wave(0xfffe, 32, Some([7; 16]))), None);
         // SAFETY: null is allowed.
-        assert_eq!(unsafe { wave_sample(std::ptr::null()) }, None);
+        assert_eq!(unsafe { wave_format(std::ptr::null()) }, None);
     }
 
     #[test]
@@ -644,19 +827,20 @@ mod tests {
         variant[16..24].copy_from_slice(&(blob.as_ptr() as usize).to_le_bytes());
         // SAFETY: a `PROPVARIANT` blob of the format, both alive.
         assert_eq!(
-            unsafe { stream_sample(variant.as_ptr()) },
+            unsafe { stream_format(variant.as_ptr()) }.map(|f| f.sample),
             Some(Sample::F32)
         );
         variant[0] = 0;
         // SAFETY: as above.
-        assert_eq!(unsafe { stream_sample(variant.as_ptr()) }, None);
+        assert_eq!(unsafe { stream_format(variant.as_ptr()) }, None);
     }
 
     #[test]
     fn samples_are_scaled() {
         let mut f = [0.25f32, -0.5, 0.8];
+        let (at, n) = (f.as_mut_ptr().cast(), size_of_val(&f));
         // SAFETY: the array's own bytes.
-        let level = unsafe { scale(Sample::F32, 2.0, f.as_mut_ptr().cast(), size_of_val(&f)) };
+        let level = unsafe { scale(Sample::F32, 2.0, 2.0, at, n) };
         assert_eq!(f, [0.5, -1.0, 1.6]);
         assert_eq!(
             level,
@@ -667,10 +851,97 @@ mod tests {
             }
         );
         let mut i = [1000i16, -1000, 30000, -30000];
+        let (at, n) = (i.as_mut_ptr().cast(), size_of_val(&i));
         // SAFETY: as above.
-        let level = unsafe { scale(Sample::I16, 1.5, i.as_mut_ptr().cast(), size_of_val(&i)) };
+        let level = unsafe { scale(Sample::I16, 1.5, 1.5, at, n) };
         assert_eq!(i, [1500, -1500, i16::MAX, i16::MIN]);
         assert_eq!((level.over, level.samples), (2, 4));
+        let mut ramp = [1.0f32; 4];
+        let (at, n) = (ramp.as_mut_ptr().cast(), size_of_val(&ramp));
+        // SAFETY: as above.
+        unsafe { scale(Sample::F32, 1.0, 2.0, at, n) };
+        assert_eq!(ramp, [1.25, 1.5, 1.75, 2.0]);
+    }
+
+    fn leveler() -> Leveler {
+        let format = Format {
+            sample: Sample::F32,
+            channels: 1,
+            rate: 48000,
+        };
+        Leveler::new(format, HIGH)
+    }
+
+    /// Runs `leveler` for `seconds` of 10 ms updates of steady sound.
+    fn run(leveler: &mut Leveler, power: f32, peak: f32, seconds: f32) {
+        for _ in 0..(seconds / 0.01) as usize {
+            leveler.step(power, peak, 0.01);
+        }
+    }
+
+    #[test]
+    fn quiet_sound_is_raised_by_at_most_the_boost() {
+        let mut l = leveler();
+        // -40 dBFS: 22 dB under the target.
+        run(&mut l, 1e-4, 0.01, 10.0);
+        assert!((l.gain_db - HIGH.max_boost_db).abs() < 0.1, "{}", l.gain_db);
+        // -24 dBFS: 6 dB under the target.
+        run(&mut l, 10f32.powf(-2.4), 0.1, 2.0);
+        assert!((l.gain_db - 6.0).abs() < 0.1, "{}", l.gain_db);
+    }
+
+    #[test]
+    fn loud_sound_is_not_raised() {
+        let mut l = leveler();
+        run(&mut l, 0.1, 0.5, 5.0);
+        assert_eq!(l.gain_db, 0.0);
+    }
+
+    #[test]
+    fn a_loud_peak_lowers_the_gain_at_once() {
+        let mut l = leveler();
+        run(&mut l, 1e-4, 0.01, 10.0);
+        let (from, to) = l.step(1e-4, 0.5, 0.01);
+        assert_eq!(from, to);
+        assert!(0.5 * to <= CEILING, "{to}");
+        // Over the ceiling already: left as the title made it.
+        assert_eq!(l.step(1e-4, 0.95, 0.01), (1.0, 1.0));
+    }
+
+    #[test]
+    fn sound_under_the_gate_is_not_raised() {
+        let mut l = leveler();
+        // -70 dBFS.
+        run(&mut l, 1e-7, 0.001, 10.0);
+        assert_eq!(l.gain_db, 0.0);
+    }
+
+    #[test]
+    fn loud_sound_after_quiet_is_not_raised_for_long() {
+        let mut l = leveler();
+        run(&mut l, 1e-4, 0.01, 10.0);
+        // -10 dBFS, peaks at -6 dBFS.
+        run(&mut l, 0.1, 0.5, 0.2);
+        assert!(l.gain_db < 0.5, "{}", l.gain_db);
+    }
+
+    #[test]
+    fn an_update_scales_all_its_buffers_alike() {
+        let mut l = leveler();
+        let (mut a, mut b) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+        for _ in 0..1000 {
+            a.fill(0.01);
+            b.fill(-0.005);
+            let buffers = [
+                (a.as_mut_ptr() as usize, a.len() * 4),
+                (b.as_mut_ptr() as usize, b.len() * 4),
+            ];
+            // SAFETY: both vectors' own bytes.
+            unsafe { l.update(&buffers) };
+        }
+        let gain = 10f32.powf(HIGH.max_boost_db / 20.0);
+        assert!((a[0] / 0.01 - gain).abs() < 0.01, "{}", a[0]);
+        assert_eq!(a[0] / 0.01, b[0] / -0.005);
     }
 
     unsafe extern "system" fn host_get(_: *mut c_void) -> u32 {
@@ -703,7 +974,7 @@ mod tests {
     #[allow(clippy::undocumented_unsafe_blocks)]
     fn live_spatial_audio() {
         unsafe {
-            std::env::set_var("VICTORY_AUDIO_GAIN", "2");
+            std::env::set_var("VICTORY_LOUDNESS_EQ", "high");
             let co = crate::host::function("combase.dll", "CoCreateInstance").unwrap();
             let init: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
                 std::mem::transmute(crate::host::function("combase.dll", "CoInitializeEx").unwrap());
@@ -772,7 +1043,7 @@ mod tests {
             assert!(hr >= 0, "stream {hr:x}");
             assert_eq!(slot(stream, 9), stream_end_updating as *const () as usize);
             assert_eq!(slot(stream, 10), stream_activate_object as *const () as usize);
-            assert!(STREAMS.read().unwrap().iter().any(|&(s, f)| s == stream as usize && f == Some(Sample::F32)));
+            assert!(STREAMS.lock().unwrap().iter().any(|(s, l)| *s == stream as usize && l.as_ref().map(|l| l.format.sample) == Some(Sample::F32)));
             type ActObj = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
             let ao: ActObj = std::mem::transmute(slot(stream, 10));
             let mut obj = std::ptr::null_mut();
@@ -793,14 +1064,14 @@ mod tests {
                 let (mut buf, mut len) = (std::ptr::null_mut(), 0u32);
                 assert!(gb(obj, &mut buf, &mut len) >= 0);
                 let samples = std::slice::from_raw_parts_mut(buf.cast::<f32>(), len as usize / 4);
-                samples.fill(0.001);
+                samples.fill(0.01);
                 assert_eq!(PENDING.with(|p| p.borrow().len()), 1);
                 let end: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(stream, 9));
                 assert!(end(stream) >= 0);
                 assert_eq!(PENDING.with(|p| p.borrow().len()), 0);
-                if round == 0 {
+                if round == 19 {
                     eprintln!("frames {frames} bytes {len} after end: {}", samples[0]);
-                    assert_eq!(samples[0], 0.002);
+                    assert!(samples[0] > 0.01);
                 }
             }
             eprintln!("live spatial audio ok");
