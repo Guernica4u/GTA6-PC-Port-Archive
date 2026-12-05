@@ -78,6 +78,11 @@ pub mod watchdog;
 #[cfg(windows)]
 mod windows;
 
+/// Held by tests that load a DLL or write a dump of this process: a dump
+/// stops every other thread, also one inside the loader, and can wait on it.
+#[cfg(all(windows, test))]
+pub(crate) static DUMP_OR_LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

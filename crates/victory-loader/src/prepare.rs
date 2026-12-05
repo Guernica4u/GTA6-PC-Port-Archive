@@ -268,6 +268,7 @@ mod tests {
         assert!(index_rva + 4 <= u64::from(info.size_of_image));
 
         let folder = tempfile::tempdir().unwrap();
+        let _one = crate::DUMP_OR_LOAD.lock().unwrap_or_else(|e| e.into_inner());
         let image = crate::load(&prepared, folder.path()).unwrap();
         // SAFETY: the mapped test image contains the checked DWORD above.
         let assigned =
