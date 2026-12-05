@@ -3489,7 +3489,34 @@ struct BatchOut {
     /// The tickets of its rehydrates, by console address: of each
     /// address, the last build's only ([`ticket_of_build`]).
     tickets: Vec<(u64, Arc<Ticket>)>,
+    /// scratch held by this list, reusable only after a wave's UAV barrier
+    wave_scratch: Option<(u64, u64)>,
 }
+
+fn reuse_wave_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SCRATCH").is_some_and(|v| v == "1"))
+}
+
+// (address, capacity); allocation owns a list-held lease, not this cache.
+fn wave_scratch_at(
+    cached: &mut Option<(u64, u64)>,
+    bytes: u64,
+    reuse: bool,
+    allocate: impl FnOnce(u64) -> Option<(u64, u64)>,
+) -> Option<(u64, bool)> {
+    if reuse && let Some((at, _)) = cached.filter(|&(_, cap)| cap >= bytes) {
+        return Some((at, true));
+    }
+    let piece = allocate(bytes)?;
+    if reuse {
+        *cached = Some(piece);
+    }
+    Some((piece.0, false))
+}
+
+// avoided list-held leases and their bucket bytes, cumulative
+static WAVE_SCRATCH_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A host structure's buffer: made once, when its TLAS identity is fixed at
 /// the tap, or at the first translation that needs a BLAS's
@@ -5629,6 +5656,13 @@ pub(crate) fn report_line(frames: f64) {
             gone[2],
             gone[3] >> 20,
             LEASE_SPARE >> 20,
+        );
+    }
+    if reuse_wave_scratch() {
+        tracing::info!(
+            "hardware RT wave scratch: avoided {} list-held leases ({} MiB of cumulative bucket capacity)",
+            WAVE_SCRATCH_SAVED[0].load(Ordering::Relaxed),
+            WAVE_SCRATCH_SAVED[1].load(Ordering::Relaxed) >> 20,
         );
     }
     tracing::info!(
@@ -8050,9 +8084,15 @@ impl HwRtManager {
         if wave.is_empty() {
             return;
         }
-        // The wave's own scratch: no other list, nor another execution of
-        // this one in flight, builds in it.
-        let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
+        // Scratch slices within a wave remain disjoint. A preceding wave
+        // ended with a global UAV barrier; no later command reads its scratch.
+        // The original list-held lease also covers repeated list execution.
+        let Some((scratch_base, reused)) = wave_scratch_at(
+            &mut out.wave_scratch,
+            wave_scratch,
+            reuse_wave_scratch(),
+            |bytes| self.lease(list, bytes).map(|(_, at)| (at, LeasePool::<ID3D12Resource>::bucket(bytes))),
+        ) else {
             tracing::error!(n = wave.len(), "hwrt: no scratch for a wave of BLAS builds (a bug; not built, counted)");
             NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
             wave.clear();
@@ -8063,6 +8103,10 @@ impl HwRtManager {
             wave.clear();
             return;
         };
+        if reused {
+            WAVE_SCRATCH_SAVED[0].fetch_add(1, Ordering::Relaxed);
+            WAVE_SCRATCH_SAVED[1].fetch_add(LeasePool::<ID3D12Resource>::bucket(wave_scratch), Ordering::Relaxed);
+        }
         for r in wave.iter() {
             list.hold(Box::new(r.dest_buf.clone()));
             if let Some(ref src) = r.src_buf {
@@ -8428,7 +8472,7 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas> = Vec::with_capacity(builds.len().min(64));
-        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new() };
+        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new(), wave_scratch: None };
 
         for p in builds {
             let b = &p.req;
@@ -9881,6 +9925,18 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
+
+    #[test]
+    fn wave_scratch_reuse_keeps_capacity_and_falls_back_to_new_lease() {
+        let mut cache = None;
+        assert_eq!(wave_scratch_at(&mut cache, 256, true, |_| Some((0x1000, 512))), Some((0x1000, false)));
+        assert_eq!(wave_scratch_at(&mut cache, 512, true, |_| panic!("unexpected allocation")), Some((0x1000, true)));
+        assert_eq!(wave_scratch_at(&mut cache, 513, true, |_| None), None);
+        assert_eq!(cache, Some((0x1000, 512)));
+        assert_eq!(wave_scratch_at(&mut cache, 513, true, |_| Some((0x2000, 1024))), Some((0x2000, false)));
+        assert_eq!(wave_scratch_at(&mut cache, 256, false, |_| Some((0x3000, 512))), Some((0x3000, false)));
+        assert_eq!(cache, Some((0x2000, 1024)));
+    }
 
     // --- The ledger: the card's order against the translators' ---
 
