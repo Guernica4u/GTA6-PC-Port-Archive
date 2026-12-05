@@ -1262,6 +1262,20 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// Lets the swap chain and what presents with it go before Streamline is shut
+/// down at process exit ([`crate::dlss::shutdown_for_exit`]): frame generation
+/// is turned off while its swap chain is still alive, the GPU work submitted is
+/// waited for when `settle`, and the presenter is dropped before `slShutdown`
+/// (Streamline's guide asks for the app's swap chains to be released first).
+/// `false` when the presenter's lock is held by a thread that ended while
+/// presenting: nothing is dropped then.
+pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
+    let Some(host) = made_host() else {
+        return true;
+    };
+    host.drop_presenter_for_shutdown(settle)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -4100,6 +4114,24 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// [`settle_now`], but without waiting for the submission lock: for the process
+/// exit, where the loader's exit ends the other threads and one may have been
+/// ended holding it. `false` when a submission is in flight and cannot be waited
+/// for; the caller goes on without settling then.
+pub(crate) fn settle_quietly(why: usize) -> bool {
+    if !late() {
+        return true;
+    }
+    let Some(host) = made_host() else {
+        return true;
+    };
+    let Ok(mut submitted) = host.submitted.try_lock() else {
+        return false;
+    };
+    host.settle(&mut submitted, why);
+    true
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as

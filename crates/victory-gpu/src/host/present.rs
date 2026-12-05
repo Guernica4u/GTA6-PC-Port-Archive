@@ -1149,6 +1149,40 @@ impl Host {
         }
     }
 
+    /// Lets the swap chain, frame generation, and what presents with them go
+    /// before Streamline is shut down at process exit
+    /// ([`crate::host::release_presenter_for_shutdown`]): DLSS-G is turned off
+    /// while its proxied swap chain is still alive, the GPU work submitted is
+    /// waited for when `settle` (not when the device was removed), FFX frame
+    /// generation is retired while the swap chain still lives, and the presenter
+    /// is dropped before `slShutdown` (Streamline's guide asks for the app's
+    /// swap chains to be released first). `false` when the presenter's lock
+    /// could not be had at once (a thread ended while presenting): nothing is
+    /// dropped then.
+    pub(super) fn drop_presenter_for_shutdown(&self, settle: bool) -> bool {
+        let Ok(mut presenter) = self.presenter.try_lock() else {
+            return false;
+        };
+        let Some(p) = presenter.as_mut() else {
+            return true;
+        };
+        if let Some(fg) = p.dlss_fg.as_mut() {
+            fg.resizing();
+        }
+        if settle && !crate::host::settle_quietly(WHY_SYNC) {
+            tracing::warn!(
+                "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
+            );
+        }
+        // FSR frame generation retires while the swap chain and its textures
+        // are still alive, as at a resize.
+        if let Some(fg) = p.framegen.as_mut() {
+            fg.resizing();
+        }
+        *presenter = None;
+        true
+    }
+
     pub(super) fn presenter(
         &self,
         width: u32,

@@ -308,6 +308,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 - **Live changes (`F1`):** Frame generation on/off, FSR 3.1 ↔ 4, and frame cap apply
   immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
   effect on the next launch.
+- **Clean exit (`VICTORY_DLSS_TEARDOWN`, on by default):** after the title's images have
+  detached and before the process's own DLLs are, DLSS Frame Generation is turned off, the
+  swap chain and frame generation are let go, submitted GPU work is waited for, and
+  Streamline's `slShutdown` runs — so its NGX plugins release their feature handles while
+  their instance managers are still alive, instead of failing at the process's very end.
+  A removed D3D12 device skips the teardown; `=0` switches it off.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
 

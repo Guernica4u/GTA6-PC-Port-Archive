@@ -649,6 +649,11 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    // NVIDIA Streamline is shut down after the title's images have detached and
+    // before its own DLLs (and their NGX plugins') are: otherwise a run that
+    // used DLSS Frame Generation may null-deref at the process's very end
+    // (`victory_gpu::dlss::shutdown_for_exit`; `VICTORY_DLSS_TEARDOWN=0` off).
+    victory_loader::set_before_dll_teardown(victory_gpu::dlss::shutdown_for_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
