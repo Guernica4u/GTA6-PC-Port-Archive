@@ -854,17 +854,6 @@ pub(crate) const fn wait_standin() -> bool {
     true
 }
 
-/// Whether a slot of `view` that would show nothing shows the gray stand-in
-/// ([`wait_standin`]): a view of a texture the title fills. Not
-/// - the title's own null view (resource 0): zeros are what it asked for;
-/// - a view made before its texture has memory (address 0): the title writes
-///   the slot again when the texture has some, and draws nothing with it
-///   until then;
-/// - a texture the host renders to or writes, not made yet: what nothing was
-///   rendered into reads as zeros, and passes that read their own last
-///   picture (exposure, history, depth) start from that;
-/// - a view whose format is not a picture's ([`gray_fits`]) or that no gray
-///   texture has the shape of: [`neutral_for`] says so itself.
 /// Whether `view` is an eligible title-filled texture view for a gray stand-in
 /// (rejecting explicit null `View::Shader(0, _)`, unbacked placed descriptors
 /// with address 0, and render-target/depth/UAV textures the host renders to).
@@ -878,6 +867,17 @@ fn standin_eligible(view: &View) -> bool {
         }
 }
 
+/// Whether a slot of `view` that would show nothing shows the gray stand-in
+/// ([`wait_standin`]): a view of a texture the title fills. Not
+/// - the title's own null view (resource 0): zeros are what it asked for;
+/// - a view made before its texture has memory (address 0): the title writes
+///   the slot again when the texture has some, and draws nothing with it
+///   until then;
+/// - a texture the host renders to or writes, not made yet: what nothing was
+///   rendered into reads as zeros, and passes that read their own last
+///   picture (exposure, history, depth) start from that;
+/// - a view whose format is not a picture's ([`gray_fits`]) or that no gray
+///   texture has the shape of: [`neutral_for`] says so itself.
 fn waits_gray(view: &View) -> bool {
     wait_standin() && standin_eligible(view)
 }
