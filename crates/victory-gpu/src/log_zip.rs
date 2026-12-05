@@ -12,7 +12,14 @@
 //!   newest `play-*.log` in `<home>\logs`;
 //! - per title folder `<data>\<title id>`: `crashes.log`, and the newest text
 //!   log (`*.log`) in its `dumps` folder, if a build wrote one: the minidumps
-//!   themselves are binary `.dmp` and are never taken.
+//!   themselves are binary `.dmp` and are never taken;
+//! - `hardware.txt`: a sanitized summary of the machine and the `VICTORY_*`
+//!   switches this session set ([`crate::hardware`]): Windows build, CPU and
+//!   logical processors, RAM, the best display adapter with its driver and
+//!   VRAM, the desktop mode and `VICTORY_OUTPUT`. A path-valued switch is
+//!   written as `(path hidden)`; no user name and no path is. It is gathered
+//!   at zip time (well under 50 ms) and never from the play log, which the
+//!   zip already holds.
 //!
 //! Nothing else: no saves, settings, shaders or game files. A file over
 //! [`MOST`] is left out and named in `README.txt` in the zip. In the zipped
@@ -168,11 +175,12 @@ fn hide_profile(text: &[u8], profile: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// Writes `files` (from [`pick`]) into a new zip in `reports`, named `name`, the user's
-/// folder `profile` hidden in the copies ([`hide_profile`]; the files on disk stay as they
-/// are). The zip.
+/// Writes `files` (from [`pick`]) and `extra` (already in memory: `hardware.txt`) into a
+/// new zip in `reports`, named `name`, the user's folder `profile` hidden in the copies
+/// ([`hide_profile`]; the files on disk stay as they are). The zip.
 fn write(
     files: &[(String, PathBuf)],
+    extra: &[(String, Vec<u8>)],
     reports: &Path,
     name: &str,
     when: (u16, u16),
@@ -199,6 +207,14 @@ fn write(
         }
         entries.push((inside.clone(), data));
     }
+    for (inside, data) in extra {
+        let mut data = data.clone();
+        if let Some(less) = profile.and_then(|p| hide_profile(&data, p)) {
+            data = less;
+            hidden = true;
+        }
+        entries.push((inside.clone(), data));
+    }
     if hidden {
         notes.push_str(
             "The user's folder is written as %USERPROFILE% (and the user name in a path as \
@@ -219,24 +235,45 @@ fn write(
 }
 
 /// Zips the logs for a report into `<home>\reports` (see the module's notes). The zip and
-/// what is in it, by name.
+/// what is in it, by name, `hardware.txt` last.
 pub fn make(
     home: &Path,
     titles: &[PathBuf],
     current: Option<&Path>,
 ) -> io::Result<(PathBuf, Vec<String>)> {
     let files = pick(home, titles, current);
+    if files.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no logs found"));
+    }
+    // Gathered only when there are logs to put it beside: a zip of the summary
+    // alone is not a report, and the error above is the one the CLI prints.
+    let hardware = hardware_entry();
     let (when, (y, mo, d, h, mi, s)) = stamp();
     let name = zip_name((y, mo, d, h, mi, s));
     let profile = std::env::var("USERPROFILE").ok();
     let to = write(
         &files,
+        std::slice::from_ref(&hardware),
         &home.join("reports"),
         &name,
         when,
         profile.as_deref(),
     )?;
-    Ok((to, files.into_iter().map(|(inside, _)| inside).collect()))
+    let mut names: Vec<String> = files.into_iter().map(|(inside, _)| inside).collect();
+    names.push(hardware.0);
+    Ok((to, names))
+}
+
+/// `hardware.txt` for the zip: the machine and this session's `VICTORY_*`
+/// switches, sanitized ([`crate::hardware`]). Gathered here, at zip time; the
+/// play log is not read for it.
+fn hardware_entry() -> (String, Vec<u8>) {
+    let facts = crate::hardware::facts();
+    let switches = crate::hardware::switches();
+    (
+        "hardware.txt".to_owned(),
+        crate::hardware::render(&facts, &switches).into_bytes(),
+    )
 }
 
 /// Zips the logs this run needs for a report: [`home`], the title folders in
@@ -305,6 +342,15 @@ mod tests {
             .unwrap();
     }
 
+    /// The unpacked bytes of `name` in the zip `back`.
+    fn entry<'a>(back: &'a [(String, Vec<u8>)], name: &str) -> &'a [u8] {
+        &back
+            .iter()
+            .find(|(inside, _)| inside == name)
+            .unwrap_or_else(|| panic!("{name} in the zip: {back:?}"))
+            .1
+    }
+
     #[test]
     fn a_log_comes_back_whole_from_the_zip_and_packs_small() {
         let dir = folder("round");
@@ -319,7 +365,7 @@ mod tests {
             .collect();
         put(&dir.join("logs/play-1.log"), &log, 0);
         let (zip, names) = make(&dir, &[], None).unwrap();
-        assert_eq!(names, ["play-1.log"]);
+        assert_eq!(names, ["play-1.log", "hardware.txt"]);
         let bytes = std::fs::read(&zip).unwrap();
         assert!(
             bytes.len() * 10 < log.len(),
@@ -328,7 +374,11 @@ mod tests {
             log.len()
         );
         let back = zip::read(&bytes).unwrap();
-        assert_eq!(back, vec![("play-1.log".to_owned(), log)]);
+        assert_eq!(entry(&back, "play-1.log"), log);
+        assert!(
+            String::from_utf8_lossy(entry(&back, "hardware.txt"))
+                .starts_with("ReVIctory hardware and environment summary"),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -368,12 +418,13 @@ mod tests {
         assert_eq!(pick(&dir, &titles, Some(&not_a_log))[0].0, "play-new.log");
         let (zip, _) = make(&dir, &titles, Some(&not_a_log)).unwrap();
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
-        assert_eq!(back.len(), 3);
+        assert_eq!(back.len(), 4);
         assert!(
             back.iter()
-                .all(|(n, _)| n.ends_with(".log") || n == "README.txt"),
+                .all(|(n, _)| n.ends_with(".log") || n == "README.txt" || n == "hardware.txt"),
             "{back:?}"
         );
+        assert!(entry(&back, "hardware.txt").starts_with(b"ReVIctory hardware"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -394,9 +445,64 @@ mod tests {
             .unwrap();
         let (zip, _) = make(&dir, &[], None).unwrap();
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
-        assert_eq!(back.len(), 1);
-        assert_eq!(back[0].0, "README.txt");
-        assert!(String::from_utf8_lossy(&back[0].1).starts_with("play-big.log: 200 MB"));
+        assert_eq!(back.len(), 2);
+        let readme = entry(&back, "README.txt");
+        assert!(readme.starts_with(b"play-big.log: 200 MB"), "{readme:?}");
+        assert!(entry(&back, "hardware.txt").starts_with(b"ReVIctory hardware"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The summary is written beside the logs, named in the list the CLI prints,
+    /// and holds no log text: the reasons for folding it into this zip.
+    #[test]
+    fn hardware_txt_is_an_entry_beside_the_logs() {
+        let dir = folder("hardware");
+        put(&dir.join("logs/play-1.log"), b"a log line\n", 0);
+        let (zip, names) = make(&dir, &[], None).unwrap();
+        assert_eq!(names, ["play-1.log", "hardware.txt"]);
+        let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
+        let text = String::from_utf8(entry(&back, "hardware.txt").to_vec()).unwrap();
+        assert!(text.starts_with("ReVIctory hardware and environment summary\n"));
+        assert!(text.contains("sanitized: no user names/paths, no saves"));
+        assert!(text.contains("VICTORY_* switches set this session:"), "{text}");
+        assert!(!text.contains("a log line"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The entry on its own: plain text, ready to go after the logs.
+    #[test]
+    fn the_hardware_entry_is_an_entry_of_its_own() {
+        let (name, data) = hardware_entry();
+        assert_eq!(name, "hardware.txt");
+        let text = String::from_utf8(data).unwrap();
+        assert!(text.starts_with("ReVIctory hardware and environment summary"));
+        assert!(text.ends_with('\n'));
+    }
+
+    /// The in-memory entry is scrubbed by the same folder hiding as the logs:
+    /// the hardware summary goes through it too.
+    #[test]
+    fn the_extra_entry_is_scrubbed_like_the_logs() {
+        let dir = folder("extra-hide");
+        let profile = r"C:\Users\Sam";
+        put(&dir.join("logs/play-1.log"), b"a log\n", 0);
+        let files = pick(&dir, &[], None);
+        let extra = [(
+            "hardware.txt".to_owned(),
+            format!("at {profile}\\x\n").into_bytes(),
+        )];
+        let zip = write(
+            &files,
+            &extra,
+            &dir.join("reports"),
+            "t.zip",
+            (0, 0),
+            Some(profile),
+        )
+        .unwrap();
+        let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
+        assert_eq!(entry(&back, "hardware.txt"), b"at %USERPROFILE%\\x\n");
+        assert!(String::from_utf8_lossy(entry(&back, "README.txt")).contains("%USERPROFILE%"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -436,7 +542,7 @@ mod tests {
         }
         let files = pick(&dir, std::slice::from_ref(&title), None);
         assert_eq!(files.len(), 3);
-        let zip = write(&files, &dir.join("reports"), "t.zip", (0, 0), Some(profile)).unwrap();
+        let zip = write(&files, &[], &dir.join("reports"), "t.zip", (0, 0), Some(profile)).unwrap();
         let back = zip::read(&std::fs::read(zip).unwrap()).unwrap();
         assert_eq!(back.len(), 4);
         for (name, data) in &back[..3] {

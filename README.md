@@ -356,6 +356,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
+| Logs for a bug report (F1 → Dev → DIAGNOSTIC TOOLS, `victory zip-logs`) | `%LOCALAPPDATA%\revictory\reports\revictory-logs-*.zip`: the play and crash logs plus a sanitized `hardware.txt` (Windows build, CPU, GPU and driver, RAM/VRAM, desktop mode, `VICTORY_*` switches; no user names or paths) |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |

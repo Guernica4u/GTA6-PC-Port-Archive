@@ -59,6 +59,8 @@ pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+pub mod hardware;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;

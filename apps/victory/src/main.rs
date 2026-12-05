@@ -191,10 +191,12 @@ enum Command {
         list: bool,
     },
     /// Zip the logs a bug report needs (the newest play log, `crashes.log` and
-    /// the newest crash logs) into `reports` in `%LOCALAPPDATA%\revictory` and
-    /// print the zip: attach that zip to the issue. No saves, settings or game
-    /// files go in it. F1's Dev tab, DIAGNOSTIC TOOLS, does the same in the
-    /// game.
+    /// the newest crash logs) and a sanitized hardware/environment summary
+    /// (`hardware.txt`: Windows build, CPU, GPU and driver, RAM/VRAM, the
+    /// desktop mode and the `VICTORY_*` switches) into `reports` in
+    /// `%LOCALAPPDATA%\revictory` and print the zip: attach that zip to the
+    /// issue. No saves, settings or game files go in it. F1's Dev tab,
+    /// DIAGNOSTIC TOOLS, does the same in the game.
     #[cfg(windows)]
     ZipLogs {
         /// Open File Explorer on the zip.

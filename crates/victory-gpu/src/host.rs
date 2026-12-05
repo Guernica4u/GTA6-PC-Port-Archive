@@ -4625,7 +4625,7 @@ use front::*;
 mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
-mod panel;
+pub(crate) mod panel;
 mod place;
 pub(crate) mod prep;
 pub(crate) mod preludes;

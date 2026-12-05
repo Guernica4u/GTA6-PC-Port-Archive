@@ -51,7 +51,7 @@ fn process_memory() -> (u64, u64) {
 }
 
 /// CPU brand name from CPUID (`0x80000002..=0x80000004`), trimmed.
-fn cpu_name() -> &'static str {
+pub(crate) fn cpu_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
