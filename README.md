@@ -368,6 +368,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 4. Clearing the shader cache is **not** needed — caches are versioned by translator &
    settings hash automatically.
 
+**Game-file check:** `victory verify` (add `--dir <dump>` to check a folder without
+configuring it, `--verbose` for every detail) audits the dump without changing anything:
+the 14 top-level files, a complete `pack\`, links that resolve, truncated (0-byte)
+archives, and the dump's own `dump-manifest.log` for information. It prints one line per
+check and fails when the game cannot boot.
+
 **Diagnostics (`diag` build):**
 - **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
   and press `F4` for a `PLAYER_MARK` (`SLOW_PRESENT` logs gaps ≥ 150 ms).

@@ -11,5 +11,8 @@ publish.workspace = true
 memchr.workspace = true
 zlib-rs.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
