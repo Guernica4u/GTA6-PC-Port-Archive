@@ -535,6 +535,20 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                // A logical shift already zeros the top bits; a mask that
+                // keeps every remaining bit cannot alter the result.
+                if op == Bin::And {
+                    for (shifted, keep) in [(a, kb), (b, ka)] {
+                        if let (V::Inst(j), Some(keep)) = (shifted, keep)
+                            && let Op::Bin(Bin::LShr, _, shift) = self.insts[j as usize].op
+                            && let Some((_, shift)) = self.int_k(shift)
+                            && shift < u64::from(bits)
+                            && keep & mask(bits - shift as u32) == mask(bits - shift as u32)
+                        {
+                            return Some(shifted);
+                        }
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -551,6 +565,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
                     _ => None,
                 }
             }
@@ -612,13 +627,32 @@ impl Module {
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
                 let mut inner = false;
+                // Negating a one-bit guard exchanges the two arms. Do not
+                // apply this to integer masks or floating point expressions.
+                while let V::Inst(j) = c
+                    && let Op::Bin(Bin::Xor, a, b) = self.insts[j as usize].op
+                {
+                    let original = if self.int_k(b) == Some((1, 1)) {
+                        a
+                    } else if self.int_k(a) == Some((1, 1)) {
+                        b
+                    } else {
+                        break;
+                    };
+                    if self.int_bits(self.type_of(original)) != Some(1) {
+                        break;
+                    }
+                    c = original;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -1489,6 +1523,39 @@ mod tests {
         let minus4 = m.i32(-4i32 as u32);
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
+        m.write();
+    }
+
+    #[test]
+    fn exact_integer_folds_preserve_values_and_remove_work() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let zero = m.i32(0);
+        let x = m.call(b, reads, vec![one, one]);
+        let shift = m.i32(16);
+        let shifted = m.bin(b, Bin::LShr, x, shift);
+        let mask16 = m.i32(0xffff);
+        let low_mask = m.i32(0x7fff);
+        let redundant = m.bin(b, Bin::And, shifted, mask16);
+        let required = m.bin(b, Bin::And, shifted, low_mask);
+        let sub = m.bin(b, Bin::Sub, x, x);
+        let xor = m.bin(b, Bin::Xor, x, x);
+        let guard = m.cmp(b, pred::NE, x, zero);
+        let truth = m.bool(true);
+        let not = m.bin(b, Bin::Xor, guard, truth);
+        let select = m.select(b, not, x, one);
+        m.call(b, writes, vec![redundant, required]);
+        m.call(b, writes, vec![sub, xor]);
+        m.call(b, writes, vec![select, x]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD);
+        let out = stores(&m, b);
+        assert_eq!(out[0], [shifted, required]);
+        assert_eq!(out[1], [zero, zero]);
+        assert_eq!(out[2], [select, x]);
+        let V::Inst(id) = select else { panic!("select") };
+        assert!(matches!(m.insts[id as usize].op, Op::Select(c,t,f) if (c,t,f)==(guard,one,x)));
+        assert_eq!(body(&m, b), 8);
         m.write();
     }
 
