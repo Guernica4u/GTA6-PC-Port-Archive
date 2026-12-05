@@ -3069,6 +3069,21 @@ impl HostHeap {
         claimed.len()
     }
 
+    /// Drain additional bounded batches when a sweep has time left.
+    /// Each batch releases the allocator lock before nulling descriptors.
+    pub(crate) fn reclaim_free_dynamic_budgeted(&self) -> usize {
+        let start = std::time::Instant::now();
+        let reclaimed = reclaim_budgeted(
+            || self.reclaim_free_dynamic(),
+            || start.elapsed() >= std::time::Duration::from_millis(1),
+        );
+        if reclaimed != 0 {
+            tracing::debug!(reclaimed, elapsed_us = start.elapsed().as_micros() as u64,
+                "idle dynamic descriptor sweep");
+        }
+        reclaimed
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
@@ -5426,6 +5441,24 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// Bounded maintenance: at most 32 batches of 128, and stop scanning after
+/// eight consecutive empty windows. The time limit is checked between batches.
+fn reclaim_budgeted(mut batch: impl FnMut() -> usize, mut expired: impl FnMut() -> bool) -> usize {
+    let (mut total, mut empty) = (0, 0);
+    for _ in 0..32 {
+        if expired() {
+            break;
+        }
+        let n = batch();
+        total += n;
+        empty = if n == 0 { empty + 1 } else { 0 };
+        if empty == 8 {
+            break;
+        }
+    }
+    total
+}
+
 /// Claim only free slots with a retained resource; return the first unvisited
 /// slot so bounded sweeps make progress even when a window is dense.
 fn claim_idle_dynamic(
@@ -6437,6 +6470,19 @@ mod tests {
     }
 
     #[test]
+    fn idle_dynamic_budget_limits_work_and_empty_scans() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let total = reclaim_budgeted(|| { calls.set(calls.get() + 1); 128 }, || false);
+        assert_eq!((calls.get(), total), (32, 4096));
+        calls.set(0);
+        assert_eq!(reclaim_budgeted(|| { calls.set(calls.get() + 1); 0 }, || false), 0);
+        assert_eq!(calls.get(), 8);
+        calls.set(0);
+        assert_eq!(reclaim_budgeted(|| { calls.set(calls.get() + 1); 128 }, || calls.get() == 3), 384);
+    }
+
+    #[test]
     fn idle_dynamic_claim_is_bounded_and_skips_live_slots() {
         let mut taken = vec![false; 12];
         taken[2] = true;
@@ -6510,6 +6556,49 @@ mod tests {
         }
         // References are retired, not immediately freed; this is not a VRAM-byte measurement.
         eprintln!("IDLE_RECLAIM_BENCH retained_slots=128 -> 0 sweep_ns={samples:?}");
+    }
+
+    #[test]
+    #[ignore = "native device backlog and maintenance timing"]
+    fn idle_dynamic_backlog_benchmark() {
+        let Some(host) = host() else {
+            eprintln!("IDLE_BACKLOG_UNSUPPORTED no host device");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("IDLE_BACKLOG_UNSUPPORTED no host heap");
+            return;
+        };
+        const N: u32 = 4096;
+        let (buffer, _) = host.shared_buffer(4096).expect("buffer");
+        let mut samples = [Vec::new(), Vec::new()];
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+            for arm in order {
+                let first = heap.dynamic(N).expect("dynamic range");
+                for index in first..first + N {
+                    heap.raw_at(index, &buffer, 0, 4096);
+                }
+                heap.release(first, N);
+                heap.reclaim_cursor.store(first - heap.count, std::sync::atomic::Ordering::Relaxed);
+                let free = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+                let started = std::time::Instant::now();
+                let reclaimed = if arm == 0 { heap.reclaim_free_dynamic() }
+                    else { heap.reclaim_free_dynamic_budgeted() };
+                let elapsed = started.elapsed().as_nanos();
+                let remaining = (first..first + N).filter(|&i| heap.kept_in(i).is_some()).count();
+                assert_eq!(remaining + reclaimed, N as usize);
+                assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free);
+                samples[arm].push((reclaimed, elapsed));
+                // Restore an empty window before the next arm.
+                heap.reclaim_cursor.store(first - heap.count, std::sync::atomic::Ordering::Relaxed);
+                for _ in 0..32 {
+                    heap.reclaim_free_dynamic();
+                }
+                assert!((first..first + N).all(|i| heap.kept_in(i).is_none()));
+            }
+        }
+        eprintln!("IDLE_BACKLOG_BENCH base={:?} candidate={:?}", samples[0], samples[1]);
     }
 
     #[test]

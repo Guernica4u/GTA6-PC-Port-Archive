@@ -347,7 +347,7 @@ fn sweep() {
     crate::pipeline::trim_library();
     static RECLAIM_DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *RECLAIM_DYNAMIC.get_or_init(|| std::env::var_os("VICTORY_RECLAIM_DYNAMIC").is_some_and(|v| v == "1")) {
-        let _ = crate::descriptor::with_view_heap(|heap| heap.reclaim_free_dynamic());
+        let _ = crate::descriptor::with_view_heap(|heap| heap.reclaim_free_dynamic_budgeted());
     }
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
