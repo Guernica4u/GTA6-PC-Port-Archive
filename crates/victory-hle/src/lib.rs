@@ -27,6 +27,17 @@ mod title_settings;
 mod title_cheats;
 pub mod bench;
 pub mod profiles;
+
+/// Tell the in-game overlay where this run's saves, storage and game folder
+/// are, for the F1 save export/import (the overlay cannot ask the HLE for
+/// them: `victory_gpu::saves::set_dirs`).
+pub fn set_save_dirs(
+    saves: std::path::PathBuf,
+    storage: std::path::PathBuf,
+    game_dir: std::path::PathBuf,
+) {
+    victory_gpu::saves::set_dirs(saves, storage, game_dir);
+}
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
