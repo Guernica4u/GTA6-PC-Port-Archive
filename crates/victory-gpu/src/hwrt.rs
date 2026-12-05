@@ -3551,6 +3551,19 @@ fn wave_size_runs<T>(
     runs
 }
 
+// A duplicated output slot must keep its original write order. Never sort
+// such a set, even if a future allocator or aliased view produces it.
+fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
+    let mut gpu = std::collections::HashSet::with_capacity(slots.len());
+    let mut pages = std::collections::HashSet::with_capacity(slots.len());
+    let mut readback = std::collections::HashSet::with_capacity(slots.len());
+    slots.iter().all(|slot| {
+        let (page, rb, off, at) = key(slot);
+        off % 8 == 0 && at % 8 == 0
+            && gpu.insert(at) && pages.insert((page,off)) && readback.insert((rb,off))
+    })
+}
+
 // saved postbuild queries and readback copies, cumulative
 static WAVE_SIZE_SAVED: AtomicU64 = AtomicU64::new(0);
 
@@ -8260,7 +8273,23 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
-        let runs = if batch_sizes {
+        let can_batch = batch_sizes && wave_sizes_unique(&sized, |(buffer, readback, off, at, _)| {
+            (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
+        });
+        if batch_sizes && !can_batch {
+            // Queries were deferred, but aliases/duplicate slots forbid
+            // reordering. Emit exactly the original sequence.
+            for (_, _, _, at, source) in &sized {
+                unsafe {
+                    l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                        &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer:*at,
+                            InfoType:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        }, &[*source]);
+                }
+            }
+        }
+        let runs = if can_batch {
             // Ticket and ledger order are unchanged. Only independent
             // postbuild writes are sorted; no intervening build or copy.
             sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
@@ -8305,7 +8334,7 @@ impl HwRtManager {
         // kept on it, each slot 8 bytes inside both.
         unsafe {
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-            if batch_sizes {
+            if can_batch {
                 for run in &runs {
                     let (buffer, readback, off, ..) = &sized[run.start];
                     l.CopyBufferRegion(readback, *off, buffer, *off, run.len() as u64 * 8);
@@ -10023,7 +10052,11 @@ mod tests {
         assert_eq!(wave_size_runs(&slots, |v| *v), [0..2, 2..3, 3..4, 4..6, 6..7, 7..8]);
         assert!(wave_size_runs(&slots[..0], |v| *v).is_empty());
         assert_eq!(wave_size_runs(&slots[..1], |v| *v), [0..1]);
+        assert!(!wave_sizes_unique(&slots, |v| *v));
+        assert!(!wave_sizes_unique(&[(1,2,0,0x1000),(3,4,0,0x1000)], |v| *v));
+        assert!(!wave_sizes_unique(&[(1,2,0,0x1000),(3,2,0,0x2000)], |v| *v));
         let packed = [(1, 2, 0, 0x1000), (1, 2, 8, 0x1008), (1, 2, 16, 0x1010)];
+        assert!(wave_sizes_unique(&packed, |v| *v));
         assert_eq!(wave_size_runs(&packed, |v| *v), [0..3]);
     }
 
