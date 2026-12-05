@@ -49,7 +49,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -581,6 +581,43 @@ pub(crate) fn trim() {
     }
 }
 
+static ACTIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A pipeline call under way: [`quiet_ms`] says none is, and a load or a
+/// creation that ends re-arms trimming ([`crate::drivercache::loaded`]).
+struct PipelineActivity;
+
+impl PipelineActivity {
+    fn new() -> Self {
+        ACTIVE_CALLS.fetch_add(1, Ordering::AcqRel);
+        crate::drivercache::loaded();
+        Self
+    }
+}
+
+impl Drop for PipelineActivity {
+    fn drop(&mut self) {
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+        crate::drivercache::loaded();
+        ACTIVE_CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Milliseconds since pipeline loading or compilation last completed, or
+/// `None` while any pipeline call is in flight or before the first call
+/// completes.
+pub(crate) fn quiet_ms() -> Option<u64> {
+    if ACTIVE_CALLS.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    let loaded_at = LOADED_AT.load(Ordering::Relaxed);
+    if loaded_at == 0 {
+        return None;
+    }
+    Some(crate::host::now_ms().saturating_sub(loaded_at))
+}
+
 /// Derives the delta library `(file, next)` filenames beside `base_file`
 /// (e.g. `host-pipelines.bin` -> `host-pipelines-delta.bin` / `.next`).
 fn delta_names(base_file: &str) -> (String, String) {
@@ -843,6 +880,7 @@ pub(crate) fn pipeline(
     mut load: impl FnMut(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let _activity = PipelineActivity::new();
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         let began = std::time::Instant::now();

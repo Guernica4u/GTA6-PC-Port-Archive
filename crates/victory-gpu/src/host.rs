@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -708,6 +708,10 @@ fn sweep() {
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
+    // The driver's own mapped shader caches (NVIDIA `DXCache\*.nvph`, ...) in
+    // the process's working set, let go the same way, on a thread of theirs
+    // once no pipeline has loaded or been made for a while (VICTORY_DRIVER_TRIM).
+    crate::drivercache::trim();
     // On `victory-later` (`VICTORY_SWEEP_ASIDE`, on; `0`: here): over the
     // policy's line every sweep went through every idle texture and its
     // pool block, a tenth of the submitting thread's time in a profile
