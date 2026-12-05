@@ -20,6 +20,17 @@
          67 mph noclip streaming cruise in one run — then exits cleanly and prints
          a per-spot performance summary table from the log.
 
+      A measured lap is only comparable if it did not translate shaders or make pipelines
+      while it ran: a new VICTORY_* switch (or a new build) changes the shader cache key,
+      so the first lap with it does that work during loading (black frames, compile stalls).
+      The summary warns when shaders were translated while the spots were measured. Pass
+      -Warm to translate every shader for these settings (play.ps1 -Shaders) and make the
+      pipelines earlier runs drew with (play.ps1 -Warm) before the measured lap.
+
+      Note: play.ps1 turns on -GpuOpt by default, which sets VICTORY_SHADER_OPT=255.
+      Passing -More @{VICTORY_SHADER_OPT='...'} replaces that value entirely, so include
+      the bits you want (255 + the pass) rather than the bare translator default.
+
       3. Log-only analysis (-ParseLog <path>):
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
          markers and prints the per-spot summary table without launching the game.
@@ -47,6 +58,11 @@
 .EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
+
+.EXAMPLE
+    # Translate shaders and warm pipelines for the same switches first, then measure
+    # (avoids a first lap that compiles while it loads):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Warm
 #>
 param(
     [string]$Exe,
@@ -64,10 +80,13 @@ param(
     [switch]$RayTracing,
     [switch]$Safe,
     [switch]$Report,
+    [switch]$Warm,
     [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
+$script:exitCode = 0   # 0 clean, 2 no spots parsed, 3 shaders translated during spots, 4 device removed
+$script:gpuAsked = $Gpu
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
 
@@ -80,9 +99,18 @@ function Parse-BenchLog {
     $lines = Get-Content -Path $Path
     $spots = [System.Collections.Generic.List[object]]::new()
     $cur = $null
+    $lineNo = 0
+    $firstSpotLine = $null
+    $lastSpotEndLine = $null
+    $cacheSamples = [System.Collections.Generic.List[object]]::new()
 
     foreach ($line in $lines) {
+        $lineNo++
+        if ($line -match 'shaders from the cache and translated so far.*misses=(\d+)') {
+            $cacheSamples.Add([PSCustomObject]@{ Line = $lineNo; Misses = [int]$Matches[1] })
+        }
         if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
+            if ($null -eq $firstSpotLine) { $firstSpotLine = $lineNo }
             $cur = [PSCustomObject]@{
                 Spot        = $Matches[1].Trim('"')
                 AvgFpsEnd   = $null
@@ -95,6 +123,7 @@ function Parse-BenchLog {
                 WatchMs     = [System.Collections.Generic.List[double]]::new()
                 RefreshMs   = [System.Collections.Generic.List[double]]::new()
                 Draws       = [System.Collections.Generic.List[double]]::new()
+                Pacing      = [System.Collections.Generic.List[object]]::new()
             }
             continue
         }
@@ -104,6 +133,7 @@ function Parse-BenchLog {
             if ($line -match 'elapsed_s=([0-9.]+)') { $cur.DurationS = [double]$Matches[1] }
             if ($line -match 'frames=([0-9]+)') { $cur.Frames = [int]$Matches[1] }
             if ($line -match 'avg_fps=([0-9.]+)') { $cur.AvgFpsEnd = [double]$Matches[1] }
+            $lastSpotEndLine = $lineNo
             $spots.Add($cur)
             $cur = $null
             continue
@@ -114,6 +144,12 @@ function Parse-BenchLog {
             $cur.FrameMs.Add([double]$Matches[2])
             $cur.PrepMs.Add([double]$Matches[3])
             $cur.Draws.Add([double]$Matches[4])
+        }
+        if ($line -match 'frame pacing: n=([0-9]+) p50=([0-9.]+)ms p95=([0-9.]+)ms p99=([0-9.]+)ms .*1%low=([0-9.]+)fps') {
+            $cur.Pacing.Add([PSCustomObject]@{ n = [int]$Matches[1]; p95 = [double]$Matches[3]; p99 = [double]$Matches[4]; low1 = [double]$Matches[5] })
+        }
+        if ($line -match 'device removed|DXGI_ERROR_DEVICE_REMOVED|0x887A000[0-9A-Fa-f]|0x887A0006') {
+            $script:exitCode = 4
         }
         if ($line -match '([0-9.]+)\s+ms at lists not yet translated \(VICTORY_THIN\)') {
             $cur.ThinStallMs.Add([double]$Matches[1])
@@ -128,7 +164,27 @@ function Parse-BenchLog {
 
     if ($spots.Count -eq 0) {
         Write-Host "No BENCH_SPOT_START / BENCH_SPOT_END markers found in $Path" -ForegroundColor Yellow
+        if ($script:exitCode -eq 0) { $script:exitCode = 2 }
         return
+    }
+
+    # Shader/pipeline work during the measured lap (a new VICTORY_* switch or build
+    # changes the cache key) makes its numbers incomparable: report how many shaders
+    # were translated between the first spot start and the last spot end.
+    $translationsDuringSpots = 0
+    if ($null -ne $firstSpotLine -and $cacheSamples.Count -gt 0) {
+        $before = @($cacheSamples | Where-Object { $_.Line -le $firstSpotLine } | Select-Object -Last 1)
+        if ($before.Count -eq 0) { $before = @($cacheSamples | Select-Object -First 1) }
+        $after = @($cacheSamples | Where-Object { $_.Line -le $lastSpotEndLine } | Select-Object -Last 1)
+        if ($before.Count -gt 0 -and $after.Count -gt 0) {
+            $translationsDuringSpots = [Math]::Max(0, [int]$after[0].Misses - [int]$before[0].Misses)
+        }
+    }
+    if ($translationsDuringSpots -gt 0) {
+        if ($script:exitCode -eq 0) { $script:exitCode = 3 }
+        Write-Host ""
+        Write-Host ("WARNING: {0} shaders were translated while the spots ran - this lap's numbers are not comparable. " -f $translationsDuringSpots) -ForegroundColor Yellow
+        Write-Host "A new VICTORY_* switch (or a new build) changes the shader cache key; re-run, or pass -Warm." -ForegroundColor Yellow
     }
 
     $avg = {
@@ -139,6 +195,14 @@ function Parse-BenchLog {
 
     Write-Host ""
     Write-Host "Benchmark summary: $Path" -ForegroundColor Cyan
+    $median = {
+        param($list)
+        if ($null -eq $list -or $list.Count -eq 0) { return '-' }
+        $v = @($list | Sort-Object)
+        $n = $v.Count
+        $x = if ($n % 2 -eq 1) { $v[($n - 1) / 2] } else { ($v[$n / 2 - 1] + $v[$n / 2]) / 2.0 }
+        return ('{0:N1}' -f $x)
+    }
     $rows = foreach ($s in $spots) {
         [PSCustomObject]@{
             Spot        = $s.Spot
@@ -150,6 +214,9 @@ function Parse-BenchLog {
             WatchMs     = & $avg $s.WatchMs
             RefreshMs   = & $avg $s.RefreshMs
             Draws       = if ($s.Draws.Count -gt 0) { '{0:N0}' -f (($s.Draws | Measure-Object -Average).Average) } else { '-' }
+            P95ms       = & $median ($s.Pacing | ForEach-Object { $_.p95 })
+            P99ms       = & $median ($s.Pacing | ForEach-Object { $_.p99 })
+            Low1Fps     = & $median ($s.Pacing | ForEach-Object { $_.low1 })
         }
     }
     $rows | Format-Table -AutoSize
@@ -181,14 +248,36 @@ function Parse-BenchLog {
                 draws    = & $stats $s.Draws
             }
         }
-        $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+        $gpuInfo = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notmatch 'Microsoft Basic' } | Select-Object -First 1)
+        $hashOf = { param($p) if ($p -and (Test-Path -LiteralPath $p)) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } else { $null } }
+        $layer = Join-Path (Split-Path -Parent $PSScriptRoot) ('target\' + $Build + '\victory.exe')
+        $git = try { (git -C (Split-Path -Parent $PSScriptRoot) rev-parse --short HEAD 2>$null) } catch { $null }
+        $envs = @{}
+        Get-ChildItem Env: | Where-Object { $_.Name -like 'VICTORY_*' } | ForEach-Object { $envs[$_.Name] = $_.Value }
+        foreach ($k in $More.Keys) { $envs[$k] = $More[$k] }
+        $os = try { (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue) } catch { $null }
+        $cpu = try { (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1) } catch { $null }
         $report = [PSCustomObject]@{
             generated = (Get-Date).ToString('o')
             log       = (Resolve-Path -LiteralPath $Path).Path
-            gpu       = if ($gpu) { $gpu.Name } else { $null }
-            driver    = if ($gpu) { $gpu.DriverVersion } else { $null }
+            title     = if ($Exe) { $Exe } else { $null }
+            title_sha256 = & $hashOf $Exe
+            layer     = $layer
+            layer_sha256 = & $hashOf $layer
+            git       = $git
+            build     = $Build
+            config    = if ($Config) { $Config } else { $null }
+            gpu       = if ($gpuInfo) { $gpuInfo.Name } else { $null }
+            driver    = if ($gpuInfo) { $gpuInfo.DriverVersion } else { $null }
+            gpu_requested = if ($script:gpuAsked) { $script:gpuAsked } else { $null }
+            os        = if ($os) { $os.Caption + ' ' + $os.Version } else { $null }
+            cpu       = if ($cpu) { $cpu.Name.Trim() } else { $null }
+            ram_gb    = if ($os) { [Math]::Round($os.TotalVisibleMemorySize / 1MB, 1) } else { $null }
+            switches  = $envs
             spots     = @($reportSpots)
+            translations_during_spots = $translationsDuringSpots
+            exit_code = $script:exitCode
         }
         $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
         $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')
@@ -225,6 +314,11 @@ if ($ListGpus) {
 }
 
 if ($ParseLog -or $LogPath) {
+    if (-not $LogPath -and $Exe -and (Test-Path -LiteralPath $Exe) -and $Exe -like '*.log') {
+        # `-ParseLog <file>` binds <file> to -Exe (first positional); accept that spelling.
+        $LogPath = $Exe
+        $Exe = $null
+    }
     if (-not $LogPath) {
         $latest = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -235,7 +329,7 @@ if ($ParseLog -or $LogPath) {
         $LogPath = $latest.FullName
     }
     Parse-BenchLog -Path $LogPath
-    exit 0
+    exit $script:exitCode
 }
 
 if (-not $Exe) {
@@ -315,6 +409,24 @@ if ($Gpu) {
     Write-Host "Selected GPU: VICTORY_D3D12_ADAPTER=$($env:VICTORY_D3D12_ADAPTER)" -ForegroundColor Cyan
 }
 
+# -Warm: use play.ps1's own pre-steps so the measured lap does not translate shaders
+# or make pipelines while loading (the first lap after a switch change would).
+if ($Warm -and -not $Bookmark) {
+    $pre = @{
+        Exe   = $Exe
+        Build = $Build
+        More  = $envOverrides
+    }
+    if ($RayTracing) { $pre['RayTracing'] = $true }
+    if ($Safe) { $pre['Safe'] = $true }
+    if ($Nvidia) { $pre['Nvidia'] = $true }
+    if ($NoNvidia) { $pre['NoNvidia'] = $true }
+    Write-Host "Warm-up: translating every shader for these settings (play.ps1 -Shaders) ..." -ForegroundColor Cyan
+    & $playScript @pre -Shaders
+    Write-Host "Warm-up: making the pipelines earlier runs drew with (play.ps1 -Warm) ..." -ForegroundColor Cyan
+    & $playScript @pre -Warm
+}
+
 try {
     & $playScript @playArgs
 } finally {
@@ -335,3 +447,5 @@ if (-not $Bookmark) {
         Parse-BenchLog -Path $after.FullName
     }
 }
+
+exit $script:exitCode
