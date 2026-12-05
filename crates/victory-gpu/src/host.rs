@@ -7217,15 +7217,15 @@ impl Batch {
             {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                let total = refreshes.len();
-                refresh_group(refreshes, |r| r.2.saturating_sub(r.1), move |(shadow, from, to)| {
-                    if (total > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                crate::shadow::wide_each(refreshes.len(), move |i| {
+                    let (shadow, from, to) = &refreshes[i];
+                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     Self::update(shadow, *from, *to);
-                }, true);
+                });
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(
@@ -7243,53 +7243,10 @@ impl Batch {
     }
 }
 
-/// Avoid nested pool contention only when a single large refresh dominates
-/// the batch. Equal-sized large jobs keep the existing parallel path.
-fn dominant_refresh<T>(jobs: &[T], bytes: impl Fn(&T) -> usize) -> Option<usize> {
-    let (mut biggest, mut second, mut index) = (0usize, 0usize, 0usize);
-    for (i, job) in jobs.iter().enumerate() {
-        let n = bytes(job);
-        if n > biggest {
-            second = biggest;
-            biggest = n;
-            index = i;
-        } else {
-            second = second.max(n);
-        }
-    }
-    (jobs.len() >= 4 && biggest >= 4 << 20 && biggest >= second.saturating_mul(4))
-        .then_some(index)
-}
-
-fn refresh_group<T: Send + Sync + 'static>(
-    mut jobs: Vec<T>,
-    bytes: impl Fn(&T) -> usize,
-    update: impl Fn(&T) + Send + Sync + 'static,
-    split: bool,
-) {
-    if split && let Some(i) = dominant_refresh(&jobs, bytes) {
-        // The large refresh can use its existing inner wide pool without
-        // competing with all the outer jobs. Join before processing the rest.
-        let job = jobs.remove(i);
-        update(&job);
-    }
-    crate::shadow::wide_each(jobs.len(), move |i| update(&jobs[i]));
-}
-
 #[cfg(test)]
 mod dominant_refresh_tests {
-    use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    #[test]
-    fn dominant_refresh_keeps_balanced_batches_parallel() {
-        let mb = 1 << 20;
-        assert_eq!(dominant_refresh(&[mb, 8*mb, mb, mb], |n| *n), Some(1));
-        assert_eq!(dominant_refresh(&[8*mb, 8*mb, mb, mb], |n| *n), None);
-        assert_eq!(dominant_refresh(&[mb; 4], |n| *n), None);
-        assert_eq!(dominant_refresh(&[8*mb, mb], |n| *n), None);
-    }
 
     fn fixture(split: bool, balanced: bool, clean: bool) -> (u128, Vec<u64>) {
         const PART: usize = 256 << 10;
@@ -7302,7 +7259,8 @@ mod dominant_refresh_tests {
         let jobs = sizes.iter().copied().enumerate().collect::<Vec<_>>();
         let dest = output.clone();
         let started = std::time::Instant::now();
-        refresh_group(jobs, |job| job.1, move |&(i, n)| {
+        crate::shadow::wide_each(jobs.len(), move |job| {
+            let (i, n) = jobs[job];
             if clean && i == 0 { return; }
             let data = data.clone();
             let dest = dest.clone();
@@ -7313,11 +7271,11 @@ mod dominant_refresh_tests {
                 dest[i].fetch_add(sum, Relaxed);
             };
             if n >= 1 << 20 {
-                crate::shadow::wide_each(n.div_ceil(PART), part);
+                crate::shadow::wide_each_ordered(n.div_ceil(PART), part, split);
             } else {
                 part(0);
             }
-        }, split);
+        });
         let elapsed = started.elapsed().as_nanos();
         let actual: Vec<_> = output.iter().map(|x| x.load(Relaxed)).collect();
         let expected = sizes.iter().enumerate().map(|(i,n)| {
@@ -7326,6 +7284,13 @@ mod dominant_refresh_tests {
         }).collect::<Vec<_>>();
         assert_eq!(actual, expected);
         (elapsed, actual)
+    }
+
+    #[test]
+    fn dominant_refresh_priority_preserves_outputs() {
+        for (balanced, clean) in [(false,false),(true,false),(false,true)] {
+            assert_eq!(fixture(false, balanced, clean).1, fixture(true, balanced, clean).1);
+        }
     }
 
     #[test]

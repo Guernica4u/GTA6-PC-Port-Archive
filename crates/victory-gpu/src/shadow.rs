@@ -278,6 +278,10 @@ fn workers() -> &'static Workers {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    wide_ordered(jobs, false);
+}
+
+fn wide_ordered(jobs: Vec<Job>, priority: bool) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -291,14 +295,19 @@ fn wide(jobs: Vec<Job>) {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
-            queue.push_back(Box::new(move || {
+            let wrapped = Box::new(move || {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {
                     left.1.notify_all();
                 }
-            }));
+            }) as Job;
+            if priority {
+                queue.push_front(wrapped);
+            } else {
+                queue.push_back(wrapped);
+            }
         }
     }
     workers.more.notify_all();
@@ -323,6 +332,12 @@ fn wide(jobs: Vec<Job>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    wide_each_ordered(n, work, false);
+}
+
+/// Prioritize parts of an already running job, without serializing outer
+/// refreshes or changing the join/lifetime contract.
+pub(crate) fn wide_each_ordered(n: usize, work: impl Fn(usize) + Send + Sync + 'static, priority: bool) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -340,7 +355,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
             }) as Job
         })
         .collect();
-    wide(jobs);
+    wide_ordered(jobs, priority);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -1305,13 +1320,13 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
+        wide_each_ordered(parts.len(), move |i| {
+            // SAFETY: the join returns before the borrow of self ends.
+            // The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
             this.take(from, to, known);
-        });
+        }, bytes >= 4 << 20);
         bytes
     }
 
