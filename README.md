@@ -224,6 +224,7 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_XSTORE_LOCAL_DURABLE_IDS = 'ID_A;ID_B'` | Opt in to simulated local XStore durable-license results for only these semicolon-separated, exact IDs (empty/unset by default; does not verify ownership or install content) |
 
 ---
 

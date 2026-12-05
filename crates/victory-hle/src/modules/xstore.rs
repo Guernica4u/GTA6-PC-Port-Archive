@@ -1,9 +1,9 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); two explicitly configured content
-//! unlock IDs are accepted locally, without verifying Store ownership; what
-//! needs the store service (catalog, consumables, purchase and update pages,
-//! collection ids, update checks) fails with the documented store network
-//! error.
+//! local and active (a full, owned game); only durable IDs explicitly listed
+//! in `VICTORY_XSTORE_LOCAL_DURABLE_IDS` receive a simulated local license,
+//! without verifying Store ownership; what needs the store service (catalog,
+//! consumables, purchase and update pages, collection ids, update checks)
+//! fails with the documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -56,7 +56,7 @@ static CONTEXT: u8 = 0;
 static QUERY: u8 = 0;
 static VALID: u8 = 0;
 static INVALID: u8 = 0;
-const LOCAL_CONTENT_UNLOCK_IDS: &[&str] = &["9PN4LLBR8RCH", "9PLVSSH8849X"];
+const LOCAL_DURABLE_IDS_ENV: &str = "VICTORY_XSTORE_LOCAL_DURABLE_IDS";
 
 fn handle(of: &'static u8) -> Handle {
     (of as *const u8).cast()
@@ -144,7 +144,15 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// These two local content unlock IDs are accepted without verifying Store ownership.
+fn local_durable_id_is_configured(id: &str, configured_ids: &str) -> bool {
+    configured_ids
+        .split(';')
+        .map(str::trim)
+        .any(|configured| !configured.is_empty() && configured == id)
+}
+
+/// Only explicitly configured IDs receive a simulated local license; this
+/// does not verify Store ownership.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -152,7 +160,8 @@ extern "system" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
-    let allowed = LOCAL_CONTENT_UNLOCK_IDS.contains(&id.as_str());
+    let configured_ids = std::env::var(LOCAL_DURABLE_IDS_ENV).unwrap_or_default();
+    let allowed = local_durable_id_is_configured(&id, &configured_ids);
     tracing::debug!(store_id = id, allowed, "durable content allowlist");
     license_for(allowed, block)
 }
@@ -419,7 +428,6 @@ static VTABLE: Methods<77> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
-    use std::ffi::CStr;
 
     fn block() -> AsyncBlock {
         AsyncBlock {
@@ -430,29 +438,29 @@ mod tests {
         }
     }
 
-    fn durable_license_is_valid(store_id: &CStr) -> bool {
-        let this: This = &OBJECT;
-        type Durable = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
-        type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
-        let mut b = block();
-        assert_eq!(
-            method::<Durable>(&OBJECT, 0x238)(this, handle(&CONTEXT), store_id.as_ptr(), &mut b,),
-            S_OK
-        );
-        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
-        let mut license = std::ptr::null();
-        assert_eq!(
-            method::<License>(&OBJECT, 0x240)(this, &mut b, &mut license),
-            S_OK
-        );
-        method::<extern "system" fn(This, Handle) -> bool>(&OBJECT, 0xb0)(this, license)
-    }
-
     #[test]
-    fn only_the_two_configured_content_unlock_durables_are_valid() {
-        assert!(durable_license_is_valid(c"9PN4LLBR8RCH"));
-        assert!(durable_license_is_valid(c"9PLVSSH8849X"));
-        assert!(!durable_license_is_valid(c"9UNKNOWN"));
+    fn local_durable_allowlist_is_empty_by_default_and_exact_when_configured() {
+        assert!(!local_durable_id_is_configured("CONTENT_A", ""));
+        assert!(local_durable_id_is_configured(
+            "CONTENT_A",
+            "CONTENT_A; CONTENT_B"
+        ));
+        assert!(local_durable_id_is_configured(
+            "CONTENT_B",
+            "CONTENT_A; CONTENT_B"
+        ));
+        assert!(!local_durable_id_is_configured(
+            "CONTENT_C",
+            "CONTENT_A; CONTENT_B"
+        ));
+        assert!(!local_durable_id_is_configured(
+            "content_a",
+            "CONTENT_A; CONTENT_B"
+        ));
+        assert!(!local_durable_id_is_configured(
+            "CONTENT_A",
+            " ; ; CONTENT_B ; "
+        ));
     }
 
     #[test]
