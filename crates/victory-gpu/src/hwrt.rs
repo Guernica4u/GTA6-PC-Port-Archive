@@ -443,6 +443,19 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
+/// Read the same header and vertex ranges in the original order, directly
+/// into private list scratch. No deferred title-memory read is introduced.
+///
+/// # Safety
+/// dst must be writable for 32 + bytes and cannot alias title memory.
+unsafe fn read_quant24_snapshot(vb: u64, bytes: usize, dst: *mut u8) -> bool {
+    if vb <= 32 || bytes == 0 { return false; }
+    unsafe {
+        crate::host::read_into_mapped((vb - 32) as *const u8, dst, 32)
+            && crate::host::read_into_mapped(vb as *const u8, dst.add(32), bytes)
+    }
+}
+
 /// The little-endian `u32` at byte `at` of `bytes` (in range).
 fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -6836,14 +6849,12 @@ impl HwRtManager {
         if total > (64 << 20) {
             return None;
         }
-        let header = read_title(vb - 32, 32)?;
-        let vertices = read_title(vb, bytes)?;
         let (source, ptr) = list.scratch(total)?;
-        // SAFETY: scratch holds total bytes through list completion. The
-        // source copies have their checked lengths and do not alias it.
-        unsafe {
-            std::ptr::copy_nonoverlapping(header.as_ptr(), ptr, 32);
-            std::ptr::copy_nonoverlapping(vertices.as_ptr(), ptr.add(32), bytes as usize);
+        // SAFETY: scratch holds total checked bytes, is private until
+        // submission and does not alias title memory. A failed read leaves
+        // unused scratch; the existing CPU fallback handles the request.
+        if !unsafe { read_quant24_snapshot(vb, bytes as usize, ptr) } {
+            return None;
         }
         let dst = self.work(list, work, u64::from(count) * 12)?;
         self.sanitize(list, pso, source, dst, count, stride as u32, 0);
@@ -10080,6 +10091,43 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native mapped scratch timing"]
+    fn quant24_snapshot_mapped_read_paired() {
+        use std::{hint::black_box,time::Instant};
+        let host = crate::host::host().expect("native host");
+        for bytes in [2048usize, 64 << 10, 1024 << 10] {
+            let input: Vec<u8> = (0..32+bytes).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
+            let vb = input.as_ptr() as u64 + 32;
+            let (_upload, ptr) = host.upload_buffer((bytes+32) as u64).expect("mapped upload");
+            let run = |direct: bool| {
+                let start = Instant::now();
+                for _ in 0..64 {
+                    if direct {
+                        assert!(unsafe { read_quant24_snapshot(black_box(vb),bytes,ptr) });
+                    } else {
+                        let hdr = read_title(black_box(vb)-32,32).unwrap();
+                        let vertices = read_title(black_box(vb),bytes as u64).unwrap();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(hdr.as_ptr(),ptr,32);
+                            std::ptr::copy_nonoverlapping(vertices.as_ptr(),ptr.add(32),bytes);
+                        }
+                    }
+                    black_box(ptr);
+                }
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(unsafe { std::slice::from_raw_parts(ptr,bytes+32) },input.as_slice());
+                ns
+            };
+            run(false); run(true);
+            for block in 0..8 {
+                let order = if block%2==0 {[0,1,1,0]} else {[1,0,0,1]};
+                let ns = order.map(|arm|run(arm==1));
+                println!("QUANT24_MAPPED bytes={bytes} block={block} order={order:?} ns={ns:?} oracle=exact");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "native GPU kernel parity"]
     fn decode_quant24_vb_gpu_shader_matches_cpu_decoder_bit_exact() {
         let host = crate::host::host().expect("native D3D12 device");
@@ -10293,9 +10341,9 @@ mod tests {
             );
         }
 
-        // Multi-threadgroup dispatch (131 vertices -> 3 groups of 64) checking exact parity
+        // Multi-threadgroup dispatch (257 vertices -> 5 groups of 64) checking exact parity
         // and verifying the `v >= q_count` guard leaves trailing sentinel dwords untouched.
-        let multi_vcount = 131u32;
+        let multi_vcount = 257u32;
         let multi_stride = 12usize;
         let multi_vbytes = (multi_vcount as usize - 1) * multi_stride + 8;
         let multi_out_bytes = u64::from(multi_vcount) * 12;
