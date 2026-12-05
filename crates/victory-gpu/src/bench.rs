@@ -2,6 +2,11 @@
 //! timed from the first one, and when the time is up the frame about to be
 //! presented, panel included, is saved as `screenshot.png` with the figures
 //! (`bench_stats.txt`) in `VICTORY_BENCH_DIR`, and the game ends.
+//!
+//! With a route (`VICTORY_BENCH_ROUTE`) the frames are timed from the
+//! route's start instead, and none are left out of the figures; a route that
+//! has not started after [`ROUTE_WAIT`] of frames is given up on and the run
+//! is timed from then.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -11,8 +16,13 @@ use victory_core::bench::{self, Recorder};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+/// The longest a benchmark run waits for its route to start.
+const ROUTE_WAIT: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 struct Run {
+    /// The first frame presented, while waiting for the route.
+    first: Option<Instant>,
     started: Option<Instant>,
     last: Option<Instant>,
     sampled: Option<Instant>,
@@ -45,6 +55,16 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
     }
     let now = Instant::now();
     with(|r| {
+        if r.started.is_none() && bench::route().is_some() && !bench::route_started() {
+            if now.duration_since(*r.first.get_or_insert(now)) < ROUTE_WAIT {
+                return;
+            }
+            tracing::warn!(
+                "benchmark: the route did not start in {} s; timing the run from now",
+                ROUTE_WAIT.as_secs()
+            );
+            bench::set_route_started();
+        }
         r.started.get_or_insert(now);
         if let Some(last) = r.last.replace(now) {
             r.frames.add(now.duration_since(last).as_secs_f64());
@@ -146,8 +166,16 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             Err(e) => tracing::warn!(error = %e, "benchmark: no screenshot"),
         }
     }
+    let route = bench::route();
+    if let Some(route) = route {
+        text.push_str(&format!("route={}\n", route.name()));
+    }
     with(|r| {
-        if let Some(s) = r.frames.summary() {
+        let summary = match route {
+            Some(_) => r.frames.summary_skipping(0.0),
+            None => r.frames.summary(),
+        };
+        if let Some(s) = summary {
             text.push_str(&format!(
                 "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n",
                 s.seconds, s.frames, s.average, s.low_1pct, s.lowest, s.highest

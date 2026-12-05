@@ -206,6 +206,40 @@ log is made. The game restarts with your settings; a crash also writes results
 and restarts. Uploading to the [PortWatch](https://portwatch-vi.xyz/lab/#report)
 form is manual.
 
+### Benchmark routes
+
+```sh
+./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_ROUTE=downtown
+./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_ROUTE=drive
+./run.sh play VICTORY_BENCH_ROUTE=drive    # just watch it, no recording
+```
+
+`VICTORY_BENCH_ROUTE` takes the player along a fixed route, built into
+VIctory (no mods needed), so runs on different machines see the same places
+the same way. Coordinates are fixed in the code, not taken from your save.
+Both start 15 seconds after the player appears in the world, set the time to
+12:00 with the clock paused and the weather to clear (`sunny`, held), allow no
+wanted level (a police chase would make runs differ), and make
+the player invincible.
+
+- `downtown`: a noclip flight around a 2400 m square over the city (corner
+  -2600, -1000), at 30 m/s, 40 m above the ground (following it, smoothed),
+  in a Dinka Blista with collision off, the camera sweeping 60 degrees each
+  way every 6 seconds. One lap is about 5 min 20 s.
+- `drive`: the player is put at -2556, 6948 in a Dinka Blista, and the
+  game's own AI drives a loop through the hills on its roads: to -2399, 7172,
+  -2566, 7202, back to the start and around again (about 3.5 minutes a lap),
+  with traffic on (it reacts to traffic itself, so no two runs are exactly
+  alike). The waypoints are points the AI was seen to reach on the road. A leg
+  not done in 180 seconds is skipped.
+With `VICTORY_BENCH`, the run's time and its figures start when the route
+starts (none are left out), and `bench_stats.txt` names the route. The game log
+has a `bench route:` line for the start, each lap or leg, and anything that
+stops the route; a route that cannot run (another game build, a fault in a game
+call) stops with a warning and the benchmark carries on where the player is.
+The routes need game build 1.0.2.1 (Xbox Series) and do not mix with ViceHook,
+which hooks the same game function.
+
 ## Diagnostics and development
 
 Build the diagnostics profile with `PROFILE=diag ./build.sh`. Page sampling, RT

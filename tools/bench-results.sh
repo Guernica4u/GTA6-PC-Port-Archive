@@ -45,6 +45,7 @@ Version:  ${version:-you: git log -1 in the build folder}
 Upscaler:     $fsr
 Render:       2560x1440 upscaled to a 3840x2160 output
 Ray tracing:  $([ "$rt" = rt ] && echo On || echo Off)
+Route:        ${s[route]:-none (free roam)}
 Frame generation, RSR, NIS: none
               you: also check nothing in your driver or desktop adds them
               (AFMF, lsfg-vk, gamescope upscaling).
