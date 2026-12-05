@@ -1267,8 +1267,8 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// is turned off while its swap chain is still alive, the GPU work submitted is
 /// waited for when `settle`, and the presenter is dropped before `slShutdown`
 /// (Streamline's guide asks for the app's swap chains to be released first).
-/// `false` when the presenter's lock is held by a thread that ended while
-/// presenting: nothing is dropped then.
+/// `false` when the presenter's lock is held by another thread (the loader runs
+/// the exit hook before it ends the title's threads): nothing is dropped then.
 pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
     let Some(host) = made_host() else {
         return true;
@@ -4117,9 +4117,9 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// [`settle_now`], but without waiting for the submission lock: for the process
-/// exit, where the loader's exit ends the other threads and one may have been
-/// ended holding it. `false` when a submission is in flight and cannot be waited
-/// for; the caller goes on without settling then.
+/// exit hook, which runs while another thread (the title's, not yet ended) may
+/// hold it, and waiting on that thread hangs the exit. `false` when a submission
+/// is in flight and cannot be waited for; the caller goes on without settling then.
 pub(crate) fn settle_quietly(why: usize) -> bool {
     if !late() {
         return true;

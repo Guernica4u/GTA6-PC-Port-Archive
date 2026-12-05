@@ -1157,8 +1157,9 @@ impl Host {
     /// generation is retired while the swap chain still lives, and the presenter
     /// is dropped before `slShutdown` (Streamline's guide asks for the app's
     /// swap chains to be released first). `false` when the presenter's lock
-    /// could not be had at once (a thread ended while presenting): nothing is
-    /// dropped then.
+    /// could not be had at once (another thread is presenting; the exit hook
+    /// runs before the loader ends the title's threads): nothing is dropped
+    /// then.
     pub(super) fn drop_presenter_for_shutdown(&self, settle: bool) -> bool {
         let Ok(mut presenter) = self.presenter.try_lock() else {
             return false;

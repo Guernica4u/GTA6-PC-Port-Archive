@@ -1770,9 +1770,19 @@ impl DlssSwap {
             dynamic_target_frame_rate: 0.0,
         };
         let _ = unsafe { set_opts(&viewport, &opts) };
-        let mut st = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        st.dlssg_active = false;
-        st.dlssg_applied_gen = 0;
+        // Take the runtime state without waiting: at process exit a thread that
+        // ended can hold it, and this thread may be one it waits for. DLSS-G has
+        // been told off above, so a skipped bookkeeping update only leaves the
+        // state stale for the process's last moments.
+        match RUNTIME.try_lock() {
+            Ok(mut st) => {
+                st.dlssg_active = false;
+                st.dlssg_applied_gen = 0;
+            }
+            Err(_) => tracing::warn!(
+                "the DLSS-G runtime state is held by another thread; not updating it while turning frame generation off"
+            ),
+        }
     }
 
     /// Configures DLSS-G and tags optional HUD-less + overlay UI buffers before `Present`.
@@ -2245,12 +2255,15 @@ pub fn shutdown() {
 }
 
 /// Shuts NVIDIA Streamline down before this process ends, from the loader's
-/// last hook (`victory` registers it in `run`): DLSS Frame Generation is turned
-/// off, the swap chain and what presents with it let go, the GPU work
-/// submitted waited for when the device is healthy, and `slShutdown` called
-/// while `sl.dlss_g.dll`'s NGX feature handle can still be released and before
-/// `DLL_PROCESS_DETACH` tears the plugins down. Without it a run that used
-/// DLSS-G may null-deref at its very end
+/// last hook (`victory` registers it in `run`). The hook runs before the loader
+/// ends the process's other threads, so Streamline's, its NGX plugins' and the
+/// driver's own workers are still alive and none of their locks was left taken
+/// by `TerminateThread`: DLSS Frame Generation is turned off, the swap chain and
+/// what presents with it let go, the GPU work submitted waited for when the
+/// device is healthy, and `slShutdown` called while `sl.dlss_g.dll`'s NGX
+/// feature handle can still be released and before `DLL_PROCESS_DETACH` tears
+/// the plugins down. Without it a run that used DLSS-G may null-deref at its
+/// very end
 /// (`DLSSGInstanceManager::ReleaseInstance`, as MiniVI saw); the title has
 /// already quit by then, so the crash is the process's last act only.
 ///
@@ -2287,12 +2300,22 @@ fn teardown(release_presenter: bool) -> Option<i32> {
         // devices under them.
         if !crate::host::release_presenter_for_shutdown(true) {
             tracing::warn!(
-                "process exit: the presenter is held by a thread that ended; closing Streamline without letting it go"
+                "process exit: the presenter is held by another thread; closing Streamline without letting it go"
             );
         }
     }
     {
-        let mut proxies = PROXIES.lock().unwrap_or_else(|e| e.into_inner());
+        // Take the proxy table without waiting: this runs at process exit, where
+        // a thread that ended inside one of these calls could hold the lock
+        // forever (and this thread may be one it waits for). If it is held, skip
+        // the shutdown: calling Streamline while another thread is in its
+        // proxies is no safer than not shutting it down.
+        let Ok(mut proxies) = PROXIES.try_lock() else {
+            tracing::warn!(
+                "process exit: the Streamline proxy table is held by another thread; not shutting Streamline down"
+            );
+            return None;
+        };
         proxies.factory = None;
         proxies.queue = None;
         proxies.device = None;
