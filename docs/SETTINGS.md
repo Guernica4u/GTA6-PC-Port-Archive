@@ -18,6 +18,7 @@ choices or the accepted range.
 | `VICTORY_FULLSCREEN_RES` | unset | Same sizes as `VICTORY_OUTPUT` | Fullscreen size, if not the screen's |
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
+| `VICTORY_SUBRENDER_WORKERS` | 5 | 5, 6, 7, 8 | Title recording workers for the exact supported game build. Unset or 5 leaves the title unchanged; 6–8 adds workers and disables async compute. Compare frame times in the same scene; keep the higher count only if it helps |
 
 ### Upscaling and frame generation
 

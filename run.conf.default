@@ -203,6 +203,13 @@ VICTORY_KILL_CONTINUE=
 # label: Frame rate limit
 VICTORY_FRAME_INTERVAL_MS=
 
+# Title recording workers: the original 5, or 6 to 8 for an exact supported
+# game build. More workers can help a CPU-bound scene, but can cost CPU time
+# and turn off async compute. Keep 5 unless the same scene measures better.
+# choices: 5|6|7|8
+# label: Recording workers
+VICTORY_SUBRENDER_WORKERS=5
+
 # Series X streaming heap in MiB (the title's own: 6236). 3977 is Series S's
 # size: less RAM, for PCs with 16 GB, but Series X may count on the larger heap
 # (more streaming, possible issues).

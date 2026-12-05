@@ -33,6 +33,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"

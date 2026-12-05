@@ -24,6 +24,15 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index assigned to the mapped title (`u32::MAX`: not mapped).
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Returns the title's static TLS slot once its image has been mapped.
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +47,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -139,17 +149,24 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 }
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process.
+/// title code calls into it for the life of the process (these thunks, and
+/// the blocks of `crate::detour`).
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_block(base, size, 4096)
+}
+
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
+/// size)`, leaked like [`near`]'s page.
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
-        bail!("image too large for TLS thunks within rel32 reach");
+        bail!("image too large for a page of ours within rel32 reach");
     }
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
+            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };
@@ -157,7 +174,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -167,7 +184,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             }
         }
     }
-    bail!("no free page near the image for TLS thunks")
+    bail!("no free page near the image")
 }
 
 #[cfg(test)]

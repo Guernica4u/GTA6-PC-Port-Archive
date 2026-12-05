@@ -22,11 +22,15 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+mod after;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod detail;
+#[cfg(windows)]
+mod detour;
 pub mod dualsense;
 pub mod frame_rate;
 pub mod haptics;
@@ -36,8 +40,14 @@ pub mod pad_effects;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
+#[cfg(windows)]
+mod ps5_rumble;
 pub(crate) mod publish;
 pub mod range_allocator;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
@@ -49,12 +59,12 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
-mod ps5_rumble;
-#[cfg(windows)]
 mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use after::call_after;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 #[cfg(windows)]
@@ -62,9 +72,17 @@ pub use crash::{
     end_on_crash, locate, log_crash, log_crashes_to, note_title_output, report_crashes,
     report_unhandled,
 };
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed,
+};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
@@ -72,6 +90,8 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
