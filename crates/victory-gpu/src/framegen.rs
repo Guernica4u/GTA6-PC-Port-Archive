@@ -663,13 +663,20 @@ pub(crate) fn submitted_prepare(id: u64) {
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 
 /// Whether the frame time handed to FFX is the wall-clock time between prep
-/// passes, smoothed (`VICTORY_FRAMEGEN_EMA=1`, opt-in; unset or `0` hands the
+/// passes, smoothed (`VICTORY_FRAMEGEN_EMA`, on unless `0`; `0` hands the
 /// title's own frame time, as before). The title's frame time can be lumpy (a title
 /// thread stall, a list finished late); FFX paces its generated frames by
-/// this value, so a lumpy one is shown as judder in the generated ones.
+/// this value, so a lumpy one is shown as judder in the generated ones. The
+/// RAZDA4A engine this comes from enables it by default and the launcher
+/// sets it to `1`; the escape is the same `0`.
 fn ema_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_EMA").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| ema_requested(std::env::var_os("VICTORY_FRAMEGEN_EMA").as_deref()))
+}
+
+/// Whether the value asks for the smoothing: on unless it is exactly `0`.
+fn ema_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value != "0")
 }
 
 /// The smoothing state of [`ema_step`].
@@ -2102,6 +2109,15 @@ mod tests {
             "{line}"
         );
         set_status(Status::Off);
+    }
+
+    #[test]
+    fn the_ema_is_on_unless_zero() {
+        use std::ffi::OsStr;
+        assert!(ema_requested(None));
+        assert!(ema_requested(Some(OsStr::new("1"))));
+        assert!(ema_requested(Some(OsStr::new("yes"))));
+        assert!(!ema_requested(Some(OsStr::new("0"))));
     }
 }
 
