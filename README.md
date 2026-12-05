@@ -225,6 +225,7 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+| `VICTORY_METER_OCCLUDED = '1'` | The frame meter (F3 / telemetry) also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows (off by default) |
 
 ---
 

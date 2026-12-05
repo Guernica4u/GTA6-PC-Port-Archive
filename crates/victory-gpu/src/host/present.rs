@@ -118,6 +118,8 @@ pub(super) fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 
 pub(super) struct Meter {
     pub(super) last_present: windows::core::HRESULT,
+    /// A covered window's frames count too (`VICTORY_METER_OCCLUDED=1`).
+    pub(super) occluded: bool,
     pub(super) since: std::time::Instant,
     pub(super) last_frame: std::time::Instant,
     pub(super) frame_ms: Vec<f32>,
@@ -131,8 +133,15 @@ pub(super) struct Meter {
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
+        let occluded = crate::switch::on("VICTORY_METER_OCCLUDED");
+        if occluded {
+            tracing::info!(
+                "the frame meter counts frames the swap chain did not show (VICTORY_METER_OCCLUDED=1)"
+            );
+        }
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
+            occluded,
             since: now,
             last_frame: now,
             frame_ms: Vec::with_capacity(256),
@@ -149,14 +158,20 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Record a frame once the swap chain has accepted it.
+    /// Record a frame once the swap chain has accepted it. A frame the swap
+    /// chain did not show because the window is covered is made like any
+    /// other: it counts for the meter's lines when asked (for timing runs
+    /// behind other windows), and is still not a shown one.
     pub(super) fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
-        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
         if status != S_OK {
+            if self.occluded && status == DXGI_STATUS_OCCLUDED {
+                self.frame(hwnd);
+            }
             return false;
         }
         self.frame(hwnd);
@@ -1238,6 +1253,7 @@ mod present_status_tests {
     #[test]
     fn the_meter_counts_successful_presents_across_a_failure() {
         let mut meter = Meter::new();
+        meter.occluded = false;
         let hwnd = HWND::default();
         assert!(meter.record_present(hwnd, S_OK));
         assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
@@ -1246,5 +1262,18 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    #[test]
+    fn a_covered_windows_frames_count_when_asked() {
+        let mut meter = Meter::new();
+        meter.occluded = true;
+        let hwnd = HWND::default();
+        assert!(meter.record_present(hwnd, S_OK));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, E_FAIL));
+        assert_eq!(meter.frames, 3);
+        assert_eq!(meter.last_present, E_FAIL);
     }
 }
