@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Recipe, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -471,6 +471,15 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// `VICTORY_MASK_RECIPES=1`: per lane boolean, the i1 operations it takes and whether its
+    /// recipe ([`Recipe`]) takes fewer than its decision nodes.
+    recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Those whose search the depth limit cut, with the depth it started at.
+    recipe_cost_cut: HashMap<Bool, (usize, bool, usize)>,
+    /// Per lane boolean: its node count and the variables it tests.
+    bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
+    /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
+    recipe_nest: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -1147,6 +1156,10 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            recipe_cost: HashMap::new(),
+            recipe_cost_cut: HashMap::new(),
+            bool_shape: HashMap::new(),
+            recipe_nest: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),

@@ -357,6 +357,14 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// `VICTORY_MASK_RECIPES=1` (off by default): the lowering may build a lane
+/// mask by its recipe (`structure::Recipe`) where that is fewer operations
+/// than one per decision node. Exact: the same boolean function. Part of the
+/// translation; the shader cache keys on it. From sixmoon 1.3.0.
+pub fn mask_recipes_on() -> bool {
+    crate::structure::mask_recipes()
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

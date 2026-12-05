@@ -499,6 +499,11 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
         }
+        // Lowering clean-ups ported from sixmoon 1.3.0, only when enabled so
+        // existing caches keep their key.
+        if victory_shader::emit::mask_recipes_on() {
+            bytes.extend_from_slice(b"VICTORY_MASK_RECIPES=1");
+        }
         // Per-instruction fast-math flags and Wave32 relaxation: only appended
         // when non-default so default cache keys stay unchanged and non-default
         // builds never collide with default entries.
