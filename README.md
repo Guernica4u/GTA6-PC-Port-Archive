@@ -226,6 +226,22 @@ Useful `-More` overrides:
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 
+### Lab benchmark preset
+
+`scripts\bench.ps1 -Lab` reproduces the measurement rule PortWatch Lab used for the 8 GB
+results (VIctory-8GB, 2026-12-01): the Series X profile, the scene at 1440p shown at 4K
+with DLSS Quality, ray tracing off, no frame generation, uncapped, and the memory
+switches those runs fixed. It wraps the automated benchmark (`-Fast`, `-Stream`,
+`-SoftPages` and the spot bookmarks as usual) and prints the same per-spot summary.
+
+```powershell
+.\scripts\bench.ps1 -Exe <path to game_scarlett_master.exe> -Lab
+```
+
+`-More` still wins over the preset's switches, and `-RayTracing` is refused with `-Lab`
+(the rule is RT off). The numbers are only comparable with the same preset, the same
+save and the same spots.
+
 ---
 
 ## PlayStation controllers

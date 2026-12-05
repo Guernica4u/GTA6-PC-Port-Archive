@@ -24,6 +24,13 @@
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
          markers and prints the per-spot summary table without launching the game.
 
+      4. Lab preset (-Lab):
+         Runs the automated benchmark with the measurement rule PortWatch Lab used
+         for VIctory-8GB's 8 GB results (2026-12-01): the Series X profile, the
+         scene at 1440p shown at 4K with DLSS Quality, ray tracing off, no frame
+         generation, uncapped, and the memory switches those runs fixed. Prints
+         the same per-spot summary. -RayTracing is refused: the rule is RT off.
+
 .EXAMPLE
     # Bookmark heavy scenes interactively (aim down the street you want to fly and press F9):
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Bookmark
@@ -47,11 +54,17 @@
 .EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
+
+.EXAMPLE
+    # Run the reproducible Lab preset (Series X, 1440p shown at 4K, DLSS Quality,
+    # ray tracing off) and print the per-spot summary:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Lab
 #>
 param(
     [string]$Exe,
     [string]$Config,
     [switch]$Bookmark,
+    [switch]$Lab,
     [switch]$ParseLog,
     [string]$LogPath,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -68,6 +81,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Lab -and $RayTracing) {
+    Write-Host "-Lab is the Lab's rule: ray tracing off. Drop -RayTracing (or drop -Lab)." -ForegroundColor Red
+    exit 1
+}
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
 
@@ -244,7 +261,26 @@ if (-not $Exe) {
 }
 
 $playScript = Join-Path $PSScriptRoot 'play.ps1'
+# The Lab's rule (PortWatch Lab / VIctory-8GB, 2026-12-01, the runs the
+# preserved fork's docs/8gb.md lists): the Series X profile, the scene at
+# 1440p shown at 4K with DLSS Quality, ray tracing off, no frame generation,
+# uncapped, and the memory switches those runs were made with that this tree
+# reads. `play.ps1` gets `-Console series-x -Dlss quality` below. (The fork's
+# card-specific `VICTORY_LEAVE_OUT` list, and `VICTORY_WINDOW_GROW`,
+# `VICTORY_SAMPLED_EVICT`, `VICTORY_SLOT_EVICT_*`, `VICTORY_TEXSPK_PASS_MS`
+# and `VICTORY_ROOM_REAL`, are not read by this tree and are not carried over;
+# this tree also has no `-Preload`/`-HoldCursor` — use `-Warm`/`-Shaders`
+# before a Lab run if wanted. `-More` still wins over these.)
+$labSet = [ordered]@{
+    VICTORY_OUTPUT                   = '3840x2160'  # 4K shown; DLSS Quality renders 1440p
+    VICTORY_RT_PRESET                = 'nort'       # the rule: ray tracing off
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768'        # the Lab runs' render-target room
+    VICTORY_TEXTURE_ROOM_PERCENT     = '95'         # the Lab runs' texture line
+    VICTORY_POOL_BLOCK_MB            = '16'         # the Lab runs' texture pool blocks
+    VICTORY_FRAME_INTERVAL_MS        = '0'          # uncapped measurement
+}
 $envOverrides = @{}
+if ($Lab) { foreach ($k in $labSet.Keys) { $envOverrides[$k] = $labSet[$k] } }
 foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
 if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
     $envOverrides['VICTORY_RECOMP'] = $Recomp
@@ -293,6 +329,11 @@ $playArgs = @{
     More      = $envOverrides
 }
 if ($RayTracing) { $playArgs['RayTracing'] = $true }
+if ($Lab) {
+    Write-Host "Lab preset: Series X, 1440p shown at 4K, DLSS Quality, ray tracing off, no frame generation, uncapped." -ForegroundColor Green
+    $playArgs['Console'] = 'series-x'
+    $playArgs['Dlss'] = 'quality'
+}
 if ($Safe) { $playArgs['Safe'] = $true }
 if ($Nvidia) { $playArgs['Nvidia'] = $true }
 if ($NoNvidia) { $playArgs['NoNvidia'] = $true }
