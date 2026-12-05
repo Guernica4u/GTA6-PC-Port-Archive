@@ -1037,6 +1037,18 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
             state & 2 != 0
         };
 
+        tracing::trace!(
+            target: "keyboard_events",
+            action = format_args!("{:#010x}", id),
+            state = format_args!("{:#010x}", state),
+            eligible,
+            in_menu,
+            bit_2 = state & 2 != 0,
+            bit_4 = state & 8 != 0,
+            bit_2_or_4 = state & (2 | 8) != 0,
+            "action +0x158 state monitor"
+        );
+
         if !eligible
             || read32(action + 4) == 0
             || read(action + 8) == 0
