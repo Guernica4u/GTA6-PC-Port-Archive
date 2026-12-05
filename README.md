@@ -374,6 +374,15 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
+- **What a recorded frame's draws have bound:** `victory replay <folder> --flow 3..7 --flow-draws`
+  names the pipeline, root arguments and targets of each of those lists' draws, and follows each
+  draw with its pipeline's blending, sample mask, rasterizer, depth and stencil (D3D12's own
+  numbers). Two draws that should look alike can be compared line by line before the shaders have
+  to be read.
+- **What a capture holds of a buffer:** `victory replay <folder> --bytes 412 --bytes 97:1f0:40`
+  reads the capture's files alone (no GPU) and shows a buffer's contents at the frame's start and
+  what the CPU had changed by each submission, with how many of its dwords are not zero and the
+  window asked for as hex and floats.
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
 - **Stack profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` (keep
   the matching `victory.pdb`).

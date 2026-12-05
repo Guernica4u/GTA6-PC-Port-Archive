@@ -1,5 +1,6 @@
-//! What the passes of a frame read and write, and what textures hold after a
-//! command: `--flow` and `--images`.
+//! What the passes of a frame read and write, what textures hold after a
+//! command, and what the capture holds of a buffer: `--flow`, `--images` and
+//! `--bytes`.
 
 use super::*;
 
@@ -190,6 +191,11 @@ pub fn flow(
                         line(&format!("{here}:{n} {c:?} pso {pso} {name}"));
                         if !compute {
                             line(&format!("  targets {targets}"));
+                            if let Some(p) = pipelines.get(&pso) {
+                                for text in state_lines(&p.parts) {
+                                    line(&text);
+                                }
+                            }
                         }
                         for ((graphics, param), (text, values)) in &binds {
                             if *graphics == compute {
@@ -223,6 +229,164 @@ pub fn flow(
         }
     }
     Ok(())
+}
+
+/// A graphics pipeline's blending, sample mask, rasterizer state, and depth
+/// and stencil, as they were given to the device (the numbers are D3D12's).
+/// A part that is shorter than its kind's structure is left out.
+fn state_lines(parts: &[wire::Part]) -> Vec<String> {
+    fn read<T: Copy>(data: &[u8]) -> Option<T> {
+        // SAFETY: the length is checked; the types read are plain D3D12
+        // structures of numbers, which any bytes are a value of.
+        (data.len() >= size_of::<T>())
+            .then(|| unsafe { data.as_ptr().cast::<T>().read_unaligned() })
+    }
+    /// What `D3D12_RASTERIZER_DESC1` and `D3D12_RASTERIZER_DESC2` start with.
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct RasterizerStart {
+        fill: i32,
+        cull: i32,
+        ccw: i32,
+        bias: f32,
+        clamp: f32,
+        slope: f32,
+        clip: i32,
+    }
+    fn face(f: &D3D12_DEPTH_STENCILOP_DESC) -> [i32; 4] {
+        [
+            f.StencilFailOp.0,
+            f.StencilDepthFailOp.0,
+            f.StencilPassOp.0,
+            f.StencilFunc.0,
+        ]
+    }
+    fn face_1(f: &D3D12_DEPTH_STENCILOP_DESC1) -> String {
+        format!(
+            "{:?} read {:#x} write {:#x}",
+            [
+                f.StencilFailOp.0,
+                f.StencilDepthFailOp.0,
+                f.StencilPassOp.0,
+                f.StencilFunc.0,
+            ],
+            f.StencilReadMask,
+            f.StencilWriteMask
+        )
+    }
+    let rasterizer = |fill: i32, cull: i32, ccw: bool, bias: String, clip: bool| {
+        format!("  rasterizer fill {fill} cull {cull} ccw {ccw} bias {bias} clip {clip}")
+    };
+    let mut lines = Vec::new();
+    for part in parts {
+        let wire::Part::Plain { kind, data } = part else {
+            continue;
+        };
+        let data = &data.0[..];
+        match *kind {
+            8 => {
+                let Some(b) = read::<D3D12_BLEND_DESC>(data) else {
+                    continue;
+                };
+                lines.push(format!(
+                    "  blend alpha-to-coverage {} independent {}",
+                    b.AlphaToCoverageEnable.as_bool(),
+                    b.IndependentBlendEnable.as_bool()
+                ));
+                // Without independent blending the first target's is every
+                // target's, and the others are not read.
+                let read = if b.IndependentBlendEnable.as_bool() {
+                    b.RenderTarget.len()
+                } else {
+                    1
+                };
+                for (i, t) in b.RenderTarget.iter().take(read).enumerate() {
+                    if t.BlendEnable.as_bool()
+                        || t.LogicOpEnable.as_bool()
+                        || t.RenderTargetWriteMask != 15
+                    {
+                        lines.push(format!(
+                            "    rt{i} blend {} colour {}*src {} {}*dst, alpha {}*src {} {}*dst, logic {} {}, mask {:#x}",
+                            t.BlendEnable.as_bool(),
+                            t.SrcBlend.0,
+                            t.BlendOp.0,
+                            t.DestBlend.0,
+                            t.SrcBlendAlpha.0,
+                            t.BlendOpAlpha.0,
+                            t.DestBlendAlpha.0,
+                            t.LogicOpEnable.as_bool(),
+                            t.LogicOp.0,
+                            t.RenderTargetWriteMask
+                        ));
+                    }
+                }
+            }
+            9 => {
+                if let Some(m) = read::<u32>(data) {
+                    lines.push(format!("  sample mask {m:#x}"));
+                }
+            }
+            10 => {
+                if let Some(r) = read::<D3D12_RASTERIZER_DESC>(data) {
+                    lines.push(rasterizer(
+                        r.FillMode.0,
+                        r.CullMode.0,
+                        r.FrontCounterClockwise.as_bool(),
+                        format!(
+                            "{} {} {}",
+                            r.DepthBias, r.DepthBiasClamp, r.SlopeScaledDepthBias
+                        ),
+                        r.DepthClipEnable.as_bool(),
+                    ));
+                }
+            }
+            // The later forms start alike, with the first one's fields in its
+            // order and the bias as a float; they differ after these.
+            27 | 28 => {
+                if let Some(r) = read::<RasterizerStart>(data) {
+                    lines.push(rasterizer(
+                        r.fill,
+                        r.cull,
+                        r.ccw != 0,
+                        format!("{} {} {}", r.bias, r.clamp, r.slope),
+                        r.clip != 0,
+                    ));
+                }
+            }
+            // The second form starts with the first one's fields.
+            11 | 21 => {
+                if let Some(d) = read::<D3D12_DEPTH_STENCIL_DESC>(data) {
+                    lines.push(format!(
+                        "  depth {} write {} func {} stencil {} read {:#x} write {:#x} front {:?} back {:?}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        d.StencilReadMask,
+                        d.StencilWriteMask,
+                        face(&d.FrontFace),
+                        face(&d.BackFace)
+                    ));
+                }
+            }
+            // The third has the masks with each face.
+            26 => {
+                if let Some(d) = read::<D3D12_DEPTH_STENCIL_DESC2>(data) {
+                    lines.push(format!(
+                        "  depth {} write {} func {} stencil {} front {} back {}",
+                        d.DepthEnable.as_bool(),
+                        d.DepthWriteMask.0,
+                        d.DepthFunc.0,
+                        d.StencilEnable.as_bool(),
+                        face_1(&d.FrontFace),
+                        face_1(&d.BackFace)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 fn half(b: &[u8]) -> f32 {
@@ -305,6 +469,103 @@ fn texel(format: i32, b: &[u8]) -> [f32; 4] {
         62..=64 => [u8_at(0); 4],
         _ => [0.0; 4],
     }
+}
+
+/// The dwords shown of one window at most.
+const SHOWN: usize = 48;
+
+/// What a piece of a buffer holds: `all` are its bytes, from `first` of the
+/// buffer on. How many of its dwords are not zero, and the dwords of the
+/// window (`most` bytes from `at` of the buffer) that lie in the piece, as
+/// hex and as floats.
+fn piece_text(all: &[u8], first: u64, at: u64, most: u64) -> String {
+    use std::fmt::Write as _;
+    let dwords: Vec<u32> = all
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let set = dwords.iter().filter(|&&d| d != 0).count();
+    let mut text = format!("{set} of {} dwords not zero", dwords.len());
+    let end = first + all.len() as u64;
+    let (lo, hi) = (at.max(first), at.saturating_add(most).min(end));
+    if lo < hi {
+        let from = ((lo - first) / 4) as usize;
+        let to = ((hi - first).div_ceil(4) as usize).min(dwords.len());
+        let shown = &dwords[from.min(to)..to];
+        let set = shown.iter().filter(|&&d| d != 0).count();
+        let _ = write!(
+            text,
+            "; at {lo:#x}+{:#x}: {set} of {} not zero:",
+            hi - lo,
+            shown.len()
+        );
+        for d in shown.iter().take(SHOWN) {
+            let _ = write!(text, " {d:08x}({:.4})", f32::from_bits(*d));
+        }
+        if shown.len() > SHOWN {
+            let _ = write!(text, " ... ({} more)", shown.len() - SHOWN);
+        }
+    }
+    text
+}
+
+/// What the capture holds of buffers, each `(resource, at, bytes)`: its
+/// contents at the start of the frame and what the CPU had changed in it by
+/// each submission, each with how many of its dwords are not zero and the
+/// dwords of the window asked for. Read from the capture alone; no device is
+/// made.
+pub fn bytes(folder: &Path, what: &[(u32, u64, u64)], line: &mut dyn FnMut(&str)) -> Result<()> {
+    let folder = find(folder)?;
+    let frame = Frame::read(&folder.join("frame.bin"))?;
+    let contents = File::open(folder.join("contents.bin"))?;
+    let deltas = File::open(folder.join("deltas.bin"))?;
+    let read = |file: &File, from: u64, len: u64| -> Result<Vec<u8>> {
+        let mut all = vec![0u8; usize::try_from(len)?];
+        if from != ZERO {
+            let mut done = 0;
+            while done < all.len() {
+                match file.seek_read(&mut all[done..], from + done as u64)? {
+                    0 => bail!("the capture's file ends inside a piece ({from:#x}+{len:#x})"),
+                    n => done += n,
+                }
+            }
+        }
+        Ok(all)
+    };
+    for &(res, at, most) in what {
+        let Some(r) = frame.resources.iter().find(|r| r.id == res) else {
+            line(&format!("#{res} is not in the capture"));
+            continue;
+        };
+        if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+            line(&format!(
+                "#{res} '{}' is a texture: --images shows what it holds",
+                r.name
+            ));
+            continue;
+        }
+        line(&format!(
+            "#{res} '{}' {:#x} bytes, {:?}, idle {}",
+            r.name, r.desc.width, r.place, r.idle
+        ));
+        for c in frame.contents.iter().filter(|c| c.res == res) {
+            let text = piece_text(&read(&contents, c.file, c.len)?, c.first, at, most);
+            line(&format!(
+                "  at the frame's start {:#x}+{:#x}: {text}",
+                c.first, c.len
+            ));
+        }
+        for (i, s) in frame.submits.iter().enumerate() {
+            for d in s.deltas.iter().filter(|d| d.res == res) {
+                let text = piece_text(&read(&deltas, d.file, d.len)?, d.at, at, most);
+                line(&format!(
+                    "  by submission {i} the CPU's side {:#x}+{:#x}: {text}",
+                    d.at, d.len
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Which textures to save, and how.
@@ -451,6 +712,298 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain<T>(kind: i32, value: &T) -> wire::Part {
+        // SAFETY: a value's own bytes, as the recorder's `plain` takes them.
+        let bytes =
+            unsafe { std::slice::from_raw_parts((&raw const *value).cast::<u8>(), size_of::<T>()) };
+        wire::Part::Plain {
+            kind,
+            data: wire::Blob(bytes.to_vec()),
+        }
+    }
+
+    #[test]
+    fn a_pipelines_state_is_named() {
+        let mut blend = D3D12_BLEND_DESC {
+            IndependentBlendEnable: true.into(),
+            ..Default::default()
+        };
+        blend.RenderTarget[0].RenderTargetWriteMask = 15;
+        blend.RenderTarget[1] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: 7,
+            ..Default::default()
+        };
+        for t in &mut blend.RenderTarget[2..] {
+            t.RenderTargetWriteMask = 15;
+        }
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            FrontCounterClockwise: true.into(),
+            DepthBias: -4,
+            SlopeScaledDepthBias: 1.5,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let op = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            StencilEnable: true.into(),
+            StencilReadMask: 0xff,
+            StencilWriteMask: 0x0f,
+            FrontFace: op,
+            BackFace: op,
+        };
+        let parts = [
+            wire::Part::Root { root: 3 },
+            plain(8, &blend),
+            plain(9, &0xffff_fff0u32),
+            plain(10, &rasterizer),
+            plain(11, &depth),
+            // Too short for its kind: left out.
+            plain(10, &0u32),
+            plain(16, &40u32),
+        ];
+        assert_eq!(
+            state_lines(&parts),
+            [
+                "  blend alpha-to-coverage false independent true",
+                "    rt1 blend true colour 5*src 1 6*dst, alpha 2*src 1 1*dst, logic false 0, mask 0x7",
+                "  sample mask 0xfffffff0",
+                "  rasterizer fill 3 cull 3 ccw true bias -4 0 1.5 clip true",
+                "  depth true write 0 func 7 stencil true read 0xff write 0xf front [1, 1, 3, 8] back [1, 1, 3, 8]",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_blend_for_all_targets_is_named_once() {
+        // Not independent: the first target's blend is every target's, and
+        // what the others hold (here nothing: write mask 0) is not read.
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 15;
+        assert_eq!(
+            state_lines(&[plain(8, &blend)]),
+            ["  blend alpha-to-coverage false independent false"]
+        );
+        blend.RenderTarget[0].RenderTargetWriteMask = 3;
+        assert_eq!(
+            state_lines(&[plain(8, &blend)]),
+            [
+                "  blend alpha-to-coverage false independent false",
+                "    rt0 blend false colour 0*src 0 0*dst, alpha 0*src 0 0*dst, logic false 0, mask 0x3",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_later_forms_of_a_pipelines_state_are_named() {
+        let rasterizer = D3D12_RASTERIZER_DESC2 {
+            FillMode: D3D12_FILL_MODE_WIREFRAME,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthBias: 0.25,
+            DepthBiasClamp: 2.0,
+            ..Default::default()
+        };
+        let op = D3D12_DEPTH_STENCILOP_DESC1 {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_ZERO,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_EQUAL,
+            StencilReadMask: 0x80,
+            StencilWriteMask: 0,
+        };
+        let depth = D3D12_DEPTH_STENCIL_DESC2 {
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+            StencilEnable: true.into(),
+            FrontFace: op,
+            BackFace: op,
+            ..Default::default()
+        };
+        let first = D3D12_RASTERIZER_DESC1 {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_FRONT,
+            FrontCounterClockwise: true.into(),
+            SlopeScaledDepthBias: -1.0,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state_lines(&[plain(27, &first), plain(28, &rasterizer), plain(26, &depth)]),
+            [
+                "  rasterizer fill 3 cull 2 ccw true bias 0 0 -1 clip true",
+                "  rasterizer fill 2 cull 1 ccw false bias 0.25 2 0 clip false",
+                "  depth false write 0 func 2 stencil true front [1, 2, 1, 3] read 0x80 write 0x0 back [1, 2, 1, 3] read 0x80 write 0x0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pieces_dwords_are_counted_and_shown() {
+        let mut all = Vec::new();
+        for d in [0u32, 1.0f32.to_bits(), 0, 7] {
+            all.extend(d.to_le_bytes());
+        }
+        // No window in the piece: the count alone.
+        assert_eq!(piece_text(&all, 0x100, 0, 0x100), "2 of 4 dwords not zero");
+        assert_eq!(
+            piece_text(&all, 0x100, 0x110, 0x80),
+            "2 of 4 dwords not zero"
+        );
+        // A window over its end, and one that starts before it.
+        assert_eq!(
+            piece_text(&all, 0x100, 0x104, 0x80),
+            "2 of 4 dwords not zero; at 0x104+0xc: 2 of 3 not zero: 3f800000(1.0000) 00000000(0.0000) 00000007(0.0000)"
+        );
+        assert_eq!(
+            piece_text(&all, 0x100, 0xf8, 0xc),
+            "2 of 4 dwords not zero; at 0x100+0x4: 0 of 1 not zero: 00000000(0.0000)"
+        );
+        // A window of bytes takes in the dwords it touches; more than are
+        // shown are counted.
+        assert!(
+            piece_text(&all, 0, 5, 2).ends_with("at 0x5+0x2: 1 of 1 not zero: 3f800000(1.0000)")
+        );
+        let long = vec![1u8; 4 * (SHOWN + 2)];
+        assert!(piece_text(&long, 0, 0, u64::MAX).ends_with(" 01010101(0.0000) ... (2 more)"));
+    }
+
+    #[test]
+    fn a_buffers_bytes_are_read_from_the_capture() {
+        use wire::{Content, Delta, Desc, Place, Resource, Submit};
+        let dir = tempfile::tempdir().unwrap();
+        let resource = |id, dimension, name: &str| Resource {
+            id,
+            place: Place::Placed { heap: 0, offset: 0 },
+            desc: Desc {
+                dimension,
+                alignment: 0,
+                width: 0x40,
+                height: 1,
+                depth: 1,
+                mips: 1,
+                format: 0,
+                samples: [1, 0],
+                layout: 1,
+                flags: 0,
+            },
+            made_in: 0,
+            clear: None,
+            state: vec![0],
+            idle: false,
+            late: false,
+            name: name.into(),
+        };
+        let frame = Frame {
+            adapter: "synthetic".into(),
+            vendor: 0,
+            device: 0,
+            notes: vec![],
+            heaps: vec![],
+            resources: vec![
+                resource(4, D3D12_RESOURCE_DIMENSION_BUFFER.0, "constants"),
+                resource(5, D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, "colour"),
+            ],
+            roots: vec![],
+            codes: vec![],
+            pipelines: vec![],
+            signatures: vec![],
+            descriptor_heaps: vec![],
+            query_heaps: vec![],
+            lists: vec![],
+            submits: vec![
+                Submit {
+                    frame: 0,
+                    lists: vec![],
+                    deltas: vec![],
+                    views: vec![],
+                },
+                Submit {
+                    frame: 0,
+                    lists: vec![],
+                    deltas: vec![
+                        Delta {
+                            res: 9,
+                            at: 0,
+                            len: 4,
+                            file: 0,
+                        },
+                        Delta {
+                            res: 4,
+                            at: 0x10,
+                            len: 8,
+                            file: 4,
+                        },
+                    ],
+                    views: vec![],
+                },
+            ],
+            contents: vec![
+                Content {
+                    res: 4,
+                    first: 0,
+                    count: 0,
+                    len: 0x10,
+                    file: 8,
+                },
+                Content {
+                    res: 4,
+                    first: 0x20,
+                    count: 0,
+                    len: 0x20,
+                    file: ZERO,
+                },
+            ],
+            presents: vec![],
+        };
+        frame.write(&dir.path().join("frame.bin")).unwrap();
+        let mut contents = vec![0xee; 8];
+        for d in [1u32, 0, 0, 2.0f32.to_bits()] {
+            contents.extend(d.to_le_bytes());
+        }
+        std::fs::write(dir.path().join("contents.bin"), contents).unwrap();
+        let mut deltas = vec![0xee; 4];
+        deltas.extend(5u32.to_le_bytes());
+        deltas.extend(0u32.to_le_bytes());
+        std::fs::write(dir.path().join("deltas.bin"), &deltas).unwrap();
+        let mut lines = Vec::new();
+        bytes(
+            dir.path(),
+            &[(4, 0xc, 0x8), (5, 0, 0x80), (6, 0, 0x80)],
+            &mut |line| lines.push(line.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            [
+                "#4 'constants' 0x40 bytes, Placed { heap: 0, offset: 0 }, idle false",
+                "  at the frame's start 0x0+0x10: 2 of 4 dwords not zero; at 0xc+0x4: 1 of 1 not zero: 40000000(2.0000)",
+                "  at the frame's start 0x20+0x20: 0 of 8 dwords not zero",
+                "  by submission 1 the CPU's side 0x10+0x8: 1 of 2 dwords not zero; at 0x10+0x4: 1 of 1 not zero: 00000005(0.0000)",
+                "#5 'colour' is a texture: --images shows what it holds",
+                "#6 is not in the capture",
+            ]
+        );
+        // A piece the file does not hold all of is said, not shown short.
+        std::fs::write(dir.path().join("deltas.bin"), &deltas[..8]).unwrap();
+        let e = bytes(dir.path(), &[(4, 0, 0x80)], &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("ends inside a piece"), "{e}");
+    }
 
     #[test]
     fn texels() {
