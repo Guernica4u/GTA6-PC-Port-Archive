@@ -2055,6 +2055,21 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Optional exact half-local wave64 lowering on RDNA hosts.
+pub fn wave32_relax() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WAVE32_RELAX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_WAVE32_RELAX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
@@ -2463,7 +2478,38 @@ impl<'a> Lower<'a> {
             // halves (`v_mbcnt`, `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or
             // lane-constant masks), nor when LDS may be shared within the console wave without
             // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64
+            // On RDNA with both wave sizes, use only the already supported
+            // exact half-local backward permute case. Never enter exchange
+            // or split-LDS emulation merely to prefer a smaller wave.
+            let relax = wave == 64
+                && host_max_wave() == 64
+                && host_rdna() != 0
+                && wave32_relax()
+                && group == 64
+                && s.lds_dwords == 0
+                && console_lanes
+                && p.blocks.len() == 1
+                && !phi_reads_mask
+                && !lane_constant_masks(p, x.st)
+                && x.st.wide.is_empty()
+                && insts().any(|i| i.name() == "ds_bpermute_b32")
+                && insts().all(|i| {
+                    let n = i.name();
+                    !reads_mask_as_data(x.st, i)
+                        && !selects_on_mask_data(x.st, i)
+                        && (n == "ds_bpermute_b32"
+                            || !(n.starts_with("ds_")
+                                || n.contains("permute")
+                                || n.starts_with("v_mbcnt")
+                                || n.contains("readlane")
+                                || n.contains("readfirstlane")
+                                || n.contains("writelane")
+                                || n == "s_barrier"
+                                || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())))
+                });
+            if relax {
+                wave = 32;
+            } else if wave == 64
                 && host_max_wave() == 32
                 && (console_lanes || one_wave && s.lds_dwords > 0)
             {

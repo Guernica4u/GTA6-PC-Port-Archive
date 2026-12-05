@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
+        if victory_shader::emit::wave32_relax() {
+            bytes.extend_from_slice(b"exact half-local wave32 experiment v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

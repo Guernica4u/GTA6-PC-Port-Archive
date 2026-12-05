@@ -329,6 +329,11 @@ VICTORY_UNIFORM_GUEST_LOADS=
 # label: Grouped memory loads
 VICTORY_CLUSTER_GUEST_LOADS=
 
+# Experimental: prefer Wave32 on AMD RDNA for proven half-local compute shaders.
+# Off by default; full-wave operations and shared memory retain Wave64.
+# label: Half-local Wave32
+VICTORY_WAVE32_RELAX=0
+
 # Keep buffer copy bounds up to date as descriptor slots change, instead of
 # folding them all again. Experimental.
 # label: Buffer bounds index

@@ -1040,6 +1040,44 @@ fn a_wave64_backward_permute_stays_within_each_32_lane_half() {
     eprintln!("ran on the hardware device: each half permuted on its own");
 }
 
+#[test]
+fn rdna_wave32_relaxation_is_exact_and_opt_in() {
+    let words = [
+        0x4A04_00FF, 0x0000_4000, // v_add_nc_u32 v2, 0x4000, v0
+        0x3602_009F, // v_and_b32 v1, 31, v0
+        0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+        0x4A02_02FF, 0x0000_0103,
+        0xDACC_000C, 0x0300_0201, // ds_bpermute_b32 v3, v1, v2 offset:12
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0xE070_1000, 0x8002_0306, // buffer_store_dword
+    ];
+    let run = |body: &[u32], threads, enabled, rdna, host_wave| {
+        let native = native_of(body, true, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let old_relax = lower::TEST_WAVE32_RELAX.replace(Some(enabled));
+        let old_rdna = lower::TEST_RDNA.replace(Some(rdna));
+        let result = lowered_sized(&native, &p, &HashSet::new(), host_wave, false);
+        lower::TEST_RDNA.set(old_rdna);
+        lower::TEST_WAVE32_RELAX.set(old_relax);
+        result.expect("lower")
+    };
+    let (base_wave, base) = run(&words, 64, false, 1, 64);
+    let (candidate_wave, candidate) = run(&words, 64, true, 1, 64);
+    let (existing_wave, existing) = run(&words, 64, false, 1, 32);
+    assert_eq!(base_wave, Some(64));
+    assert_eq!(candidate_wave, Some(32));
+    assert_eq!(existing_wave, Some(32));
+    assert_ne!(base.dxil, candidate.dxil);
+    assert_eq!(candidate.dxil, existing.dxil);
+    assert_eq!(run(&words, 64, true, 0, 64).0, Some(64));
+    assert_eq!(run(&words, 128, true, 1, 64).0, Some(64));
+
+    // The full-wave lane count must never use the relaxation.
+    let mut cross = words.to_vec();
+    cross.splice(0..0, [0xD765_0007, 0x0001_00C1]); // v_mbcnt_lo
+    assert_eq!(run(&cross, 64, true, 1, 64).0, Some(64));
+}
+
 /// EXEC is per half too: with lanes 0..39 active, lanes 32..39 read upper-half lanes 40..47,
 /// which are inactive, and get 0 although lower-half lanes 8..15 are active. Lanes 40..63
 /// keep their v3.
