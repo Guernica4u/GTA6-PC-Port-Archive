@@ -915,11 +915,15 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
             } else {
                 super::wave::sections_with_consts(p, b, &mut pre_consts)
             };
-            block.insts.iter().enumerate().any(|(i, inst)| match inst.name() {
-                "v_writelane_b32" => true,
-                "v_readlane_b32" => halves || !reads_running_lane(block, i, &sections),
-                _ => false,
-            })
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .any(|(i, inst)| match inst.name() {
+                    "v_writelane_b32" => true,
+                    "v_readlane_b32" => halves || !reads_running_lane(block, i, &sections),
+                    _ => false,
+                })
         })
         .map(|(b, _)| b)
         .collect();
