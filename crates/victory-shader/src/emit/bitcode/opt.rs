@@ -66,11 +66,13 @@ pub(crate) const WIDE: u32 = 64;
 /// every path preserves its memory. Opt in until replay timings are available.
 pub(crate) const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub(crate) const LOOP_HOIST: u32 = 256;
+/// The passes over the module.
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | LOOP_HOIST;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
 /// The established passes. WIDE and DOM_LOADS can be compared separately.
-pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | LOOP_HOIST);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -247,8 +249,86 @@ impl Module {
                 }
             }
         }
+        if passes & LOOP_HOIST != 0 {
+            self.hoist_single_block_loops();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+    }
+
+    /// First LICM stage: only a single-block loop with one dedicated
+    /// unconditional preheader. No memory, calls, wave ops, float arithmetic,
+    /// division, shifts, tagged values or control-flow changes.
+    fn hoist_single_block_loops(&mut self) {
+        if self.blocks.len() < 3 {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let mut parent = vec![usize::MAX; self.blocks.len()];
+        for (p, children) in tree.children.iter().enumerate() {
+            for &child in children {
+                parent[child] = p;
+            }
+        }
+        let mut owner = vec![usize::MAX; self.insts.len()];
+        for (b, block) in self.blocks.iter().enumerate() {
+            for &i in block.phis.iter().chain(&block.body) {
+                owner[i as usize] = b;
+            }
+        }
+        for &head in &tree.order {
+            if head == 0 || tree.preds[head].len() != 2 || !tree.preds[head].contains(&head) {
+                continue;
+            }
+            let Some(preheader) = tree.preds[head].iter().copied().find(|&p| p != head) else {
+                continue;
+            };
+            if !matches!(self.blocks[preheader].term, Some(Term::Br(to)) if to == head) {
+                continue;
+            }
+            if !matches!(self.blocks[head].term, Some(Term::CondBr(_, a, b)) if (a == head) != (b == head)) {
+                continue;
+            }
+            let mut available = vec![false; self.blocks.len()];
+            let mut p = preheader;
+            loop {
+                available[p] = true;
+                if parent[p] == usize::MAX {
+                    break;
+                }
+                p = parent[p];
+            }
+            // Do not move anything unless the unique entry dominates the loop.
+            if parent[head] != preheader {
+                continue;
+            }
+            let mut moved = Vec::new();
+            for &i in &self.blocks[head].body {
+                let inst = &self.insts[i as usize];
+                if self.tags.contains_key(&i) || self.int_bits(inst.ty).is_none() {
+                    continue;
+                }
+                if !matches!(inst.op, Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, _, _)) {
+                    continue;
+                }
+                let mut invariant = true;
+                for_each_operand(&inst.op, |v| {
+                    invariant &= match v {
+                        V::Const(c) => matches!(self.consts[c as usize].1, Const::Int(_)),
+                        V::Inst(j) => available.get(owner[j as usize]).copied().unwrap_or(false),
+                        _ => false,
+                    };
+                });
+                if invariant {
+                    moved.push(i);
+                    owner[i as usize] = preheader;
+                }
+            }
+            if !moved.is_empty() {
+                self.blocks[head].body.retain(|i| owner[*i as usize] == head);
+                self.blocks[preheader].body.extend(moved);
+            }
         }
     }
 
@@ -1365,6 +1445,39 @@ mod tests {
         m.terminate(b, Term::Ret);
         m.optimise(DEAD);
         assert_eq!(body(&m, b), 3, "the load, the add and the store");
+        m.write();
+    }
+
+    #[test]
+    fn loop_hoist_moves_only_invariant_integer_arithmetic() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let zero = m.i32(0);
+        let input = m.call(b, reads, vec![one, one]);
+        let head = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, ty);
+        let invariant = m.bin(head, Bin::Mul, input, one);
+        let chain = m.bin(head, Bin::Xor, invariant, one);
+        let variant = m.bin(head, Bin::Add, count, chain);
+        let memory = m.call(head, reads, vec![input, one]);
+        let next = m.bin(head, Bin::Add, count, one);
+        let more = m.cmp(head, pred::IULT, next, input);
+        m.call(head, writes, vec![variant, memory]);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.terminate(exit, Term::Ret);
+        let V::Inst(i) = invariant else { panic!() };
+        let V::Inst(j) = chain else { panic!() };
+        let V::Inst(k) = variant else { panic!() };
+        let V::Inst(l) = memory else { panic!() };
+        m.optimise(LOOP_HOIST);
+        assert!(m.blocks[b].body.ends_with(&[i,j]));
+        assert!(m.blocks[head].body.contains(&k));
+        assert!(m.blocks[head].body.contains(&l));
+        assert_eq!(m.blocks[head].phis.len(), 1);
         m.write();
     }
 
