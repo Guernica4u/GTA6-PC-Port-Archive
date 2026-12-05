@@ -19,6 +19,7 @@ mod prompts;
 mod run;
 mod shader;
 mod translate;
+mod verify;
 #[cfg(windows)]
 mod warm;
 
@@ -344,6 +345,19 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Audit the game dump without changing anything: the top-level archives,
+    /// a complete `pack\` folder, links that resolve, truncated (0-byte)
+    /// archives, every `.rpf`'s RPF9 header (the startup archive named), and
+    /// the dump's own `dump-manifest.log` (for information only). Prints one
+    /// line per check and fails when the game will not boot.
+    Verify {
+        /// The dump's folder (default: the configured game directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print each check's detail, and the path it concerns, too.
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -460,6 +474,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
+        Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
 }
 
