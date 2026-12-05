@@ -83,6 +83,10 @@ pub(crate) struct Staging {
     /// How many bytes of the texture's memory were mapped when a list last
     /// recorded an upload of it (0: not asked).
     expected: std::sync::atomic::AtomicU64,
+    /// When it was made, and whether its first refresh at a submission was
+    /// counted (`stats: send`).
+    made: crate::clock::Instant,
+    timed: std::sync::atomic::AtomicBool,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -2003,7 +2007,9 @@ impl Staging {
     /// ([`unchanged`], [`held_print`]).
     fn note_held(&self) {
         let (hash, print) = {
-            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            let last = crate::send_stats::lock_wait(|| {
+                self.last.lock().unwrap_or_else(|e| e.into_inner())
+            });
             (last.hash, last.print)
         };
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2025,6 +2031,21 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        if crate::send_stats::on() {
+            use crate::send_stats::{Count, add};
+            let once = self.once.load(Relaxed);
+            add(
+                if once {
+                    Count::TexStageBytes
+                } else {
+                    Count::TexOtherBytes
+                },
+                read as u64,
+            );
+            if once && !self.timed.swap(true, Relaxed) {
+                crate::send_stats::stage_to_send(self.made);
+            }
+        }
     }
 
     /// Returns the bytes of title memory read.
@@ -2769,6 +2790,8 @@ fn staging(
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
+        made: crate::clock::Instant::now(),
+        timed: std::sync::atomic::AtomicBool::new(false),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

@@ -738,6 +738,7 @@ impl Work for Job {
             Job::Present(..) => 2,
             _ => 3,
         };
+        let counted = kind == 0 && crate::send_stats::begin();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -822,6 +823,9 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
+        if counted {
+            crate::send_stats::end(began);
+        }
         let us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(us, Relaxed);
         if crate::queuestats::level() != 0 {
@@ -1176,6 +1180,7 @@ pub(super) fn line(frames: f64) {
             std::array::from_fn(|i| STOOD[i].swap(0, Relaxed) as f64 / 1000.0 / frames);
         let [sent, mapped, presented, rest]: [f64; 4] =
             std::array::from_fn(|i| WORKED[i].swap(0, Relaxed) as f64 / 1000.0 / frames);
+        crate::send_stats::line(frames, sent);
         let mut at = std::mem::take(&mut *STOOD_AT.lock().unwrap_or_else(|e| e.into_inner()));
         at.sort_unstable_by_key(|&(_, us)| std::cmp::Reverse(us));
         let top: Vec<String> = at

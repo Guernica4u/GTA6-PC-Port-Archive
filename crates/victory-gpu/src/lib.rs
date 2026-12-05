@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod send_stats;
 #[cfg(windows)]
 mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
