@@ -10,11 +10,14 @@
 //!
 //! Ported from longroad's and Darner's EXPORT SAVE / IMPORT SAVE menu.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Where a run keeps its saves, storage and the game folder (registered once
-/// by the command line at start; the overlay cannot ask the HLE modules).
+/// Where a run keeps its saves, storage and the game folder (told by the
+/// command line at start; the overlay cannot ask the HLE modules).
+#[derive(Clone)]
 pub struct Dirs {
     /// The active save profile's `saves` folder.
     pub saves: PathBuf,
@@ -24,18 +27,75 @@ pub struct Dirs {
     pub game_dir: PathBuf,
 }
 
-static DIRS: OnceLock<Dirs> = OnceLock::new();
+static DIRS: Mutex<Option<Dirs>> = Mutex::new(None);
 
 /// The `Saves` folder's name beside the game.
 pub const SAVES_SUBDIR: &str = "Saves";
 
-/// Said once by the run; later calls do nothing.
+/// The largest a single unzipped entry and a whole import may be (512 MiB,
+/// 4 GiB): a zip's header sizes are not trusted to size an allocation.
+const MAX_ENTRY_BYTES: usize = 512 << 20;
+const MAX_ALL_BYTES: usize = 4 << 30;
+
+/// Said by the run at start; a save-profile switch says it again.
 pub fn set_dirs(saves: PathBuf, storage: PathBuf, game_dir: PathBuf) {
-    let _ = DIRS.set(Dirs { saves, storage, game_dir });
+    *DIRS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Dirs {
+        saves,
+        storage,
+        game_dir,
+    });
 }
 
-fn dirs() -> Option<&'static Dirs> {
-    DIRS.get()
+/// The active save profile changed while running: only its folder moved.
+pub fn set_saves(saves: PathBuf) {
+    let mut dirs = DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dirs) = dirs.as_mut() {
+        dirs.saves = saves;
+    }
+}
+
+fn dirs() -> Option<Dirs> {
+    DIRS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// One export, pick or import at a time.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Takes the one slot, or says another is running.
+fn busy(what: &str) -> Option<Busy> {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        set_status(format!("saves: {what} is already running"));
+        return None;
+    }
+    Some(Busy)
+}
+
+/// Gives the slot back when its work ends, whatever it ended with.
+struct Busy;
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// The clock in milliseconds: two exports in the same second get their own
+/// names.
+fn stamp_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// `dir/stem.zip`, or `dir/stem-2.zip` and so on when that name is taken.
+fn zip_path(dir: &Path, stem: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}.zip"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{n}.zip"));
+        n += 1;
+    }
+    path
 }
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
@@ -61,25 +121,35 @@ fn set_found(found: Vec<(String, PathBuf)>) {
 
 /// Exports the saves in a thread and says what came of it.
 pub(crate) fn start_export() {
+    let Some(guard) = busy("an export") else {
+        return;
+    };
     if dirs().is_none() {
         set_status("saves: the run has not told where they are");
         return;
     }
     set_status("exporting the saves...");
-    std::thread::spawn(|| match export() {
-        Ok(path) => set_status(format!("exported to {}", path.display())),
-        Err(error) => set_status(format!("export failed: {error}")),
+    std::thread::spawn(move || {
+        let _guard = guard;
+        match export() {
+            Ok(path) => set_status(format!("exported to {}", path.display())),
+            Err(error) => set_status(format!("export failed: {error}")),
+        }
     });
 }
 
 /// Finds the zips to import in a thread and says how many.
 pub(crate) fn start_pick() {
+    let Some(guard) = busy("a listing of the zips") else {
+        return;
+    };
     let Some(d) = dirs() else {
         set_status("saves: the run has not told where they are");
         return;
     };
     let dir = d.game_dir.join(SAVES_SUBDIR);
     std::thread::spawn(move || {
+        let _guard = guard;
         let mut zips: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map(|entries| {
                 entries
@@ -94,7 +164,10 @@ pub(crate) fn start_pick() {
         let found: Vec<(String, PathBuf)> = zips
             .into_iter()
             .map(|p| {
-                let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let name = p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
                 (name, p)
             })
             .collect();
@@ -109,6 +182,9 @@ pub(crate) fn start_pick() {
 
 /// Imports the `index`th of [`found`] in a thread.
 pub(crate) fn start_import(index: usize) {
+    let Some(guard) = busy("an import") else {
+        return;
+    };
     let path = found().get(index).map(|(_, path)| path.clone());
     set_found(Vec::new());
     let Some(path) = path else {
@@ -116,9 +192,12 @@ pub(crate) fn start_import(index: usize) {
         return;
     };
     set_status("importing...");
-    std::thread::spawn(move || match import(&path) {
-        Ok(said) => set_status(said),
-        Err(error) => set_status(format!("import failed: {error}")),
+    std::thread::spawn(move || {
+        let _guard = guard;
+        match import(&path) {
+            Ok(said) => set_status(said),
+            Err(error) => set_status(format!("import failed: {error}")),
+        }
     });
 }
 
@@ -133,21 +212,24 @@ fn entries() -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Adds every file under `root` as `prefix/relative` entries.
+/// Adds every file under `root` as `prefix/relative` entries. A file that
+/// cannot be read fails the whole export: a zip missing a save is worse than
+/// no zip.
 fn collect(root: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{}: {error}", root.display())),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
             collect(&path, &format!("{prefix}/{name}"), out)?;
-        } else if path.is_file()
-            && let Ok(bytes) = std::fs::read(&path)
-        {
+        } else if path.is_file() {
+            let bytes =
+                std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
             out.push((format!("{prefix}/{name}"), bytes));
         }
     }
@@ -165,10 +247,7 @@ pub(crate) fn export() -> Result<PathBuf, String> {
     }
     let dir = d.game_dir.join(SAVES_SUBDIR);
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let path = dir.join(format!("revictory-saves-{stamp}.zip"));
+    let path = zip_path(&dir, &format!("revictory-saves-{}", stamp_ms()));
     export_to(&path, &files)?;
     Ok(path)
 }
@@ -243,14 +322,19 @@ pub(crate) fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         .rposition(|w| w == 0x0605_4b50u32.to_le_bytes())
         .ok_or("not a zip: no end of central directory")?;
     let read16 = |at: usize| -> Option<u16> {
-        bytes.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
     };
     let read32 = |at: usize| -> Option<u32> {
-        bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     };
     let entries = read16(eocd + 10).ok_or("not a zip: no entry count")? as usize;
     let mut at = read32(eocd + 16).ok_or("not a zip: no central directory offset")? as usize;
     let mut out = Vec::with_capacity(entries);
+    let mut total = 0usize;
     for _ in 0..entries {
         if read32(at).ok_or("not a zip: short central directory")? != 0x0201_4b50 {
             return Err("not a zip: bad central directory record".to_owned());
@@ -260,15 +344,35 @@ pub(crate) fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             return Err("the zip is encrypted".to_owned());
         }
         let method = read16(at + 10).ok_or("not a zip: short record")?;
+        let crc = read32(at + 16).ok_or("not a zip: short record")?;
         let compressed = read32(at + 20).ok_or("not a zip: short record")? as usize;
         let uncompressed = read32(at + 24).ok_or("not a zip: short record")? as usize;
         let name_len = read16(at + 28).ok_or("not a zip: short record")? as usize;
         let extra_len = read16(at + 30).ok_or("not a zip: short record")? as usize;
         let comment_len = read16(at + 32).ok_or("not a zip: short record")? as usize;
         let local = read32(at + 42).ok_or("not a zip: short record")? as usize;
-        let name = std::str::from_utf8(bytes.get(at + 46..at + 46 + name_len).ok_or("not a zip: short name")?)
-            .map_err(|_| "not a zip: a name is not UTF-8".to_owned())?
-            .to_owned();
+        let name = std::str::from_utf8(
+            bytes
+                .get(at + 46..at + 46 + name_len)
+                .ok_or("not a zip: short name")?,
+        )
+        .map_err(|_| "not a zip: a name is not UTF-8".to_owned())?
+        .to_owned();
+        at += 46 + name_len + extra_len + comment_len;
+        // Archives made by Windows' "Compress to ZIP" name their folders
+        // with a trailing slash: they hold no bytes and are not saves.
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        if uncompressed > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "a zip entry unzips to {uncompressed} bytes (the most is {MAX_ENTRY_BYTES})"
+            ));
+        }
+        total = total.saturating_add(uncompressed);
+        if total > MAX_ALL_BYTES {
+            return Err("the zip unzips to more than 4 GiB".to_owned());
+        }
         // Local header: find the data after its own name and extra.
         let local_name = read16(local + 26).ok_or("not a zip: short local header")? as usize;
         let local_extra = read16(local + 28).ok_or("not a zip: short local header")? as usize;
@@ -277,12 +381,21 @@ pub(crate) fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             .get(data_at..data_at + compressed)
             .ok_or("not a zip: short data")?;
         let unpacked = match method {
-            0 => data.to_vec(),
+            0 => {
+                if compressed != uncompressed {
+                    return Err(format!(
+                        "the zip entry {name} says two sizes for stored bytes"
+                    ));
+                }
+                data.to_vec()
+            }
             8 => inflate(data, uncompressed)?,
             other => return Err(format!("a zip entry with method {other}")),
         };
+        if crc32(&unpacked) != crc {
+            return Err(format!("the zip entry {name} does not match its checksum"));
+        }
         out.push((name, unpacked));
-        at += 46 + name_len + extra_len + comment_len;
     }
     Ok(out)
 }
@@ -294,7 +407,11 @@ fn inflate(data: &[u8], want: usize) -> Result<Vec<u8>, String> {
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
     loop {
         let status = state
-            .decompress(&data[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
+            .decompress(
+                &data[in_pos..],
+                &mut out[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            )
             .map_err(|rc| format!("a zip entry does not inflate: {rc:?}"))?;
         let next_in = state.total_in() as usize;
         let next_out = state.total_out() as usize;
@@ -316,17 +433,33 @@ fn inflate(data: &[u8], want: usize) -> Result<Vec<u8>, String> {
 
 /// Where an entry of a zip goes: the `saves` or `storage` root, then the rest
 /// of its name (a leading title-id folder from another fork is skipped).
+///
+/// Only plain names are taken (`Component::Normal`): no drive prefix, no root,
+/// no `..` — a zip from anywhere must not write outside the two folders.
 fn place(name: &str) -> Option<(Root, PathBuf)> {
+    let name = name.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
-    for part in name.split(['/', '\\']) {
-        match part {
-            "" | "." => continue,
-            ".." => return None,
-            part => parts.push(part),
+    for component in Path::new(&name).components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str()?;
+                if part.contains(':') {
+                    return None;
+                }
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    let index = parts.iter().position(|p| *p == "saves" || *p == "storage")?;
-    let root = if parts[index] == "saves" { Root::Saves } else { Root::Storage };
+    let index = parts
+        .iter()
+        .position(|p| *p == "saves" || *p == "storage")?;
+    let root = if parts[index] == "saves" {
+        Root::Saves
+    } else {
+        Root::Storage
+    };
     if index + 1 >= parts.len() {
         return None;
     }
@@ -348,6 +481,9 @@ pub(crate) fn import(path: &Path) -> Result<String, String> {
     let files = unzip(&bytes)?;
     let mut places = Vec::new();
     for (name, data) in files {
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
         match place(&name) {
             Some((kind, rel)) => places.push((kind, rel, data)),
             None => return Err(format!("the zip has an entry that is not a save: {name}")),
@@ -360,12 +496,10 @@ pub(crate) fn import(path: &Path) -> Result<String, String> {
     if let Ok(current) = entries()
         && !current.is_empty()
     {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let dir = d.game_dir.join(SAVES_SUBDIR);
         std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        export_to(&dir.join(format!("backup-before-import-{stamp}.zip")), &current)?;
+        let backup = zip_path(&dir, &format!("backup-before-import-{}", stamp_ms()));
+        export_to(&backup, &current)?;
     }
     let mut count = 0;
     for (kind, rel, data) in places {
@@ -375,12 +509,15 @@ pub(crate) fn import(path: &Path) -> Result<String, String> {
         };
         let target = root.join(&rel);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
         std::fs::write(&target, data).map_err(|error| format!("{}: {error}", target.display()))?;
         count += 1;
     }
-    Ok(format!("imported {count} files; takes effect at the next start"))
+    Ok(format!(
+        "imported {count} files; takes effect at the next start"
+    ))
 }
 
 /// The CRC-32 the zip format uses.
@@ -391,7 +528,11 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
         for (i, slot) in table.iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             *slot = c;
         }
@@ -411,10 +552,10 @@ mod tests {
     /// Raw DEFLATE of `ReVIctory save export/import test payload, hello hello
     /// hello` (60 bytes), made with zlib's `compressobj(6, DEFLATED, -15)`.
     const DEFLATED: &[u8] = &[
-        0x0b, 0x4a, 0x0d, 0xf3, 0x4c, 0x2e, 0xc9, 0x2f, 0xaa, 0x54, 0x28, 0x4e, 0x2c, 0x4b,
-        0x55, 0x48, 0xad, 0x28, 0xc8, 0x2f, 0x2a, 0xd1, 0xcf, 0xcc, 0x05, 0x51, 0x0a, 0x25,
-        0xa9, 0xc5, 0x25, 0x0a, 0x05, 0x89, 0x95, 0x39, 0xf9, 0x89, 0x29, 0x3a, 0x0a, 0x19,
-        0xa9, 0x39, 0x39, 0xf9, 0xc8, 0x24, 0x00,
+        0x0b, 0x4a, 0x0d, 0xf3, 0x4c, 0x2e, 0xc9, 0x2f, 0xaa, 0x54, 0x28, 0x4e, 0x2c, 0x4b, 0x55,
+        0x48, 0xad, 0x28, 0xc8, 0x2f, 0x2a, 0xd1, 0xcf, 0xcc, 0x05, 0x51, 0x0a, 0x25, 0xa9, 0xc5,
+        0x25, 0x0a, 0x05, 0x89, 0x95, 0x39, 0xf9, 0x89, 0x29, 0x3a, 0x0a, 0x19, 0xa9, 0x39, 0x39,
+        0xf9, 0xc8, 0x24, 0x00,
     ];
     const PLAIN: &[u8] = b"ReVIctory save export/import test payload, hello hello hello";
 
@@ -427,7 +568,10 @@ mod tests {
     #[test]
     fn a_written_zip_reads_back_the_same_files() {
         let files = vec![
-            ("saves/0009000000000001/player~abc".to_owned(), b"save bytes".to_vec()),
+            (
+                "saves/0009000000000001/player~abc".to_owned(),
+                b"save bytes".to_vec(),
+            ),
             ("storage/settings.bin".to_owned(), PLAIN.to_vec()),
         ];
         let zipped = zip(&files);
@@ -466,26 +610,78 @@ mod tests {
         zipped.extend_from_slice(&central.to_le_bytes());
         zipped.extend_from_slice(&local_end.to_le_bytes());
         zipped.extend_from_slice(&0u16.to_le_bytes());
-        assert_eq!(unzip(&zipped).unwrap(), vec![("saves/test".to_owned(), PLAIN.to_vec())]);
+        assert_eq!(
+            unzip(&zipped).unwrap(),
+            vec![("saves/test".to_owned(), PLAIN.to_vec())]
+        );
     }
 
     #[test]
     fn a_name_below_saves_or_storage_goes_into_it_and_a_title_folder_is_skipped() {
-        assert_eq!(place("saves/a/b"), Some((Root::Saves, PathBuf::from("a/b"))));
-        assert_eq!(place("7952987A/saves/a"), Some((Root::Saves, PathBuf::from("a"))));
-        assert_eq!(place("storage/x"), Some((Root::Storage, PathBuf::from("x"))));
+        assert_eq!(
+            place("saves/a/b"),
+            Some((Root::Saves, PathBuf::from("a/b")))
+        );
+        assert_eq!(
+            place("7952987A/saves/a"),
+            Some((Root::Saves, PathBuf::from("a")))
+        );
+        assert_eq!(
+            place("storage/x"),
+            Some((Root::Storage, PathBuf::from("x")))
+        );
+        assert_eq!(place("./saves/a"), Some((Root::Saves, PathBuf::from("a"))));
         assert_eq!(place("saves"), None);
         assert_eq!(place("../evil"), None);
         assert_eq!(place("saves/../evil"), None);
         assert_eq!(place("other/file"), None);
-        assert_eq!(place("/saves/abs"), Some((Root::Saves, PathBuf::from("abs"))));
+    }
+
+    #[test]
+    fn no_name_can_escape_its_folder() {
+        // A root, a drive prefix, a drive-relative name or a colon (invalid
+        // on Windows) is refused rather than joined under the saves folder.
+        assert_eq!(place("/saves/abs"), None);
+        assert_eq!(place("saves/C:/x"), None);
+        assert_eq!(place("C:/saves/x"), None);
+        assert_eq!(place(r"C:\saves\x"), None);
+        assert_eq!(place("saves/with:colon"), None);
+        assert_eq!(place(r"saves\..\evil"), None);
+        assert_eq!(place(r"..\evil"), None);
+    }
+
+    #[test]
+    fn a_zips_folder_entries_are_skipped() {
+        let zipped = zip(&[
+            ("saves/".to_owned(), Vec::new()),
+            ("saves/0009000000000001/".to_owned(), Vec::new()),
+            ("7952987A/saves/x".to_owned(), b"x".to_vec()),
+            ("storage/".to_owned(), Vec::new()),
+        ]);
+        let files = unzip(&zipped).unwrap();
+        assert_eq!(files, vec![("7952987A/saves/x".to_owned(), b"x".to_vec())]);
+    }
+
+    #[test]
+    fn a_checksum_that_does_not_match_is_refused() {
+        let mut zipped = zip(&[("saves/x".to_owned(), b"hello".to_vec())]);
+        let at = zipped.windows(5).position(|w| w == b"hello").unwrap();
+        zipped[at] ^= 0x5a;
+        let error = unzip(&zipped).unwrap_err();
+        assert!(error.contains("checksum"), "{error}");
     }
 
     #[test]
     fn another_forks_zip_is_placed_by_its_saves_folder() {
-        let zipped = zip(&[("7952987A/saves/0009000000000001/s".to_owned(), b"x".to_vec())]);
+        let zipped = zip(&[(
+            "7952987A/saves/0009000000000001/s".to_owned(),
+            b"x".to_vec(),
+        )]);
         let files = unzip(&zipped).unwrap();
         assert_eq!(files.len(), 1);
-        assert_eq!(place(&files[0].0), Some((Root::Saves, PathBuf::from("0009000000000001/s"))));
+        assert_eq!(
+            place(&files[0].0),
+            Some((Root::Saves, PathBuf::from("0009000000000001/s")))
+        );
     }
 }

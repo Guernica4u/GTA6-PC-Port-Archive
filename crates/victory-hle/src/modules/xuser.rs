@@ -207,6 +207,8 @@ fn activate_profile(title_data_dir: &Path, profile_name: &str) -> Handle {
     }
     cur.save_profile = name.clone();
     runtime::set_title(cur);
+    #[cfg(windows)]
+    crate::set_active_save_profile(title_data_dir, &name);
     profiles::persist_active_to_launcher(&name);
     tracing::info!(
         profile = %chosen.name,
