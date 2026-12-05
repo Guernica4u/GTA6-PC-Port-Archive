@@ -3343,6 +3343,21 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_region_cache_never_crosses_a_private_replacement() {
+        let at = placeholder(3);
+        private_at(at + BLOCK, PAGE_READWRITE);
+        let first = at / BLOCK;
+        let old = placeholder_region_walk(first, first + 3, false);
+        let new = placeholder_region_walk(first, first + 3, true);
+        assert_eq!(old.0, [true, false, true]);
+        assert_eq!(new.0, old.0);
+        for block in 0..3 {
+            // SAFETY: the three separately reserved allocations.
+            assert_ne!(unsafe { VirtualFree((at + block * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
     #[ignore = "native Windows syscall timing"]
     fn placeholder_region_cache_benchmark() {
         use windows_sys::Win32::System::Memory::{MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
