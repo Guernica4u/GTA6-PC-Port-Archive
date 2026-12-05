@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
+    AUDIO_GAINS, CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
     thread_counts, threads_for,
 };
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -230,6 +230,7 @@ enum What {
     Prepare,
     Prompts,
     PhoneYoutube,
+    AudioGain,
     Shaders,
     Warm,
     WarmAll,
@@ -286,7 +287,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 58] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -343,11 +344,12 @@ const WIDGETS: [Widget; 57] = [
     Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 166, 418, 44] },
     Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 418, 46] },
     Widget { what: What::PhoneYoutube, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Phone web apps", help: "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default.", at: [698, 218, 418, 46] },
-    button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 452, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
-    button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 452, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
-    button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
-    button(What::ClearCaches, Scope::Settings(SettingsSub::Game), "CLEAR CACHES", [260, 500, 274, 40], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
-    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [551, 500, 274, 40], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    Widget { what: What::AudioGain, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Audio boost", help: "Makes all of the game's sound louder than its own maximum. High boosts can distort loud sounds (VICTORY_AUDIO_GAIN).", at: [260, 270, 418, 46] },
+    button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 466, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
+    button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 466, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
+    button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 466, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
+    button(What::ClearCaches, Scope::Settings(SettingsSub::Game), "CLEAR CACHES", [260, 514, 274, 40], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [551, 514, 274, 40], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Profiles tab ---
     button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
     button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
@@ -625,6 +627,10 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             let names: Vec<String> = PROMPT_STYLES.iter().map(|(_, label)| (*label).to_owned()).collect();
             (names, c.prompts.min(PROMPT_STYLES.len() - 1))
         }
+        What::AudioGain => {
+            let names: Vec<String> = AUDIO_GAINS.iter().map(|(_, label)| (*label).to_owned()).collect();
+            (names, c.audio_gain.min(AUDIO_GAINS.len() - 1))
+        }
         What::HomeProfile => {
             if save_profiles.is_empty() {
                 return (vec!["Default (Player)".to_owned()], 0);
@@ -720,6 +726,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
+        What::AudioGain => c.audio_gain = at.min(AUDIO_GAINS.len() - 1),
         What::HomeProfile => {
             if let Some(p) = save_profiles.get(at) {
                 c.save_profile = if p.is_default { String::new() } else { p.name.clone() };
@@ -1682,6 +1689,10 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             };
             ("ICONS", val.into(), col)
         }
+        What::AudioGain => match AUDIO_GAINS.get(s.choices.audio_gain) {
+            Some(&(key, _)) if !key.is_empty() => ("GAIN", format!("VICTORY_AUDIO_GAIN={key}"), GOOD),
+            _ => ("GAIN", "Game's own volume (default)".into(), DIM),
+        },
         What::ToolsPagefile => (
             "ACTIVE",
             format!("{} / 32 GB+ rec.", s.pagefile.live_gb_text()),
@@ -1836,10 +1847,10 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.slate_panel([260, 116, 732, 38], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
 
             // Shaders & Pipeline Cache section.
-            c.line_argb(260, 276, 1116, 276, 1.0, HAIRLINE_ARGB);
-            c.text("SHADERS & PIPELINE CACHE", [260, 286, 340, 20], 12, 700, ACCENT, LINE);
+            c.line_argb(260, 324, 1116, 324, 1.0, HAIRLINE_ARGB);
+            c.text("SHADERS & PIPELINE CACHE", [260, 332, 340, 20], 12, 700, ACCENT, LINE);
             let (csum, ccol) = cache_summary(s.cache);
-            c.text(&csum, [610, 286, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
+            c.text(&csum, [610, 332, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
 
             let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col) = match s.cache {
                 CacheHealth::Checking => ("Checking...".into(), "Inspecting cache fingerprint".into(), SUBTEXT, "Checking...".into(), "Counting recorded pipelines".into(), SUBTEXT),
@@ -1862,17 +1873,17 @@ fn draw_settings(c: &Canvas, s: &State) {
                     (sv, ss, sc, pv, ps, pc)
                 }
             };
-            let box_l = [260, 316, 418, 122];
-            let box_r = [698, 316, 418, 122];
+            let box_l = [260, 360, 418, 94];
+            let box_r = [698, 360, 418, 94];
             for (bx, title, val, sub, col) in [
                 (box_l, "TRANSLATED SHADERS", sh_val, sh_sub, sh_col),
                 (box_r, "USED PIPELINES", pl_val, pl_sub, pl_col),
             ] {
                 c.slate_panel(bx, PANEL_BG_ARGB, HAIRLINE_ARGB);
                 c.fill_rect_argb([bx[0], bx[1], 2, bx[3]], 0xff00_0000 | col);
-                c.text(title, [bx[0] + 18, bx[1] + 18, bx[2] - 32, 16], 10, 700, DIM, LINE);
-                c.text(&val, [bx[0] + 18, bx[1] + 46, bx[2] - 32, 26], 16, 700, col, LINE);
-                c.text(&sub, [bx[0] + 18, bx[1] + 84, bx[2] - 32, 20], 12, 400, SUBTEXT, LINE);
+                c.text(title, [bx[0] + 18, bx[1] + 12, bx[2] - 32, 16], 10, 700, DIM, LINE);
+                c.text(&val, [bx[0] + 18, bx[1] + 34, bx[2] - 32, 26], 16, 700, col, LINE);
+                c.text(&sub, [bx[0] + 18, bx[1] + 64, bx[2] - 32, 20], 12, 400, SUBTEXT, LINE);
             }
         }
     }
@@ -3118,6 +3129,7 @@ fn act(window: HWND, what: What) {
                     adapter: cur.adapter,
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
+                    audio_gain: cur.audio_gain,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -3859,6 +3871,7 @@ mod tests {
             What::Inplace,
             What::Threads,
             What::Prompts,
+            What::AudioGain,
         ] {
             let all = values(what, &c).0.len();
             for at in 0..all {
