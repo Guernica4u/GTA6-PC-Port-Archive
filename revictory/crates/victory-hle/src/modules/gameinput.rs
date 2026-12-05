@@ -125,11 +125,12 @@ const GTA_BUTTONS: [(u8, u32); 26] = [
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`) is active and the
-/// cursor should be hidden inside the client area.
+/// Returns true while GTA mouse-look lock (`~` / `F2`) or Free-Cam flight mouse
+/// aim is active and the cursor should be hidden inside the client area.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
+        || (victory_gpu::overlay::feed::freecam_enabled() && !victory_gpu::overlay::feed::menu_open())
 }
 
 /// Whether the overlay's menu has the keyboard and the mouse
@@ -1554,6 +1555,15 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
+            // While Free-Cam owns mouse look (menu closed), pause GTA mouse-look
+            // recentering so the two never race on `SetCursorPos` and mouse motion
+            // does not also rotate the player character.
+            if victory_gpu::overlay::feed::freecam_enabled() && !victory_gpu::overlay::feed::menu_open() {
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
+                self.just_locked = self.mouse_locked;
+                return PadState::default();
+            }
             if !gta_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();

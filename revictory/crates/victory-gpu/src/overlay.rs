@@ -121,11 +121,23 @@ pub(crate) fn menu_open() -> bool {
     enabled() && MENU.load(Relaxed)
 }
 
-/// Whether the menu or in-game Account Picker has the keyboard and the mouse:
-/// the title must not get them (its window's input messages and the emulated
-/// GameInput's readings).
-pub fn captured() -> bool {
+/// Whether the F1 menu or Account Picker is open and wants pointer/text interaction.
+pub(crate) fn overlay_active() -> bool {
     MENU.load(Relaxed) || picker::is_open()
+}
+
+/// Whether the menu or in-game Account Picker blocks keyboard/controller input
+/// from reaching the title (its window's input messages and the emulated
+/// GameInput's readings). When `VICTORY_MENU_PASSTHROUGH` is enabled, input
+/// passes through to the game unless a menu text box has keyboard focus.
+pub fn captured() -> bool {
+    if picker::is_open() {
+        return true;
+    }
+    if !MENU.load(Relaxed) {
+        return false;
+    }
+    !crate::live::MENU_PASSTHROUGH.get() || ui::wants_keyboard()
 }
 
 /// Sets the F3 HUD visibility and persists it to `overlay.txt` across restarts.
@@ -148,7 +160,8 @@ pub(crate) fn set_menu(open: bool) {
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;
     }
-    tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse");
+    feed::set_menu_open(captured());
+    tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse unless pass-through is on");
     input::menu_changed(open);
 }
 

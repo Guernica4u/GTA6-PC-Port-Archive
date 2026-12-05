@@ -560,13 +560,16 @@ impl HostPipeline {
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
-                    // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // table of strides, the directory and VA table of title
+                    // memory by address, its fault notes, and the AMD HW BVH
+                    // shader extension magic UAV.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
+                            || slot == victory_shader::emit::SLOT_AMD_EXT
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_MEMORY_VAS
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -600,13 +603,18 @@ impl HostPipeline {
                         });
                         continue;
                     }
+                    let (shader_register, register_space) = if uav && slot == victory_shader::emit::SLOT_AMD_EXT {
+                        (0, victory_shader::emit::AMD_EXT_SPACE)
+                    } else {
+                        (u32::from(slot), ROOT_CBV_SPACE)
+                    };
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
+                                ShaderRegister: shader_register,
+                                RegisterSpace: register_space,
                                 Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },
