@@ -24,6 +24,21 @@ use crate::overlay::{self as overlay, input};
 /// How often the numbers are taken.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// Asks the title to shut down as its own window's close menu does: a
+/// `WM_SYSCOMMAND` with `SC_CLOSE` on our window, which `lifecycle` turns
+/// into the title's own shutdown — its saves and the pipeline cache — and
+/// ends the process with the run's exit code (the launcher starts the game
+/// again when that is [`victory_core::restart::AGAIN`]).
+fn close_title_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let window = crate::overlay::input::window();
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: a message posted to our own window; no memory is passed.
+    unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
+}
+
 /// Private committed bytes of the current process.
 /// This process's `(working_set_bytes, private_commit_bytes)`.
 fn process_memory() -> (u64, u64) {
@@ -84,18 +99,19 @@ fn gpu_info(host: &Host) -> (String, Option<u64>) {
     .clone()
 }
 
-/// System RAM: `(used_phys, total_phys, used_commit, total_commit)` in bytes.
-fn system_memory() -> (u64, u64, u64) {
+/// System RAM: `(total_phys, avail_phys, used_commit, total_commit)` in bytes.
+fn system_memory() -> (u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain sized query.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: as above.
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     (
         m.ullTotalPhys,
+        m.ullAvailPhys,
         m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
         m.ullTotalPageFile,
     )
@@ -105,7 +121,11 @@ fn system_memory() -> (u64, u64, u64) {
 #[derive(Default)]
 struct CpuMeter {
     prev: Vec<(i64, i64)>,
+    /// The game process's busy time (kernel + user, 100 ns).
+    prev_proc: Option<i64>,
     total_pct: f32,
+    /// The game process's share of the processor (percent).
+    proc_pct: f32,
     cores_pct: Vec<f32>,
 }
 
@@ -151,6 +171,7 @@ impl CpuMeter {
             return;
         }
         let now: Vec<(i64, i64)> = buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)).collect();
+        let mut total_span = 0i64;
         if self.prev.len() == count {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
@@ -158,10 +179,30 @@ impl CpuMeter {
                 let busy = busy_pct(before, after);
                 self.cores_pct.push(busy);
                 sum += busy;
+                total_span = total_span.saturating_add((after.1 - before.1).max(0));
             }
             self.total_pct = sum / count as f32;
         }
         self.prev = now;
+        // The game's own share of total processor capacity across all logical
+        // CPUs (`GetProcessTimes` kernel + user 100 ns ticks over `total_span`).
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        // SAFETY: four plain FILETIMEs, filled by the call.
+        let mut times: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        // SAFETY: our own process and sized outputs.
+        let got = unsafe { GetProcessTimes(GetCurrentProcess(), &mut times[0], &mut times[1], &mut times[2], &mut times[3]) };
+        if got != 0 {
+            let ticks = |t: FILETIME| (i64::from(t.dwHighDateTime) << 32) | i64::from(t.dwLowDateTime);
+            let busy = ticks(times[2]) + ticks(times[3]);
+            if let Some(before_busy) = self.prev_proc
+                && total_span > 0
+            {
+                let delta = (busy - before_busy).clamp(0, total_span);
+                self.proc_pct = (delta as f32 * 100.0 / total_span as f32).clamp(0.0, 100.0);
+            }
+            self.prev_proc = Some(busy);
+        }
     }
 }
 
@@ -567,7 +608,7 @@ impl Panel {
         let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
         let (ram_used, commit) = process_memory();
-        let (ram_total, commit_used, commit_total) = system_memory();
+        let (ram_total, ram_free, commit_used, commit_total) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
         let (counts, paths) = crate::pipeline::library_counts();
         let made = [counts[0], counts[1], counts[2]];
@@ -592,6 +633,7 @@ impl Panel {
         s.gpu_name = gpu_name;
         s.cpu_name = cpu_name().to_owned();
         s.cpu_pct = self.cpu.total_pct;
+        s.cpu_game_pct = self.cpu.proc_pct;
         s.cores_pct.clone_from(&self.cpu.cores_pct);
         s.vram_local = local.map(|v| (v.CurrentUsage, v.Budget));
         s.vram_reserved = local.map(|v| v.CurrentReservation);
@@ -606,7 +648,8 @@ impl Panel {
             Some((total, top))
         });
         s.commit = commit;
-        (s.ram_used, s.ram_total, s.commit_used, s.commit_total) = (ram_used, ram_total, commit_used, commit_total);
+        (s.ram_used, s.ram_total, s.ram_free, s.commit_used, s.commit_total) =
+            (ram_used, ram_total, ram_free, commit_used, commit_total);
         s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);
         s.texture_uploads = (load(&crate::draw::HEAP_TEXTURES), load(&crate::draw::HEAP_TEXTURE_BYTES));
         s.pipelines_making = crate::pipeline::making();
@@ -847,6 +890,11 @@ impl Panel {
     /// Does what the menu asked for.
     fn act(&self, host: &Host, action: Action) {
         match action {
+            Action::Quit => close_title_window(),
+            Action::Restart => {
+                victory_core::restart::request();
+                close_title_window();
+            }
             Action::DumpCounters => {
                 let s = &self.stats;
                 let t = s.translators.unwrap_or_default();

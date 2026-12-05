@@ -252,6 +252,8 @@ pub(crate) struct Stats {
     pub(crate) gpu_name: String,
     pub(crate) cpu_name: String,
     pub(crate) cpu_pct: f32,
+    /// The game process's own share of the processor (percent).
+    pub(crate) cpu_game_pct: f32,
     pub(crate) cores_pct: Vec<f32>,
     /// Bytes. A failed query is `None`, not 0.
     pub(crate) vram_local: Option<(u64, u64)>,
@@ -266,6 +268,8 @@ pub(crate) struct Stats {
     /// Game process physical RAM in use (working set) and total installed RAM.
     pub(crate) ram_used: u64,
     pub(crate) ram_total: u64,
+    /// The PC's free physical RAM, in bytes.
+    pub(crate) ram_free: u64,
     pub(crate) commit_used: u64,
     pub(crate) commit_total: u64,
     pub(crate) translators: Option<Translators>,
@@ -315,6 +319,10 @@ pub(crate) enum Action {
     SavePipelines,
     /// A frame recorded (`VICTORY_RECORD`'s trigger file).
     Record,
+    /// Close the title's window, letting its own shutdown run.
+    Quit,
+    /// The same, then a new run (the exit code tells the launcher).
+    Restart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1059,6 +1067,10 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
                                 .color(if t.late_lists >= 1.0 { AMBER } else { DIM }),
                         );
                     }
+                    for message in memory_warnings(stats) {
+                        sep(ui);
+                        ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
+                    }
                 }
                 if stats.pipelines_making > 0 {
                     sep(ui);
@@ -1070,6 +1082,67 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
     ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
 }
 
+/// Warnings the F3 card shows in red: the card's memory over its budget
+/// (some of it went to the PC's RAM), the PC's RAM almost full, and other
+/// programs taking much of the processor. Ported from sixmoon's F3 panel.
+fn memory_warnings(s: &Stats) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((used, budget)) = s.vram_local
+        && used > budget
+    {
+        out.push(format!("Card full: {:.1} GB went to the RAM", gib(used - budget)));
+    }
+    if s.ram_total > 0 {
+        let free = gib(s.ram_free);
+        let commit_low = s.commit_total > 0 && gib(s.commit_total.saturating_sub(s.commit_used)) < 2.0;
+        if free < 1.5 || commit_low {
+            out.push("RAM almost full: Windows uses the disk".to_owned());
+        }
+    }
+    let others = s.cpu_pct - s.cpu_game_pct;
+    if s.cpu_pct >= 95.0 && others >= 15.0 {
+        out.push(format!("Other programs: {others:.0}% of the processor"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::{Stats, memory_warnings};
+
+    #[test]
+    fn the_card_over_its_budget_is_named() {
+        let s = Stats { vram_local: Some((10 << 30, 9 << 30)), ..Stats::default() };
+        assert_eq!(memory_warnings(&s), ["Card full: 1.0 GB went to the RAM"]);
+        let s = Stats { vram_local: Some((8 << 30, 9 << 30)), ..Stats::default() };
+        assert!(memory_warnings(&s).is_empty());
+    }
+
+    #[test]
+    fn low_free_ram_or_commit_is_named_once() {
+        let s = Stats { ram_total: 32 << 30, ram_free: 1 << 30, ..Stats::default() };
+        assert_eq!(memory_warnings(&s), ["RAM almost full: Windows uses the disk"]);
+        let s = Stats {
+            ram_total: 32 << 30,
+            ram_free: 8 << 30,
+            commit_used: 31 << 30,
+            commit_total: 32 << 30,
+            ..Stats::default()
+        };
+        assert_eq!(memory_warnings(&s), ["RAM almost full: Windows uses the disk"]);
+        let s = Stats { ram_total: 32 << 30, ram_free: 8 << 30, commit_total: 32 << 30, ..Stats::default() };
+        assert!(memory_warnings(&s).is_empty());
+    }
+
+    #[test]
+    fn other_programs_taking_the_processor_are_named() {
+        let s = Stats { cpu_pct: 99.0, cpu_game_pct: 50.0, ..Stats::default() };
+        assert_eq!(memory_warnings(&s), ["Other programs: 49% of the processor"]);
+        // A game using the processor itself is no warning.
+        let s = Stats { cpu_pct: 99.0, cpu_game_pct: 95.0, ..Stats::default() };
+        assert!(memory_warnings(&s).is_empty());
+    }
+}
 /// Layout B: Telemetry Card — sharp Tactical Slate vertical card with 3px left amber stripe.
 fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
     let bg = rgba_f(11, 12, 15, opacity);
@@ -1133,6 +1206,9 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
                 kv(ui, "Submit", format!("{:.1} ms", stats.submit_ms), if stats.submit_ms > 30.0 { AMBER } else { SUBTEXT });
                 if let Some(t) = stats.translators {
                     kv(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { SUBTEXT });
+                }
+                for message in memory_warnings(stats) {
+                    ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
                 }
             }
             if stats.pipelines_making > 0 {
@@ -2976,6 +3052,14 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             body_ui.horizontal(|ui| {
                 let cap_badge = short_fps_cap_badge(crate::live::FRAME_INTERVAL_SET.get(), crate::live::FRAME_INTERVAL_MS.get());
                 ui.label(RichText::new(format!("{cap_badge} · F1/ESC close · Q/E tabs")).size(10.0).monospace().color(DIM));
+                ui.add_space(8.0);
+                // Leave the game through its own shutdown, as its own menu does.
+                if chip_button(ui, "Quit game", false, true).clicked() {
+                    actions.push(Action::Quit);
+                }
+                if chip_button(ui, "Restart game", false, true).clicked() {
+                    actions.push(Action::Restart);
+                }
 
                 if state.tab == Tab::Graphics {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

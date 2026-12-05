@@ -3778,6 +3778,7 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut placed_clamp: Option<(u64, u32)> = None;
             let slot_handle = heap.handle(index);
             let slot_view = slot_handle.and_then(crate::descriptor::view);
             if let Some(View::Placed(false, resource, desc)) = &slot_view {
@@ -3822,6 +3823,25 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                    if crate::resource::partly_clamp() {
+                        // Show the first level whose memory is all there: the
+                        // rest reads as black until it arrives.
+                        let whole = crate::resource::first_whole_level(resource, first, mapped);
+                        placed_clamp = Some((address, whole));
+                        if let Some(texture) = crate::resource::placed_known(address, resource)
+                            && crate::resource::show_whole_from(texture, whole)
+                        {
+                            crate::descriptor::host::levels_changed(address);
+                        }
+                    }
+                } else {
+                    placed_clamp = Some((address, 0));
+                    if let Some(texture) = crate::resource::placed_known(address, resource)
+                        && crate::resource::show_whole_from(texture, 0)
+                    {
+                        // Whole again: remake slots so views show all levels.
+                        crate::descriptor::host::levels_changed(address);
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3933,6 +3953,12 @@ impl State {
                     continue;
                 }
             };
+            if placed.is_some()
+                && let Some((address, target)) = placed_clamp
+                && crate::resource::show_whole_from(resource, target)
+            {
+                crate::descriptor::host::levels_changed(address);
+            }
             let texture = crate::resource::host_resource(resource);
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {

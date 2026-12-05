@@ -147,9 +147,9 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_native_fp16, host_nvidia, host_settings, legacy_mul_key, mesh_split_on, nvidia_mode,
-    parse_nvidia_mode, quad_guard_key, quad_guard_on, set_host_max_wave, set_host_native_fp16,
-    set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    hdr_clamp_on, host_native_fp16, host_nvidia, host_settings, lds_bounds_on, legacy_mul_key,
+    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
+    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

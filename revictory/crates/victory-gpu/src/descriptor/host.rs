@@ -8366,9 +8366,13 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                // Levels on demand (`crate::tiles`) and partly mapped placed
+                // textures (`VICTORY_PARTLY_CLAMP`): clamp to whichever starts
+                // at a coarser level so unmapped levels do not read as black.
+                let first = crate::resource::first_shown(resource)
+                    .unwrap_or(0)
+                    .max(crate::resource::partly_shown(resource));
+                if first > 0 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
