@@ -493,9 +493,10 @@ pub(crate) fn import(path: &Path) -> Result<String, String> {
         return Err("the zip has no saves in it".to_owned());
     }
     // The current saves first, so an import that goes wrong loses nothing.
-    if let Ok(current) = entries()
-        && !current.is_empty()
-    {
+    // A listing that fails (a locked or unreadable file) must refuse the
+    // import: going on would overwrite saves with no backup-before-import.
+    let current = entries()?;
+    if !current.is_empty() {
         let dir = d.game_dir.join(SAVES_SUBDIR);
         std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         let backup = zip_path(&dir, &format!("backup-before-import-{}", stamp_ms()));
@@ -660,6 +661,33 @@ mod tests {
         ]);
         let files = unzip(&zipped).unwrap();
         assert_eq!(files, vec![("7952987A/saves/x".to_owned(), b"x".to_vec())]);
+    }
+
+    #[test]
+    fn an_import_that_cannot_read_the_current_saves_stops_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        std::fs::create_dir(&saves).unwrap();
+        std::fs::write(saves.join("old-save"), b"old").unwrap();
+        // A storage path that is a file, not a folder: listing the saves for
+        // the backup-before-import fails, as a locked file would.
+        let storage = dir.path().join("storage-is-a-file");
+        std::fs::write(&storage, b"not a folder").unwrap();
+        let zip_path = dir.path().join("import.zip");
+        let zipped = zip(&[("saves/new-save".to_owned(), b"new".to_vec())]);
+        std::fs::write(&zip_path, zipped).unwrap();
+        set_dirs(saves.clone(), storage, dir.path().to_path_buf());
+        let result = import(&zip_path);
+        *DIRS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let error = result.expect_err("an import that cannot read the saves is refused");
+        assert!(error.contains("storage-is-a-file"), "{error}");
+        // Nothing was overwritten or written: the backup could not be made,
+        // so the import stopped instead of going on (`if let Ok` went on).
+        assert_eq!(std::fs::read(saves.join("old-save")).unwrap(), b"old");
+        assert!(
+            !saves.join("new-save").exists(),
+            "the import wrote no file without its backup"
+        );
     }
 
     #[test]
