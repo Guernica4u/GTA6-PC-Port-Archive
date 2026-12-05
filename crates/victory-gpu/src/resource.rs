@@ -1385,19 +1385,102 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Outcome of a paced `want_level` check on a placed texture.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WantLevelOutcome {
+    Unchanged,
+    Replaced,
+    Deferred,
+}
+
+#[cfg(any(windows, test))]
+const MIP_UPGRADE_STAGING_CAP_BYTES: u64 = 128 << 20;
+#[cfg(any(windows, test))]
+const MIP_UPGRADE_BACKLOG_PER_FRAME: u64 = 16;
+
+#[cfg(any(windows, test))]
+static MIP_UPGRADE_BACKLOG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(windows, test))]
+static MIP_UPGRADE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(windows, test))]
+static MIP_UPGRADE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Scoped guard set by `draw.rs` during `on_time >= 1024` texture backlogs so
+/// heavy streaming frames pace full-mip replacements instead of triggering a
+/// single-frame upload burst.
+#[cfg(windows)]
+pub(crate) struct MipUpgradeBacklogGuard(bool);
+
+#[cfg(windows)]
+impl MipUpgradeBacklogGuard {
+    pub(crate) fn enter(active: bool) -> Self {
+        let prev = MIP_UPGRADE_BACKLOG.swap(active, std::sync::atomic::Ordering::Relaxed);
+        Self(prev)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MipUpgradeBacklogGuard {
+    fn drop(&mut self) {
+        MIP_UPGRADE_BACKLOG.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn mip_upgrade_allowed_at(
+    live_staging_bytes: u64,
+    backlog_active: bool,
+    replacements_this_frame: u64,
+) -> bool {
+    if live_staging_bytes >= MIP_UPGRADE_STAGING_CAP_BYTES {
+        return false;
+    }
+    if backlog_active && replacements_this_frame >= MIP_UPGRADE_BACKLOG_PER_FRAME {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn mip_upgrade_allowed() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let prev = MIP_UPGRADE_FRAME.swap(frame, Relaxed);
+    if prev != frame {
+        MIP_UPGRADE_COUNT.store(0, Relaxed);
+    }
+    mip_upgrade_allowed_at(
+        crate::texture::live_staging_bytes(),
+        MIP_UPGRADE_BACKLOG.load(Relaxed),
+        MIP_UPGRADE_COUNT.load(Relaxed),
+    )
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
 /// one go on showing it until that is done).
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
+    let _ = want_level_paced(this, first, true);
+}
+
+/// Paced variant of [`want_level`]: when `allow_replace` is `false` and a
+/// smaller-mip host copy already exists, keeps that existing copy alive and
+/// returns [`WantLevelOutcome::Deferred`] so the caller can retry once staging
+/// pressure or backlog subsides. First-time allocations (`made.is_none()`) are
+/// never deferred.
+#[cfg(windows)]
+pub(crate) fn want_level_paced(this: This, first: u32, allow_replace: bool) -> WantLevelOutcome {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
-        return;
+        return WantLevelOutcome::Unchanged;
     }
     let r = resource(this);
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
-        return;
+        return WantLevelOutcome::Unchanged;
     }
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
@@ -1405,10 +1488,10 @@ pub(crate) fn want_level(this: This, first: u32) {
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
-        return;
+        return WantLevelOutcome::Unchanged;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
-        return;
+        return WantLevelOutcome::Unchanged;
     }
     // The texture of a view a copy went into holds what title memory does
     // not: made again from title memory it would lose that
@@ -1416,8 +1499,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     // it is first copied into (`crate::texture::twin_copy`), so this keeps
     // a whole one.
     if crate::texture::host_wrote(this as usize) {
-        return;
+        return WantLevelOutcome::Unchanged;
     }
+    if !allow_replace {
+        return WantLevelOutcome::Deferred;
+    }
+    MIP_UPGRADE_COUNT.fetch_add(1, Relaxed);
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1432,6 +1519,7 @@ pub(crate) fn want_level(this: This, first: u32) {
             .unwrap_or_else(|e| e.into_inner())
             .push((crate::host::moment(), old));
     }
+    WantLevelOutcome::Replaced
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -6058,5 +6146,16 @@ float4 lit() : SV_Target { return 1.0; }
         // Non-alias copy targets keep main's exact behavior.
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
+    }
+
+    #[test]
+    fn mip_upgrade_pacing_caps_backlog_and_high_staging() {
+        const MIB: u64 = 1 << 20;
+        assert!(mip_upgrade_allowed_at(64 * MIB, false, 100));
+        assert!(mip_upgrade_allowed_at(64 * MIB, true, 0));
+        assert!(mip_upgrade_allowed_at(64 * MIB, true, 15));
+        assert!(!mip_upgrade_allowed_at(64 * MIB, true, 16));
+        assert!(!mip_upgrade_allowed_at(128 * MIB, false, 0));
+        assert!(!mip_upgrade_allowed_at(128 * MIB, true, 0));
     }
 }

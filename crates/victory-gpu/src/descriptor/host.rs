@@ -5371,25 +5371,38 @@ pub(crate) fn shown_copy(view: &View) -> Option<std::sync::Arc<crate::resource::
 }
 
 pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
+    placed_texture_paced(view).0
+}
+
+pub(crate) fn placed_texture_paced(
+    view: &View,
+) -> (Option<PlacedView>, crate::resource::WantLevelOutcome) {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
-        return None;
+        return (None, crate::resource::WantLevelOutcome::Unchanged);
     };
     if resource[0] == BUFFER {
-        return None;
+        return (None, crate::resource::WantLevelOutcome::Unchanged);
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
-    let first = if crate::texture::has_copy_origin(address, resource) {
+    let Some(texture) = crate::resource::texture_at(address, resource) else {
+        return (None, crate::resource::WantLevelOutcome::Unchanged);
+    };
+    let copy_origin = crate::texture::has_copy_origin(address, resource);
+    let first = if copy_origin {
         0
     } else {
         crate::resource::first_mip(desc)
     };
-    crate::resource::want_level(texture.this(), first);
-    Some(PlacedView {
-        view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
-        _lease: texture,
-    })
+    let allow_replace = copy_origin || crate::resource::mip_upgrade_allowed();
+    let outcome = crate::resource::want_level_paced(texture.this(), first, allow_replace);
+    (
+        Some(PlacedView {
+            view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
+            _lease: texture,
+        }),
+        outcome,
+    )
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host

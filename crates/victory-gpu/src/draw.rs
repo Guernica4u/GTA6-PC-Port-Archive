@@ -3749,14 +3749,13 @@ impl State {
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
         let span = std::time::Duration::from_millis(250);
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains.
-        let (per_frame, span) = if on_time >= 1024 {
-            (per_frame * 3, span * 3)
-        } else {
-            (per_frame, span)
-        };
+        // Cap upload passes at 1x (`192 MiB / 250 ms`) even during `on_time >= 1024`
+        // backlogs (avoiding 3x `576 MiB / 750 ms` storm spikes), and tighten to
+        // `128 MiB / 150 ms` whenever live staging bytes are already >= 128 MiB.
+        let (per_frame, span) =
+            backlog_upload_budget(per_frame, span, on_time, crate::texture::live_staging_bytes());
+        let _mip_backlog =
+            crate::resource::MipUpgradeBacklogGuard::enter(!baking && on_time >= 1024);
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -4075,10 +4074,17 @@ impl State {
                     let _ = host.mirror(index, handle, true);
                 }
             };
-            let placed = phase(&mut measure, 3, || {
-                view.as_ref()
-                    .and_then(crate::descriptor::host::placed_texture)
+            let (placed, mip_outcome) = phase(&mut measure, 3, || match view.as_ref() {
+                Some(v) => crate::descriptor::host::placed_texture_paced(v),
+                None => (None, crate::resource::WantLevelOutcome::Unchanged),
             });
+            if mip_outcome == crate::resource::WantLevelOutcome::Deferred {
+                // Keep showing the existing smaller-mip host copy (mirroring it
+                // now if this slot is new) and retry the full-mip upgrade soon.
+                at_once();
+                host.texture_slot_later(index, write, frame, 16);
+                continue;
+            }
             let resource = match placed.as_deref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -6480,6 +6486,26 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Bounds a bindless texture upload pass: never unlocks the 3x (`576 MiB /
+/// 750 ms`) burst multiplier on `on_time >= 1024`, and tightens to `128 MiB /
+/// 150 ms` whenever live staging memory is already `>= 128 MiB`.
+fn backlog_upload_budget(
+    per_frame: u64,
+    span: std::time::Duration,
+    _on_time: usize,
+    live_staging_bytes: u64,
+) -> (u64, std::time::Duration) {
+    const HIGH_STAGING: u64 = 128 << 20;
+    if live_staging_bytes >= HIGH_STAGING {
+        (
+            per_frame.min(HIGH_STAGING),
+            span.min(std::time::Duration::from_millis(150)),
+        )
+    } else {
+        (per_frame, span)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindlessSlotAction {
     DoneImmediate,
@@ -6555,6 +6581,27 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn backlog_upload_budget_caps_storm_burst_and_high_staging() {
+        const MIB: u64 = 1 << 20;
+        let base_span = std::time::Duration::from_millis(250);
+        // Normal backlog (`on_time >= 1024`) stays capped at 1x (`192 MiB / 250 ms`).
+        assert_eq!(
+            super::backlog_upload_budget(192 * MIB, base_span, 2048, 64 * MIB),
+            (192 * MIB, base_span)
+        );
+        // High live staging (`>= 128 MiB`) tightens to `128 MiB / 150 ms`.
+        assert_eq!(
+            super::backlog_upload_budget(192 * MIB, base_span, 2048, 128 * MIB),
+            (128 * MIB, std::time::Duration::from_millis(150))
+        );
+        // Smaller per-frame budget is never raised.
+        assert_eq!(
+            super::backlog_upload_budget(96 * MIB, base_span, 0, 200 * MIB),
+            (96 * MIB, std::time::Duration::from_millis(150))
+        );
     }
 }
 
