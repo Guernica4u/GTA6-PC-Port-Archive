@@ -3498,7 +3498,20 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
             list.keep(&entry.buffer);
             return entry.gpu_va;
         }
-        STATS[7].fetch_add(1, Ordering::Relaxed);
+        let missed = STATS[7].fetch_add(1, Ordering::Relaxed);
+        if missed < 12 {
+            // What the table named, against what was built: a structure filed
+            // under another address (an offset, a copy) shows up here.
+            let mut tlas: Vec<u64> = map.iter().filter(|(_, e)| e.kind == AsKind::Tlas).map(|(&va, _)| va).collect();
+            tlas.sort_unstable();
+            let near = map.range(console_tlas_va.saturating_sub(1 << 24)..console_tlas_va.saturating_add(1 << 24)).map(|(&va, e)| format!("{va:#x}:{:?}", e.kind)).take(6).collect::<Vec<_>>();
+            tracing::warn!(
+                console = format_args!("{console_tlas_va:#x}"),
+                tlas_built = ?tlas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
+                near = ?near,
+                "hwrt: a table names no built top-level structure; the empty one is bound"
+            );
+        }
     }
     list.keep(&mgr.empty_tlas.buffer);
     mgr.empty_tlas.gpu_va
