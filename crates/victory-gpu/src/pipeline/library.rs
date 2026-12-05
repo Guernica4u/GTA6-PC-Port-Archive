@@ -32,7 +32,9 @@
 //! translator's [`crate::shader_cache`] build key is kept
 //! ([`translator_name`]), written with every replacement; a library whose key
 //! differs (or that predates the key file) is not loaded: an empty library is
-//! started, and its first save replaces the stale one.
+//! started, and its first save replaces the stale one. The legacy shared
+//! library an adapter-keyed one is migrated from is checked the same way
+//! ([`loads_legacy`]), so a stale migration source is not loaded either.
 //! `VICTORY_LIBRARY_KEEP_OLD=1` loads it anyway, as before.
 //! Ported from MiniVI PR #421 (GPL-3.0), which took it from
 //! `TrustNo1/Darner` commit `34b0ba7` (#188, GPL-3.0).
@@ -349,12 +351,6 @@ fn keep_old() -> bool {
 /// Whether the library `(file, next)` in `dir` was written by another build's
 /// translator (or by a build before the translator file). A library with no
 /// file at all is nobody's, so not another build's.
-fn made_by_another_build(dir: &std::path::Path, file: &str, next: &str) -> bool {
-    made_by_another_build_with(dir, keep_old(), translator_id(), file, next)
-}
-
-/// [`made_by_another_build`], with the environment and the translator named
-/// (for the tests).
 fn made_by_another_build_with(
     dir: &std::path::Path,
     keep_old: bool,
@@ -373,14 +369,45 @@ fn made_by_another_build_with(
     theirs.trim() != ours.trim()
 }
 
+/// Whether the library `Blob::of_names` loads for `(file, next)` is the legacy
+/// shared one: the adapter-keyed library and a pending save are both absent
+/// (an empty file counting as absent) and `fallback_legacy` is set.
+fn loads_legacy(dir: &std::path::Path, file: &str, next: &str, fallback_legacy: bool) -> bool {
+    fallback_legacy
+        && file != LIBRARY_FILE
+        && !dir.join(next).exists()
+        && !std::fs::metadata(dir.join(file)).is_ok_and(|m| m.len() > 0)
+}
+
 /// The library in `dir` to load: [`Blob::of_names`], unless another build's
 /// translator wrote it, in which case an empty one is started (with a log line,
 /// once per library file) and the first save replaces the stale one.
 fn blob_to_load(dir: &std::path::Path, file: &str, next: &str, fallback_legacy: bool) -> (Blob, bool) {
-    if made_by_another_build(dir, file, next) {
+    blob_to_load_with(dir, keep_old(), translator_id(), file, next, fallback_legacy)
+}
+
+/// [`blob_to_load`], with the environment and the translator named (for the
+/// tests).
+fn blob_to_load_with(
+    dir: &std::path::Path,
+    keep_old: bool,
+    ours: &str,
+    file: &str,
+    next: &str,
+    fallback_legacy: bool,
+) -> (Blob, bool) {
+    // The legacy shared library is the migration source when the adapter-keyed
+    // one has not been written yet: it is checked by its own translator file,
+    // not loaded unconditionally.
+    let (checked, checked_next) = if loads_legacy(dir, file, next, fallback_legacy) {
+        (LIBRARY_FILE, NEXT_FILE)
+    } else {
+        (file, next)
+    };
+    if made_by_another_build_with(dir, keep_old, ours, checked, checked_next) {
         tracing::info!(
             path = %dir.display(),
-            file,
+            file = checked,
             "host pipeline library made by another build's translator: starting an empty one \
              (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
         );
@@ -1522,6 +1549,63 @@ mod tests {
             "host-pipelines-10de-2783.translator"
         );
         assert_eq!(translator_name("host-pipelines-delta.bin"), "host-pipelines-delta.translator");
+    }
+
+    #[test]
+    fn the_legacy_library_is_checked_against_its_translator() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        // The adapter-keyed library has never been written: the legacy shared
+        // one is the migration source (`fallback_legacy`).
+        let file = "host-pipelines-1002-7550.bin";
+        let next = "host-pipelines-1002-7550.next";
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"legacy").unwrap();
+        // No translator file beside it: another build's, or before the check.
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, true);
+        assert!(blob.bytes().is_empty());
+        assert!(!migrated);
+        // Another translator's.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), b"translator 0").unwrap();
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, true);
+        assert!(blob.bytes().is_empty());
+        assert!(!migrated);
+        // Ours: the migration goes ahead.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, true);
+        assert_eq!(blob.bytes(), b"legacy");
+        assert!(migrated);
+        // Without the fallback the legacy file is not looked at.
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, false);
+        assert!(blob.bytes().is_empty());
+        assert!(!migrated);
+        // VICTORY_LIBRARY_KEEP_OLD=1 loads the legacy library whatever its key.
+        std::fs::remove_file(dir.path().join(translator_name(LIBRARY_FILE))).unwrap();
+        let (blob, migrated) = blob_to_load_with(dir.path(), true, ours, file, next, true);
+        assert_eq!(blob.bytes(), b"legacy");
+        assert!(migrated);
+    }
+
+    #[test]
+    fn the_adapter_keyed_library_is_checked_before_the_legacy_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        let file = "host-pipelines-1002-7550.bin";
+        let next = "host-pipelines-1002-7550.next";
+        // The adapter-keyed library is there: it is the one loaded, and its
+        // key, not the legacy library's, decides.
+        std::fs::write(dir.path().join(file), b"adapter").unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"legacy").unwrap();
+        std::fs::write(dir.path().join(translator_name(file)), ours.as_bytes()).unwrap();
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, true);
+        assert_eq!(blob.bytes(), b"adapter");
+        assert!(!migrated);
+        // Another build's adapter-keyed library: an empty one is started even
+        // though the legacy library beside it is this translator's.
+        std::fs::write(dir.path().join(translator_name(file)), b"translator 0").unwrap();
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        let (blob, migrated) = blob_to_load_with(dir.path(), false, ours, file, next, true);
+        assert!(blob.bytes().is_empty());
+        assert!(!migrated);
     }
 
     #[test]
