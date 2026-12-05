@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -459,6 +459,9 @@ impl Meter {
                 crate::tiles::status();
                 // (Only with `VICTORY_HW_RT=1`.)
                 crate::hwrt::report_line(frames);
+                if let Some(line) = crate::pool::park_line() {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));

@@ -2487,6 +2487,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// The card's use as [`room`] weighs it (what is in use, less what lies free
+/// in the texture blocks, plus what is kept for card copies of title buffers
+/// and for render targets) and the line it is weighed against; `None` without
+/// the card's figures, or with `VICTORY_TEXTURE_BUDGET_MB`. For the texture
+/// park's card blocks (`crate::pool::park_card_room`; ported from longroad
+/// `03934f7a`'s `room_weighed`).
+#[cfg(windows)]
+pub(crate) fn room_weighed(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    if budget == 0 {
+        return None;
+    }
+    let weighed = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    Some((weighed, room_to(budget, used, false)))
+}
+
 /// [`room`]'s measure with the card's `budget` and the `used` the system
 /// counts: what may be in use for new textures to be made still
 /// ([`crate::vram::admits_to`], by the room blocks have for new textures and

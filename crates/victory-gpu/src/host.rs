@@ -9435,7 +9435,16 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if *first_upload && crate::pool::is_pooled(&copy.texture) {
+            // (A parked texture too: its piece may have been another's in the
+            // PC's memory, `crate::pool::park_on`. The park's table is a global
+            // lock, taken only while the park is on.)
+            if *first_upload
+                && crate::pool::first_upload_alias(
+                    crate::pool::is_pooled_card(&copy.texture),
+                    crate::pool::park_on(),
+                    || crate::pool::is_parked(&copy.texture),
+                )
+            {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -10662,6 +10671,16 @@ impl Host {
         let [own, shared] = self.sample_video_memory();
         let (own, shared) = (own?, shared?);
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The card's own memory (`DXGI_ADAPTER_DESC::DedicatedVideoMemory`), in
+    /// bytes; `None` without an adapter of ours (WARP). For the texture park's
+    /// `auto` (`crate::pool::park_on`).
+    pub(crate) fn card_own_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query.
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        Some(desc.DedicatedVideoMemory as u64)
     }
 
     /// Sample the local and non-local segments independently for the panel.
