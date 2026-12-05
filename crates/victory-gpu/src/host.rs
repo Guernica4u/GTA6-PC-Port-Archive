@@ -7897,12 +7897,53 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Full 5-second accumulator for the `stats: frame` summary so every
+/// 1-second tick contributes instead of sampling only the last 1 s of 5 s.
+struct MeterWindow5s {
+    frames: u64,
+    elapsed: std::time::Duration,
+    drawn: u64,
+}
+
+impl MeterWindow5s {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            elapsed: std::time::Duration::ZERO,
+            drawn: 0,
+        }
+    }
+
+    fn record_tick(&mut self, frames: u32, elapsed: std::time::Duration, drawn: u64) {
+        self.frames += u64::from(frames);
+        self.elapsed += elapsed;
+        self.drawn += drawn;
+    }
+
+    /// Returns `(frames, fps, frame_ms, draws_per_frame)` over the full
+    /// accumulated window and resets the accumulator.
+    fn take(&mut self) -> (f64, f64, f64, f64) {
+        let frames = self.frames.max(1) as f64;
+        let secs = self.elapsed.as_secs_f64();
+        let fps = if secs > 0.0 { frames / secs } else { 0.0 };
+        let ms = if secs > 0.0 {
+            secs * 1000.0 / frames
+        } else {
+            0.0
+        };
+        let draws = self.drawn as f64 / frames;
+        *self = Self::new();
+        (frames, fps, ms, draws)
+    }
+}
+
 struct Meter {
     last_present: windows::core::HRESULT,
     /// A covered window's frames count too (`VICTORY_METER_OCCLUDED=1`).
     occluded: bool,
     since: crate::clock::Instant,
     frames: u32,
+    window_5s: MeterWindow5s,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -7919,6 +7960,7 @@ impl Meter {
             occluded: crate::switch::on("VICTORY_METER_OCCLUDED"),
             since: now,
             frames: 0,
+            window_5s: MeterWindow5s::new(),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -7970,20 +8012,26 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let drawn_delta = drawn - self.drawn;
+        let tick_frames = self.frames;
+        let frames = f64::from(tick_frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        let draws = (drawn - self.drawn) as f64 / frames;
+        let draws = drawn_delta as f64 / frames;
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
+        self.window_5s.record_tick(tick_frames, elapsed, drawn_delta);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
         // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
-        if five {
+        let window_5s = if five {
             self.logged = crate::clock::Instant::now();
-        }
+            Some(self.window_5s.take())
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five {
             std::mem::take(&mut self.copy_stats_frames) as f64
@@ -7991,15 +8039,6 @@ impl Meter {
             0.0
         };
         meter_lines(move || {
-            // Of a frame, ms preparing submissions and ms waiting for the GPU.
-            let [cpu, gpu] = [0, 1]
-                .map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-            let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
-                let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-                PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-            });
-            let dropped = crate::draw::take_dropped() as f64 / frames;
-            let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -8047,25 +8086,41 @@ impl Meter {
                     );
                 }
             }
+            let Some((frames_5s, fps_5s, ms_5s, draws_5s)) = window_5s else {
+                return;
+            };
+            // Counters logged only every 5 s are drained here and divided by
+            // `frames_5s` so `stats: frame` and companion 5 s lines reflect
+            // the full 5-second interval rather than only its final second.
+            let [cpu, gpu] = [0, 1]
+                .map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames_5s);
+            let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
+                let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
+                PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames_5s
+            });
+            let dropped = crate::draw::take_dropped() as f64 / frames_5s;
+            let indirect = crate::list::take_indirect() as f64 / frames_5s;
             // Passes over the heap's buffer views for shaders that pick them by index.
-            let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+            let picked =
+                crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
             let picked_ms =
-                crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+                crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames_5s;
             // Textures picked by index: slots with content written under them,
             // and the looks at uploaded ones.
             let [written_under, written_again] = [0, 1].map(|i| {
-                crate::descriptor::host::CONTENT_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames
+                crate::descriptor::host::CONTENT_SLOTS[i].swap(0, Ordering::Relaxed) as f64
+                    / frames_5s
             });
             let [looks_same, looks_changed, looks_told, looks_copy_differs] =
                 [0, 1, 2, 3].map(|i| {
                     crate::draw::HEAP_TEXTURES_RECHECKED[i].swap(0, Ordering::Relaxed) as f64
-                        / frames
+                        / frames_5s
                 });
             // Copies between depth textures and their colour twins, each way.
             let [twin_to_depth, twin_to_colour] = [2, 3]
-                .map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                .map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
             // Depth planes drawn from their twins.
-            let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames_5s;
             // Copies in the card's memory (`crate::shadow::cards`).
             let card = crate::shadow::card_stats();
             #[cfg(feature = "diagnostics")]
@@ -8073,9 +8128,6 @@ impl Meter {
             // Over the same frames as the counts above.
             #[cfg(feature = "diagnostics")]
             let drops = crate::pipeline::take_drops();
-            if !five {
-                return;
-            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -8202,16 +8254,16 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             tracing::info!(
                 "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
+                slow[0] as f64 / frames_5s,
+                slow[1] as f64 / 1e3 / frames_5s,
                 slow[2] as f64 / 1e3
             );
             tracing::info!(
                 "host copies in the card's memory: {} copies {} MB; per frame: {:.1} MB sent up in {:.0} ranges",
                 card[2],
                 card[3] >> 20,
-                card[0] as f64 / frames / 1e6,
-                card[1] as f64 / frames,
+                card[0] as f64 / frames_5s / 1e6,
+                card[1] as f64 / frames_5s,
             );
             tracing::info!("{}", send::report());
             {
@@ -8236,15 +8288,15 @@ impl Meter {
             }
             tracing::info!(
                 target: "stats",
-                fps = crate::two(fps),
-                frame_ms = crate::two(ms),
+                fps = crate::two(fps_5s),
+                frame_ms = crate::two(ms_5s),
                 preparing_ms = crate::two(cpu),
                 copy_ms = crate::two(copy_ms),
                 copy_mb = crate::two(copy_mb),
                 texture_ms = crate::two(texture_ms),
                 texture_mb = crate::two(texture_mb),
                 gpu_wait_ms = crate::two(gpu),
-                draws = crate::two(draws),
+                draws = crate::two(draws_5s),
                 dropped = crate::two(dropped),
                 indirect = crate::two(indirect),
                 heap_buffer_passes = crate::two(picked),
@@ -8304,7 +8356,7 @@ impl Meter {
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
+                        *n as f64 / frames_5s
                     );
                 }
             }
@@ -8347,7 +8399,47 @@ impl Meter {
 
 #[cfg(test)]
 mod present_status_tests {
-    use super::{HWND, Meter};
+    use super::{HWND, Meter, MeterWindow5s};
+
+    #[test]
+    fn meter_window_5s_eliminates_subsampling_phase_aliasing() {
+        // Five 1-second ticks modeling a transient dip + bounce (e.g. outdoor
+        // scene transition): naive 1s-in-5s subsampling reports 38.0 FPS or
+        // 18.0 FPS depending on phase, while the full 5s accumulator always
+        // reports the exact 5-second average (26.6 FPS).
+        let ticks: [(u32, u64, u64); 5] = [
+            (38, 1_000, 3_800),
+            (18, 1_000, 2_700),
+            (19, 1_000, 2_850),
+            (20, 1_000, 3_000),
+            (38, 1_000, 3_800),
+        ];
+        let mut results = Vec::new();
+        for phase in 0..ticks.len() {
+            let mut win = MeterWindow5s::new();
+            for offset in 0..ticks.len() {
+                let (f, ms, d) = ticks[(phase + offset) % ticks.len()];
+                win.record_tick(f, std::time::Duration::from_millis(ms), d);
+            }
+            let (frames, fps, frame_ms, draws) = win.take();
+            assert!((frames - 133.0).abs() < 1e-9);
+            assert!((fps - 26.6).abs() < 1e-9);
+            assert!((frame_ms - 5_000.0 / 133.0).abs() < 1e-9);
+            assert!((draws - 16_150.0 / 133.0).abs() < 1e-9);
+            // Reset leaves a clean next window.
+            win.record_tick(30, std::time::Duration::from_secs(1), 600);
+            let (next_frames, next_fps, next_ms, next_draws) = win.take();
+            assert!((next_frames - 30.0).abs() < 1e-9);
+            assert!((next_fps - 30.0).abs() < 1e-9);
+            assert!((next_ms - 1_000.0 / 30.0).abs() < 1e-9);
+            assert!((next_draws - 20.0).abs() < 1e-9);
+            results.push(fps);
+        }
+        // Zero phase spread across all 5 alignments (vs 20.0 FPS under 1s-in-5s subsampling).
+        let spread = results.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - results.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(spread < 1e-9, "phase spread={spread}");
+    }
     use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, S_OK};
 
     #[test]
