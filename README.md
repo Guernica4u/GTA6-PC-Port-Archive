@@ -1,5 +1,20 @@
 # ReVIctory for Radeon RX 7000
 
+**English** | [简体中文](README.zh-CN.md)
+
+[![GitHub stars](https://img.shields.io/github/stars/VGLALALA/ReVictory-RDNA3?style=social)](https://github.com/VGLALALA/ReVictory-RDNA3/stargazers)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/X35VPawd8y)
+[![QQ group](https://img.shields.io/badge/QQ%20group-711944749-12B7F5?logo=tencentqq&logoColor=white)](#community)
+
+## Community
+
+- Discord: https://discord.gg/X35VPawd8y
+- QQ group (QQ 群): **711944749**
+
+## Star history
+
+[![Star History Chart](https://api.star-history.com/svg?repos=VGLALALA/ReVictory-RDNA3&type=Date)](https://star-history.com/#VGLALALA/ReVictory-RDNA3&Date)
+
 A version of [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) tuned for **AMD Radeon
 RX 7000 graphics cards** (RDNA 3: RX 7600 up to RX 7900 XTX). It runs the Xbox Series
 version of the game on a Windows PC from **your own copy** of the game.
