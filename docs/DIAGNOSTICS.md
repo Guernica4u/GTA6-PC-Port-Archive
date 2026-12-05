@@ -120,7 +120,8 @@ victory replay capture-1 --flow 3..7 --flow-draws
   in the heap slots its constants lead to. `--flow-draws` adds the draws, with
   their targets.
 - Each draw is followed by its pipeline's state as it was given to the device:
-  blending (per target where it is on or the write mask is not 15), sample
+  blending (per target where it is on or the write mask is not 15; the
+  first target alone when blending is not independent), sample
   mask, rasterizer state, and depth and stencil. The numbers are D3D12's own
   (`D3D12_BLEND`, `D3D12_COMPARISON_FUNC`, `D3D12_STENCIL_OP`, ...).
 - Two draws that should look alike and do not can be compared line by line:

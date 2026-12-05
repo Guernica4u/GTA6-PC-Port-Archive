@@ -319,7 +319,14 @@ fn state_lines(parts: &[wire::Part]) -> Vec<String> {
                     b.AlphaToCoverageEnable.as_bool(),
                     b.IndependentBlendEnable.as_bool()
                 ));
-                for (i, t) in b.RenderTarget.iter().enumerate() {
+                // Without independent blending the first target's is every
+                // target's, and the others are not read.
+                let read = if b.IndependentBlendEnable.as_bool() {
+                    b.RenderTarget.len()
+                } else {
+                    1
+                };
+                for (i, t) in b.RenderTarget.iter().take(read).enumerate() {
                     if t.BlendEnable.as_bool()
                         || t.LogicOpEnable.as_bool()
                         || t.RenderTargetWriteMask != 15
@@ -706,7 +713,10 @@ mod tests {
 
     #[test]
     fn a_pipelines_state_is_named() {
-        let mut blend = D3D12_BLEND_DESC::default();
+        let mut blend = D3D12_BLEND_DESC {
+            IndependentBlendEnable: true.into(),
+            ..Default::default()
+        };
         blend.RenderTarget[0].RenderTargetWriteMask = 15;
         blend.RenderTarget[1] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -760,11 +770,31 @@ mod tests {
         assert_eq!(
             state_lines(&parts),
             [
-                "  blend alpha-to-coverage false independent false",
+                "  blend alpha-to-coverage false independent true",
                 "    rt1 blend true colour 5*src 1 6*dst, alpha 2*src 1 1*dst, logic false 0, mask 0x7",
                 "  sample mask 0xfffffff0",
                 "  rasterizer fill 3 cull 3 ccw true bias -4 0 1.5 clip true",
                 "  depth true write 0 func 7 stencil true read 0xff write 0xf front [1, 1, 3, 8] back [1, 1, 3, 8]",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_blend_for_all_targets_is_named_once() {
+        // Not independent: the first target's blend is every target's, and
+        // what the others hold (here nothing: write mask 0) is not read.
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 15;
+        assert_eq!(
+            state_lines(&[plain(8, &blend)]),
+            ["  blend alpha-to-coverage false independent false"]
+        );
+        blend.RenderTarget[0].RenderTargetWriteMask = 3;
+        assert_eq!(
+            state_lines(&[plain(8, &blend)]),
+            [
+                "  blend alpha-to-coverage false independent false",
+                "    rt0 blend false colour 0*src 0 0*dst, alpha 0*src 0 0*dst, logic false 0, mask 0x3",
             ]
         );
     }
