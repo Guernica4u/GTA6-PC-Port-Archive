@@ -6526,21 +6526,11 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + acc, worked on the bits: a float `0 + acc` is folded to `acc`
-        // by a host compiler that takes the two zeros as one (vkd3d-proton's
-        // ACO did, keeping -0). -0 gives +0; a NaN comes out quieted, its
-        // sign and payload kept, as RDNA 2's arithmetic gives an sNaN back
-        // (the quiet bit set, as `lds_float_pick` measured on gfx1036);
-        // every other `acc` (already flushed) is the sum itself.
-        let bits = self.as_int(acc);
-        let (neg_zero, izero) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0));
-        let is_neg_zero = self.s.m.cmp(c, pred::EQ, bits, neg_zero);
-        let sum = self.s.m.select(c, is_neg_zero, izero, bits);
-        let nan = self.is_nan_f32(acc);
-        let quiet = self.s.m.i32(0x0040_0000);
-        let quieted = self.s.m.bin(c, Bin::Or, bits, quiet);
-        let sum = self.s.m.select(c, nan, quieted, sum);
-        let sum = self.as_float(sum);
+        // +0 + acc is +0 whatever the sign of a zero addend; written as a
+        // comparison because the host compiler folds the addition to `acc`
+        // (which can be -0).
+        let acc_zero = self.s.m.cmp(c, pred::OEQ, acc, zero);
+        let sum = self.s.m.select(c, acc_zero, zero, acc);
         self.s.m.select(c, z, sum, fused)
     }
 
@@ -16969,17 +16959,8 @@ impl<'a> Lower<'a> {
             }
             // shortcut: stores are taken to write all four channels of a
             // float format (the console converts by the view's format).
-            // A view the program also counts in is one 32-bit integer
-            // channel (`is_counter`): the store writes channel 0 (the
-            // first data register: the channels the mask names, packed in
-            // order) as that integer, whatever else the mask names; the
-            // format has no other channel to take them. A mask without
-            // channel 0 writes none the format has; whether the console
-            // keeps the texel or writes 0 there is not settled: refused.
-            let counter = self.is_counter(src);
-            if counter && *dmask & 1 == 0 {
-                return Err("an image store to a counter without its channel");
-            }
+            // One channel goes into a view the program also counts in.
+            let counter = *dmask == 1 && self.is_counter(src);
             // The first one, two or three channels (R, RG, RGB): the data
             // holds those, packed; a view of a format with that many has no
             // others to keep (the title's own compute programs, P.4, write
@@ -17016,9 +16997,7 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("image store data")?;
                 let x = self.i32_of(v)?;
                 // A 16-bit integer, extended by the view's sign: the same
-                // number either way only if it is known to be small (and,
-                // the register holding channel 1 too in its high half when
-                // the mask names it, known whole).
+                // number either way only if it is known to be small.
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
