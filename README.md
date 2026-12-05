@@ -163,7 +163,7 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
     **Launch Overrides**.
   - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
-    auto-prepare toggles, button prompts, audio boost (`100%` → `300%`), live **Translated Shaders** & **Used Pipelines** cards,
+    auto-prepare toggles, button prompts, loudness equalization (`Off` → `High`), live **Translated Shaders** & **Used Pipelines** cards,
     **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
 - **Profiles:** Create, switch, rename, and delete isolated local save profiles (also
   switchable in-game via the Account Picker).
@@ -196,7 +196,7 @@ in the `F1` menu).
 | `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x/4x MFG RTX 50+) |
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
-| `-AudioGain <factor>` | Make all of the title's sound louder, e.g. `1.5` (`VICTORY_AUDIO_GAIN`, at most `4`; high values can distort loud sounds) |
+| `-LoudnessEq low\|medium\|high` | Loudness equalization: quiet sound such as speech raised toward a steady level, loud sound not raised (`VICTORY_LOUDNESS_EQ`) |
 | `-Borderless` | Borderless fullscreen window |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |

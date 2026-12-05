@@ -12,7 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 #[cfg(windows)]
-mod audio_gain;
+mod loudness_eq;
 mod host;
 mod image_watch;
 #[cfg(windows)]

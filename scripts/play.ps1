@@ -33,7 +33,8 @@
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
-# -AudioGain    all of the title's sound louder by this factor, such as 1.5 (VICTORY_AUDIO_GAIN; at most 4)
+# -LoudnessEq   quiet sound such as speech raised toward a steady level, loud sound not raised:
+#               low, medium or high (VICTORY_LOUDNESS_EQ)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
@@ -158,7 +159,7 @@ param(
     [switch]$SkipIntro,
     [switch]$DualSense,
     [switch]$DualShock,
-    [ValidateRange(0.0, 4.0)][double]$AudioGain = 0,
+    [ValidateSet('low', 'medium', 'high')][string]$LoudnessEq,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
@@ -269,7 +270,7 @@ if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
 if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
-if ($AudioGain) { $settings.VICTORY_AUDIO_GAIN = $AudioGain.ToString([cultureinfo]::InvariantCulture) }
+if ($LoudnessEq) { $settings.VICTORY_LOUDNESS_EQ = $LoudnessEq }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
