@@ -2147,7 +2147,8 @@ impl Panel {
         };
 
         let (working_bytes, private_bytes) = process_memory();
-        let [vram_budget, vram_used, _, shared_used] = host.video_memory().unwrap_or_default();
+        let [vram_budget, vram_used, _, shared_used] =
+            host.video_memory_cached().unwrap_or_default();
         let (sys_total, sys_avail, commit_left, mem_load_pct) = system_ram();
         let tex_alive_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);

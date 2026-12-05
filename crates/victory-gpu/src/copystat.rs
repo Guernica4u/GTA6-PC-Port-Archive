@@ -714,7 +714,7 @@ fn log_memory() {
         .map(|k| k.load(Relaxed))
         .collect();
     let card = crate::host::host()
-        .and_then(|h| h.video_memory())
+        .and_then(|h| h.video_memory_cached())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.

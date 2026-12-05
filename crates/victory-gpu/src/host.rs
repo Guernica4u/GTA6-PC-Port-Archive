@@ -842,14 +842,19 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let h = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if h.is_some() {
+        vram_sampler_start();
+    }
+    h
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -8125,8 +8130,9 @@ impl Meter {
                     [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] =
                     [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
-                let [v_budget, v_used, _, v_shared] =
-                    host().and_then(|h| h.video_memory()).unwrap_or_default();
+                let [v_budget, v_used, _, v_shared] = host()
+                    .and_then(|h| h.video_memory_cached())
+                    .unwrap_or_default();
                 let [pool_mb, stg_mb] = crate::pool::memory();
                 tracing::info!(
                     "textures from the first level viewed, since the start: {copies} host copies of the \
@@ -9352,7 +9358,7 @@ impl Host {
         if status == windows::Win32::Foundation::S_OK {
             p.panel.frame(p.meter.line_due());
             crate::bench::presented(|| {
-                let vram = self.video_memory().map_or(0, |m| m[1]);
+                let vram = self.video_memory_cached().map_or(0, |m| m[1]);
                 (vram, panel::process_memory().0)
             });
         }
@@ -9529,7 +9535,85 @@ fn vram_budget() -> Option<u64> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VramSample {
+    values: [u64; 4],
+    sampled_at_ms: u64,
+}
+
+/// Telemetry-only cached VRAM sampler populated by a 100 ms background
+/// thread (`victory-vram-sampler`) with no locks held across OS DXGI queries
+/// and no synchronous fallback on caller threads.
+struct VramSampler {
+    latest: Mutex<Option<VramSample>>,
+    ticks: std::sync::atomic::AtomicU64,
+    stale_reads: std::sync::atomic::AtomicU64,
+}
+
+impl VramSampler {
+    const INTERVAL_MS: u64 = 100;
+    const MAX_AGE_MS: u64 = 500;
+
+    const fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            ticks: std::sync::atomic::AtomicU64::new(0),
+            stale_reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn publish(&self, sample: Option<[u64; 4]>, now_ms: u64) {
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+        let entry = sample.map(|values| VramSample {
+            values,
+            sampled_at_ms: now_ms,
+        });
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = entry;
+    }
+
+    fn read(&self, now_ms: u64) -> Option<[u64; 4]> {
+        let entry = *self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        match entry {
+            Some(s) if now_ms.saturating_sub(s.sampled_at_ms) <= Self::MAX_AGE_MS => {
+                Some(s.values)
+            }
+            _ => {
+                self.stale_reads.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+static VRAM_SAMPLER: VramSampler = VramSampler::new();
+
+fn vram_sampler_start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-vram-sampler".into())
+            .spawn(|| loop {
+                // No locks held across OS DXGI queries.
+                let sample = HOST
+                    .get()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|h| h.video_memory());
+                VRAM_SAMPLER.publish(sample, now_ms());
+                std::thread::sleep(std::time::Duration::from_millis(VramSampler::INTERVAL_MS));
+            });
+    });
+}
+
 impl Host {
+    /// Cached video memory for non-gating telemetry and HUD callers
+    /// (`after_present`, 5 s stats line, `panel`, `copystat`). Returns `None`
+    /// before the first background sample, on query failure, or when the
+    /// sample is older than 500 ms; never runs a synchronous DXGI fallback.
+    pub(crate) fn video_memory_cached(&self) -> Option<[u64; 4]> {
+        vram_sampler_start();
+        VRAM_SAMPLER.read(now_ms())
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -10482,5 +10566,36 @@ fn long_frame() {
                 "long frame"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod vram_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn vram_sampler_caches_fresh_samples_and_expires_without_sync_fallback() {
+        let sampler = VramSampler::new();
+        // 1. Before the first background sample, returns None and counts a stale read.
+        assert_eq!(sampler.read(100), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 1);
+
+        // 2. Fresh sample within 500 ms returns Some without incrementing stale_reads.
+        let sample = [8_000 << 20, 4_000 << 20, 12_000 << 20, 500 << 20];
+        sampler.publish(Some(sample), 1_000);
+        assert_eq!(sampler.ticks.load(Ordering::Relaxed), 1);
+        assert_eq!(sampler.read(1_000), Some(sample));
+        assert_eq!(sampler.read(1_500), Some(sample));
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 1);
+
+        // 3. Stale sample (> 500 ms) returns None with no synchronous fallback.
+        assert_eq!(sampler.read(1_501), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 2);
+
+        // 4. Failed background query clears cached state and returns None.
+        sampler.publish(None, 1_600);
+        assert_eq!(sampler.ticks.load(Ordering::Relaxed), 2);
+        assert_eq!(sampler.read(1_600), None);
+        assert_eq!(sampler.stale_reads.load(Ordering::Relaxed), 3);
     }
 }
