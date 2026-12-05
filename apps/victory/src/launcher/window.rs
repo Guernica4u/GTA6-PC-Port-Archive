@@ -2594,6 +2594,21 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     }
 }
 
+/// "The game has ended." with the last run's fps summary read back from its
+/// play log, when "Write a log" was on and the log has windows of play.
+fn ended_with_summary() -> String {
+    let summary = home()
+        .ok()
+        .and_then(|h| super::last_run::newest_play_log(&h.join("logs")))
+        .and_then(|log| super::last_run::summarize_file(&log))
+        // Fewer windows (about a minute of play) are too little to judge by.
+        .filter(|s| s.windows >= 12);
+    match summary {
+        Some(s) => format!("The game has ended. {}", s.line()),
+        None => "The game has ended.".to_owned(),
+    }
+}
+
 fn open_logs_folder(window: HWND) {
     let logs = match home() {
         Result::Ok(h) => h.join("logs"),
@@ -3337,7 +3352,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 SetForegroundWindow(window);
             }
             match code {
-                0 => status(window, if play { "The game has ended." } else { "Done." }),
+                0 if play => status(window, &ended_with_summary()),
+                0 => status(window, "Done."),
                 CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
