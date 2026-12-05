@@ -45,7 +45,9 @@ fn folder() -> Result<PathBuf> {
 
 fn parse_route_keys(contents: &str) -> Result<HashSet<String>> {
     let mut keys = HashSet::new();
-    for (lineno, raw) in contents.lines().enumerate() {
+    // Strip a leading UTF-8 BOM (e.g. PowerShell 5.1 `Out-File/Set-Content -Encoding utf8`).
+    let stripped = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    for (lineno, raw) in stripped.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -63,6 +65,10 @@ fn parse_route_keys(contents: &str) -> Result<HashSet<String>> {
         );
         keys.insert(token);
     }
+    anyhow::ensure!(
+        !keys.is_empty(),
+        "--route-file contains no pipeline keys (only blank lines or comments)"
+    );
     Ok(keys)
 }
 
@@ -84,39 +90,50 @@ fn pipeline_in_scope(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_pipelines<'a>(
-    keys: &[String],
-    compute: &HashSet<usize>,
-    early: &HashSet<&str>,
-    route: Option<&HashSet<String>>,
-    bad: &HashSet<&str>,
-    given_up: &HashSet<&str>,
-    native: Option<&HashSet<String>>,
-    done: &HashSet<(&'a str, &'a str)>,
-    stamp: impl Fn(usize) -> &'a str,
+struct SelectInputs<'a> {
+    keys: &'a [String],
+    compute: &'a HashSet<usize>,
+    early: &'a HashSet<&'a str>,
+    route: Option<&'a HashSet<String>>,
+    bad: &'a HashSet<&'a str>,
+    given_up: &'a HashSet<&'a str>,
+    native: Option<&'a HashSet<String>>,
+    done: &'a HashSet<(&'a str, &'a str)>,
     again: bool,
     used: bool,
     limit: Option<usize>,
+}
+
+fn select_pipelines<'a>(
+    inputs: &SelectInputs<'a>,
+    stamp: impl Fn(usize) -> &'a str,
 ) -> Vec<usize> {
-    let mut all: Vec<usize> = (0..keys.len())
+    let mut all: Vec<usize> = (0..inputs.keys.len())
         .filter(|&n| {
-            let key = keys[n].as_str();
-            if bad.contains(key) || given_up.contains(key) {
+            let key = inputs.keys[n].as_str();
+            if inputs.bad.contains(key) || inputs.given_up.contains(key) {
                 return false;
             }
-            if !pipeline_in_scope(key, compute.contains(&n), used, early, route) {
+            if !pipeline_in_scope(
+                key,
+                inputs.compute.contains(&n),
+                inputs.used,
+                inputs.early,
+                inputs.route,
+            ) {
                 return false;
             }
-            if let Some(native) = native {
+            if let Some(native) = inputs.native {
                 !native.contains(key)
             } else {
-                again || !done.contains(&(stamp(n), key))
+                // Legacy non-native path (`--again` / `warm-done.txt`); note
+                // `run()` currently sets `native = Some(...)` unconditionally.
+                inputs.again || !inputs.done.contains(&(stamp(n), key))
             }
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    all.sort_by_key(|&n| (!inputs.early.contains(inputs.keys[n].as_str()), &inputs.keys[n]));
+    all.truncate(inputs.limit.unwrap_or(usize::MAX));
     all
 }
 
@@ -149,8 +166,12 @@ pub fn run(
     }
     let route_keys = match &route_file {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("could not read --route-file {}", path.display()))?;
+            let text = std::fs::read_to_string(path).with_context(|| {
+                format!(
+                    "could not read --route-file {} (expected UTF-8 text)",
+                    path.display()
+                )
+            })?;
             Some(parse_route_keys(&text)?)
         }
         None => None,
@@ -216,18 +237,20 @@ pub fn run(
         }
     }
     let all = select_pipelines(
-        &keys,
-        &compute,
-        &early,
-        route_keys.as_ref(),
-        &bad,
-        &given_up,
-        native.as_ref(),
-        &done,
+        &SelectInputs {
+            keys: &keys,
+            compute: &compute,
+            early: &early,
+            route: route_keys.as_ref(),
+            bad: &bad,
+            given_up: &given_up,
+            native: native.as_ref(),
+            done: &done,
+            again,
+            used,
+            limit,
+        },
         stamp,
-        again,
-        used,
-        limit,
     );
     if used || route_keys.is_some() {
         if !all.is_empty() {
@@ -834,36 +857,41 @@ mod tests {
         let empty_done = HashSet::new();
 
         let selected = select_pipelines(
-            &keys,
-            &compute,
-            &early,
-            None,
-            &empty_str,
-            &empty_str,
-            Some(&native),
-            &empty_done,
+            &SelectInputs {
+                keys: &keys,
+                compute: &compute,
+                early: &early,
+                route: None,
+                bad: &empty_str,
+                given_up: &empty_str,
+                native: Some(&native),
+                done: &empty_done,
+                again: false,
+                used: true,
+                limit: None,
+            },
             |_| "fp",
-            false,
-            true,
-            None,
         );
         // Must include #0 (early) and #1 (compute), exclude #2 (unused gfx) and #3 (already native).
         assert_eq!(selected, vec![0, 1]);
 
         // Without --used, includes #0, #1, and #2 (early sorted first).
+        let empty_compute = HashSet::new();
         let full = select_pipelines(
-            &keys,
-            &HashSet::new(),
-            &early,
-            None,
-            &empty_str,
-            &empty_str,
-            Some(&native),
-            &empty_done,
+            &SelectInputs {
+                keys: &keys,
+                compute: &empty_compute,
+                early: &early,
+                route: None,
+                bad: &empty_str,
+                given_up: &empty_str,
+                native: Some(&native),
+                done: &empty_done,
+                again: false,
+                used: false,
+                limit: None,
+            },
             |_| "fp",
-            false,
-            false,
-            None,
         );
         assert_eq!(full, vec![0, 1, 2]);
     }
@@ -879,7 +907,7 @@ mod tests {
         .map(String::from)
         .collect();
         let parsed = parse_route_keys(
-            "# sample route subset\n\nBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB # inline note\ndddddddddddddddddddddddddddddddd\n",
+            "\u{feff}# sample route subset\r\n\r\nBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB # inline note\r\ndddddddddddddddddddddddddddddddd\r\n",
         )
         .unwrap();
         assert_eq!(
@@ -889,6 +917,12 @@ mod tests {
                 "dddddddddddddddddddddddddddddddd".to_owned(),
             ])
         );
+        // Leading UTF-8 BOM right before a key on line 1 also parses cleanly.
+        let bom_key = parse_route_keys("\u{feff}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n").unwrap();
+        assert_eq!(bom_key, HashSet::from([keys[0].clone()]));
+        // Empty or comment-only route files fail loudly instead of silently warming 0 pipelines.
+        assert!(parse_route_keys("").is_err());
+        assert!(parse_route_keys("\u{feff}# only a comment\r\n   \r\n").is_err());
         assert!(parse_route_keys("not-a-valid-key\n").is_err());
         assert_eq!(
             missing_route_keys(&keys, &parsed),
@@ -902,18 +936,20 @@ mod tests {
         let empty_done = HashSet::new();
 
         let selected = select_pipelines(
-            &keys,
-            &compute,
-            &early,
-            Some(&parsed),
-            &empty_str,
-            &empty_str,
-            Some(&native),
-            &empty_done,
+            &SelectInputs {
+                keys: &keys,
+                compute: &compute,
+                early: &early,
+                route: Some(&parsed),
+                bad: &empty_str,
+                given_up: &empty_str,
+                native: Some(&native),
+                done: &empty_done,
+                again: false,
+                used: false,
+                limit: None,
+            },
             |_| "fp",
-            false,
-            false,
-            None,
         );
         assert_eq!(selected, vec![1]);
     }

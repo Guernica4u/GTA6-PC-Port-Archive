@@ -141,8 +141,8 @@ enum Command {
         /// Only the pipelines earlier runs drew with (plus compute pipelines preloaded at boot).
         #[arg(long)]
         used: bool,
-        /// Only the pipelines listed in this newline-delimited file of 32-hex keys.
-        #[arg(long)]
+        /// Only the pipelines listed in this UTF-8 newline-delimited file of 32-hex keys.
+        #[arg(long, conflicts_with = "used")]
         route_file: Option<PathBuf>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
