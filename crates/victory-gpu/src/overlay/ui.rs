@@ -322,6 +322,12 @@ pub(crate) enum Action {
     Quit,
     /// The same, then a new run (the exit code tells the launcher).
     Restart,
+    /// Write the active profile's saves and storage as a zip in `Saves/`.
+    ExportSave,
+    /// Look for zips beside the game to import.
+    ImportSavePick,
+    /// Import the `index`th zip [`crate::saves::found`] found.
+    ImportSave(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -4676,6 +4682,28 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 .response;
             if !info.title.is_empty() {
                 body_ui.painter().rect_filled(Rect::from_min_size(insp_resp.rect.min, vec2(2.0, insp_resp.rect.height())), 0.0, ROSE);
+            }
+
+            // Save export/import: one zip in `Saves/` beside the game.
+            rose_rule(&mut body_ui);
+            body_ui.horizontal(|ui| {
+                ui.label(RichText::new("Saves:").size(10.0).monospace().color(DIM));
+                ui.add_space(4.0);
+                if chip_button(ui, "Export save", false, true).clicked() {
+                    actions.push(Action::ExportSave);
+                }
+                if chip_button(ui, "Import save", false, true).clicked() {
+                    actions.push(Action::ImportSavePick);
+                }
+            });
+            let said = crate::saves::status();
+            if !said.is_empty() {
+                body_ui.label(RichText::new(said).size(10.0).monospace().color(SUBTEXT));
+            }
+            for (index, (name, _)) in crate::saves::found().into_iter().enumerate() {
+                if body_ui.link(RichText::new(name).size(10.0).monospace()).clicked() {
+                    actions.push(Action::ImportSave(index));
+                }
             }
 
             // 5. Minimal Footer Bar.

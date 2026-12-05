@@ -738,6 +738,9 @@ impl Panel {
                 victory_core::restart::request();
                 close_title_window();
             }
+            Action::ExportSave => crate::saves::start_export(),
+            Action::ImportSavePick => crate::saves::start_pick(),
+            Action::ImportSave(index) => crate::saves::start_import(index),
             Action::DumpCounters => {
                 let s = &self.stats;
                 let t = s.translators.unwrap_or_default();

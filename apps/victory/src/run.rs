@@ -280,6 +280,10 @@ pub fn run(
     let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
     let save_profile = victory_hle::profiles::display_name(&raw_profile);
     let saves_dir = victory_hle::profiles::saves_dir_for(&title_data_dir, &raw_profile);
+
+    // Save export/import from the F1 drawer: where this run's saves, storage
+    // and game folder are (the overlay cannot ask the HLE for them).
+    victory_hle::set_save_dirs(saves_dir.clone(), storage.clone(), title_dir.to_path_buf());
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
