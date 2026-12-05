@@ -912,10 +912,10 @@ fn pack_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 56], u32)> {
     Some((params, groups))
 }
 
-// Only small homogeneous tasks demonstrated a repeatable net win.
-// Mixed graphs and excessive group padding retain the original passes.
+// Standard GPU and CPU recording gains were consistent with five or more
+// small homogeneous tasks. Smaller/mixed/padded groups retain original passes.
 fn admit_sanitize_graph(tasks: &[SanitizeTask]) -> Option<([u32; 32], u32, u32)> {
-    if !(2..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.groups() > 2) {
+    if !(5..=7).contains(&tasks.len()) || tasks.iter().any(|t| t.groups() > 2) {
         return None;
     }
     pack_homogeneous_graph(tasks)
@@ -6999,7 +6999,9 @@ impl HwRtManager {
             let graph = &mut work.sanitize_graphs[i];
             if graph.tasks.len() < 7 {
                 graph.tasks.push(task);
-                if admit_sanitize_graph(&graph.tasks).is_some() { return; }
+                // Partial groups may grow into an admissible group; final
+                // minimum count and padding are checked only at recording.
+                if pack_sanitize_graph(&graph.tasks).is_some() { return; }
                 graph.tasks.pop();
             }
             self.record_graph(list, work.sanitize_graphs.swap_remove(i));
@@ -10233,8 +10235,8 @@ mod tests {
             let compact = pack_homogeneous_graph(&tasks);
             let admitted = admit_sanitize_graph(&tasks);
             assert_eq!(admitted.is_some(), match case {
-                1 | 2 | 9 | 10 | 11 => true,
-                8 => matches!(n, 3 | 5),
+                1 | 2 | 9 | 10 | 11 => n >= 5,
+                8 => n == 5,
                 _ => false,
             });
             let saved = if admitted.is_some() { n - 1 } else { 0 };
@@ -10312,7 +10314,18 @@ mod tests {
     fn sanitize_graph_admission() {
         let a = SanitizeTask::checked(0, 0, 65536, 65536, 65, 20, 0, 0).unwrap();
         let b = SanitizeTask { src: 1024, dst: 1024, ..a };
-        assert!(admit_sanitize_graph(&[a, b]).is_some());
+        assert!(admit_sanitize_graph(&[a, b]).is_none());
+        let same: Vec<_> = (0..7).map(|i| SanitizeTask { src: i * 1024, dst: i * 1024, ..a }).collect();
+        for n in 2..=4 { assert!(admit_sanitize_graph(&same[..n]).is_none()); }
+        for n in 5..=7 { assert!(admit_sanitize_graph(&same[..n]).is_some()); }
+        let mut mixed_group = same[..5].to_vec();
+        mixed_group[4].kind = 1;
+        mixed_group[4].mode = 3;
+        mixed_group[4].limit = 12;
+        assert!(admit_sanitize_graph(&mixed_group).is_none());
+        let mut padded = same[..5].to_vec();
+        for t in &mut padded[1..] { t.count = 1; }
+        assert!(admit_sanitize_graph(&padded).is_none());
         let (compact, x, y) = pack_homogeneous_graph(&[a, b]).unwrap();
         assert_eq!((x,y), (2,2));
         assert_eq!(&compact[..8], &[0,0,65,20,1024,1024,65,20]);
