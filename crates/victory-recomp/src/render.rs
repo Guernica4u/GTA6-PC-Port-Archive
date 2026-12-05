@@ -997,6 +997,20 @@ unsafe fn get_dummy_vb_inline(base: usize) -> usize {
     }
 }
 
+/// Advances `pipe_mask` and `decl_mask` past the lowest set bit of `decl_mask`.
+///
+/// Uses `checked_shr` so a `shift` of 64 (when bit 63 is the last remaining set
+/// bit in `decl_mask`) shifts both masks to `0` instead of wrapping `64 & 63 == 0`
+/// into a no-op.
+#[inline(always)]
+fn advance_vertex_stream_masks(pipe_mask: u64, decl_mask: u64) -> (u64, u64) {
+    let shift = decl_mask.trailing_zeros().wrapping_add(1);
+    (
+        pipe_mask.checked_shr(shift).unwrap_or(0),
+        decl_mask.checked_shr(shift).unwrap_or(0),
+    )
+}
+
 /// Core implementation of `vic_BindDrawVertexStreams` (`+0x0033cc0`).
 #[inline(always)]
 unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, base: usize) -> u32 {
@@ -1158,19 +1172,14 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
                 bound_mask |= 1u64 << (s & 63);
             }
 
-            let shift = decl_mask.trailing_zeros().wrapping_add(1);
             if max_slot <= slot {
                 max_slot = slot;
             }
-            pipe_mask = pipe_mask.wrapping_shr(shift);
-            if pipe_mask == 0 {
+            (pipe_mask, decl_mask) = advance_vertex_stream_masks(pipe_mask, decl_mask);
+            if pipe_mask == 0 || decl_mask == 0 {
                 break;
             }
-            decl_mask = decl_mask.wrapping_shr(shift);
             elem_idx += 1;
-            if decl_mask == 0 {
-                break;
-            }
         }
 
         let end_decl = *(geom.add(0x20) as *const *const u8);
@@ -1481,5 +1490,42 @@ mod tests {
         // At or above 0xe100 -> no +0x400 even with stage flags set.
         assert_eq!(adjust_gfx_packet_hdr(0xc000_e100, 0, 3), 0xc000_e100);
         assert_eq!(adjust_gfx_packet_hdr(0xc000_e000, 0x100, 3), 0xc000_e100);
+    }
+
+    #[test]
+    fn advance_vertex_stream_masks_handles_bit63_without_wrapping() {
+        // Single bit 63: trailing_zeros() == 63 => shift == 64.
+        assert_eq!(advance_vertex_stream_masks(u64::MAX, 1u64 << 63), (0, 0));
+        assert_eq!(advance_vertex_stream_masks(1, 1u64 << 63), (0, 0));
+        assert_eq!(advance_vertex_stream_masks(1u64 << 63, 1u64 << 63), (0, 0));
+
+        // Multi-bit decl_mask ending at bit 63 must terminate in 3 steps, not loop forever.
+        let mut pipe_mask = u64::MAX;
+        let mut decl_mask = (1u64 << 0) | (1u64 << 3) | (1u64 << 63);
+        let mut steps = 0usize;
+        while pipe_mask != 0 && decl_mask != 0 && steps < 8 {
+            (pipe_mask, decl_mask) = advance_vertex_stream_masks(pipe_mask, decl_mask);
+            steps += 1;
+        }
+        assert_eq!(steps, 3);
+        assert_eq!(pipe_mask, 0);
+        assert_eq!(decl_mask, 0);
+
+        // Bit 62 boundary (shift == 63): bit 63 of pipe_mask shifts down to bit 0.
+        assert_eq!(advance_vertex_stream_masks(1u64 << 63, 1u64 << 62), (1, 0));
+
+        // pipe_mask draining before decl_mask.
+        let (p1, d1) = advance_vertex_stream_masks(0b0011, 0b1011);
+        assert_eq!((p1, d1), (0b0001, 0b0101));
+        assert_eq!(advance_vertex_stream_masks(p1, d1), (0, 0b0010));
+
+        // decl_mask draining before pipe_mask.
+        assert_eq!(
+            advance_vertex_stream_masks(0b1111_0000, 0b0000_0100),
+            (0b0001_1110, 0)
+        );
+
+        // Zero decl_mask (shift == 65) must return (0, 0) without panicking.
+        assert_eq!(advance_vertex_stream_masks(u64::MAX, 0), (0, 0));
     }
 }
