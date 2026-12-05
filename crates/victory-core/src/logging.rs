@@ -303,11 +303,8 @@ struct Capped {
 
 impl Capped {
     fn new(path: std::path::PathBuf, file: std::fs::File, piece: u64) -> Self {
-        let mut written = file.metadata().map_or(0, |m| m.len());
-        // A file of a fixed name left over far past the size: not kept as the earlier piece.
-        if written > piece.saturating_mul(2) && file.set_len(0).is_ok() {
-            written = 0;
-        }
+        // `log_file` creates the file just before opening it, so it is empty here.
+        let written = file.metadata().map_or(0, |m| m.len());
         Self { path, file: Some(file), written, piece }
     }
 
@@ -327,7 +324,12 @@ impl Capped {
         if renamed {
             open.create(true).append(true);
         } else {
-            open.create(true).write(true).truncate(true);
+            // Emptied first, then reopened for appending, as `log_file` does:
+            // `last_words` writes through a handle of its own, and a handle at
+            // its own position would write over the lines it appends after
+            // this turn. (Rust refuses append and truncate in one open.)
+            let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&self.path);
+            open.create(true).append(true);
         }
         self.file = open.open(&self.path).ok();
         self.written = 0;
@@ -354,7 +356,10 @@ impl Write for Capped {
             self.written += buf.len() as u64;
             if self.written > 1 << 20 {
                 self.written = 0;
-                self.file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&self.path).ok();
+                // Emptied then reopened for appending, as `log_file` does
+                // (`last_words` has a handle of its own).
+                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&self.path);
+                self.file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
             }
             return Ok(buf.len());
         }
@@ -450,6 +455,38 @@ mod tests {
         assert!(now <= 1000 && before <= 1000, "{now} {before}");
         assert!(now > 0 && before > 0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `last_words` writes to the log file through a handle of its own, opened
+    /// for appending. A turn that cannot rename the file (another program
+    /// holds it) empties and reopens it: unless it reopens for appending too,
+    /// the log's next line is written at the handle's own position and over a
+    /// line `last_words` appended since the turn. A directory at the earlier
+    /// piece's name makes the rename fail, as another program holding the file
+    /// would.
+    #[test]
+    fn a_last_words_handle_still_appends_after_a_turn() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("victory-log-cap-last-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("victory-play-x.log");
+        std::fs::create_dir(dir.join("victory-play-x.1.log")).unwrap();
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let mut log = Capped::new(path.clone(), file, 1000);
+        // As `last_words` opens it: `CreateFileW` with `FILE_APPEND_DATA`.
+        let mut last_words = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let line = [b'a'; 99];
+        for _ in 0..10 {
+            log.write_all(&line).unwrap();
+            log.write_all(b"\n").unwrap();
+        }
+        // The next line is over the piece: the rename fails and the file is emptied.
+        log.write_all(b"a turn\n").unwrap();
+        last_words.write_all(b"last words after the turn\n").unwrap();
+        log.write_all(b"logged after the turn\n").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("last words after the turn\nlogged after the turn\n"), "{text:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
