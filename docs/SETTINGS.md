@@ -63,6 +63,7 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
+| `VICTORY_LAZY_HIDDEN` | unset | 0, 1 | **Only acts with `VICTORY_BVH_HARDWARE=0`**; with the default (hardware node test on where the card has it) it does nothing. Then: a title page bound lazily that nothing has pointed the card at yet is mapped hidden from the card and shown when something does, instead of shown at once (fewer address mappings on the submitting thread while the title streams). Without `VICTORY_BVH_HARDWARE=0` it is ignored with a log line, since the hardware node test's nodes hold addresses the card follows without asking (8aec563). Off by default |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |

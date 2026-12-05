@@ -150,6 +150,30 @@ pub(crate) fn wanted_at(at: usize) -> bool {
     at < SPACE.1 && wanted(at >> 16)
 }
 
+/// `VICTORY_LAZY_HIDDEN=1`, with `VICTORY_BVH_HARDWARE=0`: a page bound
+/// lazily that nothing asked the card to read yet is mapped hidden from the
+/// card, and shown when something asks ([`want`], [`reveal`]), as before
+/// 8aec563 (#38). That commit showed every page at once because the nodes of a
+/// hardware BVH64 hold addresses the asking never sees; with the hardware
+/// BVH off nothing reads that way. Every page shown is an address-mapping
+/// call of some 40 us in the thread that submits (RX 7700 XT: one per page
+/// bound, 8,000 to 12,000 a second in the drops), and a third to a half of
+/// the pages bound then were never asked for.
+fn hidden_until_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = crate::switch::on("VICTORY_LAZY_HIDDEN");
+        let bvh_off = std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "0");
+        if asked {
+            tracing::info!(
+                on = bvh_off,
+                "lazy pages: pages the card has not asked for are bound hidden from it (VICTORY_LAZY_HIDDEN; only with VICTORY_BVH_HARDWARE=0)"
+            );
+        }
+        asked && bvh_off
+    })
+}
+
 fn reveal(page: usize) {
     let seen = TABLE[page].load(Ordering::Acquire);
     if seen & BUSY == 0 && seen & (BOUND | EAGER | SEEN) != BOUND {
@@ -499,7 +523,12 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 };
+        let protection = if touched { READ_WRITE } else { 0 }
+            | if seen || !hidden_until_wanted() {
+                0
+            } else {
+                HIDDEN
+            };
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
@@ -643,7 +672,12 @@ fn make(entry: u64, base: usize) -> bool {
     if !reserve(base) {
         return false;
     }
-    let protection = READ_WRITE;
+    let protection = READ_WRITE
+        | if entry & SEEN == 0 && hidden_until_wanted() {
+            HIDDEN
+        } else {
+            0
+        };
     if !um.show_as(memory, (entry >> INDEX) * K64 as u64, K64, base, protection) {
         unsafe {
             mem::VirtualFree(

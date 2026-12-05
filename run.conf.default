@@ -233,6 +233,12 @@ VICTORY_PAGE_MOVE_MB=32
 # label: Adaptive paging
 VICTORY_PAGE_ADAPTIVE=
 
+# Only with "Hardware ray tracing test" off (VICTORY_BVH_HARDWARE=0); does
+# nothing otherwise. Pages the card has not asked for are mapped hidden from
+# it until it does. Experimental.
+# label: Hide unasked pages from the card
+VICTORY_LAZY_HIDDEN=
+
 # Also move to the card pages it was only shown, never read hot.
 # label: Page memory only shown
 VICTORY_PAGES_SEEN=
