@@ -831,7 +831,11 @@ fn packed_bc7<'a>(
     }
     let (controls, dictionary) = t.packed_bc7.get_or_init(|| {
         (
-            t.ctrl7.iter().copied().map(bc7_fast::Control::new).collect(),
+            t.ctrl7
+                .iter()
+                .copied()
+                .map(bc7_fast::Control::new)
+                .collect(),
             t.bc7
                 .iter()
                 .map(bc7_fast::History::from_dictionary)
@@ -1461,7 +1465,8 @@ mod tests {
             .unwrap();
             for (i, (a, b)) in a.chunks_exact(16).zip(b.chunks_exact(16)).enumerate() {
                 assert_eq!(
-                    a, b,
+                    a,
+                    b,
                     "dictionary={dictionary}, record={i}, control={:?}",
                     &records[i][30..]
                 );
@@ -1503,7 +1508,8 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(
-                        a, b,
+                        a,
+                        b,
                         "dictionary={dictionary}, refs={ep}/{ix}, control={:?}",
                         &record[30..]
                     );
@@ -1526,8 +1532,16 @@ mod tests {
             let mut a = [0u8; 16];
             let mut b = a;
             assert_eq!(
-                bc7([record.as_slice()].into_iter(), [a.as_mut_slice()].into_iter(), &t),
-                packed_bc7([record.as_slice()].into_iter(), [b.as_mut_slice()].into_iter(), &t)
+                bc7(
+                    [record.as_slice()].into_iter(),
+                    [a.as_mut_slice()].into_iter(),
+                    &t
+                ),
+                packed_bc7(
+                    [record.as_slice()].into_iter(),
+                    [b.as_mut_slice()].into_iter(),
+                    &t
+                )
             );
         }
     }
@@ -1545,10 +1559,20 @@ mod tests {
         let mut run = |fast: bool| {
             let start = Instant::now();
             if fast {
-                packed_bc7(records.iter().map(|r| r.as_slice()), b.chunks_exact_mut(16), &t).unwrap();
+                packed_bc7(
+                    records.iter().map(|r| r.as_slice()),
+                    b.chunks_exact_mut(16),
+                    &t,
+                )
+                .unwrap();
                 black_box(&b);
             } else {
-                bc7(records.iter().map(|r| r.as_slice()), a.chunks_exact_mut(16), &t).unwrap();
+                bc7(
+                    records.iter().map(|r| r.as_slice()),
+                    a.chunks_exact_mut(16),
+                    &t,
+                )
+                .unwrap();
                 black_box(&a);
             }
             start.elapsed().as_nanos()
@@ -1564,7 +1588,10 @@ mod tests {
             } {
                 times.push((fast, run(fast)));
             }
-            println!("BC7_TIMES block={block} records={} {times:?}", records.len());
+            println!(
+                "BC7_TIMES block={block} records={} {times:?}",
+                records.len()
+            );
         }
         assert_eq!(a, b);
     }
