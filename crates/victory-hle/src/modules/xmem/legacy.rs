@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     ALIASES_ASKED, ALIASES_DONE, ALIASES_MOVED, Costed, GROUP, Op, PAGE, Physical, Slice,
-    arrange, async_aliases, lean, lift_thread, map, page_table, physical, port_on,
+    arrange, async_aliases, lean, lift_thread, map, page_table, physical, port_on, reach,
     run_ops, shown_mut, split, unmap, wait_aliases,
 };
 
@@ -65,8 +65,10 @@ pub(super) fn map_physical_pages(address: *mut c_void, n: usize, pages: *const u
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    // into that gap (`victory_gpu::title_memory_remapping`); reads of other
+    // bytes go on.
+    let (start, end) = reach(&physical, base, n * PAGE);
+    let _changing = victory_gpu::title_memory_remapping_of(start, end - start);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -107,8 +109,10 @@ pub(super) fn map_alias(to: u64, from: u64, len: u64) -> bool {
     victory_gpu::title_memory_streamed(to, len);
     let _costed = Costed::begin(None);
     let mut physical = physical();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap, and reads
+    // of other bytes go on.
+    let (start, end) = reach(&physical, to, len);
+    let _changing = victory_gpu::title_memory_remapping_of(start, end - start);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -222,8 +226,12 @@ fn alias_mapper() {
         let mut ok = true;
         while ops.peek().is_some() {
             let group: Vec<Op> = ops.by_ref().take(GROUP).collect();
-                    let mut physical = physical();
-            let _changing = victory_gpu::title_memory_remapping();
+            let mut physical = physical();
+            // The pages of the group, and the views reaching out of each
+            // (`reach`), whose mapping changes: no read in place of them may
+            // meet it, and reads of other bytes go on.
+            let ranges: Vec<(usize, usize)> = group.iter().map(|op| reach(&physical, op.at, PAGE)).collect();
+            let _changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
             ok &= change(&mut physical, group);
         }
         if !ok {

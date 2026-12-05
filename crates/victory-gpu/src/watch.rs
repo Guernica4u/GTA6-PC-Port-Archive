@@ -6052,11 +6052,195 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
+///
+/// Only with `VICTORY_MAPPING_RANGES=0` ([`by_range`]); otherwise reads and
+/// changes hold the bytes they touch ([`Spans`]).
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Whether a read in place and a change of mapping keep apart only when
+/// their bytes meet ([`Spans`]), not whatever memory each touches
+/// ([`MAPPING`]); `VICTORY_MAPPING_RANGES=0` holds all of title memory for
+/// each, as before. On by default.
+///
+/// With one lock over all of title memory each texture refresh waited for
+/// every change of mapping anywhere, and each change for the refresh under
+/// way. While the world streams in the title changes mappings 650-1,100
+/// times a frame, many a page at a time (`XMemMapPhysicalPagesScatter`
+/// maps each page on its own). With the one lock the refreshes waited 203
+/// ms of an 801 ms frame for title memory to hold still; holding only the
+/// bytes touched, 0 ms of a 486 ms frame (medians, a pair of runs).
+pub(crate) fn by_range() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ranges_value(std::env::var_os("VICTORY_MAPPING_RANGES").as_deref()))
+}
+
+/// Whether `VICTORY_MAPPING_RANGES`'s `value` asks for the range locks: set,
+/// and not `0` (only `=0` restores the one lock).
+fn ranges_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Reads of title memory in place under way, and changes of its mapping, by
+/// the bytes they touch ([`by_range`]).
+///
+/// A read registers its one range; a change of mapping the ranges of the
+/// bytes it changes (a page-mapping copy may change many pages at once). A
+/// read waits while a change's bytes meet its own; a change waits while a
+/// read's bytes meet its own, or a change already under way does. A change
+/// that is only waiting still keeps reads out of its bytes, so that one read
+/// after another cannot keep it waiting.
+///
+/// The cost is by the readers and changes there are at once, not by the
+/// bytes: a read is 24 bytes (its number and two ends) and a change 40 and
+/// 16 a range. They leave on drop; the two vectors keep the room they grew
+/// to, so this is the most there ever were, a few hundred bytes in game.
+/// Waiting is on [`SPANS`] and [`SPANS_LEFT`], a mutex and a condition
+/// variable taken for a few pushes and comparisons, not for the read or the
+/// change, so reads of bytes that do not meet still go on in parallel.
+struct Spans {
+    /// To tell them apart.
+    next: u64,
+    /// Reads under way: number, start and end.
+    reads: Vec<(u64, usize, usize)>,
+    /// Changes: number, the ranges they change, and whether under way (else
+    /// waiting for the reads over those bytes to end; no read begins over
+    /// them meanwhile).
+    changes: Vec<Change>,
+    /// Threads waiting on [`SPANS_LEFT`].
+    waiting: usize,
+}
+
+/// A change of mapping in [`Spans`]: its number, the ranges of title memory
+/// whose mapping it changes, and whether it is under way.
+struct Change {
+    id: u64,
+    ranges: Vec<(usize, usize)>,
+    under_way: bool,
+}
+
+impl Change {
+    /// Whether the change touches a byte of `[at, end)`.
+    fn meets(&self, at: usize, end: usize) -> bool {
+        self.ranges.iter().any(|&(start, stop)| meet(start, stop, at, end))
+    }
+}
+
+static SPANS: Mutex<Spans> = Mutex::new(Spans { next: 0, reads: Vec::new(), changes: Vec::new(), waiting: 0 });
+
+/// Told when a read or a change ends while a thread waits.
+static SPANS_LEFT: Condvar = Condvar::new();
+
+fn spans() -> std::sync::MutexGuard<'static, Spans> {
+    SPANS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until a read or a change ends.
+fn spans_wait(mut s: std::sync::MutexGuard<'static, Spans>) -> std::sync::MutexGuard<'static, Spans> {
+    s.waiting += 1;
+    let mut s = SPANS_LEFT.wait(s).unwrap_or_else(|e| e.into_inner());
+    s.waiting -= 1;
+    s
+}
+
+/// Whether `[a, b)` and `[c, d)` share a byte.
+fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
+    a < d && c < b
+}
+
+/// The ranges of `ranges` that are not empty, sorted and with those that
+/// meet or touch joined, so that a change holds each stretch once.
+fn merged(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(start, stop)| start < stop).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (start, stop) in sorted {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(stop),
+            _ => out.push((start, stop)),
+        }
+    }
+    out
+}
+
+/// A read of `[at, end)` under way in [`SPANS`]: waits for no change of
+/// mapping to touch those bytes, then notes the read.
+fn begin_read(at: usize, end: usize) -> Span {
+    let mut s = spans();
+    while s.changes.iter().any(|c| c.meets(at, end)) {
+        s = spans_wait(s);
+    }
+    s.next += 1;
+    let id = s.next;
+    s.reads.push((id, at, end));
+    Span(id, false)
+}
+
+/// [`begin_read`] if no change of mapping touches `[at, end)` now: `None`
+/// while one does (or waits to).
+fn begin_read_now(at: usize, end: usize) -> Option<Span> {
+    let mut s = spans();
+    if s.changes.iter().any(|c| c.meets(at, end)) {
+        return None;
+    }
+    s.next += 1;
+    let id = s.next;
+    s.reads.push((id, at, end));
+    Some(Span(id, false))
+}
+
+/// A change of the mapping of `ranges` under way in [`SPANS`]: waits for no
+/// read to be under way over those bytes, and for no change already under
+/// way to touch them, then notes the change.
+fn begin_change(ranges: &[(usize, usize)]) -> Span {
+    let ranges = merged(ranges);
+    let mut s = spans();
+    s.next += 1;
+    let id = s.next;
+    s.changes.push(Change { id, ranges: ranges.clone(), under_way: false });
+    while s.reads.iter().any(|r| ranges.iter().any(|&(start, stop)| meet(r.1, r.2, start, stop)))
+        || s.changes.iter().any(|c| {
+            c.id != id && c.under_way && c.ranges.iter().any(|&(start, stop)| ranges.iter().any(|&(a, b)| meet(a, b, start, stop)))
+        })
+    {
+        s = spans_wait(s);
+    }
+    if let Some(c) = s.changes.iter_mut().find(|c| c.id == id) {
+        c.under_way = true;
+    }
+    Span(id, true)
+}
+
+/// A read's or a change's place in [`SPANS`] (its number, and whether a
+/// change), given up when dropped.
+struct Span(u64, bool);
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let mut s = spans();
+        if self.1 {
+            s.changes.retain(|c| c.id != self.0);
+        } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
+            s.reads.swap_remove(i);
+        }
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
+/// What a read or a change of mapping holds: its bytes ([`by_range`]) or the
+/// lock over all of title memory ([`MAPPING`]).
+enum Kept<G> {
+    All(#[allow(dead_code)] G),
+    Bytes(#[allow(dead_code)] Span),
+}
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping {
+    #[allow(dead_code)]
+    held: Kept<std::sync::RwLockWriteGuard<'static, ()>>,
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -6202,7 +6386,36 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
+///
+/// Holds all of title memory: a change whose bytes are known takes
+/// [`title_memory_remapping_of`] or [`title_memory_remapping_of_ranges`].
 pub fn title_memory_remapping() -> Remapping {
+    remapping(&[(0, usize::MAX)], by_range())
+}
+
+/// [`title_memory_remapping`] of a change of the mapping of `[at, at + len)`
+/// only ([`by_range`]): reads of other bytes go on, and it waits only for
+/// reads of these. `len` 0 changes nothing.
+///
+/// `at..at + len` must be all the bytes whose mapping the change touches:
+/// `unmap` takes a view away whole and maps again the parts of it outside
+/// the range, so a caller gives the views reaching out of it too
+/// (`victory_hle`'s xmem `reach`).
+pub fn title_memory_remapping_of(at: usize, len: usize) -> Remapping {
+    remapping(&[(at, at.saturating_add(len))], by_range())
+}
+
+/// [`title_memory_remapping`] of a change of the mapping of many ranges at
+/// once: one view of the runtime's table may map or unmap pages far apart
+/// (a copy of a batch), and all of them change before any read of any may
+/// begin.
+pub fn title_memory_remapping_of_ranges(ranges: &[(usize, usize)]) -> Remapping {
+    remapping(ranges, by_range())
+}
+
+/// [`title_memory_remapping`], holding `ranges` by the bytes they touch
+/// (`by_range`) or the one lock ([`MAPPING`]).
+fn remapping(ranges: &[(usize, usize)], by_range: bool) -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -6213,14 +6426,18 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let held = if by_range {
+        Kept::Bytes(begin_change(ranges))
+    } else {
+        Kept::All(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    };
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping { held }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] Kept<std::sync::RwLockReadGuard<'static, ()>>);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
@@ -6230,18 +6447,50 @@ pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    reading(0, usize::MAX, by_range())
+}
+
+/// [`title_memory_reading`] for `[at, at + len)` only: reads of other bytes
+/// go on, and the runtime changes no mapping of these
+/// ([`title_memory_remapping_of`]). A caller gives the bytes it reads and no
+/// others.
+pub fn title_memory_reading_of(at: usize, len: usize) -> Reading {
+    reading(at, at.saturating_add(len), by_range())
+}
+
+/// [`title_memory_reading`], holding `[at, end)` by the bytes it touches
+/// (`by_range`) or the one lock ([`MAPPING`]).
+fn reading(at: usize, end: usize, by_range: bool) -> Reading {
+    if !by_range {
+        return Reading(Kept::All(MAPPING.read().unwrap_or_else(|e| e.into_inner())));
+    }
+    Reading(Kept::Bytes(begin_read(at, end)))
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    reading_now(0, usize::MAX, by_range())
+}
+
+/// [`title_memory_reading_of`] if it can be had at once: `None` while the
+/// runtime changes a mapping of those bytes (or waits to).
+pub fn title_memory_reading_now_of(at: usize, len: usize) -> Option<Reading> {
+    reading_now(at, at.saturating_add(len), by_range())
+}
+
+/// [`title_memory_reading_now`], holding `[at, end)` by the bytes it
+/// touches (`by_range`) or the one lock ([`MAPPING`]).
+fn reading_now(at: usize, end: usize, by_range: bool) -> Option<Reading> {
+    if !by_range {
+        return match MAPPING.try_read() {
+            Ok(guard) => Some(Reading(Kept::All(guard))),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(Kept::All(e.into_inner()))),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
     }
+    begin_read_now(at, end).map(|span| Reading(Kept::Bytes(span)))
 }
 
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,

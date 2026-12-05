@@ -193,8 +193,8 @@ pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use texback::waiting_now as texback_waiting;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
-    title_memory_written,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_reading_of,
+    title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_remapping_of_ranges,
+    title_memory_splitting, title_memory_unmapping, title_memory_watched, title_memory_written,
     title_memory_gpu_only, title_memory_streamed, title_memory_write_combined, writing as kernel_will_write,
 };
