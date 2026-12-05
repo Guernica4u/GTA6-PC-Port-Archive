@@ -10090,6 +10090,124 @@ mod tests {
     use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
 
+
+    #[test]
+    #[ignore = "native D3D12 execution of production sanitization shader"]
+    fn sanitize_graph_native_exact_paired() {
+        let host = crate::host::host().expect("native D3D12 device");
+        let (root, fused) = sanitize_graph_pipeline(&host.device).expect("graph pipeline");
+        let code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1")).unwrap();
+        let base_root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
+        let clamp = root_pipeline(&host.device, &code, &base_root).unwrap();
+        let code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1")).unwrap();
+        let copy = root_pipeline(&host.device, &code, &base_root).unwrap();
+
+        for count in [65u32, 1024, 8192] {
+            let stride = u64::from(count).checked_mul(16).unwrap().next_multiple_of(256);
+            let bytes = 7 * stride;
+            let (src, src_ptr) = host.upload_buffer(bytes).unwrap();
+            let (initial, init_ptr) = host.upload_buffer(bytes).unwrap();
+            let (rb, rb_ptr) = host.shared_buffer(bytes).unwrap();
+            let (counts, count_ptr) = host.shared_buffer(256).unwrap();
+            let dst = create_default_buffer(&host.device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+            let (src_va, dst_va, counts_va) = unsafe {
+                (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress(), counts.GetGPUVirtualAddress())
+            };
+            let mut expected = vec![0xA5u8; bytes as usize];
+            let mut expected_counts = [0u32; 5];
+            let mut tasks = Vec::new();
+            unsafe { std::ptr::write_bytes(src_ptr, 0, bytes as usize); std::ptr::write_bytes(init_ptr, 0xA5, bytes as usize); }
+            for j in 0..7u32 {
+                let base = u64::from(j) * stride;
+                let kind = u32::from(j >= 3);
+                let mode = if kind == 0 { j % 2 } else { 2 + j % 2 };
+                let limit = if kind == 0 { 32 } else { mode * 4 };
+                let offset = if kind == 0 && mode == 0 { 2 } else { 0 };
+                let task = SanitizeTask::checked(base + offset, base, bytes, bytes, count, limit, mode, kind).unwrap();
+                tasks.push(task);
+                for i in 0..count {
+                    let p = if kind == 0 {
+                        let input = [i % 31, if i % 5 == 0 { 32 } else { 1 }, 2];
+                        let step = if mode == 0 { 2 } else { 4 };
+                        for (k, value) in input.iter().enumerate() {
+                            let at = base as usize + offset as usize + (i as usize * 3 + k) * step;
+                            unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), src_ptr.add(at), step); }
+                        }
+                        if i % 5 == 0 { expected_counts[0] += 1; [0, 0, 0] } else { input }
+                    } else {
+                        let mut input = [0x3f800000u32, 0x40000000, if mode == 3 { 0x40400000 } else { 0 }];
+                        let cls = match i % 5 {
+                            1 => { input[0] = 0x7f800001; 1 }
+                            2 => { input[1] = 0xffc00001; 2 }
+                            3 => { input[0] = 0x7f800000; 3 }
+                            4 => { input[0] = 0x501502fa; 4 }
+                            _ => 0,
+                        };
+                        for (k, value) in input[..mode as usize].iter().enumerate() {
+                            let at = base as usize + i as usize * limit as usize + k * 4;
+                            unsafe { std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), src_ptr.add(at), 4); }
+                        }
+                        if cls != 0 { expected_counts[cls] += 1; }
+                        if cls == 1 || cls == 2 { [0x7fc00000; 3] } else { input }
+                    };
+                    let at = base as usize + i as usize * 12;
+                    for k in 0..3 { expected[at+k*4..at+k*4+4].copy_from_slice(&p[k].to_le_bytes()); }
+                }
+            }
+            let (params, groups) = pack_sanitize_graph(&tasks).unwrap();
+            let run = |graph: bool| {
+                unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
+                let list = host.new_list().unwrap();
+                let l = list4(&list).unwrap();
+                for b in [&src, &initial, &rb, &counts, &dst] { list.keep(b); }
+                let _ = host.log_messages();
+                let start = std::time::Instant::now();
+                unsafe {
+                    l.CopyBufferRegion(&dst, 0, &initial, 0, bytes);
+                    l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                if graph {
+                    record_sanitize_graph(&l, &root, &fused, src_va, dst_va, counts_va, &params, groups);
+                } else {
+                    for t in &tasks {
+                        let va = src_va + u64::from(t.src);
+                        let [x, y] = groups_of(t.count);
+                        let p = [t.count, t.limit, (va & 15) as u32, t.mode, x];
+                        unsafe {
+                            l.SetComputeRootSignature(&base_root);
+                            l.SetPipelineState(if t.kind == 0 { &clamp } else { &copy });
+                            l.SetComputeRoot32BitConstants(0, 5, p.as_ptr().cast(), 0);
+                            l.SetComputeRootShaderResourceView(1, va & !15);
+                            l.SetComputeRootUnorderedAccessView(2, dst_va + u64::from(t.dst));
+                            l.SetComputeRootUnorderedAccessView(3, counts_va);
+                            l.Dispatch(x, y, 1);
+                        }
+                    }
+                }
+                unsafe {
+                    l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    l.CopyBufferRegion(&rb, 0, &dst, 0, bytes);
+                    l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                list.close();
+                host.execute(&[&list]);
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(host.log_messages(), None);
+                assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
+                assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                list.reset();
+                ns
+            };
+            run(false); run(true);
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                let ns = order.map(|arm| run(arm == 1));
+                println!("SANITIZE_GRAPH_PAIRED count={count} block={block} order={order:?} ns={ns:?} oracle=exact dispatches=7:1");
+            }
+        }
+    }
+
     #[test]
     fn sanitize_graph_admission() {
         let a = SanitizeTask::checked(2, 0, 4096, 4096, 65, 20, 0, 0).unwrap();
