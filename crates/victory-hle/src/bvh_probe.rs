@@ -38,14 +38,27 @@ const NAMES: [&str; 3] = [
 /// The DLL's own addresses of [`NAMES`].
 static ORIGINAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-/// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
+/// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module). Not by
+/// default with hardware ray tracing, whose module replaces the DLL.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_BVH_PROBE").as_deref().map(str::trim) {
         Ok("0") => false,
         Ok("1") => true,
-        _ => std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| v.trim() == "1"),
+        _ => std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| v.trim() == "1") && !hw_rt(),
     })
+}
+
+/// `VICTORY_HW_RT=1` (`victory_gpu::hwrt::requested`).
+#[cfg(windows)]
+fn hw_rt() -> bool {
+    victory_gpu::hwrt::requested()
+}
+
+/// No hardware ray tracing off Windows.
+#[cfg(not(windows))]
+fn hw_rt() -> bool {
+    false
 }
 
 // The D3D12 descriptions, as d3d12.h lays them out (the console's header

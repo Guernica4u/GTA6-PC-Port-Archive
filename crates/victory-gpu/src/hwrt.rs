@@ -52,9 +52,9 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 /// the translator lifts the console's traversal loops to `RayQuery`
 /// (`victory_shader::emit::hw_rt`, the same variable). Not with
 /// `VICTORY_BVH_BUILDER=1`: the DLL is replaced, so its builder never runs;
-/// with both set hardware ray tracing is kept and `VICTORY_BVH_BUILDER` is
-/// made `0` here, at load (the HLE module list asks first), before anything
-/// reads it. Without the switch nothing of this module runs.
+/// with both set hardware ray tracing is kept, and the readers of
+/// `VICTORY_BVH_BUILDER` (`pipeline::builder_runs`, `victory-hle`'s BVH
+/// probe) ask this first. Without the switch nothing of this module runs.
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -63,9 +63,6 @@ pub fn requested() -> bool {
             tracing::warn!(
                 "VICTORY_HW_RT=1 with VICTORY_BVH_BUILDER=1: hardware ray tracing kept, the title's structure builder off"
             );
-            // SAFETY: read once at load (the HLE module list), before the
-            // threads that read the builder's switch run.
-            unsafe { std::env::set_var("VICTORY_BVH_BUILDER", "0") };
         }
         if on && std::env::var_os("VICTORY_RT_MISS").is_some_and(|v| v == "1") {
             tracing::warn!(
