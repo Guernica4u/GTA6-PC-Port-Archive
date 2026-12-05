@@ -1180,6 +1180,10 @@ pub(crate) struct HostTexture {
     pub(crate) gpu_written: crate::texture::GpuWritten,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
+    /// Created via `ID3D12Device10::CreateCommittedResource3` with
+    /// `CASTABLE_R32_FORMATS` (`VICTORY_CASTABLE_ALIAS=1`), allowing zero-copy
+    /// typed SRV aliasing (e.g. `R9G9B9E5_SHAREDEXP` views on `R32_UINT` UAVs).
+    pub(crate) castable: bool,
 }
 
 /// What a host copy was filled with last.
@@ -1207,6 +1211,54 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 #[cfg(windows)]
 type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
+/// Host-copy binding slot locked by [`Hosted::made`], tying `private_dirty`
+/// monotonically to the lifetime of the current unshared private binding.
+#[cfg(windows)]
+struct MadeSlot {
+    inner: Option<Made>,
+    /// Set `true` under `made` mutex whenever any independent non-alias GPU
+    /// destination write (RT/DSV, UAV, non-alias copy, resolve, external
+    /// output) targets an unshared private copy. Reset only when the binding
+    /// is cleared (`None`) or bound to a shared castable source.
+    private_dirty: bool,
+}
+
+#[cfg(windows)]
+impl MadeSlot {
+    const fn empty() -> Self {
+        Self {
+            inner: None,
+            private_dirty: false,
+        }
+    }
+
+    fn take_clearing_dirty(&mut self) -> Option<Made> {
+        self.private_dirty = false;
+        self.inner.take()
+    }
+
+    fn install(&mut self, made: Made, private_dirty: bool) {
+        self.inner = Some(made);
+        self.private_dirty = private_dirty;
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for MadeSlot {
+    type Target = Option<Made>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::DerefMut for MadeSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
 /// had created 3,871 textures (9.2 GB on the host) before its world's first
@@ -1215,9 +1267,10 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 /// copy is the card's.
 #[cfg(windows)]
 struct Hosted {
-    /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    /// The host copy (and twin) once made, paired with `private_dirty` under
+    /// the same mutex. Taken out again only by [`let_go_idle`] and when the
+    /// title releases the resource.
+    made: std::sync::Mutex<MadeSlot>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1243,6 +1296,15 @@ struct Hosted {
     grown: std::sync::atomic::AtomicBool,
     /// Once used as a copy destination, the host allocation carries GPU data.
     copy_destination: std::sync::atomic::AtomicBool,
+    /// Currently bound directly to an aliased source texture's castable
+    /// `HostTexture` (`VICTORY_CASTABLE_ALIAS=1`).
+    shared_alias: std::sync::atomic::AtomicBool,
+    /// `TARGETS_EPOCH` value when `shared_alias` was last bound or verified;
+    /// skips `TARGETS_AT` locking in `hosted_for()` while unchanged.
+    shared_alias_epoch: std::sync::atomic::AtomicU64,
+    /// A prior shared castable alias was detached; queue a descriptor rebuild
+    /// once the replacement private copy is installed.
+    alias_detached: std::sync::atomic::AtomicBool,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1423,7 +1485,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
+    if let Some(old) = made.take_clearing_dirty() {
         if old.0.filled {
             sweep_members().remove(&(this as usize));
         }
@@ -1467,6 +1529,12 @@ fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<
 #[cfg(windows)]
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Monotonic counter bumped under `TARGETS_AT` whenever a target enters or
+/// leaves the table so `hosted_for()` can skip locking `TARGETS_AT` while no
+/// target lifecycle change has occurred.
+#[cfg(windows)]
+static TARGETS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the same
@@ -1643,12 +1711,78 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if r.host.shared_alias.load(Relaxed)
+        && r.host.shared_alias_epoch.load(Relaxed)
+            != TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+        && castable_alias_supported()
+    {
+        let (shared, epoch) = castable_source_copy(this, &r.desc, true);
+        let same_serial = match (made.as_ref(), shared.as_ref()) {
+            (Some((cp, _)), Some((cs, _, _))) => cp.serial == cs.serial,
+            _ => false,
+        };
+        match shared_alias_action(
+            true,
+            made.is_some(),
+            same_serial,
+            shared.is_some(),
+            false,
+            made.private_dirty,
+        ) {
+            SharedAliasAction::KeepShared => {
+                r.host.shared_alias_epoch.store(epoch, Relaxed);
+            }
+            SharedAliasAction::BindShared | SharedAliasAction::DetachAndRebind => {
+                let (source_copy, _, _) = shared.unwrap();
+                if let Some(old) = made.take_clearing_dirty() {
+                    if old.0.filled {
+                        sweep_members().remove(&(this as usize));
+                    }
+                    REPLACED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((crate::host::moment(), old));
+                }
+                r.host.shared_alias.store(true, Relaxed);
+                r.host.shared_alias_epoch.store(epoch, Relaxed);
+                r.host
+                    .alias_detached
+                    .store(false, std::sync::atomic::Ordering::Release);
+                made.install((source_copy, None), false);
+                // Queue descriptor refresh rather than rebuilding synchronously:
+                // `hosted_for()` can be entered under a `HostHeap` slot lock.
+                crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, true);
+                let now = crate::host::moment();
+                if r.host.used.load(Relaxed) != now {
+                    r.host.used.store(now, Relaxed);
+                }
+                return made.clone();
+            }
+            SharedAliasAction::DetachAndFallbackCopy => {
+                r.host.shared_alias.store(false, Relaxed);
+                r.host.shared_alias_epoch.store(0, Relaxed);
+                if let Some(old) = made.take_clearing_dirty() {
+                    if old.0.filled {
+                        sweep_members().remove(&(this as usize));
+                    }
+                    REPLACED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((crate::host::moment(), old));
+                }
+                r.host
+                    .alias_detached
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            SharedAliasAction::FallbackCopy => {}
+        }
+    }
     if let Some((first, new)) = fit {
         new.set(made.is_none());
         if !fills(&r.desc) {
             return None;
         }
-        if let Some((h, _)) = &*made {
+        if let Some((h, _)) = made.as_ref() {
             if h.base > base_level(&r.desc, first) {
                 return None;
             }
@@ -1658,6 +1792,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
     }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
+            note_alias_detach_state(&r.host.alias_detached, this as usize, r.data() as u64, false);
             return None;
         }
         let clear = r
@@ -1675,6 +1810,49 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         // pick by index among them.
         let is_alias = r.host.placed.load(Relaxed) && alias_of(this).is_some();
         let title_filled = can_pool_or_evict_as_title_filled(fills(&r.desc), is_alias);
+        if hosted_for_allows_castable_init_bind(fit.as_ref().map(|(first, _)| *first))
+            && r.host.placed.load(Relaxed)
+            && castable_alias_supported()
+        {
+            // Lock order is strictly `placed.host.made` (`fills == true`) ->
+            // `TARGETS_AT` -> `source.host.made` (`fills == false`); targets
+            // never acquire `TARGETS_AT` under their own `made` lock.
+            if let (Some((source_copy, written_as, source_addr)), epoch) =
+                castable_source_copy(this, &r.desc, false)
+            {
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let count = LOGGED.fetch_add(1, Relaxed) + 1;
+                if count <= 8 || count.is_power_of_two() {
+                    tracing::info!(
+                        view = ?this,
+                        texture = source_addr,
+                        width = r.desc.width,
+                        height = r.desc.height,
+                        written_as,
+                        read_as = pc_format(r.desc.format),
+                        direct_castable = true,
+                        count,
+                        "zero-copy castable alias bound directly to source (VICTORY_CASTABLE_ALIAS=1)"
+                    );
+                }
+                r.host.shared_alias.store(true, Relaxed);
+                r.host.shared_alias_epoch.store(epoch, Relaxed);
+                made.install((source_copy, None), false);
+                if !note_alias_detach_state(
+                    &r.host.alias_detached,
+                    this as usize,
+                    r.data() as u64,
+                    true,
+                ) {
+                    crate::descriptor::texture_made(this as usize);
+                }
+                let now = crate::host::moment();
+                if r.host.used.load(Relaxed) != now {
+                    r.host.used.store(now, Relaxed);
+                }
+                return made.clone();
+            }
+        }
         let mut base = 0;
         if shape_fits && r.host.placed.load(Relaxed) && !is_alias {
             let wanted = r.host.wanted.load(Relaxed);
@@ -1682,7 +1860,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             let first = wanted.min(viewed);
             base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
         }
-        let texture = match fit {
+        let created = match fit {
             Some(_) => host_texture_in(
                 &r.desc.from_level(base),
                 r.host.state,
@@ -1700,10 +1878,11 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 !is_alias,
             ),
         };
-        let Some(texture) = texture else {
+        let Some((texture, castable, state)) = created else {
             if fit.is_none() {
                 r.host.refused.store(true, Relaxed);
             }
+            note_alias_detach_state(&r.host.alias_detached, this as usize, r.data() as u64, false);
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1718,8 +1897,8 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = HostTexture::new(texture, state);
+        host.castable = castable;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -1748,10 +1927,17 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
-        *made = Some((std::sync::Arc::new(host), twin));
-        // Slots the title wrote with views of it while it had no host copy
-        // are made before the next submission runs.
-        crate::descriptor::texture_made(this as usize);
+        made.install((std::sync::Arc::new(host), twin), false);
+        if !note_alias_detach_state(
+            &r.host.alias_detached,
+            this as usize,
+            r.data() as u64,
+            true,
+        ) {
+            // Slots the title wrote with views of it while it had no host copy
+            // are made before the next submission runs.
+            crate::descriptor::texture_made(this as usize);
+        }
     }
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
@@ -2429,7 +2615,7 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         // Under the lock, as in `want_level`.
         crate::texture::unstage(at as This);
         r.host.grown.store(true, Relaxed);
-        if let Some(old) = made.take() {
+        if let Some(old) = made.take_clearing_dirty() {
             bytes += old.0.bytes;
             if old.0.filled {
                 sweep_members().remove(&at);
@@ -2520,7 +2706,7 @@ fn take_idle(
         r.host.used.store(0, Relaxed);
         sweep_members().remove(&at);
         r.host.gone.store(true, Relaxed);
-        made.take()?
+        made.take_clearing_dirty()?
     };
     KINDS[2].fetch_add(1, Relaxed);
     KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2963,6 +3149,7 @@ impl HostTexture {
             gpu_written: crate::texture::GpuWritten::of(&desc),
             piece,
             leaving_alone: Default::default(),
+            castable: false,
         }
     }
 }
@@ -3053,6 +3240,20 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// copy, and queue descriptor slot rebuilding for `make_waiting()`.
 #[cfg(windows)]
 pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    copy_target_inner(this, true)
+}
+
+/// Like [`copy_target`], for `texture::alias()`'s fallback copy path: prepares
+/// a full-mip non-pooled private copy without setting `private_dirty`, so a
+/// later non-noop `texture::alias()` call can still upgrade `placed` from
+/// private to a zero-copy shared castable alias.
+#[cfg(windows)]
+pub(crate) fn copy_target_for_alias(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    copy_target_inner(this, false)
+}
+
+#[cfg(windows)]
+fn copy_target_inner(this: This, mark_dirty: bool) -> Option<std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
@@ -3068,7 +3269,7 @@ pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
         if needs_detach {
             r.host.wanted.store(0, Relaxed);
             crate::texture::unstage(this);
-            if let Some(old) = made.take() {
+            if let Some(old) = made.take_clearing_dirty() {
                 if old.0.filled {
                     sweep_members().remove(&(this as usize));
                 }
@@ -3082,10 +3283,31 @@ pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
     }
     want_level(this, 0);
     let fresh = host_copy(this);
+    if mark_dirty && fresh.is_some() {
+        mark_private_dirty(this);
+    }
     if detached {
         crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, fresh.is_some());
     }
     fresh
+}
+
+/// Marks a live unshared private host copy as carrying independent GPU writes
+/// so `ensure_castable_alias()` will not discard it in favour of a shared source.
+#[cfg(windows)]
+pub(crate) fn mark_private_dirty(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return;
+    }
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.inner.is_some() && !r.host.shared_alias.load(Relaxed) {
+        made.private_dirty = true;
+    }
 }
 
 /// Translate the title's mip, array slice and plane to the host copy's layout.
@@ -3148,6 +3370,455 @@ fn copy_target_needs_detach(
     is_alias && (is_pooled || is_title_filled || has_partial_mips)
 }
 
+/// Opt-in zero-copy castable format aliasing (`VICTORY_CASTABLE_ALIAS=1`; off unless set).
+pub(crate) fn castable_alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CASTABLE_ALIAS"))
+}
+
+/// The 32-bit castable formats used for zero-copy `R32_UINT`/`R32_SINT` <->
+/// `R9G9B9E5_SHAREDEXP` aliasing: `R32_UINT` (42), `R32_SINT` (43),
+/// `R9G9B9E5_SHAREDEXP` (67).
+pub(crate) const CASTABLE_R32_FORMATS: [u32; 3] = [42, 43, 67];
+
+pub(crate) fn is_castable_r32_format(format: u32) -> bool {
+    CASTABLE_R32_FORMATS.contains(&format)
+}
+
+pub(crate) fn is_castable_r32_pair(a: u32, b: u32) -> bool {
+    is_castable_r32_format(a) && is_castable_r32_format(b)
+}
+
+/// Whether a committed texture with host-normalized description fields should
+/// attempt `ID3D12Device10::CreateCommittedResource3` with `CASTABLE_R32_FORMATS`.
+pub(crate) fn can_create_castable_r32(
+    dimension: u32,
+    flags: u32,
+    format: u32,
+    sample_count: u32,
+    reserved: bool,
+) -> bool {
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    !reserved
+        && dimension != BUFFER
+        && sample_count <= 1
+        && flags & DEPTH == 0
+        && flags & UNORDERED != 0
+        && flags & DENY_SHADER_RESOURCE == 0
+        && is_castable_r32_format(format)
+}
+
+/// Always creates castable textures in `D3D12_BARRIER_LAYOUT_COMMON (0)` with
+/// tracked legacy state `0`. D3D12 barrier interop requires `BARRIER_LAYOUT_COMMON`
+/// when subsequent transitions use legacy `ResourceBarrier`, and the first
+/// `list::ensure_state` transitions legally from `COMMON` on both native D3D12
+/// (NVIDIA / WARP) and vkd3d-proton.
+pub(crate) fn castable_initial_layout(_state: u32) -> (i32, u32) {
+    (0, 0)
+}
+
+/// Whether a placed view `placed` and target/UAV texture `source` can share a
+/// zero-copy castable `HostTexture` without `CopyTextureRegion`.
+pub(crate) fn castable_alias_eligible(source: &ResourceDesc, placed: &ResourceDesc) -> bool {
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    source.dimension != BUFFER
+        && source.dimension == placed.dimension
+        && source.width == placed.width
+        && source.height == placed.height
+        && source.mip_levels >= 1
+        && source.mip_levels == placed.mip_levels
+        && source.depth_or_array_size >= 1
+        && source.depth_or_array_size == placed.depth_or_array_size
+        && source.sample_count <= 1
+        && placed.sample_count <= 1
+        && source.flags & DEPTH == 0
+        && source.flags & UNORDERED != 0
+        && source.flags & DENY_SHADER_RESOURCE == 0
+        && is_castable_r32_pair(pc_format(source.format), pc_format(placed.format))
+}
+
+/// Verifies once per host device that `VICTORY_CASTABLE_ALIAS=1`,
+/// `D3D12_OPTIONS12::RelaxedFormatCastingSupported`, `ID3D12Device10`,
+/// format support, `CreateCommittedResource3`, and typed `R9G9B9E5_SHAREDEXP`
+/// SRV creation on an `R32_UINT` castable texture all succeed cleanly.
+/// If any check fails, returns `false` so callers fall back to `CopyTextureRegion`.
+#[cfg(windows)]
+pub(crate) fn castable_alias_supported() -> bool {
+    if !castable_alias_on() {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_UINT,
+            DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        if !crate::waits::relaxed_format_casting() {
+            tracing::info!(
+                "VICTORY_CASTABLE_ALIAS=1 requested, but D3D12_OPTIONS12::RelaxedFormatCastingSupported is false: falling back to CopyTextureRegion"
+            );
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let Ok(device10) = host.device.cast::<ID3D12Device10>() else {
+            tracing::info!(
+                "VICTORY_CASTABLE_ALIAS=1 requested, but ID3D12Device10 is unavailable: falling back to CopyTextureRegion"
+            );
+            return false;
+        };
+        // Check format support for R32_UINT UAV and R9G9B9E5_SHAREDEXP SRV sampling.
+        let mut r32 = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT_R32_UINT,
+            ..Default::default()
+        };
+        let mut r9 = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            ..Default::default()
+        };
+        let formats_ok = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut r32).cast(),
+                    size_of_val(&r32) as u32,
+                )
+                .is_ok()
+                && host
+                    .device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_FORMAT_SUPPORT,
+                        (&raw mut r9).cast(),
+                        size_of_val(&r9) as u32,
+                    )
+                    .is_ok()
+        };
+        let r32_need = D3D12_FORMAT_SUPPORT1_TEXTURE2D.0
+            | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        let r9_need =
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0;
+        if !formats_ok
+            || (r32.Support1.0 & r32_need != r32_need)
+            || (r9.Support1.0 & r9_need != r9_need)
+        {
+            tracing::info!(
+                "VICTORY_CASTABLE_ALIAS=1 format support check failed: falling back to CopyTextureRegion"
+            );
+            return false;
+        }
+        // Live 1x1 probe: verify CreateCommittedResource3 + typed R9G9B9E5 SRV view creation.
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let castable = [
+            DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R32_SINT,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ];
+        let mut probe: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&castable),
+                &mut probe,
+            )
+        };
+        let Some(probe) = probe.filter(|_| made.is_ok()) else {
+            tracing::warn!(
+                error = ?made.err(),
+                "VICTORY_CASTABLE_ALIAS=1 CreateCommittedResource3 probe failed: falling back to CopyTextureRegion"
+            );
+            return false;
+        };
+        let probe_heap: Result<ID3D12DescriptorHeap, _> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let Ok(probe_heap) = probe_heap else {
+            tracing::warn!(
+                "VICTORY_CASTABLE_ALIAS=1 SRV probe heap failed: falling back to CopyTextureRegion"
+            );
+            return false;
+        };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let ok = unsafe {
+            let at = probe_heap.GetCPUDescriptorHandleForHeapStart();
+            host.device
+                .CreateShaderResourceView(&probe, Some(&srv), at);
+            host.device.GetDeviceRemovedReason().is_ok()
+        };
+        if ok {
+            tracing::info!(
+                "VICTORY_CASTABLE_ALIAS=1 active: RelaxedFormatCastingSupported + CreateCommittedResource3 + R9G9B9E5 SRV probe passed"
+            );
+        } else {
+            tracing::warn!(
+                "VICTORY_CASTABLE_ALIAS=1 SRV probe failed: falling back to CopyTextureRegion"
+            );
+        }
+        ok
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedAliasAction {
+    KeepShared,
+    BindShared,
+    DetachAndRebind,
+    DetachAndFallbackCopy,
+    FallbackCopy,
+}
+
+/// Tracks pending descriptor refresh/invalidation for a texture whose prior
+/// shared castable alias was detached. Keeps `alias_detached` set on `make ==
+/// false` or failed allocation so any later allocation supersedes a queued
+/// `remake == false` invalidation before `descriptor::make_waiting()` drains.
+#[cfg(any(windows, test))]
+fn note_alias_detach_state(
+    alias_detached: &std::sync::atomic::AtomicBool,
+    resource: usize,
+    start: u64,
+    installed_copy: bool,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    if installed_copy {
+        if alias_detached.swap(false, AcqRel) {
+            crate::descriptor::queue_texture_replaced(resource, start, true);
+            return true;
+        }
+    } else if alias_detached.load(Acquire) {
+        crate::descriptor::queue_texture_replaced(resource, start, false);
+        return true;
+    }
+    false
+}
+
+/// Whether `hosted_for()` may bind a newly allocated placed alias view directly
+/// to an existing full-mip castable source (`fit.is_none()` or `fit == Some((0, _))`).
+fn hosted_for_allows_castable_init_bind(fit_first: Option<u32>) -> bool {
+    fit_first.is_none_or(|first| first == 0)
+}
+
+/// Decision rule for reconciling a placed alias view against its current
+/// live `source` texture during `texture::alias()` and `hosted_for()`.
+///
+/// An untouched private copy (`!is_shared_alias && has_copy && !private_dirty`)
+/// upgrades to `BindShared` only when `allow_private_rebind` is `true`
+/// (a non-noop alias copy) and `can_rebind` holds (including matching source).
+fn shared_alias_action(
+    is_shared_alias: bool,
+    has_copy: bool,
+    same_serial: bool,
+    can_rebind: bool,
+    allow_private_rebind: bool,
+    private_dirty: bool,
+) -> SharedAliasAction {
+    if has_copy && same_serial {
+        return SharedAliasAction::KeepShared;
+    }
+    if is_shared_alias {
+        return if can_rebind {
+            SharedAliasAction::DetachAndRebind
+        } else {
+            SharedAliasAction::DetachAndFallbackCopy
+        };
+    }
+    if !can_rebind {
+        return SharedAliasAction::FallbackCopy;
+    }
+    if !has_copy || (allow_private_rebind && !private_dirty) {
+        SharedAliasAction::BindShared
+    } else {
+        SharedAliasAction::FallbackCopy
+    }
+}
+
+/// Resolves an eligible castable source `Arc<HostTexture>` entirely while
+/// holding `TARGETS_AT` (so the source cannot be freed while its metadata or
+/// `made` mutex is inspected) and returns the matching `TARGETS_EPOCH`. When
+/// `wait_lock` is `true`, blocks on `source.host.made` so reconciling an
+/// existing shared binding never detaches spuriously under transient
+/// contention; when `false`, uses `try_lock` so first-time view allocation
+/// never stalls behind a source creating its copy.
+#[cfg(windows)]
+fn castable_source_copy(
+    this: This,
+    placed_desc: &ResourceDesc,
+    wait_lock: bool,
+) -> (Option<(std::sync::Arc<HostTexture>, u32, usize)>, u64) {
+    const DENY_SHADER_RESOURCE: u32 = 0x8;
+    if this.is_null() || !fills(placed_desc) {
+        return (None, 0);
+    }
+    let addr = resource(this).data() as u64;
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let Some(&other_usize) = targets.get(&addr) else {
+        return (None, epoch);
+    };
+    let other = other_usize as This;
+    let o = resource(other);
+    if !castable_alias_eligible(&o.desc, placed_desc) {
+        return (None, epoch);
+    }
+    let written_as = pc_format(o.desc.format);
+    let made = if wait_lock {
+        o.host.made.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        let Ok(guard) = o.host.made.try_lock() else {
+            return (None, epoch);
+        };
+        guard
+    };
+    let Some((copy, _)) = made.as_ref() else {
+        return (None, epoch);
+    };
+    if copy.castable && copy.base == 0 && copy.flags() & DENY_SHADER_RESOURCE == 0 {
+        (Some((std::sync::Arc::clone(copy), written_as, other as usize)), epoch)
+    } else {
+        (None, epoch)
+    }
+}
+
+/// Reconciles `placed` with `expected_source` under `TARGETS_AT`
+/// (`VICTORY_CASTABLE_ALIAS=1`). Returns `true` when `placed` shares
+/// `expected_source`'s castable `HostTexture` (zero copy needed), or `false`
+/// after retiring any stale shared binding onto `REPLACED` so the caller falls
+/// back safely to a private `CopyTextureRegion` and rebuilds descriptors.
+#[cfg(windows)]
+pub(crate) fn ensure_castable_alias(
+    placed: This,
+    expected_source: This,
+    allow_rebind_not_noop: bool,
+) -> bool {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if placed.is_null() || expected_source.is_null() || !castable_alias_supported() {
+        return false;
+    }
+    let p = resource(placed);
+    if !p.host.placed.load(Relaxed) || !fills(&p.desc) {
+        return false;
+    }
+    let mut made = p.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let is_shared = p.host.shared_alias.load(Relaxed);
+    let (eligible, epoch) = castable_source_copy(placed, &p.desc, is_shared);
+    let eligible_source = match eligible {
+        Some((copy, _, other_usize)) if other_usize == expected_source as usize => Some(copy),
+        _ => None,
+    };
+    let has_copy = made.is_some();
+    let same_serial = match (made.as_ref(), eligible_source.as_ref()) {
+        (Some((cp, _)), Some(cs)) => cp.serial == cs.serial,
+        _ => false,
+    };
+    let action = shared_alias_action(
+        is_shared,
+        has_copy,
+        same_serial,
+        eligible_source.is_some(),
+        allow_rebind_not_noop,
+        made.private_dirty,
+    );
+    match action {
+        SharedAliasAction::KeepShared => {
+            p.host.shared_alias_epoch.store(epoch, Relaxed);
+            let now = crate::host::moment();
+            if p.host.used.load(Relaxed) != now {
+                p.host.used.store(now, Relaxed);
+            }
+            true
+        }
+        SharedAliasAction::BindShared | SharedAliasAction::DetachAndRebind => {
+            let source_copy = eligible_source.unwrap();
+            let was_private_upgrade = matches!(action, SharedAliasAction::BindShared) && has_copy;
+            if let Some(old) = made.take_clearing_dirty() {
+                if old.0.filled {
+                    sweep_members().remove(&(placed as usize));
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+            }
+            p.host.shared_alias.store(true, Relaxed);
+            p.host.shared_alias_epoch.store(epoch, Relaxed);
+            p.host.alias_detached.store(false, Release);
+            made.install((source_copy, None), false);
+            let now = crate::host::moment();
+            if p.host.used.load(Relaxed) != now {
+                p.host.used.store(now, Relaxed);
+            }
+            drop(made);
+            if was_private_upgrade {
+                crate::texture::unstage(placed);
+            }
+            crate::descriptor::queue_texture_replaced(placed as usize, p.data() as u64, true);
+            true
+        }
+        SharedAliasAction::DetachAndFallbackCopy => {
+            p.host.shared_alias.store(false, Relaxed);
+            p.host.shared_alias_epoch.store(0, Relaxed);
+            if let Some(old) = made.take_clearing_dirty() {
+                if old.0.filled {
+                    sweep_members().remove(&(placed as usize));
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+            }
+            p.host.alias_detached.store(true, Release);
+            drop(made);
+            false
+        }
+        SharedAliasAction::FallbackCopy => false,
+    }
+}
+
 #[cfg(windows)]
 fn host_texture_in(
     desc: &ResourceDesc,
@@ -3156,7 +3827,7 @@ fn host_texture_in(
     reserved: bool,
     grow: bool,
     allow_pool: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, u32)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3234,10 +3905,87 @@ fn host_texture_in(
                 d.width, d.height, d.format, d.flags
             )
         });
-        return Some(t);
+        let init_state = crate::host::legal_state(&t, crate::host::texture_state(state));
+        return Some((t, false, init_state));
     }
     if !grow {
         return None;
+    }
+    if !reserved
+        && castable_alias_supported()
+        && can_create_castable_r32(d.dimension, d.flags, d.format, d.sample_count, reserved)
+        && let Ok(device10) = windows::core::Interface::cast::<ID3D12Device10>(&host.device)
+    {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_SINT,
+            DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+        let requested_state = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+        let (layout_i32, actual_state) = castable_initial_layout(requested_state);
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+            Alignment: d.alignment,
+            Width: d.width,
+            Height: d.height,
+            DepthOrArraySize: d.depth_or_array_size,
+            MipLevels: d.mip_levels,
+            Format: DXGI_FORMAT(d.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: d.sample_count,
+                Quality: d.sample_quality,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT(d.layout as i32),
+            Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let castable_formats = [
+            DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R32_SINT,
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        ];
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: host-normalized D3D12_RESOURCE_DESC1, valid clear value layout,
+        // and static castable format slice.
+        let made = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                crate::host::not_resident(),
+                &desc1,
+                D3D12_BARRIER_LAYOUT(layout_i32),
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&castable_formats),
+                &mut texture,
+            )
+        };
+        match made {
+            Ok(()) => {
+                if let Some(t) = texture {
+                    if let Err(e) = crate::host::resident(&t) {
+                        tracing::warn!(
+                            error = %e,
+                            desc = ?d,
+                            "castable host texture is not resident: falling back"
+                        );
+                    } else {
+                        crate::host::name(&t, || {
+                            format!(
+                                "texture {}x{} f{} flags {:#x} (castable)",
+                                d.width, d.height, d.format, d.flags
+                            )
+                        });
+                        return Some((t, true, actual_state));
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    desc = ?d,
+                    "CreateCommittedResource3 failed for castable texture: falling back to CreateCommittedResource"
+                );
+            }
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3294,7 +4042,10 @@ fn host_texture_in(
             )
         });
     }
-    texture
+    texture.map(|t| {
+        let init_state = crate::host::legal_state(&t, crate::host::texture_state(state));
+        (t, false, init_state)
+    })
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -3361,7 +4112,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: std::sync::Mutex::new(MadeSlot::empty()),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -3375,6 +4126,9 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             copy_destination: Default::default(),
+            shared_alias: std::sync::atomic::AtomicBool::new(false),
+            shared_alias_epoch: std::sync::atomic::AtomicU64::new(0),
+            alias_detached: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3386,10 +4140,9 @@ fn hand_out_resource(
             crate::texback::replaced(resource.data() as usize);
         }
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.insert(resource.data() as u64, at);
+            TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
     #[cfg(windows)]
@@ -3421,6 +4174,7 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -3429,7 +4183,7 @@ impl Drop for Resource {
             .made
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .take_clearing_dirty();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -6058,5 +6812,129 @@ float4 lit() : SV_Target { return 1.0; }
         // Non-alias copy targets keep main's exact behavior.
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
+    }
+
+    #[test]
+    fn castable_r32_selection_and_fallback_rules() {
+        // Format membership: only R32_UINT (42), R32_SINT (43), R9G9B9E5_SHAREDEXP (67).
+        for fmt in CASTABLE_R32_FORMATS {
+            assert!(is_castable_r32_format(fmt));
+        }
+        for other in [0, 10, 28, 39, 41, 61, 87] {
+            assert!(!is_castable_r32_format(other), "unexpected format {other}");
+        }
+        assert!(is_castable_r32_pair(42, 67));
+        assert!(is_castable_r32_pair(43, 67));
+        assert!(is_castable_r32_pair(67, 42));
+        assert!(!is_castable_r32_pair(42, 41)); // R32_FLOAT not in castable list
+        assert!(!is_castable_r32_pair(42, 28)); // R8G8B8A8_UNORM not in castable list
+
+        // Committed UAV texture creation gate.
+        assert!(can_create_castable_r32(3, 0x4, 42, 1, false)); // 2D UAV R32_UINT
+        assert!(can_create_castable_r32(4, 0x4, 43, 1, false)); // 3D UAV R32_SINT
+        assert!(can_create_castable_r32(3, 0x5, 67, 1, false)); // 2D RT+UAV R9G9B9E5
+        assert!(!can_create_castable_r32(3, 0x4, 42, 1, true)); // reserved rejected
+        assert!(!can_create_castable_r32(1, 0x4, 42, 1, false)); // buffer rejected
+        assert!(!can_create_castable_r32(3, 0x0, 42, 1, false)); // non-UAV rejected
+        assert!(!can_create_castable_r32(3, 0x6, 42, 1, false)); // depth+UAV rejected
+        assert!(!can_create_castable_r32(3, 0xC, 42, 1, false)); // DENY_SHADER_RESOURCE rejected
+        assert!(!can_create_castable_r32(3, 0x4, 42, 4, false)); // MSAA rejected
+        assert!(!can_create_castable_r32(3, 0x4, 28, 1, false)); // non-castable format rejected
+
+        // Castable textures always start in BARRIER_LAYOUT_COMMON (0, 0) for D3D12
+        // legacy ResourceBarrier interop on native D3D12 (NVIDIA/WARP) and vkd3d-proton.
+        for state in [0, 0x4, 0x8, 0x40, 0x80, 0xC0, 0x400, 0x800] {
+            assert_eq!(castable_initial_layout(state), (0, 0));
+        }
+
+        // `hosted_for()` init-bind gate: allows `fit == None` and full-mip `fit == Some((0, _))`,
+        // rejecting partial-mip `first > 0` views.
+        assert!(hosted_for_allows_castable_init_bind(None));
+        assert!(hosted_for_allows_castable_init_bind(Some(0)));
+        assert!(!hosted_for_allows_castable_init_bind(Some(1)));
+        assert!(!hosted_for_allows_castable_init_bind(Some(4)));
+
+        // Alias eligibility matches exact geometry & castable formats, falling back on mismatch.
+        let mk = |dim, w, h, mips, layers, fmt, flags, samples| ResourceDesc {
+            dimension: dim,
+            alignment: 0,
+            width: w,
+            height: h,
+            depth_or_array_size: layers,
+            mip_levels: mips,
+            format: fmt,
+            sample_count: samples,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        let src = mk(3, 1280, 720, 1, 1, 42, 0x4, 1);
+        let dst = mk(3, 1280, 720, 1, 1, 67, 0x0, 1);
+        assert!(castable_alias_eligible(&src, &dst));
+        // Cubemap / array + mip chain match.
+        let src_cube = mk(3, 128, 128, 4, 6, 42, 0x4, 1);
+        let dst_cube = mk(3, 128, 128, 4, 6, 67, 0x0, 1);
+        assert!(castable_alias_eligible(&src_cube, &dst_cube));
+        // Mismatched geometry or non-castable format falls back cleanly.
+        assert!(!castable_alias_eligible(&src, &mk(3, 1280, 721, 1, 1, 67, 0x0, 1)));
+        assert!(!castable_alias_eligible(&src, &mk(3, 1280, 720, 2, 1, 67, 0x0, 1)));
+        assert!(!castable_alias_eligible(&src, &mk(3, 1280, 720, 1, 1, 28, 0x0, 1)));
+        assert!(!castable_alias_eligible(&mk(3, 1280, 720, 1, 1, 42, 0xC, 1), &dst));
+        assert!(!castable_alias_eligible(&mk(3, 1280, 720, 1, 1, 42, 0x0, 1), &dst));
+
+        // Shared-alias lifecycle reconciliation (same source, replaced source,
+        // view-first private->shared upgrade, no-op preservation, private_dirty blocking).
+        assert_eq!(
+            shared_alias_action(true, true, true, true, false, false),
+            SharedAliasAction::KeepShared
+        );
+        assert_eq!(
+            shared_alias_action(true, true, false, true, false, false),
+            SharedAliasAction::DetachAndRebind
+        );
+        assert_eq!(
+            shared_alias_action(true, true, false, false, false, false),
+            SharedAliasAction::DetachAndFallbackCopy
+        );
+        assert_eq!(
+            shared_alias_action(false, false, false, true, false, false),
+            SharedAliasAction::BindShared
+        );
+        // Untouched view-first private copy upgrades on non-noop alias(), stays private on noop.
+        assert_eq!(
+            shared_alias_action(false, true, false, true, true, false),
+            SharedAliasAction::BindShared
+        );
+        assert_eq!(
+            shared_alias_action(false, true, false, true, false, false),
+            SharedAliasAction::FallbackCopy
+        );
+        // Independently GPU-written private copy never upgrades to shared.
+        assert_eq!(
+            shared_alias_action(false, true, false, true, true, true),
+            SharedAliasAction::FallbackCopy
+        );
+
+        // Detach (make=false) -> allocate -> drain must supersede the queued
+        // invalidation with a rebuild (`remake=true`) and clear `alias_detached`.
+        let _guard = crate::descriptor::REPLACED_TEXTURES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = crate::descriptor::take_replaced_textures();
+        let detached = std::sync::atomic::AtomicBool::new(true);
+        assert!(note_alias_detach_state(&detached, 0x3000, 0xC000, false));
+        assert!(
+            detached.load(std::sync::atomic::Ordering::Relaxed),
+            "make=false must keep alias_detached set until a replacement is installed"
+        );
+        assert!(note_alias_detach_state(&detached, 0x3000, 0xC000, true));
+        assert!(!detached.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            crate::descriptor::take_replaced_textures(),
+            vec![(0x3000, 0xC000, true)]
+        );
+        // Once cleared, subsequent allocations do not re-queue replacements.
+        assert!(!note_alias_detach_state(&detached, 0x3000, 0xC000, true));
+        assert!(crate::descriptor::take_replaced_textures().is_empty());
     }
 }

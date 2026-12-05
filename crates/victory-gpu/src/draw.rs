@@ -1432,6 +1432,7 @@ impl State {
                 }
                 continue;
             };
+            crate::resource::mark_private_dirty(record.resource);
             self.targets.push(record.resource as usize);
             // A drawn target of a kind copied back goes to title memory as
             // one a shader writes through unordered access does
@@ -1447,6 +1448,7 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            crate::resource::mark_private_dirty(record.resource);
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {

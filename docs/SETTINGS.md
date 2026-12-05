@@ -148,6 +148,7 @@ Listed in the menu under Performance.
 | `VICTORY_KEEP_HOST_BUFFERS=1` | Host lists' and preludes' command allocators are kept instead of made anew every 60 s, and idle host lists are not let go for age, while the card's memory is within its budget: the driver's command memory (command and upload blocks, in the card's memory) stays at the largest a list recorded instead of being freed and grown back block by block, each free an unmap whose page-table update waits for all queued work. Off by default; the per-second "host command allocators a second" line counts what is made and let go |
 | `VICTORY_SWEEP_SETTLE=1` | With submissions sent ahead, the once-a-second sweep (idle shadow windows, staging buffers, host copies, pool blocks) waits for the card to drain every 1.5 s, as before. Off by default: the sweep runs behind flights, as all it frees is retired or held by no list |
 | `VICTORY_LONG_FRAMES=<n>` | How many frames of 50 ms or more get a "long frame" line (50,000 by default; was 5,000) |
+| `VICTORY_CASTABLE_ALIAS=1` | Uses D3D12 relaxed format casting (`ID3D12Device10::CreateCommittedResource3`, created in `BARRIER_LAYOUT_COMMON`) for eligible `R32_UINT`/`R32_SINT`/`R9G9B9E5_SHAREDEXP` UAV textures so placed format aliases reuse the source allocation directly (including upgrading untouched view-first private copies) instead of copying via `CopyTextureRegion`. Verified with a one-time device probe and falls back cleanly to copying on partial-mip, independently written, or unsupported setups. Off by default |
 
 ### Runtime-only settings
 

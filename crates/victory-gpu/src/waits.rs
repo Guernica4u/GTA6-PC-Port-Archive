@@ -119,11 +119,11 @@ fn waited(kind: u32, scope: Scope) -> u8 {
 }
 
 #[cfg(windows)]
-pub(crate) fn precise() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+fn options12() -> (bool, bool) {
+    static CAPS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
         let Some(host) = crate::host::host() else {
-            return false;
+            return (false, false);
         };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         let known = unsafe {
@@ -133,8 +133,25 @@ pub(crate) fn precise() -> bool {
                 size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
             )
         };
-        known.is_ok() && options.EnhancedBarriersSupported.as_bool()
+        if known.is_ok() {
+            (
+                options.EnhancedBarriersSupported.as_bool(),
+                options.RelaxedFormatCastingSupported.as_bool(),
+            )
+        } else {
+            (false, false)
+        }
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn precise() -> bool {
+    options12().0
+}
+
+#[cfg(windows)]
+pub(crate) fn relaxed_format_casting() -> bool {
+    options12().1
 }
 
 #[cfg(windows)]

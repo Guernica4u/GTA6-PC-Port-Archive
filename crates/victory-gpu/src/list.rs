@@ -1526,6 +1526,7 @@ extern "system" fn clear_rtv(
         ) else {
             return;
         };
+        crate::resource::mark_private_dirty(record.resource);
         // SAFETY: the title passes four floats (null is tolerated).
         let Some(color) = (unsafe { color.as_ref() }) else {
             return;
@@ -1590,6 +1591,7 @@ extern "system" fn clear_dsv(
         ) else {
             return;
         };
+        crate::resource::mark_private_dirty(record.resource);
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }

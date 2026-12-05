@@ -171,8 +171,23 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    // (All of its levels: mark as GPU copy target so POOL_MOVE/eviction never detaches it.)
-    let Some(to_copy) = crate::resource::copy_target(placed) else {
+    // Zero-copy castable alias (`VICTORY_CASTABLE_ALIAS=1`): bind or verify
+    // `placed` against `source` under `TARGETS_AT`, detaching any stale shared
+    // binding if the source was replaced or released. Preserve private copies
+    // when this alias call would be a no-op copy (`!new_source && before.is_none()`).
+    if crate::resource::castable_alias_on() {
+        let is_noop_copy = crate::resource::made_copy(placed).is_some_and(|to_copy| {
+            crate::resource::made_copy(source).is_some_and(|from_copy| {
+                list.alias_copy_would_be_noop(&to_copy.texture, &from_copy, COPY_SOURCE)
+            })
+        });
+        if crate::resource::ensure_castable_alias(placed, source, !is_noop_copy) {
+            return true;
+        }
+    }
+    // (All of its levels: prepare non-pooled full-mip private copy without marking
+    // `private_dirty`, so a later non-noop `alias()` call can still upgrade to shared.)
+    let Some(to_copy) = crate::resource::copy_target_for_alias(placed) else {
         return false;
     };
     let to = &to_copy.texture;
@@ -978,6 +993,7 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    crate::resource::mark_private_dirty(resource);
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default)

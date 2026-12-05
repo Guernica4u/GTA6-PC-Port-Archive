@@ -312,6 +312,11 @@ VICTORY_KEEP_HOST_BUFFERS=
 # label: Drain the card for the sweep
 VICTORY_SWEEP_SETTLE=
 
+# Share castable R32 UAV textures directly with placed R9G9B9E5 views via
+# D3D12 relaxed format casting instead of copying. Experimental.
+# label: Zero-copy castable aliases
+VICTORY_CASTABLE_ALIAS=
+
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 2: typed buffers too. Experimental; shaders are prepared
 # again once after a change.

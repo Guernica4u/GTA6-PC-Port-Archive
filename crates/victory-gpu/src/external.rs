@@ -73,6 +73,7 @@ impl Recording<'_> {
 
 /// The producer recorded its output on the host's command list.
 pub fn output_written(resource: This) {
+    crate::resource::mark_private_dirty(resource);
     crate::texture::host_written(resource);
 }
 

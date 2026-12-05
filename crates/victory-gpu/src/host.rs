@@ -6448,6 +6448,30 @@ impl HostList {
             != Some(source)
     }
 
+    /// Non-mutating check of whether `texture::alias(self, placed, source)`
+    /// would take the no-op early return (`!new_source && before.is_none()`).
+    pub(crate) fn alias_copy_would_be_noop(
+        &self,
+        to: &ID3D12Resource,
+        from_copy: &std::sync::Arc<crate::resource::HostTexture>,
+        copy_source_state: u32,
+    ) -> bool {
+        let same_source = self
+            .deferred()
+            .texture_aliases
+            .get(&(to.as_raw() as usize))
+            == Some(&(from_copy.texture.as_raw() as usize));
+        if !same_source {
+            return false;
+        }
+        let wanted = legal_for(from_copy.flags(), copy_source_state);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.get(&(std::sync::Arc::as_ptr(from_copy) as usize)) {
+            None => true,
+            Some(&(_, current, _)) => current == wanted,
+        }
+    }
+
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
