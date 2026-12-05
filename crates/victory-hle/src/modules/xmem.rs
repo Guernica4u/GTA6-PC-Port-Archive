@@ -482,6 +482,7 @@ pub(crate) extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: 
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::forget_watch_hints(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1357,8 +1358,9 @@ fn allocate_unified(size: usize) -> *mut c_void {
     let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
     if !at.is_null() {
         victory_gpu::title_memory_allocated(at as usize, size);
-        victory_gpu::title_memory_watched(at as usize, size);
-        victory_gpu::um::span(at as usize, size.next_multiple_of(victory_gpu::um::CELL));
+        let reserved = size.next_multiple_of(victory_gpu::um::CELL);
+        victory_gpu::title_memory_watched(at as usize, reserved);
+        victory_gpu::um::span(at as usize, reserved);
         back(at as usize, size.next_multiple_of(4096), false);
     }
     at

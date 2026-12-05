@@ -1020,7 +1020,8 @@ pub fn title_memory_watched(at: usize, len: usize) {
     WATCH_RESERVATIONS_PRESENT.store(true, Release);
 }
 
-fn forget_watch_hints(at: usize, len: usize) {
+/// Discard reservation hints before freeing memory, without changing guard state.
+pub fn forget_watch_hints(at: usize, len: usize) {
     use std::sync::atomic::Ordering::{Acquire, Release};
     if !WATCH_RESERVATIONS_PRESENT.load(Acquire) {
         return;
