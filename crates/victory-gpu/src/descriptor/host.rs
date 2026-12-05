@@ -177,6 +177,8 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Independent cursor for bounded idle-slot reclamation.
+    reclaim_cursor: std::sync::atomic::AtomicU32,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1860,6 +1862,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            reclaim_cursor: std::sync::atomic::AtomicU32::new(0),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -3030,6 +3033,40 @@ impl HostHeap {
                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }
+    }
+
+    /// Reclaim references in a bounded window of free dynamic slots.
+    /// Claim them under the allocator lock, but null and retire outside it.
+    pub(crate) fn reclaim_free_dynamic(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || self.dynamic == 0 {
+            return 0;
+        }
+        let claimed = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = self.reclaim_cursor.load(Relaxed) as usize;
+            let (claimed, next) = claim_idle_dynamic(&mut guard.1, cursor, 8192, 128, |at| {
+                self.kept[self.count as usize + at]
+                    .try_lock()
+                    .is_ok_and(|slot| slot.is_some())
+            });
+            self.reclaim_cursor.store(next as u32, Relaxed);
+            self.free.fetch_sub(claimed.len() as u32, Relaxed);
+            claimed
+        };
+        // No allocator can publish a replacement while these slots are claimed.
+        for &at in &claimed {
+            self.make_null(self.count + at as u32);
+        }
+        if !claimed.is_empty() {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &at in &claimed {
+                guard.1[at] = false;
+            }
+            self.free.fetch_add(claimed.len() as u32, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
+        }
+        claimed.len()
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -5389,6 +5426,33 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// Claim only free slots with a retained resource; return the first unvisited
+/// slot so bounded sweeps make progress even when a window is dense.
+fn claim_idle_dynamic(
+    taken: &mut [bool],
+    cursor: usize,
+    scan: usize,
+    limit: usize,
+    mut dirty: impl FnMut(usize) -> bool,
+) -> (Vec<usize>, usize) {
+    if taken.is_empty() || limit == 0 || scan == 0 {
+        return (Vec::new(), cursor);
+    }
+    let mut at = cursor % taken.len();
+    let mut claimed = Vec::new();
+    for _ in 0..scan.min(taken.len()) {
+        if !taken[at] && dirty(at) {
+            taken[at] = true;
+            claimed.push(at);
+        }
+        at = (at + 1) % taken.len();
+        if claimed.len() == limit {
+            break;
+        }
+    }
+    (claimed, at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6367,6 +6431,48 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    #[test]
+    fn idle_dynamic_claim_is_bounded_and_skips_live_slots() {
+        let mut taken = vec![false; 12];
+        taken[2] = true;
+        taken[10] = true;
+        let (first, next) = claim_idle_dynamic(&mut taken, 9, 12, 3, |i| i % 2 == 0 || i == 11);
+        assert_eq!(first, [11, 0, 4]);
+        assert_eq!(next, 5);
+        let (second, next) = claim_idle_dynamic(&mut taken, next, 12, 3, |i| i % 2 == 0 || i == 11);
+        assert_eq!(second, [6, 8]);
+        assert_eq!(next, 5);
+        assert!(taken[2] && taken[10]);
+    }
+
+    #[test]
+    fn idle_dynamic_reclamation_releases_only_free_resources() {
+        let Some(host) = host() else {
+            eprintln!("no host device; device test not executed");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host heap; device test not executed");
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(4096).expect("buffer");
+        let released = heap.dynamic(1).expect("released slot");
+        let live = heap.dynamic(1).expect("live slot");
+        heap.raw_at(released, &buffer, 0, 4096);
+        heap.raw_at(live, &buffer, 0, 4096);
+        assert!(heap.kept_in(released).is_some());
+        assert_eq!(heap.reclaim_free_dynamic(), 0);
+        heap.release(released, 1);
+        heap.reclaim_cursor.store(0, std::sync::atomic::Ordering::Relaxed);
+        let free = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(heap.reclaim_free_dynamic(), 1);
+        assert!(heap.kept_in(released).is_none());
+        assert!(heap.kept_in(live).is_some());
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), free);
+        heap.release(live, 1);
+        eprintln!("device reclamation executed");
     }
 
     #[test]

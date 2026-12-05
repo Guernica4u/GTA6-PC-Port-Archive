@@ -334,6 +334,10 @@ VICTORY_CLUSTER_GUEST_LOADS=
 # label: Buffer bounds index
 VICTORY_HEAP_SPAN_INDEX=
 
+# Experimental: retire references in free dynamic descriptor slots during the sweep.
+# label: Reclaim idle dynamic descriptors
+VICTORY_RECLAIM_DYNAMIC=0
+
 # Decoration bakes: prepare only their named textures when the layout is fully
 # recognized. Experimental.
 # label: Lighter decoration bakes
