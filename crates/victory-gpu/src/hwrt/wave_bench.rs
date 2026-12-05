@@ -244,7 +244,9 @@ fn wave_graph_production_exact() {
         let mut out=BatchOut {seq:next_seq(),events:Vec::new(),tickets:Vec::new(),wave_scratch:None};
         let before_lease=LEASED[1].load(Ordering::Relaxed);
         let mut peak_lease=before_lease;
-        let mut sampled_local=host.video_memory().expect("physical DXGI memory budget")[1];
+        let memory_probe=sample==usize::MAX;
+        let local_before=host.video_memory().expect("physical DXGI memory budget")[1];
+        let mut sampled_local=local_before;
         let before_saved=WAVE_SCRATCH_SAVED[0].load(Ordering::Relaxed);
         let before_queries=WAVE_SIZE_SAVED.load(Ordering::Relaxed);
         let not_done=NOT_DONE.load(Ordering::Relaxed);
@@ -271,7 +273,7 @@ fn wave_graph_production_exact() {
             record_ns+=started.elapsed().as_nanos();
             assert!(wave.is_empty());
             peak_lease=peak_lease.max(LEASED[1].load(Ordering::Relaxed));
-            sampled_local=sampled_local.max(host.video_memory().unwrap()[1]);
+            if memory_probe { sampled_local=sampled_local.max(host.video_memory().unwrap()[1]); }
         }
         unsafe {
             l.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
@@ -311,7 +313,9 @@ fn wave_graph_production_exact() {
         assert!(out.tickets.iter().all(|(_,t)|t.list_done.load(Ordering::Acquire)));
         assert_eq!(LEASED[1].load(Ordering::Relaxed),before_lease);
         assert!(unsafe { mgr.device.GetDeviceRemovedReason() }.is_ok());
-        if sample!=usize::MAX {
+        if memory_probe {
+            println!("WAVE_GRAPH_MEMORY scratch={} batch={} local_before={local_before} sampled_peak_local_bytes={sampled_local} peak_live_scratch_bytes={}", reuse as u8,batch as u8,peak_lease-before_lease);
+        } else {
             println!("WAVE_GRAPH_EXACT scratch={} batch={} sample={sample} record_ns={record_ns} gpu_ns={gpu_ns} total_ns={total_ns} peak_live_scratch_bytes={} sampled_peak_local_bytes={sampled_local} saved_leases={saved} saved_queries={queries} oracle=exact",
                 reuse as u8,batch as u8,peak_lease-before_lease);
         }
