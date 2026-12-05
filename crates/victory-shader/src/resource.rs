@@ -21,6 +21,35 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
+/// Whether waterfall loops over an M0 register index are proven and run once
+/// for every lane (`VICTORY_MOVREL_WATERFALL=1`, off until an A/B; part of the
+/// shader cache's key). From Darner `de329bf` by way of Lesloo/longroad
+/// `ea1d83a`.
+pub(crate) fn movrel_waterfalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOVREL_WATERFALL").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: this thread's answer for [`movrel_waterfalls`].
+    static FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: runs `f` with the M0-indexed waterfall proof on or off on this
+/// thread (a translation runs on the thread that asks for it).
+#[cfg(test)]
+pub(crate) fn with_movrel_waterfall<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = FOR_TEST.replace(Some(on));
+    let r = f();
+    FOR_TEST.set(old);
+    r
+}
+
 /// A byte address: a root parameter's, plus a constant and at most one
 /// value the program computes (an index times a stride, say).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +390,48 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index (port of tyr0nsur/Darner
+    // de329bf, cafe, 12-02): the compiler loops `v_readfirstlane_b32 sX, vI;
+    // v_cmp_eq vcc, sX, vI; s_and_saveexec; s_mov m0, sX; v_movreld / v_movrels;
+    // exec ^= vcc` until every lane wrote (or read) its own register. Lowered
+    // per lane, M0 can be each lane's own index: proven as a descriptor's loop
+    // is, one pass serves every lane instead of one pass per distinct index,
+    // each pass a select over the whole register range
+    // (CS_ShadowTileBalanceRTCost: 7 such loops over 87 registers). Unproven,
+    // the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none()
+                    || t.defs[x.0 as usize].is_none_or(|at| at.0 != b)
+                {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

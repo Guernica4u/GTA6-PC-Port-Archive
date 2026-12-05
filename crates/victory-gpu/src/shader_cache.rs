@@ -419,6 +419,8 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let rewrites = victory_shader::emit::cost_rewrites();
+        let movrel = victory_shader::emit::movrel_waterfall();
         let mut bytes = if keyed_by_source() {
             SOURCE.as_bytes().to_vec()
         } else {
@@ -457,6 +459,30 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // The exact cost rewrites (`victory-shader`'s `emit::cost`) and the
+        // M0-indexed waterfall proof (`victory-shader`'s `resource`), both
+        // opt-in: every switch is off unless `1`, and they join the key only
+        // when one is on, so existing caches keep their key.
+        if movrel || !rewrites.is_empty() {
+            tracing::info!(
+                movrel,
+                rewrites = %rewrites.join(" "),
+                "opt-in shader rewrites (VICTORY_MOVREL_WATERFALL, VICTORY_MINMAX_NONZERO, VICTORY_MED3_CLAMP, VICTORY_LEGACY_MUL_FORMS) are on"
+            );
+            for name in [
+                "VICTORY_MOVREL_WATERFALL",
+                "VICTORY_MINMAX_NONZERO",
+                "VICTORY_MED3_CLAMP",
+                "VICTORY_LEGACY_MUL_FORMS",
+            ] {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                if let Some(value) = std::env::var_os(name) {
+                    bytes.extend_from_slice(value.as_encoded_bytes());
+                }
+                bytes.push(0);
+            }
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());

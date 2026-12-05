@@ -94,6 +94,7 @@
 
 pub(crate) use victory_dxil::bitcode;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod cube_array_tests;
 #[cfg(all(test, windows))]
@@ -619,6 +620,20 @@ pub fn native_fp16() -> bool {
 pub fn wave32_relax() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
+}
+
+/// The exact cost rewrites that are on ([`cost`]), each off until its own
+/// `VICTORY_*` switch is `1`; empty by default. For the run's one log line in
+/// `victory-gpu`'s `shader_cache`.
+pub fn cost_rewrites() -> Vec<&'static str> {
+    cost::enabled_names()
+}
+
+/// Whether the M0-indexed waterfall proof is on (`VICTORY_MOVREL_WATERFALL=1`,
+/// off until an A/B; see `crate::resource`). For the run's one log line in
+/// `victory-gpu`'s `shader_cache`.
+pub fn movrel_waterfall() -> bool {
+    crate::resource::movrel_waterfalls()
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
