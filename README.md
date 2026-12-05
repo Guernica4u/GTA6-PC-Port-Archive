@@ -163,7 +163,8 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
     **Launch Overrides**.
   - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
-    auto-prepare toggles, button prompts, loudness equalization (`Off` → `High`), live **Translated Shaders** & **Used Pipelines** cards,
+    auto-prepare toggles, loudness equalization (`Off` → `High`), live **Translated Shaders**
+    & **Used Pipelines** cards,
     **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
 - **Profiles:** Create, switch, rename, and delete isolated local save profiles (also
   switchable in-game via the Account Picker).
