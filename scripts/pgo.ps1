@@ -28,6 +28,10 @@
     after small source changes (a changed function loses its counts, with a warning),
     not after large ones. Delete target\pgo-data to record a new profile.
 
+    The script appends its own `-Cprofile-...` flag to RUSTFLAGS, so flags the
+    caller already set (e.g. `-C target-cpu=native`) are kept; the previous
+    value is put back when the script ends.
+
 .PARAMETER Data
     Where the profile is kept (default target\pgo-data; the path must not contain spaces).
 
@@ -78,6 +82,17 @@ function Find-Profdata {
     throw 'no llvm-profdata: run "rustup component add llvm-tools" (or install LLVM)'
 }
 
+# Appends the script's profile flag to RUSTFLAGS instead of replacing it: a
+# flag the caller set (e.g. -C target-cpu=native) stays, and the value before
+# the script is restored in the finally below.
+function Add-RustFlag([string]$Flag) {
+    if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        $env:RUSTFLAGS = $Flag
+    } else {
+        $env:RUSTFLAGS = "$($env:RUSTFLAGS.TrimEnd()) $Flag"
+    }
+}
+
 Push-Location $root
 $flagsBefore = $env:RUSTFLAGS
 try {
@@ -86,7 +101,7 @@ try {
             New-Item -ItemType Directory -Force $Data | Out-Null
             Get-ChildItem $Data -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item -Force
             Remove-Item (Join-Path $Data 'merged.profdata') -Force -ErrorAction SilentlyContinue
-            $env:RUSTFLAGS = "-Cprofile-generate=$Data"
+            Add-RustFlag "-Cprofile-generate=$Data"
             & cargo @build --target-dir $Stage1
             if ($LASTEXITCODE -ne 0) { throw "the instrumented build failed ($LASTEXITCODE)" }
             # The build's own tools were instrumented too and wrote profiles of themselves.
@@ -128,7 +143,7 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw "merging the profile failed ($LASTEXITCODE), with $profdata" }
                 "merged $($raw.Count) profile file(s) with $profdata"
             }
-            $env:RUSTFLAGS = "-Cprofile-use=$merged"
+            Add-RustFlag "-Cprofile-use=$merged"
             & cargo @build --target-dir $Full
             if ($LASTEXITCODE -ne 0) { throw "the build with the profile failed ($LASTEXITCODE)" }
             "built with the profile: $fullExe"

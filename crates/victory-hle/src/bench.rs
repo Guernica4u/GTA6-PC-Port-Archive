@@ -21,6 +21,13 @@ use std::time::{Duration, Instant};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::title_settings::peek;
 
+// The C runtime's own `exit`, for the benchmark's end: it runs the CRT's
+// `atexit` handlers, which include the PGO profile writer
+// (`-Cprofile-generate`); `ExitProcess` skips them. See `Step::Exit`.
+unsafe extern "C" {
+    fn exit(code: i32) -> !;
+}
+
 // ---------------------------------------------------------------------------
 // Gamepad button bitmask (matches `modules::gameinput`)
 // ---------------------------------------------------------------------------
@@ -1714,8 +1721,17 @@ mod title {
                     crate::known_pipelines::flush();
                     victory_recomp::log_summary();
                     std::thread::sleep(Duration::from_millis(500));
-                    // SAFETY: intentional clean benchmark termination after flushing caches/logs.
-                    unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+                    // Leave through the CRT's `exit`, not `ExitProcess`: with
+                    // `-Cprofile-generate` the PGO profile is written by a CRT
+                    // `atexit` handler, and `ExitProcess` runs none of them.
+                    // Rust's `std::process::exit` is not enough here: on
+                    // Windows it ends in `ExitProcess` too (an instrumented
+                    // probe that calls it writes no `.profraw`, and its
+                    // binary imports `ExitProcess`), so the profile would be
+                    // lost. The CRT's `exit` runs the handlers in both the
+                    // dynamic and the static (`+crt-static`) CRT.
+                    // SAFETY: `exit` flushes the profile and never returns.
+                    unsafe { exit(0) }
                 }
             }
         }
