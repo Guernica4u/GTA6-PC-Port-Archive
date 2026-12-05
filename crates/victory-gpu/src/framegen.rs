@@ -6,6 +6,21 @@
 //! (`amd_fidelityfx_framegeneration_dx12.dll`, the SDK's built-in 3.x
 //! provider). It inserts the generated frames, or without the proxy ([`direct`]).
 //!
+//! With `VICTORY_FIDELITYFX_FRAMEGEN_NATIVE=1` beside the two above the frames
+//! are the title's own, 1920x1080 and upscaled by nobody: the depth, motion
+//! vectors and constants come from the title's FidelityFX dispatch, which the
+//! host serves at the title's own size for them, and a present whose frame or
+//! inputs are not that size generates nothing ([`native_misfit`]).
+//!
+//! That dispatch is the title's own upscale pass, which it makes only once its
+//! 3D scene draws: a run reaches that after its menus and loads, tens of
+//! seconds in, so the wait for the first one is [`NATIVE_WAIT_FIRST`] of real
+//! frames and a dispatch that arrives later than that is taken all the same.
+//! Only once the dispatch has fed the generator is a stop waited for
+//! [`NATIVE_WAIT`]. At the end of either window the absence is named
+//! ([`NativePhase`]): no depth, motion vector, jitter or camera value is made
+//! up, defaulted or proxied to fill the wait.
+//!
 //! A separate interface plane is composed over every frame instead of
 //! interpolated ([`Presentation::ui_plane`]).
 //!
@@ -400,27 +415,98 @@ pub(crate) fn proxy_failed() -> bool {
 }
 
 pub(crate) fn hud_tag() -> &'static str {
-    match (enabled(), ARMED.load(Ordering::Relaxed)) {
-        (false, _) => "FG:OFF",
-        (true, false) => "FG:IDLE",
-        (true, true) if ml_active() && ML_NO_POSE.load(Ordering::Relaxed) => "FG:ML-NOCAM",
-        (true, true) if ml_active() => "FG:ML",
-        (true, true) if direct() => "FG:DIRECT",
-        (true, true) => "FG:ON",
+    if !enabled() {
+        return "FG:OFF";
+    }
+    if native() {
+        return native_tag(native_phase(), ARMED.load(Ordering::Relaxed));
+    }
+    match ARMED.load(Ordering::Relaxed) {
+        false => "FG:IDLE",
+        true if ml_active() && ML_NO_POSE.load(Ordering::Relaxed) => "FG:ML-NOCAM",
+        true if ml_active() => "FG:ML",
+        true if direct() => "FG:DIRECT",
+        true => "FG:ON",
+    }
+}
+
+/// The native badge: it names the wait for the title's dispatch, its absence
+/// or a frame that broke a native rule; `armed` only matters once it arrived.
+fn native_tag(phase: NativePhase, armed: bool) -> &'static str {
+    match phase {
+        NativePhase::Waiting => "FG:NATIVE:WAIT",
+        NativePhase::Absent => "FG:NATIVE:NONE",
+        NativePhase::Misfit => "FG:NATIVE:OFF",
+        NativePhase::Generating | NativePhase::Idle if armed => "FG:NATIVE",
+        NativePhase::Generating | NativePhase::Idle => "FG:IDLE",
     }
 }
 
 // Exactly "1", as run.conf writes an empty `VAR=` for off.
+fn exact_one(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
 fn direct_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| exact_one("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT"))
 }
 
 /// Mode 4 (ML) is direct only.
 pub(crate) fn direct() -> bool {
     API.get().is_some() && (direct_switch() || ml_enabled())
+}
+
+/// The native size the switch is defined for: the Series X frame, which the
+/// title renders itself.
+pub(crate) const NATIVE_SIZE: [u32; 2] = [1920, 1080];
+
+/// `VICTORY_FIDELITYFX_FRAMEGEN_NATIVE`: frame generation of the title's own
+/// 1920x1080 frames. It builds on the direct path, and its inputs are only
+/// there when `apps/victory` served the title's FidelityFX dispatch on the
+/// host, so both switches are required (`native_refusal` in that crate says so
+/// too).
+fn native_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| exact_one("VICTORY_FIDELITYFX_FRAMEGEN_NATIVE"))
+}
+
+/// Native mode from its three conditions: the DLL loaded, the switch on, and
+/// the direct path beneath it.
+fn native_from(loaded: bool, switched_on: bool, direct_on: bool) -> bool {
+    loaded && switched_on && direct_on
+}
+
+pub(crate) fn native() -> bool {
+    native_from(API.get().is_some(), native_switch(), direct_switch())
+}
+
+/// The generator's key: the display size, the size the dispatch rendered at,
+/// and the creation flags that give those inputs their meaning. Native mode
+/// requires the two sizes to be equal.
+fn generator_key(
+    display: [u32; 2],
+    frame: &crate::external::FrameInputs,
+) -> ([u32; 2], [u32; 2], u32) {
+    (display, frame.render, frame.flags & MOTION_DEPTH_FLAGS)
+}
+
+/// Why the title's dispatch cannot give a native frame, or `None` when it can:
+/// the frame presented is [`NATIVE_SIZE`] and fills the back buffer, and the
+/// dispatch rendered it at that size (an upscale renders smaller).
+fn native_misfit(render: [u32; 2], display: [u32; 2], rect: [u32; 4]) -> Option<&'static str> {
+    if display != NATIVE_SIZE {
+        return Some("the frame presented is not the native size");
+    }
+    if rect != [0, 0, display[0], display[1]] {
+        return Some("the frame does not fill the back buffer");
+    }
+    if render != display {
+        return Some(
+            "the title's FidelityFX dispatch renders at another size than it presents (VICTORY_RENDER_SCALE=1.0 renders 1920x1080 itself)",
+        );
+    }
+    None
 }
 
 static DIRECT_WARNED: AtomicBool = AtomicBool::new(false);
@@ -458,6 +544,290 @@ const MARK_US: usize = 9;
 const MARKS: usize = 5;
 static DIRECT_STATS: [AtomicU64; MARK_US + MARKS - 1] =
     [const { AtomicU64::new(0) }; MARK_US + MARKS - 1];
+
+/// How long a native run waits for the title's first FidelityFX dispatch
+/// before it names its absence: sixty seconds of real frames, bounded so a
+/// run that never reaches its 3D scene stops waiting. The dispatch is the
+/// title's own upscale pass, and the title draws its 3D scene about 28 s into
+/// a run, so a ten-second window named an absence the next frame contradicted.
+const NATIVE_WAIT_FIRST: Duration = Duration::from_secs(60);
+
+/// How long a native run waits for the title's FidelityFX dispatch to come
+/// back once it has fed the generator: ten seconds of real frames.
+const NATIVE_WAIT: Duration = Duration::from_secs(10);
+
+/// The window a native present without inputs waits: [`NATIVE_WAIT_FIRST`]
+/// until the title's dispatch has arrived at all, [`NATIVE_WAIT`] once one has
+/// fed the generator and stopped.
+fn native_wait(arrived: bool) -> Duration {
+    if arrived {
+        NATIVE_WAIT
+    } else {
+        NATIVE_WAIT_FIRST
+    }
+}
+
+/// Where native mode's inputs stand.
+///
+/// They are the title's own upscale: depth, motion vectors, jitter and camera
+/// are recorded from the dispatch of a FidelityFX upscaler the title created,
+/// which it makes once its 3D scene draws. A run presents real frames while
+/// it waits, ends [`NativePhase::Absent`] when the wait runs out, and
+/// generates from a dispatch that arrives late all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NativePhase {
+    /// Nothing has presented in native mode yet.
+    Idle,
+    /// Real frames present, no dispatch yet, inside the wait.
+    Waiting,
+    /// A dispatch at the native size arrived and feeds the generator.
+    Generating,
+    /// No dispatch arrived inside [`NATIVE_WAIT_FIRST`], or one that arrived
+    /// stopped for [`NATIVE_WAIT`]: generation is off, with the absence named,
+    /// until a dispatch arrives late and lifts it.
+    Absent,
+    /// A present broke a native rule (the display, its rect, or the
+    /// dispatch's render size): generation is off for the run.
+    Misfit,
+}
+
+impl NativePhase {
+    /// The phase as the `fg_native` line names it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Waiting => "waiting for native inputs",
+            Self::Generating => "generating",
+            Self::Absent => "no native inputs possible",
+            Self::Misfit => "not a native frame",
+        }
+    }
+}
+
+/// Native mode's input acquisition.
+struct Native {
+    phase: NativePhase,
+    /// When the current wait for the title's dispatch started.
+    waiting_since: Option<Instant>,
+    /// Real frames presented since.
+    waiting_frames: u64,
+    /// Whether a native dispatch has arrived at all.
+    arrived: bool,
+}
+
+impl Native {
+    const fn new() -> Self {
+        Self {
+            phase: NativePhase::Idle,
+            waiting_since: None,
+            waiting_frames: 0,
+            arrived: false,
+        }
+    }
+}
+
+static NATIVE: Mutex<Native> = Mutex::new(Native::new());
+
+fn native_state() -> std::sync::MutexGuard<'static, Native> {
+    NATIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn native_phase() -> NativePhase {
+    native_state().phase
+}
+
+/// What a native present without inputs means at `now`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NativeAbsence {
+    /// Inside the wait: real frames present, the state is
+    /// [`NativePhase::Waiting`]. `arrived` says whether this is the wait for
+    /// the first dispatch or one for a dispatch that stopped, which are
+    /// [`NATIVE_WAIT_FIRST`] and [`NATIVE_WAIT`] long.
+    Waiting {
+        frames: u64,
+        waited: Duration,
+        arrived: bool,
+    },
+    /// The window ran out; `arrived` says whether a dispatch had fed the
+    /// generator before it stopped.
+    TimedOut {
+        frames: u64,
+        waited: Duration,
+        arrived: bool,
+    },
+}
+
+/// Records a native present that found no inputs at `now`: the first one
+/// starts the wait, later ones keep it, and the end of [`native_wait`] leaves
+/// [`NativePhase::Absent`]. Inputs that came before do not skip the wait; they
+/// only shorten it to [`NATIVE_WAIT`] and change what the absence is called.
+fn native_no_inputs(state: &mut Native, now: Instant) -> NativeAbsence {
+    let since = *state.waiting_since.get_or_insert(now);
+    state.waiting_frames += 1;
+    let waited = now.saturating_duration_since(since);
+    if waited >= native_wait(state.arrived) {
+        state.phase = NativePhase::Absent;
+        return NativeAbsence::TimedOut {
+            frames: state.waiting_frames,
+            waited,
+            arrived: state.arrived,
+        };
+    }
+    state.phase = NativePhase::Waiting;
+    NativeAbsence::Waiting {
+        frames: state.waiting_frames,
+        waited,
+        arrived: state.arrived,
+    }
+}
+
+/// Native mode stopped: the first present that could not be given the title's
+/// own frame, or whose inputs did not come in time, turns generation off. The
+/// proxy is never used instead, and nothing is upscaled. A refusal for a frame
+/// that broke a native rule holds for the run; one for inputs that did not
+/// come in time is lifted by the dispatch that arrives late ([`native_inputs`]).
+static NATIVE_REFUSED: AtomicBool = AtomicBool::new(false);
+static NATIVE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// The sizes of the last [`Presentation::prepare`] that had native inputs, for
+/// the `fg_native` line.
+static SCREEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static RENDER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+fn sizes(which: &[AtomicU32; 2]) -> [u32; 2] {
+    [
+        which[0].load(Ordering::Relaxed),
+        which[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// The title's dispatch arrived at the native size: the wait is over, and the
+/// sizes it gave are kept for the `fg_native` line. Dispatch that arrives
+/// after the wait ran out and named its absence lifts that latch: the absence
+/// was a window running out, not a frame that broke a rule, and generation
+/// engages from this present on wherever the title reaches it.
+fn native_inputs(state: &mut Native, screen: [u32; 2], render: [u32; 2]) {
+    let late = state.phase == NativePhase::Absent;
+    state.arrived = true;
+    state.phase = NativePhase::Generating;
+    state.waiting_since = None;
+    state.waiting_frames = 0;
+    if late {
+        NATIVE_REFUSED.store(false, Ordering::Release);
+    }
+    for (which, size) in [(&SCREEN, screen), (&RENDER, render)] {
+        which[0].store(size[0], Ordering::Relaxed);
+        which[1].store(size[1], Ordering::Relaxed);
+    }
+}
+
+/// Native generation stops here. `render` is the dispatch's own render size
+/// when there was one (`host_inputs` when it was seen at all), `screen` the
+/// size presented, `stop` why it ended, and `why` the rule the present broke
+/// or the absence it named.
+fn native_refuse(
+    screen: [u32; 2],
+    render: Option<[u32; 2]>,
+    stop: NativePhase,
+    what: &str,
+    why: &str,
+) {
+    NATIVE_REFUSED.store(true, Ordering::Release);
+    native_state().phase = stop;
+    let n = NATIVE_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            native = true,
+            host_inputs = render.is_some(),
+            upscale = false,
+            proxy = false,
+            ?render,
+            ?screen,
+            what,
+            why,
+            "FidelityFX frame generation (native): real frames only from here on"
+        );
+    }
+}
+
+/// A present in native mode found no inputs: the title's FidelityFX dispatch
+/// at the native size was not seen (no `VICTORY_FSR_HOST` service of it), or
+/// its depth and motion have no host copies. Inside the wait this waits, logs
+/// once and presents the real frame; at its end the absence is named and
+/// generation is off until a dispatch lifts it.
+fn native_missing(screen: [u32; 2], frame: u64) {
+    // The absence was named on an earlier present: the window stays run out
+    // until a dispatch lifts it, so there is nothing new to refuse or log.
+    let latched = native_phase() == NativePhase::Absent;
+    let absence = native_no_inputs(&mut native_state(), Instant::now());
+    match absence {
+        NativeAbsence::Waiting {
+            frames,
+            waited,
+            arrived,
+        } => {
+            if frames == 1 {
+                let (what, why) = if arrived {
+                    (
+                        "waiting for native inputs again",
+                        "the title's FidelityFX dispatch at the native size stopped, and its depth, motion vectors, jitter and camera are not made up, defaulted or proxied; real frames meanwhile",
+                    )
+                } else {
+                    (
+                        "waiting for native inputs",
+                        "the title's FidelityFX dispatch is its own upscale pass, which it makes once its 3D scene draws, tens of seconds into a run; real frames meanwhile",
+                    )
+                };
+                tracing::info!(
+                    frame,
+                    native = true,
+                    host_inputs = false,
+                    upscale = false,
+                    proxy = false,
+                    ?screen,
+                    wait_s = native_wait(arrived).as_secs(),
+                    waited_ms = waited.as_millis() as u64,
+                    what,
+                    why,
+                    "FidelityFX frame generation (native): no inputs this present"
+                );
+            }
+        }
+        NativeAbsence::TimedOut { .. } if latched => {}
+        NativeAbsence::TimedOut {
+            frames,
+            waited,
+            arrived: false,
+        } => native_refuse(
+            screen,
+            None,
+            NativePhase::Absent,
+            "no native inputs possible",
+            &format!(
+                "no FidelityFX dispatch arrived in {} s ({} real frames): the title dispatches its own upscale only once its 3D scene draws, and its depth, motion vectors, jitter and camera never reach the host without it; native frame generation stays off until one arrives, and none of its inputs is made up, defaulted or proxied (waited {:.1} s)",
+                NATIVE_WAIT_FIRST.as_secs(),
+                frames,
+                waited.as_secs_f64()
+            ),
+        ),
+        NativeAbsence::TimedOut {
+            frames,
+            waited,
+            arrived: true,
+        } => native_refuse(
+            screen,
+            None,
+            NativePhase::Absent,
+            "native inputs stopped",
+            &format!(
+                "the title's FidelityFX dispatch at the native size stopped for {} s ({} real frames) after feeding the generator; its depth, motion vectors, jitter and camera are not made up, defaulted or proxied, so real frames present until it comes back (waited {:.1} s)",
+                NATIVE_WAIT.as_secs(),
+                frames,
+                waited.as_secs_f64()
+            ),
+        ),
+    }
+}
 
 /// A present of the direct path: `generated` or real, `us` inside `Present`.
 pub(crate) fn direct_presented(generated: bool, us: u64) {
@@ -618,6 +988,27 @@ pub(crate) fn direct_line(seconds: f64) {
         half_ms = crate::two(slotted.half_ms_sum / gaps),
         "fg_direct"
     );
+    if native() {
+        let (phase, arrived, waiting_frames) = {
+            let state = native_state();
+            (state.phase, state.arrived, state.waiting_frames)
+        };
+        tracing::info!(
+            target: "stats",
+            real = crate::two(real as f64 / seconds),
+            gen = crate::two(generated as f64 / seconds),
+            native = true,
+            host_inputs = arrived,
+            upscale = false,
+            proxy = false,
+            screen = ?sizes(&SCREEN),
+            render = ?sizes(&RENDER),
+            state = phase.name(),
+            waiting_frames,
+            refused = NATIVE_REFUSED.load(Ordering::Relaxed),
+            "fg_native"
+        );
+    }
 }
 
 /// An upscaled frame's depth and motion host copies, held until the
@@ -811,6 +1202,18 @@ impl Presentation {
         if proxy_failed() {
             return None;
         }
+        if native_switch() {
+            // Native mode presents on the direct path or not at all.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    native = true,
+                    proxy = false,
+                    "FidelityFX frame generation (native): the proxy swap chain is never used; presenting plainly"
+                )
+            });
+            return None;
+        }
         let api = API.get()?;
         if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
             tracing::warn!(
@@ -999,14 +1402,45 @@ impl Presentation {
         if ml_active() {
             camera::clear();
         }
-        let Some(input) = take_inputs().filter(|i| {
+        let native_mode = native();
+        // Stopped for the run, except for an absence: a dispatch that arrives
+        // late is looked at, and [`native_inputs`] lifts the latch if it is a
+        // native one.
+        if native_mode
+            && NATIVE_REFUSED.load(Ordering::Relaxed)
+            && native_phase() != NativePhase::Absent
+        {
+            discard_inputs();
+            return false;
+        }
+        let taken = take_inputs();
+        // Native mode interpolates the title's own frame: no upscale of ours is
+        // allowed to stand in for it, and the proxy is not a way back either.
+        if native_mode
+            && let Some(why) = taken
+                .as_ref()
+                .and_then(|i| native_misfit(i.frame.render, display, rect))
+        {
+            native_refuse(
+                display,
+                taken.as_ref().map(|i| i.frame.render),
+                NativePhase::Misfit,
+                "the title's dispatch is not a native frame",
+                why,
+            );
+            self.disable(chain);
+            return false;
+        }
+        let Some(input) = taken.filter(|i| {
             i.frame
                 .render
                 .into_iter()
                 .zip([rect[2], rect[3]])
                 .all(|(r, d)| r > 0 && r <= d)
         }) else {
-            if self.armed {
+            if native_mode {
+                native_missing(display, frame);
+            } else if self.armed {
                 let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::warn!(
@@ -1019,11 +1453,10 @@ impl Presentation {
             self.disable(chain);
             return false;
         };
-        let key = (
-            display,
-            input.frame.render,
-            input.frame.flags & MOTION_DEPTH_FLAGS,
-        );
+        let key = generator_key(display, &input.frame);
+        if native_mode {
+            native_inputs(&mut native_state(), display, input.frame.render);
+        }
         if self.retry_after.is_some_and(|after| Instant::now() < after) {
             return false;
         }
@@ -1109,11 +1542,18 @@ impl Presentation {
             && !DIRECT_CONFIGURED.load(Ordering::Relaxed)
         {
             if code == OK {
+                let (screen, render) = (display, input.frame.render);
                 DIRECT_CONFIGURED.store(true, Ordering::Relaxed);
                 tracing::info!(
                     ml = ml_active(),
                     buffers = DIRECT_BUFFERS,
                     latency_frames = %d.latency,
+                    native = native_mode,
+                    host_inputs = native_mode,
+                    upscale = render != screen,
+                    proxy = false,
+                    ?screen,
+                    ?render,
                     "FidelityFX frame generation (direct): on, without the proxy swap chain; generated in the present's list, the real frame presented within the next frame's submissions"
                 );
             } else if code == RUNTIME_ERROR {
@@ -1182,15 +1622,30 @@ impl Presentation {
         self.continuous += u64::from(!reset);
         if self.next_id == 1 {
             let (screen, render, _) = key;
-            tracing::info!(
-                frame,
-                ?render,
-                ?screen,
-                ?rect,
-                camera = ?prepare.camera,
-                ml = ml_active(),
-                "FidelityFX frame generation: first upscaled frame's depth and motion given to it"
-            );
+            if native_mode {
+                tracing::info!(
+                    frame,
+                    ?render,
+                    ?screen,
+                    ?rect,
+                    native = true,
+                    host_inputs = true,
+                    upscale = false,
+                    proxy = false,
+                    count = 1,
+                    "FidelityFX frame generation (native): the title's own frame, its depth and motion given to the generator"
+                );
+            } else {
+                tracing::info!(
+                    frame,
+                    ?render,
+                    ?screen,
+                    ?rect,
+                    camera = ?prepare.camera,
+                    ml = ml_active(),
+                    "FidelityFX frame generation: first upscaled frame's depth and motion given to it"
+                );
+            }
         }
         true
     }
@@ -1267,13 +1722,27 @@ impl Presentation {
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
                 let provider = context.provider();
-                tracing::info!(
-                    provider,
-                    id = format_args!("{id:#x}"),
-                    ?screen,
-                    ?render,
-                    "FidelityFX frame generation: generator for the upscaled frames"
-                );
+                if native() {
+                    tracing::info!(
+                        provider,
+                        id = format_args!("{id:#x}"),
+                        ?screen,
+                        ?render,
+                        native = true,
+                        host_inputs = true,
+                        upscale = false,
+                        proxy = false,
+                        "FidelityFX frame generation (native): generator at the title's own size"
+                    );
+                } else {
+                    tracing::info!(
+                        provider,
+                        id = format_args!("{id:#x}"),
+                        ?screen,
+                        ?render,
+                        "FidelityFX frame generation: generator for the upscaled frames"
+                    );
+                }
                 if ml.is_some() {
                     if !provider.starts_with(ML_PREFIX) {
                         ml_unavailable(&format!("its context bound provider {provider:?}"));
@@ -1495,14 +1964,27 @@ impl Presentation {
                     "VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 needs frame generation (VICTORY_FIDELITYFX_FRAMEGEN=1 with FSR 4)"
                 );
             }
+            if native_switch() {
+                tracing::warn!(
+                    native = true,
+                    "VICTORY_FIDELITYFX_FRAMEGEN_NATIVE=1 needs VICTORY_FIDELITYFX_FRAMEGEN=1 and VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1; presenting plainly"
+                );
+            }
             return None;
         }
         let api = API.get()?;
         if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(
-                format = desc.Format.0,
-                "FidelityFX frame generation (direct): only an RGBA8 swap chain; presenting without it"
-            );
+            if native() {
+                tracing::warn!(
+                    format = desc.Format.0,
+                    "FidelityFX frame generation (native): needs an RGBA8 (SDR) swap chain; presenting without it"
+                );
+            } else {
+                tracing::warn!(
+                    format = desc.Format.0,
+                    "FidelityFX frame generation (direct): only an RGBA8 swap chain; presenting without it"
+                );
+            }
             return None;
         }
         // vkd3d-proton's limit counts presents (two per frame here), and a block stalls every submission.
@@ -2096,6 +2578,221 @@ fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inputs(render: [u32; 2], flags: u32) -> crate::external::FrameInputs {
+        crate::external::FrameInputs {
+            render,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn native_mode_needs_the_switch_and_the_direct_path_beneath_it() {
+        assert!(!native_from(false, true, true));
+        assert!(!native_from(true, false, true));
+        assert!(!native_from(true, true, false));
+        assert!(native_from(true, true, true));
+    }
+
+    #[test]
+    fn a_native_present_without_inputs_waits_for_the_first_dispatch_before_it_names_its_absence() {
+        let start = Instant::now();
+        let mut state = Native::new();
+        assert_eq!(
+            native_no_inputs(&mut state, start),
+            NativeAbsence::Waiting {
+                frames: 1,
+                waited: Duration::ZERO,
+                arrived: false
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Waiting);
+        assert!(!state.arrived);
+        // Ten seconds in, where the wait used to end: the title's 3D scene,
+        // and with it its dispatch (28.6 s in on the proven run), is not drawn
+        // yet, so the wait keeps waiting and the badge keeps saying so.
+        assert_eq!(
+            native_no_inputs(&mut state, start + NATIVE_WAIT),
+            NativeAbsence::Waiting {
+                frames: 2,
+                waited: NATIVE_WAIT,
+                arrived: false
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Waiting);
+        // Still inside the bounded window: the state stays the wait.
+        let inside = start + NATIVE_WAIT_FIRST - Duration::from_millis(1);
+        assert_eq!(
+            native_no_inputs(&mut state, inside),
+            NativeAbsence::Waiting {
+                frames: 3,
+                waited: NATIVE_WAIT_FIRST - Duration::from_millis(1),
+                arrived: false
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Waiting);
+        // The bounded window runs out: the absence is explicit from here on.
+        assert_eq!(
+            native_no_inputs(&mut state, start + NATIVE_WAIT_FIRST),
+            NativeAbsence::TimedOut {
+                frames: 4,
+                waited: NATIVE_WAIT_FIRST,
+                arrived: false
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Absent);
+    }
+
+    #[test]
+    fn a_dispatch_that_arrives_late_still_generates() {
+        let start = Instant::now();
+        let mut state = Native::new();
+        native_no_inputs(&mut state, start);
+        assert_eq!(state.phase, NativePhase::Waiting);
+        // The proven native run: the title's dispatch first arrives with its
+        // 3D scene, 28.6 s in, and the wait is still the wait there.
+        let late = start + Duration::from_secs_f64(28.6);
+        assert_eq!(
+            native_no_inputs(&mut state, late),
+            NativeAbsence::Waiting {
+                frames: 2,
+                waited: Duration::from_secs_f64(28.6),
+                arrived: false
+            }
+        );
+        native_inputs(&mut state, NATIVE_SIZE, NATIVE_SIZE);
+        assert_eq!(state.phase, NativePhase::Generating);
+        assert!(state.arrived);
+        assert_eq!(state.waiting_since, None);
+        assert_eq!(state.waiting_frames, 0);
+    }
+
+    #[test]
+    fn a_late_dispatch_lifts_the_absence_but_never_a_broken_native_rule() {
+        let start = Instant::now();
+        let mut state = Native::new();
+        native_no_inputs(&mut state, start);
+        assert_eq!(
+            native_no_inputs(&mut state, start + NATIVE_WAIT_FIRST),
+            NativeAbsence::TimedOut {
+                frames: 2,
+                waited: NATIVE_WAIT_FIRST,
+                arrived: false
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Absent);
+        // What `native_missing` refused on that present, and what the presents
+        // after it read.
+        NATIVE_REFUSED.store(true, Ordering::Relaxed);
+        native_inputs(&mut state, NATIVE_SIZE, NATIVE_SIZE);
+        assert_eq!(state.phase, NativePhase::Generating);
+        assert!(
+            !NATIVE_REFUSED.load(Ordering::Relaxed),
+            "a dispatch that arrives after the absence was named lifts it"
+        );
+        // A present that broke a native rule is refused for the run: the
+        // dispatch after it does not lift that one.
+        state.phase = NativePhase::Misfit;
+        NATIVE_REFUSED.store(true, Ordering::Relaxed);
+        native_inputs(&mut state, NATIVE_SIZE, NATIVE_SIZE);
+        assert!(NATIVE_REFUSED.load(Ordering::Relaxed));
+        NATIVE_REFUSED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn native_inputs_that_arrive_end_the_wait() {
+        let start = Instant::now();
+        let mut state = Native::new();
+        native_no_inputs(&mut state, start);
+        native_inputs(&mut state, NATIVE_SIZE, NATIVE_SIZE);
+        assert_eq!(state.phase, NativePhase::Generating);
+        assert!(state.arrived);
+        assert_eq!(state.waiting_since, None);
+    }
+
+    #[test]
+    fn a_dispatch_that_stops_is_waited_for_again_and_then_named() {
+        let start = Instant::now();
+        let mut state = Native::new();
+        native_inputs(&mut state, NATIVE_SIZE, NATIVE_SIZE);
+        // Once a dispatch has fed the generator, a stop is waited for the
+        // shorter window: it is the title's own upscale, not a scene to load.
+        assert_eq!(
+            native_no_inputs(&mut state, start),
+            NativeAbsence::Waiting {
+                frames: 1,
+                waited: Duration::ZERO,
+                arrived: true
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Waiting);
+        assert_eq!(
+            native_no_inputs(&mut state, start + NATIVE_WAIT),
+            NativeAbsence::TimedOut {
+                frames: 2,
+                waited: NATIVE_WAIT,
+                arrived: true
+            }
+        );
+        assert_eq!(state.phase, NativePhase::Absent);
+    }
+
+    #[test]
+    fn the_badge_and_the_stats_name_the_wait_and_its_end() {
+        assert_eq!(native_tag(NativePhase::Waiting, false), "FG:NATIVE:WAIT");
+        assert_eq!(native_tag(NativePhase::Absent, false), "FG:NATIVE:NONE");
+        assert_eq!(native_tag(NativePhase::Misfit, false), "FG:NATIVE:OFF");
+        assert_eq!(native_tag(NativePhase::Idle, false), "FG:IDLE");
+        assert_eq!(native_tag(NativePhase::Generating, true), "FG:NATIVE");
+        assert_eq!(NativePhase::Waiting.name(), "waiting for native inputs");
+        assert_eq!(NativePhase::Absent.name(), "no native inputs possible");
+    }
+
+    #[test]
+    fn a_native_present_needs_the_native_size_the_whole_buffer_and_a_native_dispatch() {
+        let screen = NATIVE_SIZE;
+        let whole = [0, 0, screen[0], screen[1]];
+        assert_eq!(native_misfit(screen, screen, whole), None);
+        // An upscale: the dispatch renders smaller than the frame presented.
+        assert_eq!(
+            native_misfit([1280, 720], screen, whole),
+            Some(
+                "the title's FidelityFX dispatch renders at another size than it presents (VICTORY_RENDER_SCALE=1.0 renders 1920x1080 itself)"
+            )
+        );
+        // Another output size than the switch is defined for.
+        assert_eq!(
+            native_misfit([2560, 1440], [2560, 1440], [0, 0, 2560, 1440]),
+            Some("the frame presented is not the native size")
+        );
+        // Black bars: the frame is not the whole back buffer.
+        assert_eq!(
+            native_misfit(screen, screen, [0, 0, screen[0], screen[1] - 1]),
+            Some("the frame does not fill the back buffer")
+        );
+    }
+
+    #[test]
+    fn the_native_key_sizes_the_generator_for_the_titles_own_frame() {
+        // `prepare` creates the generator with the key's display as its screen
+        // and its render size as its largest render size, and generates into
+        // the present's rect: at native all of them are 1920x1080.
+        let (screen, render, flags) = generator_key(NATIVE_SIZE, &inputs(NATIVE_SIZE, 0b1_1110));
+        assert_eq!(screen, [1920, 1080]);
+        assert_eq!(render, screen);
+        // Display-resolution motion vectors and the depth conventions kept.
+        assert_eq!(flags, 0b1_1110);
+        let rect = [0, 0, screen[0], screen[1]];
+        assert_eq!(native_misfit(render, screen, rect), None);
+    }
+
+    #[test]
+    fn an_upscaled_dispatch_is_not_a_native_key() {
+        let (screen, render, _) = generator_key([3840, 2160], &inputs([2560, 1440], 0b1_1110));
+        assert_ne!(render, screen);
+        assert!(native_misfit(render, screen, [0, 0, 3840, 2160]).is_some());
+    }
 
     #[test]
     fn callback_failure_stays_latched_until_the_generator_is_recreated() {
