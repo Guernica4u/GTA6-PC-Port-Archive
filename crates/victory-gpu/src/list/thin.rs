@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
-const SPLIT_MIN_CHUNKS: usize = 8;
+const SPLIT_MIN_CHUNKS: usize = 32;
 const SPLIT_MAX_CHECKPOINT_WORDS: usize = 4096;
 
 fn split_on() -> bool {
