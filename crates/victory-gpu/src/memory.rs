@@ -338,13 +338,14 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// and faults it keeps, or the memory itself new. Every change comes
 /// through [`ready`] or a deferred land (the only two locks of `MEMORY`),
 /// so a per-list memo at the epoch answers for a call that finds them all
-/// already made (`VICTORY_MEMO=1`).
+/// already made (`VICTORY_MEMO=1` enables).
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMO_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// What a list's last slow [`ready`] answered, and what it answered for.
 pub(crate) struct Memo {
     epoch: u64,
+    frame: u64,
     heap: usize,
     copies: usize,
     directory: u64,
@@ -1611,7 +1612,7 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let memo_on = *MEMO_ON.get_or_init(|| std::env::var_os("VICTORY_MEMO").is_none_or(|v| v != "0"));
+    let memo_on = *MEMO_ON.get_or_init(|| std::env::var_os("VICTORY_MEMO").is_some_and(|v| v == "1"));
     if memo_on
         && let Some(ready) = memoed(list, heap, addresses, written, constants, use_, threads)
     {
@@ -1803,6 +1804,9 @@ pub(crate) fn ready(
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
+            // Bump epoch first: if dynamic fails, pending drains and copies
+            // added so far must still invalidate other lists' memos.
+            EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let base = heap.dynamic(COPIES + 1)?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
@@ -1866,6 +1870,7 @@ pub(crate) fn ready(
     if memo_on {
         let memo = Memo {
             epoch: EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            frame: crate::frame::current(),
             heap: key,
             copies: m.copies.len(),
             directory,
@@ -1890,6 +1895,10 @@ const READ: usize = usize::MAX - 0x6d;
 /// could set for these arguments is set already (the same short-circuits;
 /// one unset and the slow call runs). The body's other work all stands
 /// behind one of these keys or behind [`EPOCH`].
+///
+/// NOTE: The key formulas below are hand-copied from the slow path in
+/// `ready`. If a key is added or changed there, it must be mirrored here,
+/// otherwise the fast path will silently skip the new work.
 fn memoed(
     list: &HostList,
     heap: &HostHeap,
@@ -1921,6 +1930,7 @@ fn memoed(
     list.with_ready_memo(|memo, used| {
         let memo = memo.as_ref()?;
         if memo.epoch != EPOCH.load(std::sync::atomic::Ordering::Acquire)
+            || memo.frame != crate::frame::current()
             || memo.heap != std::ptr::from_ref(heap) as usize
         {
             return None;

@@ -2357,7 +2357,7 @@ struct Deferred {
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// The last slow [`crate::memory::ready`] for this list
-    /// (`VICTORY_MEMO=1`): what it answered, at its epoch.
+    /// (`VICTORY_MEMO=1` enables): what it answered, at its epoch.
     memo: Option<crate::memory::Memo>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -6348,7 +6348,7 @@ impl HostList {
     }
 
     /// [`crate::memory::ready`]'s memo and ask-log of this list, under one
-    /// look at them (`VICTORY_MEMO=1`, `crate::memory::EPOCH`).
+    /// look at them (`VICTORY_MEMO=1` enables, `crate::memory::EPOCH`).
     pub(crate) fn with_ready_memo<R>(
         &self,
         f: impl FnOnce(&mut Option<crate::memory::Memo>, &dyn Fn(usize) -> bool) -> R,
