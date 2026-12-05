@@ -7133,7 +7133,19 @@ impl Host {
                 prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
                 hooks.iter_mut().for_each(|h| h.0 += 1);
             }
-            let cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The compare list goes in its own ExecuteCommandLists call: promoted to
+            // COPY_DEST by an earlier list of the same call, a buffer it reads as a
+            // root SRV is in an invalid state (debug layer id 538), which removes the
+            // device on RDNA 2 (RX 6800 XT) about 15 s into play.
+            if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
+                && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
+                && at > 0
+                && !cuts.contains(&at)
+            {
+                cuts.push(at);
+                cuts.sort_unstable();
+            }
             if let Some((heaps, made)) = to_send {
                 // The value is given now, and the flight joins the line
                 // when this returns: the next submission sees what it
