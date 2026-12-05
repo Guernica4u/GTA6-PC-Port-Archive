@@ -180,6 +180,14 @@ pub(crate) enum Term {
 
 #[cfg(test)]
 impl Module {
+    pub(crate) fn test_live_pure_loads(&self) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|id| self.pure_loads.contains(id))
+            .count()
+    }
+
     pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
         let V::Inst(i) = call else { return None };
         let Op::Call(_, args) = &self.insts[i as usize].op else {
