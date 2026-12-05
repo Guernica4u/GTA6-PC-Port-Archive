@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -119,8 +119,16 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let picture = is_picture_window(parent, width, height);
+    // A window made borderless at launch starts fullscreen: the first toggle
+    // goes back to the windowed style and place it would have had.
+    let windowed = windowed_start(
+        borderless_window(parent, width, height),
+        style,
+        ex_style,
+        || fit_windowed(parent, x, y, width, height),
+    );
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
-    let title = if is_picture_window(parent, width, height) { w!("Revictory") } else { name };
+    let title = if picture { w!("Revictory") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -129,6 +137,9 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd, picture);
+    if picture {
+        remember_start(windowed);
+    }
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -151,8 +162,16 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let picture = is_picture_window(parent, width, height);
+    // A window made borderless at launch starts fullscreen: the first toggle
+    // goes back to the windowed style and place it would have had.
+    let windowed = windowed_start(
+        borderless_window(parent, width, height),
+        style,
+        ex_style,
+        || fit_windowed(parent, x, y, width, height),
+    );
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
-    let title = if is_picture_window(parent, width, height) {
+    let title = if picture {
         c"Revictory".as_ptr().cast()
     } else {
         name
@@ -165,6 +184,9 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd, picture);
+    if picture {
+        remember_start(windowed);
+    }
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -227,6 +249,12 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
             return (0, 0, screen.0, screen.1);
         }
     }
+    fit_windowed(parent, x, y, width, height)
+}
+
+/// Where a windowed window goes: the title's, fitted to the work area and
+/// centred ([`fit`] without the borderless screen).
+fn fit_windowed(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -264,10 +292,22 @@ fn borderless_style(parent: HWND, ex_style: u32, style: u32, width: i32, height:
     popup_styles(ex_style, style)
 }
 
+/// The extended styles of a frame's edges, which a borderless popup drops and
+/// a window gets back.
+const EDGE_BITS: u32 =
+    wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE;
+
 fn popup_styles(ex_style: u32, style: u32) -> (u32, u32) {
-    let edges = wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE;
     let kept = style & (wm::WS_VISIBLE | wm::WS_CLIPCHILDREN | wm::WS_CLIPSIBLINGS);
-    (ex_style & !edges, wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | kept)
+    (
+        popup_ex_style(ex_style),
+        wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | kept,
+    )
+}
+
+/// `ex_style` without the frame's edges: what a borderless popup keeps.
+fn popup_ex_style(ex_style: u32) -> u32 {
+    ex_style & !EDGE_BITS
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -326,6 +366,20 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// The properties [`hook`] puts on a window, removed as the window goes.
+const HOOK_PROPS: [PCWSTR; 2] = [TITLE_PROC, PICTURE];
+
+/// Removes [`hook`]'s properties from `hwnd` as it is destroyed, so no stale
+/// marker of ours is left on a window handle.
+fn unhook(hwnd: HWND) {
+    // SAFETY: properties this process set on a window of its own thread.
+    unsafe {
+        for prop in HOOK_PROPS {
+            wm::RemovePropW(hwnd, prop);
+        }
+    }
+}
+
 /// Puts our procedure in front of the title's. `picture`: the window shows
 /// the title's pictures and gets the runtime borderless toggle.
 fn hook(hwnd: HWND, picture: bool) {
@@ -361,6 +415,28 @@ struct Hotkey {
     alt: bool,
     ctrl: bool,
     shift: bool,
+}
+
+impl std::fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (down, name) in [(self.alt, "Alt"), (self.ctrl, "Ctrl"), (self.shift, "Shift")] {
+            if down {
+                f.write_str(name)?;
+                f.write_str("+")?;
+            }
+        }
+        f.write_str(&key_name(self.vk))
+    }
+}
+
+/// A key's name for the log (`F12`, `Enter`, `Space`, else its number).
+fn key_name(vk: u16) -> String {
+    match vk {
+        VK_RETURN => "Enter".to_owned(),
+        VK_SPACE => "Space".to_owned(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        _ => format!("0x{vk:02X}"),
+    }
 }
 
 /// What `VICTORY_BORDERLESS_KEY` says.
@@ -595,7 +671,7 @@ extern "system" fn window_proc(
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            unhook(hwnd);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -616,25 +692,74 @@ fn fullscreen_style(style: u32) -> u32 {
 /// The window's style and placement before borderless fullscreen.
 struct Saved {
     style: u32,
+    ex_style: u32,
     placement: wm::WINDOWPLACEMENT,
 }
 
+impl Saved {
+    /// The windowed style and place a window made borderless at launch would
+    /// have had: the title's own style (not the popup one) at the place
+    /// [`fit_windowed`] gives it.
+    fn windowed(style: u32, ex_style: u32, (x, y, width, height): (i32, i32, i32, i32)) -> Saved {
+        Saved {
+            style,
+            ex_style,
+            placement: wm::WINDOWPLACEMENT {
+                length: std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32,
+                flags: 0,
+                showCmd: wm::SW_SHOWNORMAL as u32,
+                ptMinPosition: POINT { x: 0, y: 0 },
+                ptMaxPosition: POINT { x: 0, y: 0 },
+                rcNormalPosition: RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+            },
+        }
+    }
+}
+
+/// The windowed style and place to remember for a window that starts
+/// borderless (`None`: it starts windowed, so the first toggle goes
+/// fullscreen); `place` is asked only then.
+fn windowed_start(
+    borderless: bool,
+    style: u32,
+    ex_style: u32,
+    place: impl FnOnce() -> (i32, i32, i32, i32),
+) -> Option<Saved> {
+    borderless.then(|| Saved::windowed(style, ex_style, place()))
+}
+
+/// The window's style and place before borderless fullscreen: `None` while
+/// the window is windowed (a toggle makes it fullscreen), `Some` while it is
+/// fullscreen (a toggle goes back). A window made borderless at launch starts
+/// with the windowed style and place it would have had.
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+/// Records where a picture window starts: windowed (`None`), or borderless
+/// fullscreen with the windowed style and place the first toggle goes back
+/// to (`Some`).
+fn remember_start(saved: Option<Saved>) {
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+}
+
 /// Borderless fullscreen over the monitor the window is on, or back to the
-/// style and placement it had before. What the title draws is stretched to
-/// the window by the swap chain, as with any window size.
+/// windowed style and placement, frame edges included. What the title draws
+/// is stretched to the window by the swap chain, as with any window size.
 fn toggle_borderless(hwnd: HWND) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    // The window's style and placement before fullscreen; `None` while
-    // windowed.
-    static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
     let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: `hwnd` is the title's picture window, on the thread that owns
     // it; the structures are sized as the calls require.
     unsafe {
         if let Some(saved) = saved.take() {
             wm::SetWindowLongW(hwnd, wm::GWL_STYLE, saved.style as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex_style as i32);
             wm::SetWindowPlacement(hwnd, &saved.placement);
             wm::SetWindowPos(
                 hwnd,
@@ -653,6 +778,7 @@ fn toggle_borderless(hwnd: HWND) {
             return;
         }
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
         let mut placement: wm::WINDOWPLACEMENT = std::mem::zeroed();
         placement.length = std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32;
         let mut info: MONITORINFO = std::mem::zeroed();
@@ -663,6 +789,7 @@ fn toggle_borderless(hwnd: HWND) {
             return;
         }
         wm::SetWindowLongW(hwnd, wm::GWL_STYLE, fullscreen_style(style) as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, popup_ex_style(ex_style) as i32);
         let monitor = info.rcMonitor;
         wm::SetWindowPos(
             hwnd,
@@ -673,12 +800,16 @@ fn toggle_borderless(hwnd: HWND) {
             monitor.bottom - monitor.top,
             wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
         );
-        *saved = Some(Saved { style, placement });
+        *saved = Some(Saved {
+            style,
+            ex_style,
+            placement,
+        });
         tracing::info!(
             width = monitor.right - monitor.left,
             height = monitor.bottom - monitor.top,
             "borderless: fullscreen ({} toggles it back)",
-            borderless_key().map_or("VICTORY_BORDERLESS_KEY=off".to_owned(), |key| format!("{key:?}"))
+            borderless_key().map_or("VICTORY_BORDERLESS_KEY=off".to_owned(), |key| key.to_string())
         );
     }
 }
@@ -1187,7 +1318,8 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_menu_never_reaches_the_title() {        let null = std::ptr::null_mut();
+    fn the_keyboard_menu_never_reaches_the_title() {
+        let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
             w!("STATIC"),
@@ -1361,6 +1493,110 @@ mod tests {
             assert!(!is_toggleable_window(small));
             wm::DestroyWindow(picture);
             wm::DestroyWindow(small);
+        }
+    }
+
+    #[test]
+    fn a_borderless_launch_saves_the_windowed_style_and_place() {
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let ex_style = wm::WS_EX_WINDOWEDGE | wm::WS_EX_ACCEPTFILES;
+        let saved = windowed_start(true, style, ex_style, || (10, 20, 1280, 720))
+            .expect("a borderless launch starts fullscreen");
+        // What the first toggle goes back to is the title's windowed style
+        // and place, not the popup style and screen rect it was made with.
+        assert_eq!(saved.style, style);
+        assert_eq!(saved.style & wm::WS_POPUP, 0);
+        assert_eq!(saved.ex_style, ex_style, "with its frame edges");
+        let place = saved.placement;
+        assert_eq!(place.length, std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32);
+        assert_eq!(place.showCmd, wm::SW_SHOWNORMAL as u32);
+        let rect = place.rcNormalPosition;
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (10, 20, 1290, 740)
+        );
+        // A windowed launch is windowed: its first toggle goes fullscreen.
+        assert!(windowed_start(false, style, ex_style, || unreachable!("not asked")).is_none());
+    }
+
+    #[test]
+    fn borderless_fullscreen_drops_and_gives_back_the_frame_edges() {
+        let edged = wm::WS_EX_WINDOWEDGE
+            | wm::WS_EX_CLIENTEDGE
+            | wm::WS_EX_STATICEDGE
+            | wm::WS_EX_DLGMODALFRAME
+            | wm::WS_EX_ACCEPTFILES
+            | wm::WS_EX_TOPMOST;
+        let full = popup_ex_style(edged);
+        assert_eq!(full & EDGE_BITS, 0, "no frame edge in borderless fullscreen");
+        for kept in [wm::WS_EX_ACCEPTFILES, wm::WS_EX_TOPMOST] {
+            assert_ne!(full & kept, 0, "{kept:#x} kept");
+        }
+        // Applying the mask again changes nothing.
+        assert_eq!(popup_ex_style(full), full);
+        // The windowed state saved before fullscreen holds the edges back.
+        let saved = Saved::windowed(0, edged, (0, 0, 1, 1));
+        assert_eq!(saved.ex_style & EDGE_BITS, EDGE_BITS);
+    }
+
+    #[test]
+    fn the_borderless_key_is_named_in_the_log() {
+        let f12 = Hotkey {
+            vk: VK_F12,
+            alt: false,
+            ctrl: false,
+            shift: false,
+        };
+        assert_eq!(f12.to_string(), "F12");
+        let alt_enter = Hotkey {
+            vk: VK_RETURN,
+            alt: true,
+            ctrl: false,
+            shift: false,
+        };
+        assert_eq!(alt_enter.to_string(), "Alt+Enter");
+        let chord = Hotkey {
+            vk: 0x70,
+            alt: true,
+            ctrl: true,
+            shift: true,
+        };
+        assert_eq!(chord.to_string(), "Alt+Ctrl+Shift+F1");
+        assert_eq!(key_name(VK_SPACE), "Space");
+        assert_eq!(key_name(0x41), "0x41");
+    }
+
+    #[test]
+    fn the_hook_props_are_removed_as_the_window_goes() {
+        let picture = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("props"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!picture.is_null());
+        // SAFETY: a window this test made, on this thread.
+        unsafe {
+            for prop in HOOK_PROPS {
+                assert!(!wm::GetPropW(picture, prop).is_null(), "set by hook");
+            }
+            let title = wm::GetPropW(picture, TITLE_PROC);
+            unhook(picture);
+            for prop in HOOK_PROPS {
+                assert!(wm::GetPropW(picture, prop).is_null(), "removed as it goes");
+            }
+            // Our procedure calls the title's; give it back before the window
+            // goes (the window's own WM_NCDESTROY does the same cleanup).
+            wm::SetPropW(picture, TITLE_PROC, title);
+            wm::DestroyWindow(picture);
         }
     }
 }
