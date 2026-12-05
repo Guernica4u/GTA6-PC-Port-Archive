@@ -281,6 +281,16 @@ fn wide(jobs: Vec<Job>) {
     wide_ordered(jobs, false);
 }
 
+/// Only opted-in large refresh batches receive queue priority.
+pub(crate) fn refresh_priority(bytes: usize, enabled: bool) -> bool {
+    enabled && bytes >= 4 << 20
+}
+
+fn refresh_priority_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_PRIORITY"))
+}
+
 fn wide_ordered(jobs: Vec<Job>, priority: bool) {
     if jobs.len() < 2 {
         for job in jobs {
@@ -1326,7 +1336,7 @@ impl Shadow {
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
             this.take(from, to, known);
-        }, bytes >= 4 << 20);
+        }, refresh_priority(bytes, refresh_priority_enabled()));
         bytes
     }
 
