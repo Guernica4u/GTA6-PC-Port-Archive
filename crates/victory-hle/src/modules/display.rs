@@ -58,8 +58,9 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 2: disabled. We present in SDR, so the title must render SDR.
-// HDR output is not yet implemented; report enabled with the host display's
-// luminance once the swap chain can present HDR.
+// shortcut: HDR output is not done (see the presentation items in
+// `TODO.md`); report enabled, with the host display's luminance, once the
+// swap chain can present HDR.
 extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
@@ -128,7 +129,7 @@ fn last_error() -> HRESULT {
 
 // shortcut: screenshots fail as if capture were unavailable. Taking one needs
 // a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `victory_gpu::last_frame() ->
+// row pitch, bytes) on request, e.g. `jaxe_gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
     tracing::info!("screenshot not taken");
