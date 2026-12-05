@@ -951,6 +951,8 @@ fn record_sanitize_graph(l: &ID3D12GraphicsCommandList4, root: &ID3D12RootSignat
 }
 
 static SANITIZE_GRAPH_SAVED: AtomicU64 = AtomicU64::new(0);
+static SANITIZE_GRAPH_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static SANITIZE_GRAPH_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// The groups of a dispatch of `threads` 64-thread groups' worth: one row
 /// while it fits, else rows of the most a row takes. (Before, one row only:
@@ -1224,7 +1226,7 @@ struct Work {
     /// The piece being filled: its buffer, GPU address and size.
     piece: Option<(ID3D12Resource, u64, u64)>,
     used: u64,
-    sanitize_graph: Option<SanitizeGraph>,
+    sanitize_graphs: Vec<SanitizeGraph>,
     /// The pieces written since the last flush: made readable by the builds
     /// before them, unordered access again after.
     touched: Vec<ID3D12Resource>,
@@ -5648,6 +5650,12 @@ pub(crate) fn report_line(frames: f64) {
         return;
     }
     crate::builder_lean::report(frames);
+    if sanitize_graph_requested() {
+        let total = SANITIZE_GRAPH_TOTAL.swap(0, Ordering::Relaxed);
+        let admitted = SANITIZE_GRAPH_ADMITTED.swap(0, Ordering::Relaxed);
+        let saved = SANITIZE_GRAPH_SAVED.swap(0, Ordering::Relaxed);
+        tracing::info!(total, admitted, saved, saved_per_frame = saved as f64 / frames.max(1.0), "HWRT sanitize graph dispatch coverage");
+    }
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
@@ -6889,7 +6897,12 @@ impl HwRtManager {
 
 
     fn flush_sanitize_graph(&self, list: &HostList, work: &mut Work) {
-        let Some(graph) = work.sanitize_graph.take() else { return };
+        for graph in std::mem::take(&mut work.sanitize_graphs) {
+            self.record_graph(list, graph);
+        }
+    }
+
+    fn record_graph(&self, list: &HostList, graph: SanitizeGraph) {
         if graph.tasks.len() > 1
             && let Some((params, groups)) = pack_sanitize_graph(&graph.tasks)
             && let Some((root, pso)) = &self.sanitize_graph_pso
@@ -6915,8 +6928,13 @@ impl HwRtManager {
     #[allow(clippy::too_many_arguments)]
     fn sanitize_graph_or_direct(&self, list: &HostList, work: &mut Work, shadow: Option<&crate::shadow::Shadow>,
         src: u64, dst: u64, count: u32, limit: u32, mode: u32, kind: u32) {
+        if self.sanitize_graph_pso.is_none() {
+            let pso = if kind == 0 { &self.clamp_ib_pso } else { &self.copy_vb_pso };
+            self.sanitize(list, pso, src, dst, count, limit, mode);
+            return;
+        }
+        SANITIZE_GRAPH_TOTAL.fetch_add(1, Ordering::Relaxed);
         let candidate = (|| {
-            self.sanitize_graph_pso.as_ref()?;
             if work.own.is_some() { return None; }
             let shadow = shadow?;
             let (buffer, dst_base, dst_size) = work.piece.as_ref()?;
@@ -6935,16 +6953,25 @@ impl HwRtManager {
             self.sanitize(list, pso, src, dst, count, limit, mode);
             return;
         };
-        if let Some(graph) = work.sanitize_graph.as_mut()
-            && graph.src.as_raw() == source.as_raw() && graph.dst.as_raw() == dest.as_raw()
-            && graph.src_base == src_base && graph.dst_base == dst_base && graph.tasks.len() < 7
+        SANITIZE_GRAPH_ADMITTED.fetch_add(1, Ordering::Relaxed);
+        // all sources are title shadows; all destinations are disjoint slices of
+        // list-owned leases. no pass reads a destination before the batch flush.
+        if let Some(i) = work.sanitize_graphs.iter().position(|g|
+            g.src.as_raw() == source.as_raw() && g.dst.as_raw() == dest.as_raw()
+                && g.src_base == src_base && g.dst_base == dst_base)
         {
-            graph.tasks.push(task);
-            if pack_sanitize_graph(&graph.tasks).is_some() { return; }
-            graph.tasks.pop();
+            let graph = &mut work.sanitize_graphs[i];
+            if graph.tasks.len() < 7 {
+                graph.tasks.push(task);
+                if pack_sanitize_graph(&graph.tasks).is_some() { return; }
+                graph.tasks.pop();
+            }
+            self.record_graph(list, work.sanitize_graphs.swap_remove(i));
         }
-        self.flush_sanitize_graph(list, work);
-        work.sanitize_graph = Some(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
+        if work.sanitize_graphs.len() == 8 {
+            self.flush_sanitize_graph(list, work);
+        }
+        work.sanitize_graphs.push(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -8657,6 +8684,7 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
+                        if own.own.is_some() { self.flush_sanitize_graph(list, &mut work); }
                         let work = if own.own.is_some() { &mut own } else { &mut work };
                         match self.prepare_triangles(list, bound, b, g, &mut stage, work, was_update_req) {
                             Ok((desc, staged)) => {
