@@ -68,6 +68,7 @@ Leave the setting empty to keep the Xbox prompts.
   folder was loaded.
 - `dstorage: replaced the Xbox button icons with the PlayStation ones` means
   the movie was substituted at runtime.
-- `the converted movie is larger than the title's slot` means the tool and the
-  game build do not match; regenerate the folder with the same tool.
+- `the converted movie is larger than this request's destination` means the
+  tool and the game build do not match; regenerate the folder with the same
+  tool.
 - Keep the generated folder out of git. It contains your game's artwork.

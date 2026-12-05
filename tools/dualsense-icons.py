@@ -182,14 +182,21 @@ def rewrite_sprite(payload: bytes, sprite_id: int, shapes: dict[int, int]) -> by
     return bytes(out)
 
 
+def export_names(tags, which: str):
+    payload = next((payload for code, payload in tags if code == 56), None)
+    if payload is None:
+        die(f"the {which} movie has no export table")
+    return read_names(payload)
+
+
 def graft_gfx(xbox: bytes, ps5: bytes) -> bytes:
     if not xbox.startswith(GFX_MAGIC) or not ps5.startswith(GFX_MAGIC):
         die("the controller prompts are not Scaleform GFX movies")
 
     xbox_tags = read_tags(xbox)
     ps5_tags = read_tags(ps5)
-    xbox_exports = next(read_names(p) for c, p in xbox_tags if c == 56)
-    ps5_exports = next(read_names(p) for c, p in ps5_tags if c == 56)
+    xbox_exports = export_names(xbox_tags, "Xbox")
+    ps5_exports = export_names(ps5_tags, "PlayStation")
     suffix = ".input_icons.Main_Button_"
     xbox_buttons = {
         int(name.rsplit("_", 1)[1]): ident
@@ -258,7 +265,7 @@ def graft_gfx(xbox: bytes, ps5: bytes) -> bytes:
 
 
 # --------------------------------------------------------------------------
-# TTPF: PS5 standalone ETPF -> Xbox RDS5 with a stored (uncompressed) chunk.
+# TTPF: PS5 standalone ETPF -> Xbox RDS5 with a zlib-compressed chunk.
 
 
 def read_etpf(data: bytes, at: int = 0):
