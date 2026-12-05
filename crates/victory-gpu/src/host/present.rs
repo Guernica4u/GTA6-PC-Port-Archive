@@ -18,6 +18,44 @@ pub(super) const BUFFERS: u32 = 3;
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Appends a compact per-reason breakdown ` (reason=N, ...)` for non-zero
+/// buckets so the 5-second status line stays parse-compatible with the leading
+/// total while showing why draws or indirects were dropped.
+fn write_drop_breakdown(out: &mut String, buckets: &[(&str, u64)], frames: f64) {
+    use std::fmt::Write;
+    let mut any_ge_half = false;
+    for &(_, count) in buckets {
+        if count > 0 && (count as f64 / frames) >= 0.5 {
+            any_ge_half = true;
+            break;
+        }
+    }
+    let mut first = true;
+    for &(label, count) in buckets {
+        if count == 0 {
+            continue;
+        }
+        let per_frame = count as f64 / frames;
+        if any_ge_half && per_frame < 0.5 {
+            continue;
+        }
+        if first {
+            out.push_str(" (");
+            first = false;
+        } else {
+            out.push_str(", ");
+        }
+        if per_frame >= 0.5 {
+            let _ = write!(out, "{label}={per_frame:.0}");
+        } else {
+            let _ = write!(out, "{label}=<1");
+        }
+    }
+    if !first {
+        out.push(')');
+    }
+}
+
 pub(super) struct Presenter {
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) allow_tearing: bool,
@@ -222,8 +260,10 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
-            let dropped = crate::draw::take_dropped() as f64 / frames;
-            let indirect = crate::list::take_indirect() as f64 / frames;
+            let drop_counts = crate::draw::take_dropped_reasons();
+            let dropped = drop_counts.total() as f64 / frames;
+            let indirect_counts = crate::list::take_indirect_reasons();
+            let indirect = indirect_counts.total() as f64 / frames;
             if five {
                 let making = crate::pipeline::making();
                 let mut pipe_note = String::new();
@@ -232,9 +272,29 @@ impl Meter {
                     let _ = write!(pipe_note, " | pipe={making} making");
                     if dropped >= 0.5 {
                         let _ = write!(pipe_note, ", {dropped:.0} dropped");
+                        write_drop_breakdown(
+                            &mut pipe_note,
+                            &[
+                                ("builder", drop_counts.builder),
+                                ("no_pipe", drop_counts.no_pipeline),
+                                ("bind", drop_counts.bind),
+                                ("prepare", drop_counts.prepare),
+                                ("other", drop_counts.other),
+                            ],
+                            frames,
+                        );
                     }
                     if indirect >= 0.5 {
                         let _ = write!(pipe_note, ", {indirect:.0} indirect_dropped");
+                        write_drop_breakdown(
+                            &mut pipe_note,
+                            &[
+                                ("sig", indirect_counts.sig),
+                                ("exec", indirect_counts.exec),
+                                ("mesh_x", indirect_counts.mesh_x),
+                            ],
+                            frames,
+                        );
                     }
                 }
                 tracing::info!(
