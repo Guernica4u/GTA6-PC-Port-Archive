@@ -386,6 +386,14 @@ pub fn run(
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
+            // The prompts' key caps are the player's own keys (`bindings.ini`,
+            // `VICTORY_MNK`) when the keyboard and mouse layer drove the
+            // stand-in pad, not the pad's built-in default keys.
+            if style == Style::KeyCaps
+                && let Some(keys) = victory_hle::modules::gameinput::prompt_keys()
+            {
+                crate::prompts::use_bound_keys(keys);
+            }
             if hash.as_str() == SUPPORTED {
                 let offsets = HookOffsets {
                     movie_address_builder: PointerOffset(0x62f_3388),

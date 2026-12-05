@@ -223,8 +223,34 @@ Useful `-More` overrides:
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
-| `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
+| `VICTORY_KBM_GTA = '1'` | The older fixed GTA V keyboard + mouse layout, kept as it was: set, it uses its own table and mouse look and `bindings.ini` is not read (deprecated: unset it for the bindings file; `F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
+| `VICTORY_MNK = '0'` | Turn off the keyboard + mouse layer and its `bindings.ini` (on by default: WASD move, I/J/K/L camera, 1:1 mouse look, mouse buttons and wheel bound like keys) |
+| `VICTORY_MNK_BINDINGS = '<path>'` | Read the keyboard + mouse bindings from another file (default `%LOCALAPPDATA%\revictory\bindings.ini`, written with the defaults on first start) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+
+### Keyboard and mouse
+
+`VICTORY_MNK` (on by default) drives the title's stand-in gamepad from the keyboard and
+mouse through `%LOCALAPPDATA%\revictory\bindings.ini`, a text file of `action = key, key, ...`
+lines (each control gets one or more keys; `#` starts a comment). The file is written with
+the defaults on the first start and read once per run; `VICTORY_MNK_BINDINGS` names another
+file. The defaults are sixmoon's: WASD move, I/J/K/L turn the camera, the mouse turns it 1:1
+with the file's `Sensitivity` (0.135 by default), Mouse1/Mouse2 are bound to RT/LT (shoot/aim)
+and the wheel is bound like a key as `WheelUp`/`WheelDown`. The arrows, Enter and Esc keep
+their menu meanings.
+
+Mouse look is on while no controller is connected; `F2`/`` ` `` toggles it, and `Esc`/`P`
+let the cursor go with the pause menu. With a controller connected the mouse look stays off
+until asked for, and the controller is unaffected. `VICTORY_MNK=0` turns the layer off
+(the built-in stand-in pad keys), and `VICTORY_KBM_GTA=1` keeps the older fixed layout
+instead. Set Button prompts to Keyboard in the launcher (`VICTORY_PROMPTS=keyboard`) and
+the title's prompts show the player's own keys, not the stand-in pad's defaults.
+
+In a vehicle the triggers are the throttle and the brake, so with the defaults the mouse's
+buttons drive (LMB accelerates, RMB brakes) and A/D steer. sixmoon's automatic W/S →
+throttle switch, which reads the title's vehicle state, belongs to its native-mouse layer
+and is not part of this port; rebind `RT`/`LT` to W/S if driving on the keyboard matters
+more than shooting and aiming do.
 
 ---
 
