@@ -950,7 +950,9 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
 /// block by an AND with the EXEC it runs under (`s_and m, x, exec` then `s_ff1 l, m`, as the
 /// compiler reads one value of the running lanes for `WaveActiveAllEqual` or an atomic's
 /// result). An empty mask names no running lane (`s_ff1` gives -1): the idioms only use
-/// what is read in the lanes of that mask, so none.
+/// what is read in the lanes of that mask, so none. How the read value is used is not checked:
+/// where the mask is empty, a program that keeps it gets 0 here and the wave's last lane on
+/// the console.
 fn reads_running_lane(
     block: &crate::ir::Block,
     i: usize,
