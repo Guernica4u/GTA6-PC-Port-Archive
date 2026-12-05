@@ -275,6 +275,16 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, the frame (plus one; 0: never) in which a draw last
+    /// read it through the title's own table ([`HostHeap::table_reads`]).
+    /// Apart from `tabled`, which also holds the slots that only lie in
+    /// the span of a table made afresh: a buffer view the title writes
+    /// into a slot a draw of the frame read is made as it is written
+    /// (`crate::tablewrite`), and the title writes some thousand buffer
+    /// views a frame into slots that are a table's by `tabled` alone
+    /// (43,000 a second in play-20261205-204004), which no translated
+    /// draw waits for.
+    table_read: Vec<std::sync::atomic::AtomicU32>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -3460,6 +3470,9 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            table_read: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -5111,6 +5124,43 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
+    /// A draw of `frame` is about to read title slot `index` through the
+    /// title's own table: said before it reads the slot's record, so that
+    /// the title's write of the slot either is the record the draw then
+    /// reads (and the draw makes the slot from it), or finds the slot read
+    /// in this frame ([`HostHeap::table_read_now`]) and makes it itself
+    /// (`crate::tablewrite`). For that, the stamp is stored with a full
+    /// barrier before the record is read; the writer's is the slot's lock,
+    /// taken between its write of the record and its look at the stamp.
+    /// Once per slot and frame.
+    #[inline]
+    pub(crate) fn table_reads(&self, index: u32, frame: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let Some(stamp) = self.table_read.get(index as usize) else {
+            return;
+        };
+        let now = (frame as u32).wrapping_add(1).max(1);
+        let old = stamp.load(Relaxed);
+        if old != now {
+            // (Lost to another thread's stamp: as good as this one.)
+            let _ = stamp.compare_exchange(old, now, SeqCst, Relaxed);
+        }
+    }
+
+    /// Whether a draw of the frame under way has read title slot `index`
+    /// through the title's own table ([`HostHeap::table_reads`]). (Never
+    /// for a title that does not wait for frames: it has no frame count,
+    /// and a slot read once would count as read for good.)
+    fn table_read_now(&self, index: u32) -> bool {
+        let frame = crate::frame::current();
+        let now = (frame as u32).wrapping_add(1).max(1);
+        frame != 0
+            && self
+                .table_read
+                .get(index as usize)
+                .is_some_and(|stamp| stamp.load(std::sync::atomic::Ordering::SeqCst) == now)
+    }
+
     /// What `tabled` holds for title slot `index`; 0: never a table's.
     fn tabled_stamp(&self, index: u32) -> u32 {
         self.tabled
@@ -6603,7 +6653,12 @@ impl HostHeap {
             }
             let waits = !for_draw && (view.is_buffer() || waiting.is_some());
             let known = if waits { self.known_now(index, &view) } else { None };
-            let later = waits && known != Some(crate::resource::There::Yes);
+            // A buffer view written into a slot that a draw of this frame
+            // has read through the title's table: the draws that read it
+            // may all be translated, with none to come that would make
+            // it. Made now (`crate::tablewrite`).
+            let at_once = waits && waiting.is_none() && self.table_read_now(index) && crate::tablewrite::on();
+            let later = waits && known != Some(crate::resource::There::Yes) && !at_once;
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -6726,6 +6781,19 @@ impl HostHeap {
             // slot gets a null view below: [`sampler_in_views`].)
             let made_in = if later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored")) {
                 MadeIn::None
+            } else if at_once {
+                // (Not from this thread's cache of made views, which a
+                // title thread would begin for a view a frame.)
+                let twin = dst_twin.map(|twin| staged(self.sampler, 1).unwrap_or(twin));
+                let mut keep = |kept: KeepIt<'_>| match kept {
+                    KeepIt::Owned(kept) => self.keep(index, kept),
+                    KeepIt::Lent(kept) => self.keep_ref(index, kept),
+                };
+                if make_twinned_keep(&view, self.at(index), twin, &mut keep) {
+                    MadeIn::Staged
+                } else {
+                    MadeIn::None
+                }
             } else {
                 made_view_keep(key, &view, self.sampler, self.cpu(index), dst_twin, |kept| match kept {
                     KeepIt::Owned(kept) => self.keep(index, kept),
@@ -6802,6 +6870,11 @@ impl HostHeap {
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
+            // What it views is brought up to date with the submissions
+            // that follow.
+            if at_once && made {
+                crate::tablewrite::made(handle, key);
+            }
         }
         Some(view)
     }

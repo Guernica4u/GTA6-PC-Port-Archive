@@ -121,6 +121,8 @@ mod soft;
 mod tiles;
 pub mod signature;
 mod switch;
+#[cfg(windows)]
+mod tablewrite;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

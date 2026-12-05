@@ -6713,6 +6713,13 @@ impl Host {
             list.take_given();
             list.take_coming();
         }
+        // Buffer views the title wrote into table slots after draws of the
+        // frame had read them (`crate::tablewrite`): what they view is
+        // brought up to date before the first of these lists, as a draw
+        // translated after the write would have had it.
+        if let Some(first) = runs.first() {
+            first.put_refreshes(0, &crate::tablewrite::due(first));
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]

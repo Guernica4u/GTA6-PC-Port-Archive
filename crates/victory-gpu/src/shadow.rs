@@ -4618,6 +4618,23 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        if self.kept_only(list, address, len) {
+            return;
+        }
+        list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    /// [`Shadow::refresh`] for a list whose steps are recorded already: the
+    /// range to put among them (`HostList::put_refreshes`), or `None` where
+    /// there is nothing to bring up and the copy is only kept alive.
+    pub(crate) fn refresh_range(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> Option<(u64, u64)> {
+        let len = len.min(self.start + self.len - address);
+        (!self.kept_only(list, address, len)).then_some((address, address + len))
+    }
+
+    /// Whether `[address, address + len)` has nothing to bring up to date:
+    /// then the copy is kept alive until `list` is reset, and no more.
+    fn kept_only(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
         // Memory only the GPU uses (`crate::watch::gpu_only`): the title has
         // nothing to bring up; only kept alive with the list, as the step
         // would have kept it.
@@ -4636,9 +4653,9 @@ impl Shadow {
             if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
                 list.keep(&self.buffer);
             }
-            return;
+            return true;
         }
-        list.defer_refresh(self, address as usize, len as usize);
+        false
     }
 
     /// Whether the copy is of title memory only the GPU uses

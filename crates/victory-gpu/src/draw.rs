@@ -5669,6 +5669,10 @@ impl State {
         now: &mut MemoStamp,
         buf_epoch: &mut u64,
     ) {
+        // (Said before the record is read: `HostHeap::table_reads`.)
+        if crate::tablewrite::on() {
+            host.table_reads(index, frame);
+        }
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Made from this record already, as `mirror` would find first, and
