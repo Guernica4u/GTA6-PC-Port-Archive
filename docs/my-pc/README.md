@@ -1,5 +1,9 @@
 # Tuning ReVIctory on a Ryzen 7 9800X3D, RX 7900 XTX and 32 GB (2026-12-01)
 
+> **A dated record** (2026-12-01 to 2026-12-02, at commit `925ac0a` and the changes below).
+> Defaults and switches have changed since; the main [README](../../README.md) has the
+> current ones and the 2026-12-04 locked-coordinate benchmark.
+
 One afternoon of runs on one PC: what limits a frame on this hardware, what was
 changed (in the code, in Windows, in the launcher and in the title's own
 settings), and what each change did. Every figure is the layer's own log of a
@@ -26,7 +30,7 @@ different part of the city (5,000 to 12,800 draws a frame).
 
 **On screen, with the final settings** (the in-game overlay, F3, read off two
 photos of the monitor taken after run 8; the photos are not in the repository,
-which takes no screenshots of the title, `docs/asset-policy.md`):
+which takes no screenshots of the title, [docs/asset-policy.md](../asset-policy.md)):
 
 | Place | Shown fps (frame generation) | Real fps | Frame | GPU busy | Submit | VRAM | Late lists |
 |---|---|---|---|---|---|---|---|
@@ -91,7 +95,7 @@ faster PC.
 |---|---|---|
 | [crates/victory-gpu/src/cores.rs](../../crates/victory-gpu/src/cores.rs) | Threads a frame waits for are counted on processors whose cores are all alike, and get their priority | On a one-complex CPU (7800X3D, 9800X3D) the submitting thread stayed at "above normal" and its helpers at "normal", under the title's eight job workers at "highest". `VICTORY_LANE_PRIORITY` (on by default) did nothing there. `VICTORY_LANE_CORE=1` now works there too |
 | [crates/victory-gpu/src/residency.rs](../../crates/victory-gpu/src/residency.rs), [draw.rs](../../crates/victory-gpu/src/draw.rs) | The caches sized for 32 GB or less turn on by the RAM alone (`VICTORY_RESIDENCY_LIMITED=0` / `1` to force) | They were tied to `VICTORY_RESIDENCY=1`, which neither the launcher nor `play.ps1` sets: a 32 GB PC got the caches sized for 64 GB |
-| [apps/victory/src/launcher/choices.rs](../../apps/victory/src/launcher/choices.rs) | "Auto" worker threads on 16 logical processors or fewer is "Medium" (8 list threads, 4 helpers) | Run 3 against run 4 below |
+| [apps/victory/src/launcher/choices.rs](../../apps/victory/src/launcher/choices.rs) | "Auto" worker threads on 16 logical processors or fewer is "Medium" (8 list threads, 4 helpers) | Run 3 against run 4 below. **No longer in the code:** the upstream v0.5.0 merge (2026-12-04) brought back upstream's Auto (12 + 5 on 16 logical processors); choose *Medium* by hand on an 8-core CPU |
 
 Tests: `cargo test -p victory-gpu --lib -- cores residency` and
 `cargo test -p victory --bin victory launcher` pass.
@@ -150,7 +154,7 @@ AMD's file is kept beside it as `amd_fidelityfx_upscaler_dx12.dll.orig`.
 ### In the title's own settings
 
 `%LOCALAPPDATA%\revictory\data\7952987A\storage\settings\settings.xml` is
-read when the title starts (`docs/title-patch-candidates.md`, C and D). Changed
+read when the title starts ([`docs/title-patch-candidates.md`](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/title-patch-candidates.md), C and D; since removed from the tree). Changed
 (the file itself is the title's and stays out of the repository):
 
 | Member | Was | Now |
@@ -217,7 +221,6 @@ What the runs say:
 | 10 | xmem's draw distance in settings.xml (`lodScale` 0.35, `smallCullThreshold` 2.5, `vehicleLodBias` 0.5), `VICTORY_CARD_AWAKE=0`, FSR Balanced | 23.4 / **26.9** / 32.6 fps; 7,420 draws a frame instead of about 9,300; card 96 % |
 | 11-12 | scratch-VRAM experiment (later removed upstream) off / on, standing at the spawn | 31.55 -> 30.8 ms a frame at the same 5,300-5,450 draws (-0.75 ms); **left off**: a Windows bugcheck 0x1A (0x404, a mapping deleted at the game's exit) came at the end of a later run with it on |
 | 13-14, A/B | clamp-covered-waits experiment (later removed upstream) | in one run, 27 pairs of 5-second phases: -0.26 ms (+-0.19); off |
-
 | 15-17 | FSR 3 (3.1.5) / FSR 4 Lite beta / AMD's FSR 4 (4.1.2), Balanced with frame generation, standing at the spawn | at 5,200-5,650 draws: medians **31.7 / 31.3 / 28.3 fps** (about 31.5 / 31.9 / 35.3 ms); card 96 / 97 / 99 %; the submitting thread 26.2 / 25.8 / 25.5 ms. AMD's FSR 4 costs the card about 3.8 ms a frame on RDNA 3; the Lite beta about what FSR 3 does |
 
 A replay of one recorded frame (`victory replay`, the frame recorded with
@@ -266,7 +269,7 @@ xychart-beta
   more card time than FSR 3 when the card limits.
 - **Lower `lodScale` and `grassLod`**: the same list calls a second.
 - **"Extra GPU optimizations"**: measured as neutral by the project
-  (`docs/card-time.md`); left off.
+  ([`docs/card-time.md`](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/card-time.md), since removed from the tree); left off. (Since 2026-12-04 it is on by default, retuned by locked A/B tests on this PC: see the main README.)
 - **Faster RAM**: 5600 MT/s is the kit's highest.
 
 ## Next things to try
@@ -302,6 +305,10 @@ Then the CPU side, one at a time, the same place each time, Launch overrides:
 | [logs/run1-1704-auto-threads-game-upscaler.txt](logs/run1-1704-auto-threads-game-upscaler.txt) | Run 1, from `play-1796162629.log` (5.2 MB) |
 | [logs/run8-1758-fsr-performance.txt](logs/run8-1758-fsr-performance.txt) | Run 8, from `launcher-output.txt` (3.2 MB) |
 | [logs/run9-1807-fsr-performance-long.txt](logs/run9-1807-fsr-performance-long.txt) | Run 9, from `launcher-output.txt` (6.2 MB) |
+| [logs/run10-1238-draw-distance-card-awake-off.txt](logs/run10-1238-draw-distance-card-awake-off.txt) | Run 10 |
+| [logs/run11-scratch-vram-off.txt](logs/run11-scratch-vram-off.txt), [logs/run12-scratch-vram-on.txt](logs/run12-scratch-vram-on.txt) | Runs 11-12 |
+| [logs/run13-clamp-waits-off.txt](logs/run13-clamp-waits-off.txt), [logs/run14-clamp-waits-on.txt](logs/run14-clamp-waits-on.txt) | Runs 13-14 |
+| [logs/run15-fsr3.txt](logs/run15-fsr3.txt), [logs/run16-fsr4-lite.txt](logs/run16-fsr4-lite.txt), [logs/run17-fsr4-full.txt](logs/run17-fsr4-full.txt) | Runs 15-17 |
 | [extract-stats.ps1](extract-stats.ps1) | Makes such a file from any log |
 
 Each file begins with a per-second table (card busy, the submitting thread's

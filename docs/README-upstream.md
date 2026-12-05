@@ -1,5 +1,13 @@
 # ReVIctory
 
+> **Snapshot.** This is upstream ReVIctory's README as it was when this fork began
+> (2026-12-02), kept for reference; [the main README](../README.md) describes this fork.
+> The `docs/` pages it links were removed from the tree on 2026-12-04 (commit `46d9db4`);
+> the links point to them at the last commit that had them. Two notes since then: the
+> licences of bundled and ported material are in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md),
+> and the XCL line under Credits is out of date: `crates/victory-loader/src/console_insn.rs`
+> says its instruction decoder was ported from XCL (see that file).
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
 runs an Xbox Series title natively on Windows from files you supply yourself. This
 fork targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady 30 fps** first,
@@ -313,14 +321,14 @@ is in most busy places now, the frame rate stays the same.
 ## Streaming
 
 Two streaming implementations are built in, chosen once at start
-([docs/streaming-paths.md](docs/streaming-paths.md)):
+([docs/streaming-paths.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/streaming-paths.md)):
 
 - **Software page table (default).** On the console the title remaps 64 KiB memory
   pages while it streams. Doing that with Windows calls cost up to 2 ms per page and
   caused the freezes. This path keeps the remaps in a table of its own and maps a page
   only when it is touched. One rule keeps every GPU copy and texture in step with what
   the pages hold; it is written down in
-  [docs/xbox-api-notes.md](docs/xbox-api-notes.md) ("The soft page table's invariant").
+  [docs/xbox-api-notes.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/xbox-api-notes.md) ("The soft page table's invariant").
   Streaming requests are also served oldest batch first, which matches the order the
   title retires them in.
 - **11:55 path (`-NoSoftPages`).** The streaming code of the 2026-11-27 11:55 build,
@@ -329,7 +337,7 @@ Two streaming implementations are built in, chosen once at start
 ## Graphics memory
 
 The layer keeps a GPU copy of what the title streams in, so the card can fill up. The
-policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
+policy ([docs/xbox-api-notes.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/xbox-api-notes.md), residency section):
 
 1. **Evict above 85%** of the budget Windows reports, **load up to 93%**, and react when
    that budget changes. The gap is what lets textures load while others are let go.
@@ -350,8 +358,8 @@ them gives the game more room.
 
 `-RayTracing` turns on the title's own ray-traced lighting, reflections and global
 illumination. The console's acceleration structures are rebuilt and traversed in the
-layer ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
-[docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)). It currently halves the frame
+layer ([docs/fork-ray-tracing.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/fork-ray-tracing.md),
+[docs/ray-tracing-cost.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/ray-tracing-cost.md)). It currently halves the frame
 rate.
 
 Without it, a stand-in fills in the indirect light and reflections the title would
@@ -382,7 +390,7 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 version and settings, so an old build never picks up a new build's shaders or the
 other way round.
 
-**Frame captures** for the replayer ([docs/replay.md](docs/replay.md)):
+**Frame captures** for the replayer ([docs/replay.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/replay.md)):
 
 1. Delete any old `D:\victory-captures\go`. Clear out old `capture-<n>` folders now, not
    while the game runs: each run makes its folder at launch and records shaders into it.
@@ -421,25 +429,25 @@ offline, DirectStorage, audio) and translates its graphics:
   audio DSP, input, saves.
 - **The Xbox GDK** headers installed locally were used as the reference for the
   console's API. Every constant, structure and function slot was compared against it,
-  and the results are recorded in [docs/xbox-api-notes.md](docs/xbox-api-notes.md).
+  and the results are recorded in [docs/xbox-api-notes.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/xbox-api-notes.md).
   Nothing from the GDK is in this repository.
 
 ## Documentation
 
 | File | About |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | How the crates fit together |
-| [docs/streaming-paths.md](docs/streaming-paths.md) | The two streaming paths |
-| [docs/xbox-api-notes.md](docs/xbox-api-notes.md) | The GDK audits; the soft page table's invariant; residency |
-| [docs/replay.md](docs/replay.md) | Recording and replaying a frame |
-| [docs/card-time.md](docs/card-time.md) | Where the GPU's time goes |
-| [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), [docs/ray-tracing-cost.md](docs/ray-tracing-cost.md) | Ray tracing and the lighting stand-in |
-| [docs/title-patch-candidates.md](docs/title-patch-candidates.md) | Title-side patches: done, measured, candidates |
-| [docs/title-menus.md](docs/title-menus.md) | The title's menus and settings |
-| [docs/shader-status.md](docs/shader-status.md) | Shader translation census |
-| [docs/findings.md](docs/findings.md) | What was learned on the RX 7900 XTX fork this one came from |
-| [docs/README-fxceless.md](docs/README-fxceless.md) | Upstream commands and debugging switches |
-| [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be in the repository |
+| [docs/architecture.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/architecture.md) | How the crates fit together |
+| [docs/streaming-paths.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/streaming-paths.md) | The two streaming paths |
+| [docs/xbox-api-notes.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/xbox-api-notes.md) | The GDK audits; the soft page table's invariant; residency |
+| [docs/replay.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/replay.md) | Recording and replaying a frame |
+| [docs/card-time.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/card-time.md) | Where the GPU's time goes |
+| [docs/fork-ray-tracing.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/fork-ray-tracing.md), [docs/ray-tracing-cost.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/ray-tracing-cost.md) | Ray tracing and the lighting stand-in |
+| [docs/title-patch-candidates.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/title-patch-candidates.md) | Title-side patches: done, measured, candidates |
+| [docs/title-menus.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/title-menus.md) | The title's menus and settings |
+| [docs/shader-status.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/shader-status.md) | Shader translation census |
+| [docs/findings.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/findings.md) | What was learned on the RX 7900 XTX fork this one came from |
+| [docs/README-fxceless.md](https://github.com/VGLALALA/ReVictory-RDNA3/blob/98959f3677f75f9c7ed59f0764c4f51ec31e9bb0/docs/README-fxceless.md) | Upstream commands and debugging switches |
+| [docs/asset-policy.md](asset-policy.md) | What may and may not be in the repository |
 
 ## Credits
 
@@ -467,5 +475,5 @@ commits taken from elsewhere name the commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered
-is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](../LICENSE); the one file that is not covered
+is named in [docs/asset-policy.md](asset-policy.md).
