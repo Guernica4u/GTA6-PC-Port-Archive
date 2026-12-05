@@ -105,6 +105,7 @@ mod ffi {
     pub const TEXTURE_2D: u32 = 2;
     pub const USAGE_RENDER_TARGET: u32 = 1;
     pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
+    pub const STATE_COMPUTE_READ: u32 = 0x4;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1048,8 +1049,11 @@ pub(crate) struct Swap {
     /// Generated frames given a HUD-less picture since the last rate.
     with_hudless: u32,
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
-    /// and format, the title's picture where the presenter puts it.
-    hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    /// and format, the title's picture where the presenter puts it. Two, one
+    /// a present in turn: on async compute FFX reads one while the next frame
+    /// fills the other.
+    hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; 2],
+    hudless_turn: usize,
 }
 
 impl Swap {
@@ -1145,7 +1149,8 @@ impl Swap {
                 statistics: None,
                 rate: None,
                 with_hudless: 0,
-                hudless_full: None,
+                hudless_full: [None, None],
+                hudless_turn: 0,
             },
             swap_chain,
         ))
@@ -1500,20 +1505,18 @@ impl Swap {
             };
             (title, size, D3D12_RESOURCE_STATE_COMMON)
         };
-        if self
-            .hudless_full
-            .as_ref()
-            .is_none_or(|(_, s, f)| (*s, *f) != (buffer, format))
-        {
-            self.hudless_full = texture(&host.device, buffer, format, Self::OVERLAY_STATE, true)
+        self.hudless_turn ^= 1;
+        let slot = &mut self.hudless_full[self.hudless_turn];
+        if slot.as_ref().is_none_or(|(_, s, f)| (*s, *f) != (buffer, format)) {
+            *slot = texture(&host.device, buffer, format, Self::HUDLESS_STATE, true)
                 .map(|t| (t, buffer, format));
         }
-        let Some((full, ..)) = &self.hudless_full else {
+        let Some((full, ..)) = &*slot else {
             return Resource::EMPTY;
         };
         list.keep(&title);
         list.keep(full);
-        let read = Self::OVERLAY_STATE;
+        let read = Self::HUDLESS_STATE;
         let l = &list.list;
         // SAFETY: an open list; our two textures, the title's copy kept in
         // the common state between uses and ours in `read`.
@@ -1581,9 +1584,15 @@ impl Swap {
         Resource {
             resource: full.as_raw(),
             description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
-            state: ffi::STATE_PIXEL_COMPUTE_READ,
+            state: ffi::STATE_COMPUTE_READ,
         }
     }
+
+    /// The HUD-less picture's state between uses: read by compute shaders
+    /// only. With generation on async compute FFX moves it on a compute list,
+    /// where a state with pixel-shader reads in it is an invalid call (the
+    /// device went at the first such present).
+    const HUDLESS_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     /// The rates for the overlay.
     pub(crate) fn rate(&self) -> Option<crate::overlay::ui::Generation> {
