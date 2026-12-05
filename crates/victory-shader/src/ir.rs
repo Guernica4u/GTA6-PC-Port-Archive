@@ -1379,8 +1379,16 @@ fn prune_unreachable(blocks: &mut Vec<Block>) {
                 *t = remap[*t];
             }
             Exit::Branch { taken, not_taken } => {
-                assert_ne!(remap[*taken], usize::MAX, "reachable taken target was pruned");
-                assert_ne!(remap[*not_taken], usize::MAX, "reachable fallthrough target was pruned");
+                assert_ne!(
+                    remap[*taken],
+                    usize::MAX,
+                    "reachable taken target was pruned"
+                );
+                assert_ne!(
+                    remap[*not_taken],
+                    usize::MAX,
+                    "reachable fallthrough target was pruned"
+                );
                 *taken = remap[*taken];
                 *not_taken = remap[*not_taken];
             }
