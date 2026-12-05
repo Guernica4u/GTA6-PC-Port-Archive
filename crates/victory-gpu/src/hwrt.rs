@@ -3431,30 +3431,9 @@ fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     }
 }
 
-/// Keep compact builds on the original Vec allocation path. Only an
-/// updatable BLAS needs a shared layout for repeated refits.
-#[derive(Clone, PartialEq)]
-enum TitleLayout {
-    Compact(Vec<OwnedGeometry>),
-    Updatable(Arc<Vec<OwnedGeometry>>),
-}
-
-impl TitleLayout {
-    fn new(geometries: &[OwnedGeometry], flags: i32) -> Self {
-        let keys: Vec<_> = geometries.iter().map(title_geometry).collect();
-        if flags & FLAG_ALLOW_UPDATE != 0 {
-            Self::Updatable(Arc::new(keys))
-        } else {
-            Self::Compact(keys)
-        }
-    }
-
-    fn keys(&self) -> &[OwnedGeometry] {
-        match self {
-            Self::Compact(keys) => keys,
-            Self::Updatable(keys) => keys.as_slice(),
-        }
-    }
+/// Build the same normalized keys as the original full-build path.
+fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
+    geometries.iter().map(title_geometry).collect()
 }
 
 struct PreparedBlas {
@@ -4159,8 +4138,8 @@ fn tap_take(
 fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-        && made.layout.keys().len() == geometries.len()
-        && made.layout.keys().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
+        && made.layout.as_slice().len() == geometries.len()
+        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -4192,7 +4171,7 @@ struct TapEntry {
 #[derive(Clone, PartialEq)]
 struct TapMade {
     base_flags: i32,
-    layout: TitleLayout,
+    layout: Vec<OwnedGeometry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -7020,7 +6999,7 @@ impl HwRtManager {
                         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
                         // SAFETY: valid inputs and out pointer (addresses are not read).
                         unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-                        let made = TapMade { base_flags, layout: TitleLayout::Compact(Vec::new()) };
+                        let made = TapMade { base_flags, layout: Vec::new() };
                         dest = self.take(
                             req.dest_va,
                             AsKind::Tlas,
@@ -7067,14 +7046,19 @@ impl HwRtManager {
                     });
                     let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        refits(made, refit_flags, &req.geometries).then(|| (e.host.clone(), made.clone()))
+                        refits(made, refit_flags, &req.geometries).then(|| {
+                            // In-place updates already retain the source's layout.
+                            // Only a new destination needs its own copy.
+                            let copy = (req.dest_va != req.source_va).then(|| made.clone());
+                            (e.host.clone(), made.base_flags, copy)
+                        })
                     });
                     (source, history)
                 } else {
                     (None, (0, 0, 0, false))
                 };
                 let (updates, src_updated, demotions, asleep) = history;
-                if let Some((src, made)) = source {
+                if let Some((src, source_flags, made)) = source {
                     // (Into another address: the source's content, the same
                     // layout and flags. In place: the source's own, which
                     // holds it.)
@@ -7088,7 +7072,7 @@ impl HwRtManager {
                         refit_in_place(registry.get_mut(&req.dest_va), &src, seq)
                     } else {
                         src.read.store(now, Ordering::Relaxed);
-                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), Some(made.clone()), Some(seq))
+                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), made, Some(seq))
                     };
                     if let Some(dest) = dest {
                         dest.set_origin(Origin::Updatable);
@@ -7098,7 +7082,7 @@ impl HwRtManager {
                         return Planned {
                             req,
                             dest: Some(dest),
-                            refit: Some((src, made.base_flags)),
+                            refit: Some((src, source_flags)),
                             base_flags: refit_flags,
                         };
                     }
@@ -7127,7 +7111,7 @@ impl HwRtManager {
                         COST[10].fetch_add(need, Ordering::Relaxed);
                     }
                 }
-                let layout = TitleLayout::new(&req.geometries, base_flags);
+                let layout = title_layout(&req.geometries);
                 let dest =
                     self.take(req.dest_va, AsKind::Blas, need, None, Some(TapMade { base_flags, layout }), Some(seq));
                 match &dest {
@@ -11173,7 +11157,7 @@ mod tests {
             flags: 0, count: 4, start_address: 0x4000, stride: 24,
         };
         let original = vec![geometry.clone(), aabb.clone(), OwnedGeometry::Null];
-        let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::new(&original, UPDATABLE) };
+        let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
         let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
         let mut moved = original.clone();
         if let OwnedGeometry::Triangles { transform3x4, vertex_buffer, vertex_stride, .. } = &mut moved[0] {
@@ -11187,13 +11171,8 @@ mod tests {
         }
         assert!(refits(&made, flags, &moved));
         let copy = made.clone();
-        match (&copy.layout, &made.layout) {
-            (TitleLayout::Updatable(a), TitleLayout::Updatable(b)) => assert!(Arc::ptr_eq(a, b)),
-            _ => panic!("updatable layouts must share storage"),
-        }
-        let compact = TitleLayout::new(&original, 0);
-        assert!(matches!(compact, TitleLayout::Compact(_)));
-        assert_eq!(compact.keys(), made.layout.keys());
+        assert_eq!(copy.layout, made.layout);
+        assert_eq!(title_layout(&original), made.layout);
         for change in 0..8 {
             let mut changed = moved.clone();
             if let OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format, index_count, vertex_count, index_buffer, .. } = &mut changed[0] {
@@ -11227,7 +11206,7 @@ mod tests {
                 vertex_buffer: 0x3000, vertex_stride: 16,
             }).collect();
             let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
-            let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::new(&original, UPDATABLE) };
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
             let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
             for full_build in [false, true] {
                 for block in 0..8 {
@@ -11244,10 +11223,10 @@ mod tests {
                                     black_box(layout);
                                 }
                             } else if full_build {
-                                black_box(TitleLayout::new(black_box(&original), 0));
+                                black_box(title_layout(black_box(&original)));
                             } else {
                                 assert!(refits(black_box(&made), flags, black_box(&original)));
-                                black_box(made.clone());
+                                black_box(made.base_flags);
                             }
                         }
                         start.elapsed().as_nanos()
@@ -11269,7 +11248,7 @@ mod tests {
                 vertex_buffer: 0x3000, vertex_stride: 16,
             }).collect();
             let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
-            let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::new(&original, UPDATABLE) };
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
             let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
             for refit_pct in [0usize, 25, 75, 100] {
                 for block in 0..8 {
@@ -11278,9 +11257,7 @@ mod tests {
                         let start = Instant::now();
                         for i in 0..4096 {
                             let refit = i % 100 < refit_pct;
-                            // One in four full builds is updatable; retain its
-                            // cost instead of counting only cheap compact builds.
-                            let build_flags = if i % 4 == 0 { UPDATABLE } else { 0 };
+                            // One in four refits creates a new destination and retains its own layout.
                             if arm == 0 {
                                 let layout: Vec<_> = black_box(&original).iter().map(title_geometry).collect();
                                 if refit {
@@ -11291,9 +11268,9 @@ mod tests {
                                 }
                             } else if refit {
                                 assert!(refits(black_box(&made), flags, black_box(&original)));
-                                black_box(made.clone());
+                                if i % 4 == 0 { black_box(made.clone()); } else { black_box(made.base_flags); }
                             } else {
-                                black_box(TitleLayout::new(black_box(&original), black_box(build_flags)));
+                                black_box(title_layout(black_box(&original)));
                             }
                         }
                         start.elapsed().as_nanos()
@@ -11306,7 +11283,7 @@ mod tests {
 
     #[test]
     fn an_update_after_the_swap_is_not_a_refit() {
-        let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::new(&[], UPDATABLE) };
+        let made = TapMade { base_flags: UPDATABLE, layout: Vec::new() };
         let refit_flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
         assert!(refits(&made, refit_flags, &[]));
         let demoted = TapMade { base_flags: blas_base_flags(made.base_flags, false), ..made.clone() };
