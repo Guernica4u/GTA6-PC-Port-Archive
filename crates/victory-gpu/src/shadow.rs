@@ -3633,19 +3633,23 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
     GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
-fn gpu_ro_skip_for(nvidia: bool, disabled: bool) -> bool {
-    nvidia && !disabled
+/// `setting`: `VICTORY_GPU_RO_SKIP` (`0`: never; `1`: on every card; unset:
+/// under `VICTORY_NVIDIA` only).
+fn gpu_ro_skip_for(nvidia: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => nvidia,
+    }
 }
 
 /// Whether shader UAV write declarations exclude GPU-read-only sub-ranges.
-/// Strictly gated on `VICTORY_NVIDIA` (`VICTORY_GPU_RO_SKIP=0` disables it).
+/// On under `VICTORY_NVIDIA`; `VICTORY_GPU_RO_SKIP=1` turns it on for every
+/// card (to measure it on AMD, where sixmoon's default has it on), `0` off.
 fn gpu_ro_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        gpu_ro_skip_for(
-            victory_shader::emit::nvidia_mode(),
-            std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "0"),
-        )
+        gpu_ro_skip_for(victory_shader::emit::nvidia_mode(), std::env::var("VICTORY_GPU_RO_SKIP").ok().as_deref())
     })
 }
 
@@ -9151,10 +9155,11 @@ mod held_tests {
 
     #[test]
     fn gpu_ro_skip_clips_readonly_subranges_only_under_nvidia_mode() {
-        assert!(!super::gpu_ro_skip_for(false, false));
-        assert!(!super::gpu_ro_skip_for(false, true));
-        assert!(super::gpu_ro_skip_for(true, false));
-        assert!(!super::gpu_ro_skip_for(true, true));
+        assert!(!super::gpu_ro_skip_for(false, None));
+        assert!(!super::gpu_ro_skip_for(false, Some("0")));
+        assert!(super::gpu_ro_skip_for(false, Some("1")));
+        assert!(super::gpu_ro_skip_for(true, None));
+        assert!(!super::gpu_ro_skip_for(true, Some("0")));
         let ro = [(0x376b_0000, 0x3910_0000), (0x4000_0000, 0x4100_0000)];
         assert_eq!(super::writable_subranges_from(&ro, 0x3910_0000, 0x0010_0000), None);
         assert_eq!(
