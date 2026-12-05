@@ -418,6 +418,9 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                if let Some(line) = crate::pool::park_line() {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
