@@ -124,6 +124,10 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+if [ -n "${VICTORY_ICD:-}" ]; then
+  if [ ! -f "$VICTORY_ICD" ]; then echo "VICTORY_ICD: no such file: $VICTORY_ICD"; exit 1; fi
+  export VK_DRIVER_FILES=$VICTORY_ICD
+fi
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}
@@ -184,6 +188,7 @@ if [ ! -f /proc/self/fd/1 ]; then
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
+[ -n "${VICTORY_ICD:-}" ] && echo "Vulkan driver: $VK_DRIVER_FILES -> $(sed -n 's/.*"library_path": *"\([^"]*\)".*/\1/p' "$VK_DRIVER_FILES")"
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,

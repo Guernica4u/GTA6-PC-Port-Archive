@@ -168,4 +168,5 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
+| `VICTORY_ICD=<file>` | The Vulkan driver's ICD file (`VK_DRIVER_FILES`) instead of `deps/mesa-inst`'s RADV, for instance a second RADV build with counters or a patch being tried. `run.sh` stops if the file does not exist and prints the driver library it uses. Unset: as before (`deps/mesa-inst`) |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
