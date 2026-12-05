@@ -565,6 +565,60 @@ fn air() -> f32 {
     crate::live::AMBIENT_AIR.get()
 }
 
+/// `VICTORY_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off). The share of a
+/// point's light taken from the room's slow mean, with the mean falling four
+/// times slower than it rises, so a lamp leaving the view does not darken the
+/// room at once. Ported from Darner's `DARNER_AMBIENT_HOLD` (#305).
+fn hold() -> f32 {
+    static HOLD: OnceLock<f32> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let share = std::env::var("VICTORY_AMBIENT_HOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let share = if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 };
+        if share > 0.0 {
+            tracing::info!(share, "the stand-in holds the room's light (VICTORY_AMBIENT_HOLD)");
+        }
+        share
+    })
+}
+
+/// `VICTORY_PROBE_NEUTRAL=<level>` (unset or 0: off; positive, capped at 2):
+/// replaces diffuse screen-probe light with neutral irradiance, for places
+/// where the estimate finds none. Ported from Darner's `DARNER_PROBE_NEUTRAL`.
+fn probe_neutral() -> f32 {
+    static LEVEL: OnceLock<f32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = std::env::var("VICTORY_PROBE_NEUTRAL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, 2.0);
+        if level > 0.0 {
+            tracing::info!(level, "probe light replaced with neutral irradiance (VICTORY_PROBE_NEUTRAL)");
+        }
+        level
+    })
+}
+
+/// `VICTORY_AMBIENT_AIR_ROOM=1` (off by default): holds the near air to the
+/// lesser of the room's light and the surface seen in that direction, so a
+/// room mean raised by a lamp or the outdoors cannot fill a dark interior
+/// with a milky veil. Ported from Darner's `DARNER_AMBIENT_AIR_ROOM`.
+fn air_room() -> u32 {
+    static ROOM: OnceLock<u32> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let on = matches!(
+            std::env::var("VICTORY_AMBIENT_AIR_ROOM").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        );
+        tracing::info!(on, "indoor air held to the surface seen (VICTORY_AMBIENT_AIR_ROOM)");
+        u32::from(on)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -712,11 +766,17 @@ fn pipelines_from<const N: usize>(
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let filter = ambient_filter();
+    let hold = hold();
+    let neutral = probe_neutral();
+    let neutral_on = u32::from(neutral > 0.0);
+    let air_room = air_room();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
+            &format!(
+                "#define {part}\n#define AMBIENT_FILTER {filter}\n#define HOLD {hold:?}\n#define PROBE_NEUTRAL {neutral:?}\n#define PROBE_NEUTRAL_ON {neutral_on}\n#define AIR_ROOM {air_room}\n{source}"
+            ),
             entry,
             s!("cs_5_1"),
         )?;
