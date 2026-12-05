@@ -2926,47 +2926,58 @@ mod tests {
                 eprintln!("no mesh shaders on the {label} device; skipped");
                 continue;
             }
-            for ((prim, culled), (counts, init)) in [
-                (TRIANGLE, false),
-                (TRIANGLE | EDGE_FLAGS, false),
-                (TRIANGLE | EDGE_FLAGS | CULL, true),
-            ]
-            .into_iter()
-            .flat_map(|case| MESH_VARIANTS.map(|mode| (case, mode)))
-            {
-                let ms = super::lower::with_mesh_optimizations(counts, init, || {
-                    triangle_mesh_with_prefix(prim, 4.0, &FIXED_MESH_ALLOCATION).unwrap()
-                });
-                let root = host
-                    .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
-                    .unwrap();
-                let pso = host
-                    .mesh_pipeline_with(&root, &ms.dxil, &ps)
-                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
-                let texels = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: vec![(0, Root::Constants(vec![0]))],
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &[],
-                            stride: 0,
-                            size: (16, 16),
-                            mesh_groups: 1,
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
-                if culled {
-                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
-                    continue;
+            // cover fixed counts, extra primitive allocation, and the original fallback
+            for (prefix, expected_counts) in [
+                (&FIXED_MESH_ALLOCATION[..], (3, 1)),
+                (&[0xBEFC_03FF, 0x2003, 0xBF90_0009][..], (3, 2)),
+                (&[][..], (32, 32)),
+            ] {
+                for ((prim, culled), (counts, init)) in [
+                    (TRIANGLE, false),
+                    (TRIANGLE | EDGE_FLAGS, false),
+                    (TRIANGLE | EDGE_FLAGS | CULL, true),
+                ]
+                .into_iter()
+                .flat_map(|case| MESH_VARIANTS.map(|mode| (case, mode)))
+                {
+                    let ms = super::lower::with_mesh_optimizations(counts, init, || {
+                        triangle_mesh_with_prefix(prim, 4.0, prefix).unwrap()
+                    });
+                    let container = Container::parse(&ms.dxil).unwrap();
+                    let psv = container.part(FourCC::PSV0).unwrap().data;
+                    let read = |offset| u16::from_le_bytes([psv[offset], psv[offset + 1]]);
+                    assert_eq!((read(16), read(18)), if counts { expected_counts } else { (32, 32) });
+                    let root = host
+                        .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
+                        .unwrap();
+                    let pso = host
+                        .mesh_pipeline_with(&root, &ms.dxil, &ps)
+                        .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![(0, Root::Constants(vec![0]))],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                    if culled {
+                        assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                        continue;
+                    }
+                    assert!(
+                        texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                        "{label}, {prim:#x}: {lit} of 256 texels lit"
+                    );
                 }
-                assert!(
-                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                    "{label}, {prim:#x}: {lit} of 256 texels lit"
-                );
             }
             eprintln!("{label}: edge-flagged triangles drew");
             ran += 1;
