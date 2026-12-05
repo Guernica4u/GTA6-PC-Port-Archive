@@ -581,6 +581,7 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    native_halves: HashMap<Value, [V; 2]>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -2627,6 +2628,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            native_halves: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -15342,6 +15344,15 @@ impl<'a> Lower<'a> {
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
         }
+        // Initially only unmodified, unguarded packed add/multiply.
+        // Leave FMA, min/max, SDWA and precise rounding paths untouched.
+        if super::native_fp16() && host_rdna() != 0 && !f16_nearest_on()
+            && matches!(op, "add_f16" | "mul_f16")
+            && guard.is_none() && v.sdwa.is_none() && v.abs == 0
+            && v.neg == 0 && v.neg_hi == 0 && !v.clamp
+        {
+            return self.native_packed16(inst, op);
+        }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let mut halves = Vec::new();
@@ -15437,6 +15448,54 @@ impl<'a> Lower<'a> {
             return Err("a packed result outside a VGPR");
         };
         self.write(inst, Reg::V(reg), r, guard);
+        Ok(())
+    }
+
+    /// Reuse native halves of the precise SSA producer, not a register index.
+    /// Guarded writes and other producers go through the ordinary packed bits.
+    fn native_packed16(&mut self, inst: &Inst, op: &str) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else { unreachable!() };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a packed result outside a VGPR");
+        };
+        let c = self.cur;
+        let half = self.s.f16_ty();
+        let i16t = self.s.m.int(16);
+        let i32t = self.s.t.i32;
+        let mut results = Vec::with_capacity(2);
+        let mut words = Vec::with_capacity(2);
+        for high in [false, true] {
+            let mut xs = Vec::with_capacity(2);
+            for k in 0..2 {
+                let sel = ((if high { v.opsel_hi } else { v.opsel }) >> k & 1) != 0;
+                let cached = match v.src.get(k) {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg))
+                        .and_then(|value| self.native_halves.get(&value))
+                        .map(|pair| pair[usize::from(sel)]),
+                    _ => None,
+                };
+                let h = match cached {
+                    Some(h) => h,
+                    None => {
+                        let bits = self.packed_src(inst, k, high, true)?;
+                        let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+                        self.s.m.cast(c, Cast::Bitcast, bits, half)
+                    }
+                };
+                xs.push(h);
+            }
+            let h = self.s.m.bin(c, if op == "add_f16" { Bin::Add } else { Bin::Mul }, xs[0], xs[1]);
+            results.push(h);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            words.push(self.s.m.cast(c, Cast::ZExt, bits, i32t));
+        }
+        let k16 = self.s.m.i32(16);
+        let hi = self.s.m.bin(c, Bin::Shl, words[1], k16);
+        let packed = self.s.m.bin(c, Bin::Or, words[0], hi);
+        self.write(inst, Reg::V(reg), packed, None);
+        if let Some(new) = inst.write(Reg::V(reg)) {
+            self.native_halves.insert(new, [results[0], results[1]]);
+        }
         Ok(())
     }
 

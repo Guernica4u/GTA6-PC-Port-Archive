@@ -313,6 +313,35 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     });
 }
 
+#[test]
+fn native_packed_fp16_chain_matches_exact_cases() {
+    // v_pk_add_f16 v0, v1, v2; v_pk_add_f16 v0, v0, v2.
+    let words = [0xcc0f4000, 0x1a020501, 0xcc0f4000, 0x1a020500];
+    let build = |on| {
+        let previous = super::TEST_NATIVE_FP16.replace(Some(on));
+        let rdna = lower::TEST_RDNA.replace(Some(1));
+        let shader = build_valu_cs(&words);
+        lower::TEST_RDNA.set(rdna);
+        super::TEST_NATIVE_FP16.set(previous);
+        shader
+    };
+    let base = build(false);
+    let native = build(true);
+    assert_ne!(base.dxil, native.dxil, "native chain must activate");
+    let cases = [
+        [0x3c00_3c00, 0x4000_4000, 0, 0],
+        [0x0000_0000, 0x3c00_3c00, 0, 0],
+        [0xbc00_bc00, 0x3c00_3c00, 0, 0],
+        [0x3800_3800, 0x3400_3400, 0, 0],
+    ];
+    let expected = [0x4500_4500, 0x4000_4000, 0x3c00_3c00, 0x3c00_3c00];
+    for shader in [&base, &native] {
+        run_cases(shader, &cases, |backend, i, _, got| {
+            assert_eq!(got, expected[i], "{backend} packed chain");
+        });
+    }
+}
+
 fn is_f16_nan(bits: u16) -> bool {
     (bits & 0x7FFF) > 0x7C00
 }

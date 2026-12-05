@@ -293,6 +293,8 @@ pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub(crate) const RAW_BUFFERS: u64 = 1 << 4;
+    pub(crate) const MIN_PRECISION: u64 = 1 << 5;
+    pub(crate) const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub(crate) const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil in the DXIL entry properties.
     pub(crate) const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
@@ -432,6 +434,11 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    pub fn f16_ty(&mut self) -> Ty {
+        self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.m.half()
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -822,6 +829,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1175,6 +1183,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
