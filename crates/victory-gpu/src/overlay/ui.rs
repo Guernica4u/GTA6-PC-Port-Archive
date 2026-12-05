@@ -1443,9 +1443,14 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
     }
 
     // 2. Frame Generation toggle.
-    if let Some(e) = crate::live::entries().iter().find(|e| e.group == "Frame generation") {
+    let mut fg_entries = crate::live::entries().iter().filter(|e| e.group == "Frame generation");
+    if let Some(e) = fg_entries.next() {
         let fg_sub = if fg_live { (fg_line.as_str(), TEAL) } else { (fg_line.as_str(), DIM) };
         entry_row(ui, state, e, Some(fg_sub), inspector);
+    }
+    // The switches that go with it (on async compute).
+    for e in fg_entries {
+        entry_row(ui, state, e, None, inspector);
     }
 
     // 3. Upscaler Quality dropdown (shows active DLSS/FSR cleanly).
