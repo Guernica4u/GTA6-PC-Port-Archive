@@ -409,27 +409,29 @@ extern "system" fn present(
     crate::timeline::title_thread();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
-        let (draws, dispatches) = crate::list::take_counts();
-        #[cfg(windows)]
-        let (drawn, dispatched) = {
-            static DRAWN: AtomicU64 = AtomicU64::new(0);
-            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
-        };
-        #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
-        tracing::info!(
-            frame,
-            draws,
-            drawn,
-            dispatches,
-            dispatched,
-            "frame presented (since the last line: draws and dispatches, and those run on the host)"
-        );
+        if cfg!(feature = "diagnostics") {
+            let (draws, dispatches) = crate::list::take_counts();
+            #[cfg(windows)]
+            let (drawn, dispatched) = {
+                static DRAWN: AtomicU64 = AtomicU64::new(0);
+                static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+                let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+                (
+                    since(&DRAWN, crate::draw::drawn()),
+                    since(&DISPATCHED, crate::draw::dispatched()),
+                )
+            };
+            #[cfg(not(windows))]
+            let (drawn, dispatched) = (0, 0);
+            tracing::info!(
+                frame,
+                draws,
+                drawn,
+                dispatches,
+                dispatched,
+                "frame presented (since the last line: draws and dispatches, and those run on the host)"
+            );
+        }
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

@@ -2086,16 +2086,20 @@ impl Drop for CountBatch {
             return;
         }
         let [draws, dispatches, indirects] = COUNT_BATCH.replace(None).unwrap_or([0; 3]);
-        for (dst, n) in [
-            (&DRAWS, draws),
-            (&TOTALS[0], draws),
-            (&DISPATCHES, dispatches),
-            (&TOTALS[1], dispatches),
-            (&TOTALS[2], indirects),
-        ] {
-            if n != 0 {
-                dst.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        if draws != 0 {
+            if cfg!(feature = "diagnostics") {
+                DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
             }
+            TOTALS[0].fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        }
+        if dispatches != 0 {
+            if cfg!(feature = "diagnostics") {
+                DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+            }
+            TOTALS[1].fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        }
+        if indirects != 0 {
+            TOTALS[2].fetch_add(indirects, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -2111,11 +2115,15 @@ fn count_add(draws: u64, dispatches: u64, indirects: u64) {
         return;
     }
     if draws != 0 {
-        DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        }
         TOTALS[0].fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
     }
     if dispatches != 0 {
-        DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") {
+            DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        }
         TOTALS[1].fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
     }
     if indirects != 0 {
@@ -2669,6 +2677,28 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
+        }
+    }
+
+    #[test]
+    fn draws_and_dispatches_counters_are_gated_by_diagnostics() {
+        let _ = take_counts();
+        let load = || TOTALS.each_ref().map(|t| t.load(std::sync::atomic::Ordering::Relaxed));
+        let before = load();
+        count_add(3, 5, 2);
+        {
+            let _batch = CountBatch::begin();
+            count_add(4, 6, 1);
+        }
+        let after = load();
+        assert_eq!(after[0] - before[0], 7);
+        assert_eq!(after[1] - before[1], 11);
+        assert_eq!(after[2] - before[2], 3);
+        let (draws, dispatches) = take_counts();
+        if cfg!(feature = "diagnostics") {
+            assert_eq!((draws, dispatches), (7, 11));
+        } else {
+            assert_eq!((draws, dispatches), (0, 0));
         }
     }
 }
