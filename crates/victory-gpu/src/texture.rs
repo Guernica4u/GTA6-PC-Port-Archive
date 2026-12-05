@@ -171,9 +171,38 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    // (All of its levels: mark as GPU copy target so POOL_MOVE/eviction never detaches it.)
-    let Some(to_copy) = crate::resource::copy_target(placed) else {
+    // (All of its levels: mark as GPU copy target so POOL_MOVE/eviction never detaches it.
+    // If view-first order detached a pooled copy, defer the slot rewrite until this copy's
+    // submission completes, falling back to immediate refresh on any early return.)
+    let Some((to_copy, detached_start)) = crate::resource::copy_target_for_alias_deferred(placed)
+    else {
         return false;
+    };
+    struct PendingAliasRefresh {
+        placed: usize,
+        start: Option<u64>,
+    }
+    impl PendingAliasRefresh {
+        fn defer_on(&mut self, list: &HostList) {
+            if let Some(start) = self.start.take() {
+                let placed = self.placed;
+                list.defer_host(move || {
+                    let after = crate::host::submissions().0;
+                    crate::descriptor::queue_texture_replaced_after(placed, start, true, after);
+                });
+            }
+        }
+    }
+    impl Drop for PendingAliasRefresh {
+        fn drop(&mut self) {
+            if let Some(start) = self.start.take() {
+                crate::descriptor::queue_texture_replaced(self.placed, start, true);
+            }
+        }
+    }
+    let mut pending_refresh = PendingAliasRefresh {
+        placed: placed as usize,
+        start: detached_start,
     };
     let to = &to_copy.texture;
     let Some(from) = crate::resource::host_resource(source) else {
@@ -316,6 +345,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         restore(list, source, before);
         list.note_gpu_written(placed, None);
+        pending_refresh.defer_on(list);
         return true;
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -352,6 +382,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     list.keep(buffer);
     restore(list, source, before);
     list.note_gpu_written(placed, None);
+    pending_refresh.defer_on(list);
     true
 }
 

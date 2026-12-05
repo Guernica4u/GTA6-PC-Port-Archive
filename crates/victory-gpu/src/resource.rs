@@ -3053,6 +3053,27 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// copy, and queue descriptor slot rebuilding for `make_waiting()`.
 #[cfg(windows)]
 pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    copy_target_inner(this, false).map(|(copy, _)| copy)
+}
+
+/// Like [`copy_target`], for `texture::alias()`: when a view-first pooled copy
+/// is detached onto `REPLACED`, returns `Some(start)` instead of queueing an
+/// immediate descriptor rewrite so `texture::alias()` can defer the rewrite
+/// via `list.defer_host` until the alias copy submission finishes (matching
+/// `RESHOWN_AFTER`). If allocating the fresh copy fails (`fresh.is_none()`),
+/// invalidates slots immediately.
+#[cfg(windows)]
+pub(crate) fn copy_target_for_alias_deferred(
+    this: This,
+) -> Option<(std::sync::Arc<HostTexture>, Option<u64>)> {
+    copy_target_inner(this, true)
+}
+
+#[cfg(windows)]
+fn copy_target_inner(
+    this: This,
+    defer_refresh: bool,
+) -> Option<(std::sync::Arc<HostTexture>, Option<u64>)> {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
@@ -3082,10 +3103,23 @@ pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
     }
     want_level(this, 0);
     let fresh = host_copy(this);
-    if detached {
-        crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, fresh.is_some());
+    let start = r.data() as u64;
+    match fresh {
+        Some(copy) => {
+            if detached && !defer_refresh {
+                crate::descriptor::queue_texture_replaced(this as usize, start, true);
+                Some((copy, None))
+            } else {
+                Some((copy, detached.then_some(start)))
+            }
+        }
+        None => {
+            if detached {
+                crate::descriptor::queue_texture_replaced(this as usize, start, false);
+            }
+            None
+        }
     }
-    fresh
 }
 
 /// Translate the title's mip, array slice and plane to the host copy's layout.

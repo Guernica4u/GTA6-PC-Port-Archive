@@ -1036,28 +1036,55 @@ pub(crate) fn texture_made(resource: usize) {
 }
 
 /// Pending descriptor refreshes/invalidations drained in [`make_waiting`]
-/// before submission when no `HostHeap` slot lock is held.
+/// before submission when no `HostHeap` slot lock is held. Each entry is
+/// `(resource, start, remake, after_submission)`, where `after_submission == 0`
+/// runs immediately and a nonzero value waits until `host::submissions().1`
+/// reaches it (matching `RESHOWN_AFTER` in `descriptor::host`).
 #[cfg(any(windows, test))]
-static REPLACED_TEXTURES: std::sync::Mutex<Vec<(usize, u64, bool)>> =
+static REPLACED_TEXTURES: std::sync::Mutex<Vec<(usize, u64, bool, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Queues a descriptor rebuild (`remake == true`) or invalidation
-/// (`remake == false`) to run in [`make_waiting`] before submission when no
-/// descriptor slot lock is held.
+/// (`remake == false`) to run in [`make_waiting`] before the next submission
+/// when no descriptor slot lock is held.
 #[cfg(any(windows, test))]
 pub(crate) fn queue_texture_replaced(resource: usize, start: u64, remake: bool) {
+    queue_texture_replaced_after(resource, start, remake, 0);
+}
+
+/// As [`queue_texture_replaced`], deferring the slot rewrite until submission
+/// `after` has finished on the GPU (`host::submissions().1 >= after`) so slots
+/// keep showing the retired copy until the copy into the fresh one completes.
+#[cfg(any(windows, test))]
+pub(crate) fn queue_texture_replaced_after(resource: usize, start: u64, remake: bool, after: u64) {
     let mut pending = REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = pending.iter_mut().find(|entry| entry.0 == resource) {
         existing.1 = start;
         existing.2 = remake;
+        existing.3 = after;
     } else {
-        pending.push((resource, start, remake));
+        pending.push((resource, start, remake, after));
     }
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn take_replaced_textures_ready(finished: u64) -> Vec<(usize, u64, bool)> {
+    let mut pending = REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ready = Vec::new();
+    pending.retain(|&(resource, start, remake, after)| {
+        if after <= finished {
+            ready.push((resource, start, remake));
+            false
+        } else {
+            true
+        }
+    });
+    ready
+}
+
+#[cfg(test)]
 pub(crate) fn take_replaced_textures() -> Vec<(usize, u64, bool)> {
-    std::mem::take(&mut *REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()))
+    take_replaced_textures_ready(u64::MAX)
 }
 
 #[cfg(test)]
@@ -1123,7 +1150,8 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    for (resource, start, remake) in take_replaced_textures() {
+    let finished = crate::host::submissions().1;
+    for (resource, start, remake) in take_replaced_textures_ready(finished) {
         texture_replaced(resource, start, remake);
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2002,6 +2030,27 @@ mod tests {
         queue_texture_replaced(0x1000, 0xA000, true);
         let drained = take_replaced_textures();
         assert_eq!(drained, vec![(0x1000, 0xA000, true), (0x2000, 0xB000, true)]);
+        assert!(take_replaced_textures().is_empty());
+    }
+
+    #[test]
+    fn queued_texture_replacements_defer_until_submission_finishes() {
+        let _guard = REPLACED_TEXTURES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = take_replaced_textures();
+        queue_texture_replaced(0x1000, 0xA000, true);
+        queue_texture_replaced_after(0x2000, 0xB000, true, 42);
+        // Before submission 42 finishes, only the immediate entry drains.
+        assert_eq!(
+            take_replaced_textures_ready(41),
+            vec![(0x1000, 0xA000, true)]
+        );
+        // Once submission 42 completes, the deferred alias refresh drains.
+        assert_eq!(
+            take_replaced_textures_ready(42),
+            vec![(0x2000, 0xB000, true)]
+        );
         assert!(take_replaced_textures().is_empty());
     }
 }
