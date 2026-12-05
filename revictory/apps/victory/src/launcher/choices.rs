@@ -165,6 +165,8 @@ pub(super) struct Choices {
     pub prepare: bool,
     /// Index of [`PROMPT_STYLES`] (`VICTORY_PROMPTS`: Xbox default, PlayStation, or Keyboard).
     pub prompts: usize,
+    /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
+    pub phone_youtube: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
@@ -267,6 +269,7 @@ impl Default for Choices {
             skip_intro: false,
             prepare: false,
             prompts: 0,
+            phone_youtube: false,
             save_profile: String::new(),
             extra: String::new(),
         }
@@ -424,6 +427,7 @@ impl Choices {
         {
             c.prompts = pos;
         }
+        c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -469,6 +473,7 @@ impl Choices {
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
+            ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
         ];
@@ -570,6 +575,9 @@ impl Choices {
         {
             set("VICTORY_PROMPTS", key);
         }
+        if self.phone_youtube {
+            set("VICTORY_PHONE_YOUTUBE", "1");
+        }
         let out_res = self.output.trim();
         if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
             set("VICTORY_OUTPUT", out_res);
@@ -666,6 +674,7 @@ mod tests {
             skip_intro: true,
             prepare: true,
             prompts: 1,
+            phone_youtube: true,
             save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };

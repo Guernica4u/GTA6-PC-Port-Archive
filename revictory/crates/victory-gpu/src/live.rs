@@ -572,20 +572,6 @@ pub(crate) fn set_hud_corner(corner: HudCorner) {
     }
 }
 
-/// The startup card (`VICTORY_STARTUP_CARD` if set; else what the menu
-/// saved last; off by default: the user found it in the way). Saved when
-/// changed in the menu.
-pub(crate) static STARTUP_CARD: LiveBool = LiveBool::new("VICTORY_STARTUP_CARD", || {
-    match std::env::var_os("VICTORY_STARTUP_CARD") {
-        Some(v) => v != "0",
-        None => crate::overlay::saved("startup_card").is_some_and(|v| v == "1"),
-    }
-});
-
-fn startup_card_changed() {
-    crate::overlay::save("startup_card", if STARTUP_CARD.get() { "1" } else { "0" });
-}
-
 /// FSR frame generation (`crate::framegen`): `VICTORY_FSR_FRAMEGEN` if set;
 /// else what the menu saved last; off by default. It switches live once the
 /// swap chain is FFX's (made at the start when asked for and the DLL is
@@ -618,6 +604,165 @@ pub(crate) static MENU_PASSTHROUGH: LiveBool =
 
 pub(crate) fn menu_passthrough_changed() {
     crate::overlay::save("menu_passthrough", if MENU_PASSTHROUGH.get() { "1" } else { "0" });
+}
+
+/// F1 Menu layout mode (saved in `overlay.txt` as `menu_layout`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum MenuLayout {
+    /// Full-height docked side drawer on the left edge (default).
+    Left = 0,
+    /// Full-height docked side drawer on the right edge.
+    Right = 1,
+    /// Freely movable and resizable floating window.
+    Floating = 2,
+}
+
+impl MenuLayout {
+    pub(crate) const ALL: [MenuLayout; 3] = [MenuLayout::Left, MenuLayout::Right, MenuLayout::Floating];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "left",
+            MenuLayout::Right => "right",
+            MenuLayout::Floating => "floating",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "Left Side Drawer",
+            MenuLayout::Right => "Right Side Drawer",
+            MenuLayout::Floating => "Floating Window",
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            MenuLayout::Left => "Dock: Left",
+            MenuLayout::Right => "Dock: Right",
+            MenuLayout::Floating => "Floating",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            MenuLayout::Left => MenuLayout::Right,
+            MenuLayout::Right => MenuLayout::Floating,
+            MenuLayout::Floating => MenuLayout::Left,
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "drawer-left" => Some(MenuLayout::Left),
+            "right" | "drawer-right" => Some(MenuLayout::Right),
+            "floating" | "float" | "window" => Some(MenuLayout::Floating),
+            _ => None,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => MenuLayout::Right,
+            2 => MenuLayout::Floating,
+            _ => MenuLayout::Left,
+        }
+    }
+}
+
+static MENU_LAYOUT_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+
+pub(crate) fn menu_layout() -> MenuLayout {
+    let cur = MENU_LAYOUT_STATE.load(Relaxed);
+    if cur != HUD_UNINIT {
+        return MenuLayout::from_u8(cur);
+    }
+    let init = std::env::var("VICTORY_MENU_LAYOUT")
+        .ok()
+        .and_then(|v| MenuLayout::from_key(&v))
+        .or_else(|| crate::overlay::saved("menu_layout").and_then(|v| MenuLayout::from_key(&v)))
+        .unwrap_or(MenuLayout::Left);
+    let _ = MENU_LAYOUT_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
+    MenuLayout::from_u8(MENU_LAYOUT_STATE.load(Relaxed))
+}
+
+pub(crate) fn set_menu_layout(layout: MenuLayout) {
+    if menu_layout() != layout {
+        MENU_LAYOUT_STATE.store(layout as u8, Relaxed);
+        crate::overlay::save("menu_layout", layout.key());
+        tracing::info!("menu: menu_layout = {}", layout.key());
+    }
+}
+
+/// F1 Menu background opacity (`VICTORY_MENU_OPACITY` or saved `menu_opacity`, default 0.96).
+pub(crate) static MENU_OPACITY: LiveF32 = LiveF32::new("VICTORY_MENU_OPACITY", || {
+    env_f32("VICTORY_MENU_OPACITY")
+        .or_else(|| crate::overlay::saved("menu_opacity")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (0.50..=1.0).contains(v))
+        .unwrap_or(0.96)
+});
+
+pub(crate) fn menu_opacity_changed() {
+    crate::overlay::save("menu_opacity", &format!("{:.2}", MENU_OPACITY.get()));
+}
+
+/// F1 Menu logical width in points (`VICTORY_MENU_WIDTH` or saved `menu_width`, default 600).
+pub(crate) static MENU_WIDTH: LiveF32 = LiveF32::new("VICTORY_MENU_WIDTH", || {
+    env_f32("VICTORY_MENU_WIDTH")
+        .or_else(|| crate::overlay::saved("menu_width")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (440.0..=920.0).contains(v))
+        .unwrap_or(600.0)
+});
+
+pub(crate) fn menu_width_changed() {
+    crate::overlay::save("menu_width", &format!("{:.0}", MENU_WIDTH.get()));
+}
+
+/// F1 Floating Window logical height in points (`VICTORY_MENU_HEIGHT` or saved `menu_height`, default 640).
+pub(crate) static MENU_HEIGHT: LiveF32 = LiveF32::new("VICTORY_MENU_HEIGHT", || {
+    env_f32("VICTORY_MENU_HEIGHT")
+        .or_else(|| crate::overlay::saved("menu_height")?.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .filter(|v| (380.0..=1000.0).contains(v))
+        .unwrap_or(640.0)
+});
+
+pub(crate) fn menu_height_changed() {
+    crate::overlay::save("menu_height", &format!("{:.0}", MENU_HEIGHT.get()));
+}
+
+/// Floating F1 window normalized position (`0.0..=1.0` across available screen travel; default centered `0.5, 0.5`).
+pub(crate) static MENU_POS_X: LiveF32 = LiveF32::new("VICTORY_MENU_POS_X", || {
+    crate::overlay::saved("menu_pos_x")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+});
+
+pub(crate) static MENU_POS_Y: LiveF32 = LiveF32::new("VICTORY_MENU_POS_Y", || {
+    crate::overlay::saved("menu_pos_y")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+});
+
+pub(crate) fn save_menu_pos(nx: f32, ny: f32) {
+    let nx = nx.clamp(0.0, 1.0);
+    let ny = ny.clamp(0.0, 1.0);
+    MENU_POS_X.store(nx);
+    MENU_POS_Y.store(ny);
+    crate::overlay::save("menu_pos_x", &format!("{nx:.4}"));
+    crate::overlay::save("menu_pos_y", &format!("{ny:.4}"));
+}
+
+pub(crate) fn reset_menu_window() {
+    MENU_WIDTH.set(600.0);
+    menu_width_changed();
+    MENU_HEIGHT.set(640.0);
+    menu_height_changed();
+    MENU_OPACITY.set(0.96);
+    menu_opacity_changed();
+    save_menu_pos(0.5, 0.5);
 }
 
 fn postfx_env_or_saved(env_name: &str, saved_key: &str) -> bool {
@@ -706,7 +851,7 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 
 /// The switches the menu can change, in the order shown.
 pub(crate) fn entries() -> &'static [Entry] {
-    static ENTRIES: [Entry; 42] = [
+    static ENTRIES: [Entry; 44] = [
         Entry {
             group: "Lighting",
             label: "Indirect light",
@@ -954,10 +1099,24 @@ pub(crate) fn entries() -> &'static [Entry] {
         },
         Entry {
             group: "Overlay",
-            label: "Startup card",
-            description: "Shows the small progress card in the top-right corner while shaders and pipelines load at launch. Remembered for future runs.",
-            kind: Kind::Bool(&STARTUP_CARD),
-            apply: Some(startup_card_changed),
+            label: "Menu opacity",
+            description: "Controls background opacity of the F1 menu drawer or floating window. Lower values let you see more of the live game behind the menu. Remembered for future runs.",
+            kind: number(&MENU_OPACITY, 0.50, 1.0, 2, ""),
+            apply: Some(menu_opacity_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Menu width",
+            description: "Adjusts the width of the F1 menu (also resizable by dragging its edge). Remembered for future runs.",
+            kind: number(&MENU_WIDTH, 440.0, 920.0, 0, "px"),
+            apply: Some(menu_width_changed),
+        },
+        Entry {
+            group: "Overlay",
+            label: "Floating height",
+            description: "Adjusts the height of the F1 menu when using Floating Window mode (also resizable by dragging its bottom edge or corner). Remembered for future runs.",
+            kind: number(&MENU_HEIGHT, 380.0, 1000.0, 0, "px"),
+            apply: Some(menu_height_changed),
         },
         Entry {
             group: "Overlay",

@@ -41,13 +41,6 @@ pub fn is_enabled() -> bool {
     enabled()
 }
 
-/// Whether a card says what the start is doing, from the first present
-/// until the title draws its world (`VICTORY_STARTUP_CARD`, `0` or `1`; else
-/// what the menu's "Startup card" saved last ([`saved`]); off by default).
-pub(crate) fn startup_card() -> bool {
-    enabled() && crate::live::STARTUP_CARD.get()
-}
-
 /// The overlay's settings kept from run to run: `key=value` lines in
 /// `%LOCALAPPDATA%\revictory\overlay.txt`.
 fn settings_file() -> Option<std::path::PathBuf> {

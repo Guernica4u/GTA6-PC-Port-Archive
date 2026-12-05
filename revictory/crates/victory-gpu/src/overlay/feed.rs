@@ -80,20 +80,6 @@ pub enum Outcome {
     Refused,
 }
 
-/// Bytes the title's DirectStorage reads delivered since the start
-/// (`victory_hle::modules::dstorage`), for the startup card.
-static DATA_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A DirectStorage request of the title's finished with `bytes`.
-#[inline]
-pub fn add_data_read(bytes: u64) {
-    DATA_READ.fetch_add(bytes, Relaxed);
-}
-
-pub(crate) fn data_read() -> u64 {
-    DATA_READ.load(Relaxed)
-}
-
 static TITLE: Mutex<Option<TitleSettings>> = Mutex::new(None);
 static REQUEST: Mutex<Option<Vec<(&'static str, u32)>>> = Mutex::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);

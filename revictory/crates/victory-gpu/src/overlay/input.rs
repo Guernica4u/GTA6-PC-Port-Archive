@@ -66,6 +66,7 @@ pub(crate) enum Cursor {
     SizeWe = 3,
     SizeNs = 4,
     SizeAll = 5,
+    SizeNwSe = 6,
 }
 
 pub(crate) fn set_cursor(cursor: Cursor) {
@@ -79,6 +80,7 @@ fn cursor_id() -> windows_sys::core::PCWSTR {
         3 => IDC_SIZEWE,
         4 => IDC_SIZENS,
         5 => IDC_SIZEALL,
+        6 => IDC_SIZENWSE,
         _ => IDC_ARROW,
     }
 }

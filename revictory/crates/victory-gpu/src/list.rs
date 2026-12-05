@@ -838,6 +838,10 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
+    if crate::phone_screen::is_youtube_open() {
+        with_state(this, |host, state| state.blit_phone_targets(host));
+    }
+    #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
     }
@@ -976,6 +980,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if crate::phone_screen::is_youtube_open() {
+            for b in barriers {
+                if b.kind == 0 && !b.first.is_null() && (b.last as u32 & (0x40 | 0x80)) != 0 {
+                    crate::phone_screen::maybe_blit_after_rt(list, b.first, "legacy_barrier");
+                }
+            }
+        }
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -2624,7 +2635,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // across ExecuteCommandLists.
         if let Some(items) = items.as_deref() {
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            let yt_open = crate::phone_screen::is_youtube_open();
             for item in items {
+                if yt_open
+                    && let groups::Item::Texture(tb) = item
+                    && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
+                    && !tb.resource.is_null()
+                    && crate::resource::is_resource(tb.resource)
+                {
+                    crate::phone_screen::maybe_blit_after_rt(list, tb.resource, "barrier_group");
+                }
                 if let groups::Item::Texture(tb) = item
                     && tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
                     && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0

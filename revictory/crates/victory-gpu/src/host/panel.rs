@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Host, HostList, transition};
 use crate::overlay::paint::Painter;
-use crate::overlay::ui::{self, Action, MenuState, Startup, Stats, Translators};
+use crate::overlay::ui::{self, Action, MenuState, Stats, Translators};
 use crate::overlay::{self as overlay, input};
 
 /// How often the numbers are taken.
@@ -254,159 +254,6 @@ fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
     Some(f64::from(times[at]))
 }
 
-/// Seconds since this process began.
-fn process_seconds() -> f32 {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    let (mut created, mut ended, mut kernel, mut user, mut now) =
-        (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: our own process; room for the answers.
-    unsafe {
-        if GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) == 0 {
-            return 0.0;
-        }
-        GetSystemTimeAsFileTime(&mut now);
-    }
-    ticks(now).saturating_sub(ticks(created)) as f32 / 1e7
-}
-
-/// How long the startup card takes to go once the title draws its world.
-const STARTUP_FADE: Duration = Duration::from_millis(700);
-/// Draws a frame from which a frame is the title's world, how long they
-/// must last, and how long the card stays at most (longer while pipelines
-/// of ours are still being made, up to the last).
-const WORLD_DRAWS: u64 = 1000;
-const WORLD_FOR: Duration = Duration::from_secs(2);
-const STARTUP_MOST: Duration = Duration::from_secs(90);
-const STARTUP_LAST: Duration = Duration::from_secs(600);
-/// How long the shaders and pipelines must have stopped being prepared,
-/// once they were, before the card goes ([`until_shaders`]).
-const PREPARED_FOR: Duration = Duration::from_secs(2);
-
-/// Whether the startup card goes once shaders are prepared
-/// (`VICTORY_STARTUP_CARD_UNTIL_SHADERS`, on unless `0`: else it stays
-/// until the title draws its world).
-fn until_shaders() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STARTUP_CARD_UNTIL_SHADERS").is_none_or(|v| v != "0"))
-}
-
-/// Whether the card's step is preparing shaders or compiling pipelines
-/// (the first two steps of `overlay::ui::startup_step`).
-fn preparing(s: &Startup) -> bool {
-    s.making > 16 || (s.making > 0 && s.compiled > 0) || s.shaders_per_s > 20.0
-}
-
-/// What the startup card follows, from the first present on.
-struct StartupState {
-    began: Instant,
-    world_since: Option<Instant>,
-    /// Whether shaders or pipelines were seen being prepared, and since when
-    /// they no longer are.
-    prepared: bool,
-    prepared_since: Option<Instant>,
-    ended: Option<Instant>,
-    /// The last look: when, shaders ready, bytes read.
-    last: Option<(Instant, u64, u64)>,
-    /// When egui last ran for it (it animates at 15 a second).
-    last_run: Option<Instant>,
-    info: Startup,
-}
-
-impl StartupState {
-    fn new(now: Instant) -> StartupState {
-        StartupState {
-            began: now,
-            world_since: None,
-            prepared: false,
-            prepared_since: None,
-            ended: None,
-            last: None,
-            last_run: None,
-            info: Startup { opacity: 1.0, elapsed: process_seconds(), ..Default::default() },
-        }
-    }
-
-    /// Whether it still shows (fading for a moment once done).
-    fn shown(&self) -> bool {
-        self.ended.is_none_or(|t| t.elapsed() < STARTUP_FADE)
-    }
-
-    /// Takes the numbers it shows; ends once the title has drawn its world
-    /// for a while (`draws` a frame lately).
-    fn update(&mut self, now: Instant, draws: u64, counts: [u64; 4], paths: [[u64; 3]; 4], making: u64) {
-        let (hits, translated) = crate::shader_cache::counts();
-        let data = crate::overlay::feed::data_read();
-        let ready = hits + translated;
-        let info = &mut self.info;
-        if let Some((at, shaders_before, data_before)) = self.last {
-            let dt = (now - at).as_secs_f64().max(1e-3);
-            let smooth = |old: f64, new: f64| old * 0.5 + new * 0.5;
-            info.shaders_per_s = smooth(info.shaders_per_s, ready.saturating_sub(shaders_before) as f64 / dt);
-            info.data_per_s = smooth(info.data_per_s, data.saturating_sub(data_before) as f64 / dt);
-        }
-        self.last = Some((now, ready, data));
-        info.elapsed = process_seconds();
-        info.shaders = (hits, translated);
-        info.early = (counts[2], counts[3]);
-        info.pipelines_ready = counts[0] + counts[1];
-        info.making = making;
-        info.compiled = paths[1][0] + paths[3][0];
-        info.data = data;
-        info.draws = draws;
-        if self.ended.is_some() {
-            return;
-        }
-        if draws >= WORLD_DRAWS {
-            let since = *self.world_since.get_or_insert(now);
-            if now - since >= WORLD_FOR {
-                self.ended = Some(now);
-            }
-        } else {
-            self.world_since = None;
-        }
-        // Once shaders and pipelines were prepared ("Preparing shaders",
-        // "Compiling pipelines") and that has stopped for a moment, the card
-        // goes: what follows is the title's own loading.
-        if until_shaders() {
-            if preparing(info) {
-                self.prepared = true;
-                self.prepared_since = None;
-            } else if self.prepared {
-                let since = *self.prepared_since.get_or_insert(now);
-                if now - since >= PREPARED_FOR {
-                    self.ended = Some(now);
-                }
-            }
-        }
-        let up = now - self.began;
-        if (up >= STARTUP_MOST && making == 0) || up >= STARTUP_LAST {
-            self.ended = Some(now);
-        }
-        if self.ended.is_some() {
-            tracing::info!(
-                seconds = format_args!("{:.1}", info.elapsed),
-                draws,
-                shaders = ready,
-                translated,
-                pipelines = info.pipelines_ready,
-                data_mb = data / 1_000_000,
-                prepared = self.prepared,
-                "overlay: the startup card goes (shaders prepared, the title draws its world, or it stayed its longest)"
-            );
-        }
-    }
-
-    /// What to show now, faded as it goes.
-    fn now(&self) -> Startup {
-        let mut info = self.info.clone();
-        info.opacity = self.ended.map_or(1.0, |t| 1.0 - t.elapsed().as_secs_f32() / STARTUP_FADE.as_secs_f32());
-        info
-    }
-}
-
 /// The panel of a presenter.
 pub(super) struct Panel {
     log_hitches: bool,
@@ -430,11 +277,9 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool),
     menu: MenuState,
     actions: Vec<Action>,
-    /// The startup card's state, while it is shown (`None` once gone).
-    startup: Option<StartupState>,
     /// Frame generation's rates, from the presenter (`crate::framegen`).
     generation: Option<ui::Generation>,
     /// The frame recording's mark drawn (`crate::flashrec`).
@@ -459,16 +304,12 @@ impl Panel {
         }
     }
 
-    /// Whether anything of the overlay is to be drawn this frame (the
-    /// startup card that is done goes; nothing shown, the last meshes go).
+    /// Whether anything of the overlay is to be drawn this frame (nothing
+    /// shown, the last meshes go).
     pub(super) fn showing(&mut self) -> bool {
-        if self.startup.as_ref().is_some_and(|s| !s.shown()) {
-            self.startup = None;
-        }
         let shown = overlay::menu_open()
             || overlay::picker::is_open()
             || overlay::hud_shown()
-            || self.startup.is_some()
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
@@ -497,10 +338,9 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false),
+            drawn_for: (0.0, (0, 0), false, false),
             menu: MenuState::default(),
             actions: Vec::new(),
-            startup: overlay::startup_card().then(|| StartupState::new(now)),
             generation: None,
             mark: None,
         }
@@ -522,7 +362,7 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
+        if !overlay::hud_shown() && !overlay::menu_open() && rec_mark().is_none() {
             self.frames = 0;
             return;
         }
@@ -660,10 +500,6 @@ impl Panel {
         s.title_interval_ms = title_interval.map(|d| d.as_secs_f64() * 1e3);
         s.history.clone_from(&self.history);
         s.now = t;
-        let (draws, making) = (s.draws, s.pipelines_making);
-        if let Some(startup) = self.startup.as_mut() {
-            startup.update(now, draws, counts, paths, making);
-        }
         self.fresh = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
     }
@@ -723,7 +559,6 @@ impl Panel {
         menu: bool,
         picker: bool,
         hud: bool,
-        startup: Option<Startup>,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
@@ -751,12 +586,6 @@ impl Panel {
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
-            // (Switched off in the menu: gone at once.)
-            if let Some(startup) = &startup
-                && crate::live::STARTUP_CARD.get()
-            {
-                ui::startup_card(ctx, startup);
-            }
             if hud {
                 ui::hud(ctx, stats);
             }
@@ -779,6 +608,7 @@ impl Panel {
             egui::CursorIcon::PointingHand => input::Cursor::Hand,
             egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => input::Cursor::SizeWe,
             egui::CursorIcon::ResizeVertical | egui::CursorIcon::ResizeRow => input::Cursor::SizeNs,
+            egui::CursorIcon::ResizeNwSe => input::Cursor::SizeNwSe,
             egui::CursorIcon::Grab | egui::CursorIcon::Grabbing | egui::CursorIcon::Move => input::Cursor::SizeAll,
             _ => input::Cursor::Arrow,
         });
@@ -827,7 +657,6 @@ impl Panel {
         if !self.showing() {
             return false;
         }
-        let startup = self.startup.is_some();
         if self.failed {
             return false;
         }
@@ -845,21 +674,12 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, picker, startup);
-        // The startup card's bar moves: egui runs for it 15 times a second.
-        let animate = self
-            .startup
-            .as_ref()
-            .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
+        let drawn_for = (pixels_per_point, (width, height), menu, picker);
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || picker || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        if menu || picker || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
             self.mark = mark;
-            let card = self.startup.as_mut().map(|s| {
-                s.last_run = Some(Instant::now());
-                s.now()
-            });
-            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, card);
+            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud);
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {

@@ -1895,6 +1895,15 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        let prev_targets = if crate::phone_screen::is_youtube_open() && !self.targets.is_empty() {
+            let mut prev = Few::<usize, 8>::default();
+            for &t in &self.targets {
+                prev.push(t);
+            }
+            Some(prev)
+        } else {
+            None
+        };
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -1965,6 +1974,24 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if let Some(prev) = prev_targets {
+            for &rt in prev.iter() {
+                if !self.targets.contains(&rt) {
+                    crate::phone_screen::maybe_blit_after_rt(list, rt as This, "rt_switch");
+                }
+            }
+        }
+    }
+
+    /// Blits the YouTube phone screen onto any currently bound matching render
+    /// target right before a command list closes.
+    pub(crate) fn blit_phone_targets(&self, list: &HostList) {
+        if !crate::phone_screen::is_youtube_open() {
+            return;
+        }
+        for &rt in &self.targets {
+            crate::phone_screen::maybe_blit_after_rt(list, rt as This, "list_close");
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -7625,6 +7652,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             } else {
                 SHADER_RESOURCE
             };
+            crate::phone_screen::maybe_blit(list, tracked);
             crate::list::ensure_state(list, tracked, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)

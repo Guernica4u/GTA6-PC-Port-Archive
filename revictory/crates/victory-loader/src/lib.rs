@@ -32,6 +32,8 @@ pub mod descriptor_sites;
 pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod memory_budget;
 pub mod glass_ssr;
 pub mod graphics_menu;
 pub mod haptics;

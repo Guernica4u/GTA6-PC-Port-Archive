@@ -81,6 +81,8 @@ mod live;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
+#[cfg(windows)]
+pub mod phone_screen;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

@@ -125,26 +125,143 @@ const GTA_BUTTONS: [(u8, u32); 26] = [
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`) or Free-Cam flight mouse
-/// aim is active and the cursor should be hidden inside the client area.
-/// Always false while the overlay menu is open so the cursor stays visible.
+/// Whether the cursor is auto-hidden because a physical controller is actively
+/// being used; cleared on real mouse movement or clicks via [`note_mouse_activity`].
+#[cfg(windows)]
+static GAMEPAD_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a physical controller reading has intentional user input (above a
+/// small deadzone so idle stick drift does not hide the cursor while using KBM).
+fn pad_has_activity(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger > 0.15
+        || pad.right_trigger > 0.15
+        || pad.left_x.abs() > 0.25
+        || pad.left_y.abs() > 0.25
+        || pad.right_x.abs() > 0.25
+        || pad.right_y.abs() > 0.25
+}
+
+/// Clears controller-driven cursor hiding when the user moves or clicks the
+/// mouse inside the game window. Returns `true` if the cursor was hidden for
+/// controller input and should be restored immediately.
+#[cfg(windows)]
+pub(crate) fn note_mouse_activity() -> bool {
+    GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
+}
+
+/// Returns true while GTA mouse-look lock (`~` / `F2`), Free-Cam flight mouse
+/// aim, or active physical controller input should hide the cursor inside the
+/// client area. Always false while the overlay menu is open so the cursor stays visible.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
     !victory_gpu::overlay::feed::menu_open()
-        && (CURSOR_LOCKED.load(Ordering::Relaxed) || victory_gpu::overlay::feed::freecam_enabled())
+        && (CURSOR_LOCKED.load(Ordering::Relaxed)
+            || GAMEPAD_CURSOR_HIDDEN.load(Ordering::Relaxed)
+            || victory_gpu::overlay::feed::freecam_enabled())
 }
 
-/// Whether the overlay's menu has the keyboard and the mouse
-/// (`victory_gpu::overlay`): the title then reads nothing held.
+/// Whether the overlay's menu or the in-world phone YouTube app has input:
+/// the title then reads nothing held.
 fn overlay_captured() -> bool {
     #[cfg(windows)]
     {
-        victory_gpu::overlay::captured()
+        victory_gpu::overlay::captured() || victory_gpu::phone_screen::is_capturing_input()
     }
     #[cfg(not(windows))]
     {
         false
     }
+}
+
+#[cfg(windows)]
+static SWALLOW_B_UNTIL_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Translates physical gamepad input into virtual cursor / scroll / click /
+/// back / search / play-pause events for the in-world phone YouTube app.
+#[cfg(windows)]
+fn drive_phone_pad(pad: PadState) {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use victory_gpu::phone_screen::{self, PhoneInput};
+
+    struct Prev {
+        buttons: u32,
+        last_tick: Instant,
+    }
+    static PREV: Mutex<Option<Prev>> = Mutex::new(None);
+
+    let now = Instant::now();
+    let mut guard = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.get_or_insert(Prev {
+        buttons: pad.buttons,
+        last_tick: now,
+    });
+    let dt = now.saturating_duration_since(prev.last_tick).as_secs_f32().clamp(0.001, 0.05);
+    prev.last_tick = now;
+
+    // Left stick moves virtual cursor smoothly across the phone screen.
+    let lx = if pad.left_x.abs() > 0.16 { pad.left_x } else { 0.0 };
+    let ly = if pad.left_y.abs() > 0.16 { -pad.left_y } else { 0.0 };
+    if lx != 0.0 || ly != 0.0 {
+        let speed = 0.75; // full screen width in ~1.3s
+        let (nx, ny) = phone_screen::move_cursor_delta(lx * speed * dt, ly * speed * dt);
+        phone_screen::push_input(PhoneInput::MouseMove { nx, ny });
+    }
+
+    // Right stick Y or D-Pad Up/Down scrolls YouTube.
+    let mut scroll = 0i32;
+    if pad.right_y.abs() > 0.18 {
+        scroll += (pad.right_y * 900.0 * dt) as i32;
+    }
+    if pad.buttons & UP != 0 {
+        scroll += (650.0 * dt) as i32;
+    }
+    if pad.buttons & DOWN != 0 {
+        scroll -= (650.0 * dt) as i32;
+    }
+    if scroll != 0 {
+        phone_screen::push_input(PhoneInput::PadScroll(scroll));
+    }
+
+    let pressed = pad.buttons & !prev.buttons;
+    let released = prev.buttons & !pad.buttons;
+
+    if pressed & A != 0 {
+        phone_screen::push_input(PhoneInput::PadClick(true));
+    }
+    if released & A != 0 {
+        phone_screen::push_input(PhoneInput::PadClick(false));
+    }
+    if pressed & X != 0 {
+        phone_screen::push_input(PhoneInput::PadSearch);
+    }
+    if pressed & Y != 0 {
+        phone_screen::push_input(PhoneInput::PadPlayPause);
+    }
+    if pressed & LEFT != 0 {
+        phone_screen::push_input(PhoneInput::Key { vk: 0x25, down: true });
+        phone_screen::push_input(PhoneInput::Key { vk: 0x25, down: false });
+    }
+    if pressed & RIGHT != 0 {
+        phone_screen::push_input(PhoneInput::Key { vk: 0x27, down: true });
+        phone_screen::push_input(PhoneInput::Key { vk: 0x27, down: false });
+    }
+    // Press B: go back in YouTube history if available, otherwise close YouTube
+    // back to the phone home screen. Mask B from reaching GTA until released so
+    // closing YouTube never accidentally puts the phone away too.
+    if pressed & B != 0 {
+        SWALLOW_B_UNTIL_RELEASE.store(true, Ordering::Release);
+        phone_screen::push_input(PhoneInput::PadBack);
+    }
+    if pressed & VIEW != 0 {
+        phone_screen::set_youtube_open(false);
+    }
+
+    prev.buttons = pad.buttons;
 }
 
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
@@ -631,10 +748,28 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
+        #[cfg(windows)]
+        let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
         let (mut pads, keys, mut mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] =
-                std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
+            let pads: [_; PADS] = std::array::from_fn(|slot| {
+                source.pad(slot).map(|mut pad| {
+                    #[cfg(windows)]
+                    if phone_capturing && slot == 0 {
+                        drive_phone_pad(pad);
+                    } else if slot == 0
+                        && SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        if pad.buttons & B != 0 {
+                            pad.buttons &= !B;
+                        } else {
+                            SWALLOW_B_UNTIL_RELEASE
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    if captured { PadState::default() } else { pad }
+                })
+            });
             let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active && !captured);
@@ -1501,6 +1636,18 @@ mod host {
                 }
                 None => self.hid(slot)?,
             };
+            if pad_has_activity(&pad)
+                && !victory_gpu::overlay::feed::menu_open()
+                && !victory_gpu::phone_screen::is_capturing_input()
+                && let Some(hwnd) = foreground_window()
+                && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
+            {
+                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                // SAFETY: asynchronous post to our own process's foreground window.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                }
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1556,10 +1703,13 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            // While the overlay menu is open or Free-Cam owns mouse look, pause
-            // GTA mouse-look recentering so the cursor stays free in the menu and
-            // never races with Free-Cam on `SetCursorPos`.
-            if victory_gpu::overlay::feed::menu_open() || victory_gpu::overlay::feed::freecam_enabled() {
+            // While the overlay menu is open, Free-Cam owns mouse look, or the
+            // in-world phone YouTube app is capturing input, pause GTA mouse-look
+            // recentering so the cursor stays free and never snaps to center.
+            if victory_gpu::overlay::feed::menu_open()
+                || victory_gpu::overlay::feed::freecam_enabled()
+                || victory_gpu::phone_screen::is_capturing_input()
+            {
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
                 self.just_locked = self.mouse_locked;
@@ -2349,5 +2499,38 @@ mod tests {
         host.lock().unwrap().pads[0] = None;
         hub.poll();
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+    }
+
+    #[test]
+    fn pad_activity_ignores_minor_drift_and_detects_real_input() {
+        assert!(!pad_has_activity(&PadState::default()));
+        assert!(!pad_has_activity(&PadState {
+            left_x: 0.12,
+            left_y: -0.20,
+            right_x: 0.24,
+            left_trigger: 0.10,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            buttons: A,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            left_x: 0.30,
+            ..Default::default()
+        }));
+        assert!(pad_has_activity(&PadState {
+            right_trigger: 0.20,
+            ..Default::default()
+        }));
+
+        #[cfg(windows)]
+        {
+            GAMEPAD_CURSOR_HIDDEN.store(true, Ordering::Release);
+            assert!(cursor_locked());
+            assert!(note_mouse_activity());
+            assert!(!note_mouse_activity());
+            assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
+        }
     }
 }

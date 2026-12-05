@@ -1105,9 +1105,6 @@ impl Lanes {
         if self.longest.is_none_or(|l| l.0 < took) {
             self.longest = Some((took, read_ns, job.request.options, job.request.destination_size));
         }
-        // The overlay's startup card says how much the title has read.
-        #[cfg(windows)]
-        victory_gpu::overlay::feed::add_data_read(u64::from(job.request.destination_size));
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();

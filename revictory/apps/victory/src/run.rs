@@ -404,6 +404,9 @@ pub fn run(
                 );
             }
         }
+        // In-world 3D phone YouTube app (VICTORY_PHONE_YOUTUBE, default on).
+        // SAFETY: the title image is mapped and has not started executing yet.
+        unsafe { crate::phone_yt::install_if_enabled(image.base(), &hash) };
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -411,6 +414,8 @@ pub fn run(
         unsafe {
             victory_loader::write_sites::apply_asked(&image_name, image.base(), size);
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
+            // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
+            victory_loader::memory_budget::apply_asked(image.base(), size);
         }
     }
     // Surgical recompilation (VICTORY_RECOMP=1, or VICTORY_RECOMP_TABLES /
