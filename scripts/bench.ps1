@@ -24,6 +24,15 @@
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
          markers and prints the per-spot summary table without launching the game.
 
+      4. Input record/replay (-InputRecord / -InputReplay <file>):
+         Runs the game with VICTORY_INPUT_RECORD / VICTORY_INPUT_REPLAY. A
+         recording writes every change of the pad and keyboard readings with the
+         milliseconds since the first poll; a replay feeds those readings back
+         instead of the devices, so an unattended run follows a route driven
+         once. Versioned text format: crates\victory-hle\src\input_tape.rs.
+         For a replay, create '<file>.go' when the title should start driving
+         (a recorded `wait` line holds the route until it exists).
+
 .EXAMPLE
     # Bookmark heavy scenes interactively (aim down the street you want to fly and press F9):
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Bookmark
@@ -47,6 +56,14 @@
 .EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
+
+.EXAMPLE
+    # Record the pad/keyboard input of a route for a repeatable benchmark later:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -InputRecord .\cruise.padtape
+
+.EXAMPLE
+    # Replay the same route unattended (touch .\cruise.padtape.go to start it):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -InputReplay .\cruise.padtape
 #>
 param(
     [string]$Exe,
@@ -64,6 +81,8 @@ param(
     [switch]$RayTracing,
     [switch]$Safe,
     [switch]$Report,
+    [string]$InputRecord,
+    [string]$InputReplay,
     [hashtable]$More = @{}
 )
 
@@ -283,6 +302,27 @@ if ($GpuTiming) {
     $envOverrides['VICTORY_GPU_TIMING'] = '1'
     $envOverrides['VICTORY_D3D12_DRED'] = '1'
     Write-Host "GPU timing enabled (VICTORY_GPU_TIMING=1, VICTORY_D3D12_DRED=1): per-shader & per-list card times will be logged." -ForegroundColor Cyan
+}
+
+# Input record/replay: the game's pad and keyboard readings instead of the devices,
+# so a route driven once runs the same way unattended. The replay wins if both are
+# given (the game reads VICTORY_INPUT_REPLAY first, as documented in input_tape.rs).
+$toPath = { param($p) $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) }
+if ($InputRecord -and $InputReplay) {
+    Write-Host "Both -InputRecord and -InputReplay given: replaying (a replay file wins)." -ForegroundColor Yellow
+}
+if ($InputReplay) {
+    $replayPath = & $toPath $InputReplay
+    if (-not (Test-Path -LiteralPath $replayPath)) {
+        Write-Host "Replay file not found: $replayPath" -ForegroundColor Red
+        exit 1
+    }
+    $envOverrides['VICTORY_INPUT_REPLAY'] = $replayPath
+    Write-Host "Replaying pad/keyboard input from $replayPath; create '$replayPath.go' to start the route." -ForegroundColor Cyan
+} elseif ($InputRecord) {
+    $recordPath = & $toPath $InputRecord
+    $envOverrides['VICTORY_INPUT_RECORD'] = $recordPath
+    Write-Host "Recording pad/keyboard input to $recordPath." -ForegroundColor Cyan
 }
 
 $playArgs = @{

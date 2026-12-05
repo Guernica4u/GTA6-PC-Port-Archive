@@ -26,6 +26,9 @@ mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
 pub mod bench;
+/// Input record/replay for repeatable benchmark and regression runs
+/// (`VICTORY_INPUT_RECORD`, `VICTORY_INPUT_REPLAY`); see its file format.
+mod input_tape;
 pub mod profiles;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).

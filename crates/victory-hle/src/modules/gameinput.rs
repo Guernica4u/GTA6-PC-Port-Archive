@@ -55,7 +55,7 @@ const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
-const PADS: usize = 4;
+pub(crate) const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
@@ -386,24 +386,24 @@ impl MouseButtons {
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
+pub(crate) struct KeyState {
+    pub(crate) scan_code: u32,
+    pub(crate) code_point: u32,
+    pub(crate) virtual_key: u8,
+    pub(crate) dead_key: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -750,7 +750,7 @@ impl Hub {
         let captured = overlay_captured();
         #[cfg(windows)]
         let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
-        let (mut pads, keys, mut mouse) = {
+        let (mut pads, mut keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| {
                 source.pad(slot).map(|mut pad| {
@@ -791,6 +791,10 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
+        // Test runs (`VICTORY_INPUT_RECORD` / `VICTORY_INPUT_REPLAY`): write
+        // out what the title is about to be given, or give it the tape's
+        // readings instead. No-op unless one of the two variables is set.
+        crate::input_tape::apply(&mut pads, &mut keys, &mut mouse);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);

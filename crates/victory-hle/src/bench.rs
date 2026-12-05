@@ -11,6 +11,11 @@
 //! - `VICTORY_BENCH_COORDS=1`: logs the player's world coordinates every 5 s
 //!   and bookmarks the current position to `%LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml`
 //!   whenever `F9` is pressed.
+//! - `VICTORY_INPUT_RECORD=<file>` / `VICTORY_INPUT_REPLAY=<file>`: record the
+//!   pad and keyboard readings of a run, or replay a recording instead of the
+//!   devices, for repeatable routes (`scripts/bench.ps1 -InputRecord` /
+//!   `-InputReplay`). The versioned file format is documented in the crate's
+//!   `input_tape` module.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
