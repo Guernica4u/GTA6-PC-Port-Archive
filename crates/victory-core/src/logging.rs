@@ -9,9 +9,15 @@
 //! `VICTORY_LOG=victory::stats=info,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
 //! logs info and above whatever the filter asks for.
+//!
+//! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
+//! colours (`victory play` names one for each start). The file is held to
+//! [`PIECE`] bytes: there it becomes `<name>.1.log` (the one before it is
+//! deleted) and a new one is started, so one long run keeps at most twice
+//! that on disk however much it logs.
 
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::OnceLock;
 
 use tracing::{Event, Level, Subscriber};
@@ -281,11 +287,93 @@ fn local_hms_ms() -> (u16, u16, u16, u16) {
     (h, m, s, ms)
 }
 
+/// The most one piece of a run's log file holds, in bytes. A session of some
+/// hours writes 10 to 25 MB; a run that logs the same error every frame used
+/// to grow its file until the disk was full.
+const PIECE: u64 = 32 << 20;
+
+/// The log file, held to [`PIECE`] bytes: at that size it is renamed to
+/// `<name>.1.log`, replacing the piece before it, and started again.
+struct Capped {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+    piece: u64,
+}
+
+impl Capped {
+    fn new(path: std::path::PathBuf, file: std::fs::File, piece: u64) -> Self {
+        let mut written = file.metadata().map_or(0, |m| m.len());
+        // A file of a fixed name left over far past the size: not kept as the earlier piece.
+        if written > piece.saturating_mul(2) && file.set_len(0).is_ok() {
+            written = 0;
+        }
+        Self { path, file: Some(file), written, piece }
+    }
+
+    /// The earlier piece's name: `x.log` gives `x.1.log`.
+    fn earlier(&self) -> std::path::PathBuf {
+        self.path.with_extension("1.log")
+    }
+
+    /// Starts the file again, the piece so far kept as the earlier one. Where
+    /// it cannot be renamed (another program holds it), it is emptied instead:
+    /// the size is held either way.
+    fn turn(&mut self) {
+        self.file = None;
+        let earlier = self.earlier();
+        let renamed = std::fs::rename(&self.path, &earlier).is_ok();
+        let mut open = std::fs::OpenOptions::new();
+        if renamed {
+            open.create(true).append(true);
+        } else {
+            open.create(true).write(true).truncate(true);
+        }
+        self.file = open.open(&self.path).ok();
+        self.written = 0;
+        if let Some(file) = self.file.as_mut() {
+            let note = if renamed {
+                format!("[log] this file is held to {} MB: the lines before these are in {}\n", self.piece >> 20, earlier.display())
+            } else {
+                format!("[log] this file is held to {} MB: the lines before these were dropped\n", self.piece >> 20)
+            };
+            if file.write_all(note.as_bytes()).is_ok() {
+                self.written = note.len() as u64;
+            }
+        }
+    }
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written > 0 && self.written + buf.len() as u64 > self.piece {
+            self.turn();
+        }
+        // The file could not be opened again at the last turn: tried again now and then.
+        if self.file.is_none() {
+            self.written += buf.len() as u64;
+            if self.written > 1 << 20 {
+                self.written = 0;
+                self.file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&self.path).ok();
+            }
+            return Ok(buf.len());
+        }
+        if let Some(file) = self.file.as_mut() {
+            file.write_all(buf)?;
+            self.written += buf.len() as u64;
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `VICTORY_LOG_FILE=<path>`: the same lines also go to that file (created
 /// or truncated), so a run's numbers can be read afterwards. Logs carry game
 /// data, so the path must be outside the repository (`policy`); a refused or
 /// unopenable path is reported on stderr and the run goes on without it.
-fn log_file() -> Option<std::fs::File> {
+fn log_file() -> Option<Capped> {
     let path = std::path::PathBuf::from(std::env::var_os("VICTORY_LOG_FILE")?);
     if let Err(e) = crate::policy::ensure_outside_repo(&path) {
         eprintln!("VIctory: VICTORY_LOG_FILE refused: {e}");
@@ -301,6 +389,7 @@ fn log_file() -> Option<std::fs::File> {
         .and_then(|_| std::fs::OpenOptions::new().append(true).open(&path))
         .map_err(|e| eprintln!("VIctory: VICTORY_LOG_FILE {}: {e}", path.display()))
         .ok()
+        .map(|file| Capped::new(path, file, PIECE))
 }
 
 #[cfg(test)]
@@ -340,5 +429,27 @@ mod tests {
         assert!(f_off.contains("victory::stats=off"), "{f_off}");
         let f_on = build_filter("info", None, true).to_string();
         assert!(!f_on.contains("victory::stats=off"), "{f_on}");
+    }
+
+    #[test]
+    fn the_log_file_is_held_to_two_pieces() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("victory-log-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("victory-play-x.log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        let mut log = Capped::new(path.clone(), file, 1000);
+        let line = [b'a'; 99];
+        for _ in 0..500 {
+            log.write_all(&line).unwrap();
+            log.write_all(b"\n").unwrap();
+        }
+        drop(log);
+        let earlier = dir.join("victory-play-x.1.log");
+        let (now, before) = (std::fs::metadata(&path).unwrap().len(), std::fs::metadata(&earlier).unwrap().len());
+        assert!(now <= 1000 && before <= 1000, "{now} {before}");
+        assert!(now > 0 && before > 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
