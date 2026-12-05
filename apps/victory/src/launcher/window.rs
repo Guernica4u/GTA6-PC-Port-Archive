@@ -1508,26 +1508,26 @@ fn short_row_desc(what: What) -> Option<&'static str> {
     })
 }
 
-/// Windows' HDR state of the display the game starts on, asked at most every
-/// 2 seconds (the page is drawn again on each mouse move).
+/// Windows' HDR state of the display the game starts on, as last asked
+/// (`None`: to be asked when next needed, [`forget_display_hdr`]).
+static DISPLAY_HDR: Mutex<Option<victory_hle::DisplayHdr>> = Mutex::new(None);
+
 fn display_hdr() -> victory_hle::DisplayHdr {
-    static LAST: std::sync::Mutex<Option<(std::time::Instant, victory_hle::DisplayHdr)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some((at, state)) if at.elapsed() < std::time::Duration::from_secs(2) => state,
-        _ => {
-            let state = victory_hle::display_hdr_now();
-            *last = Some((std::time::Instant::now(), state));
-            state
-        }
-    }
+    *DISPLAY_HDR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(victory_hle::display_hdr_now)
+}
+
+/// Has [`display_hdr`] ask Windows again the next time.
+fn forget_display_hdr() {
+    *DISPLAY_HDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Why the HDR switch, on, will not give HDR: Windows HDR off for the
 /// display, or a display that cannot show it.
 fn hdr_warning(set: bool) -> Option<&'static str> {
+    if !set {
+        return None;
+    }
     match display_hdr() {
-        _ if !set => None,
         victory_hle::DisplayHdr::Off => Some("Windows HDR is off for this display: turn it on in Windows display settings."),
         victory_hle::DisplayHdr::Unable => Some("This display cannot show HDR."),
         _ => None,
@@ -2606,6 +2606,9 @@ fn pressed(window: HWND, n: usize, back: bool) {
             });
             if matches!(w.what, What::Fast | What::GpuOpt) {
                 refresh_cache(window);
+            }
+            if w.what == What::Hdr {
+                forget_display_hdr();
             }
         }
         Kind::Button => {
