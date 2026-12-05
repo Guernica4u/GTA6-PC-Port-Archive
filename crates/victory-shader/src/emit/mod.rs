@@ -357,6 +357,14 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// `VICTORY_FIRSTLANE_UNIFORM=1` (off by default): a `v_readfirstlane` of a
+/// value every lane holds alike is lowered as the lane's own value, no
+/// cross-lane call. Exact. Part of the translation; the shader cache keys on
+/// it. From sixmoon 1.3.0.
+pub fn firstlane_uniform_on() -> bool {
+    lower::firstlane_uniform_on()
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

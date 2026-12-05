@@ -18,7 +18,7 @@ fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
         let inst = &p.blocks[0].insts[0];
         let tid = inst.read(Reg::V(0)).unwrap();
         let shifted = inst.writes.iter().find(|w| w.0 == Reg::V(7)).unwrap().1;
-        let uniform = super::lane_uniform(&p, &st, &[true], Some(tid));
+        let uniform = super::lane_uniform(&p, &st, &[true], Some(tid), true);
         let expected = (0..64u32).all(|lane| lane.wrapping_shr(shift) == 0);
         assert_eq!(uniform.contains(&shifted), expected, "inline shift {shift}");
     }
@@ -39,8 +39,33 @@ fn a_swap_also_depends_on_its_old_destination() {
     assert_eq!(swap.name(), "v_swap_b32");
     let old_v0 = swap.read(Reg::V(0)).unwrap();
     let new_v1 = swap.write(Reg::V(1)).unwrap();
-    let uniform = super::lane_uniform(&p, &st, &[true], Some(old_v0));
+    let uniform = super::lane_uniform(&p, &st, &[true], Some(old_v0), true);
     assert!(!uniform.contains(&new_v1));
+}
+
+#[test]
+fn a_first_lane_read_of_an_alike_value_is_only_lds_alike_when_asked() {
+    use crate::ir::Reg;
+    let words = [
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xD8D8_0000, // ds_read_b32 v1, v0
+        0x0100_0000,
+        S_ENDPGM,
+    ];
+    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, true, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let read = p.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.name() == "ds_read_b32")
+        .expect("ds_read_b32");
+    let value = read.write(Reg::V(1)).unwrap();
+    // The ordered-LDS rule takes a read at an alike address as one value per lane...
+    assert!(super::lane_uniform(&p, &st, &[true], None, true).contains(&value));
+    // ...and the exchange-less caller (`VICTORY_FIRSTLANE_UNIFORM`) must not use it:
+    // without that rule the read is not known to be one value in every lane.
+    assert!(!super::lane_uniform(&p, &st, &[true], None, false).contains(&value));
 }
 
 #[test]

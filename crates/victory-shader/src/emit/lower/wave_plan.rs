@@ -133,6 +133,7 @@ pub(super) fn lane_uniform(
     st: &Structured,
     all: &[bool],
     wave_tid: Option<Value>,
+    lds_reads: bool,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -207,13 +208,14 @@ pub(super) fn lane_uniform(
                     }
                 }
                 // an LDS read at an alike address reads one value in every lane
-                if let Fields::Ds {
-                    addr: Some(Operand::Vector { reg, .. }),
-                    dst: Some(_),
-                    data,
-                    gds: false,
-                    ..
-                } = &inst.fields
+                if lds_reads
+                    && let Fields::Ds {
+                        addr: Some(Operand::Vector { reg, .. }),
+                        dst: Some(_),
+                        data,
+                        gds: false,
+                        ..
+                    } = &inst.fields
                     && name.starts_with("ds_read")
                     && !name.contains("_d16")
                     && data.is_empty()
@@ -313,6 +315,18 @@ pub(super) fn wave_tid(p: &Program, x: &Parts<'_>) -> Option<Value> {
         .iter()
         .find(|(r, _)| *r == Reg::V(0))
         .map(|(_, v)| *v)
+}
+
+/// `VICTORY_FIRSTLANE_UNIFORM=1` (off by default; keyed by the shader
+/// cache): a `v_readfirstlane` of a VGPR value every lane holds alike
+/// ([`lane_uniform`], without the LDS-read rule, which needs the ordered
+/// LDS analysis) is the lane's own value, so no `WaveReadLaneFirst` is
+/// emitted for it. Exact: the first lane's value is every lane's. Not where
+/// threads past a dispatch count run (`partial_active`). From sixmoon 1.3.0
+/// (Darner d3fa32bd1a, GPL-3.0-or-later).
+pub fn firstlane_uniform_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_UNIFORM").is_some_and(|v| v == "1"))
 }
 
 /// What a register value holds, for [`wave_local`].

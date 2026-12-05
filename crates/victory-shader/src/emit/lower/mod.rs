@@ -54,6 +54,7 @@ pub use settings::{
     set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
+pub use wave_plan::firstlane_uniform_on;
 pub(super) use wave_plan::*;
 
 type Why = &'static str;
@@ -1211,7 +1212,14 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, wave_tid(p, x)),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    lane_uniform(p, x.st, all, wave_tid(p, x), true)
+                }
+                // `VICTORY_FIRSTLANE_UNIFORM`: without an exchange too (no LDS reads).
+                None if firstlane_uniform_on() => match all_lane_blocks(x.st) {
+                    Some(all) => lane_uniform(p, x.st, &all, wave_tid(p, x), false),
+                    None => HashSet::new(),
+                },
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
