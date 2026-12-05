@@ -37,6 +37,7 @@ pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
@@ -47,6 +48,10 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
 

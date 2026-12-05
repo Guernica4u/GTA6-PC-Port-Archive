@@ -38,8 +38,8 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_RETURN, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
+    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -70,7 +70,7 @@ const MENU_ROWS: usize = 22;
 /// Units: the title, a row, and the description and footer below the rows.
 const MENU_HEAD: u32 = 28;
 const MENU_ROW: u32 = 15;
-const MENU_FOOT: u32 = 76;
+const MENU_FOOT: u32 = 104;
 
 /// The character width in pixels that fits the menu in the window: about
 /// 62% of its height and 72% of its width, never under the panel's own size.
@@ -83,7 +83,10 @@ fn menu_advance(width: u32, height: u32, rows: usize) -> i32 {
 
 /// The menu's size in units for `rows` settings.
 fn menu_size(rows: usize) -> (u32, u32) {
-    (MENU_WIDE, MENU_HEAD + MENU_ROW * rows.min(MENU_ROWS) as u32 + MENU_FOOT)
+    (
+        MENU_WIDE,
+        MENU_HEAD + MENU_ROW * rows.min(MENU_ROWS) as u32 + MENU_FOOT,
+    )
 }
 
 /// Layout size in units. One unit is a sixth of a regular-font character's
@@ -408,7 +411,10 @@ impl MenuKeys {
                 _ => edited = false,
             }
             if edited && pressed & 0b1100 == 0 {
-                if m.settings.get(m.selected).is_some_and(|s| s.name == "VICTORY_PANEL") {
+                if m.settings
+                    .get(m.selected)
+                    .is_some_and(|s| s.name == "VICTORY_PANEL")
+                {
                     set_mode(mode_named(m.effective(m.selected).0));
                 }
                 if let Some(path) = menu_file() {
@@ -740,12 +746,12 @@ fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
-        
+
         let (label, short_label) = crate::external::upscaler_label();
         let fsr = |scale, tier, short_tier| Upscaler {
             scale,
             name: Box::leak(format!("{label} {tier}").into_boxed_str()),
-            short: Box::leak(format!("{short_label} {short_tier}").into_boxed_str())
+            short: Box::leak(format!("{short_label} {short_tier}").into_boxed_str()),
         };
 
         match var("VICTORY_FSR_4K").as_deref() {
@@ -1584,7 +1590,10 @@ impl GdiSurface {
         let mut now = format!("{} found.", count(known as u64));
         // Once new ones stop for a moment: the time left.
         if idle >= 5
-            && crate::pipeline::known::first_run_over(known, crate::pipeline::known::FIRST_RUN_QUIET)
+            && crate::pipeline::known::first_run_over(
+                known,
+                crate::pipeline::known::FIRST_RUN_QUIET,
+            )
         {
             now += &format!(" Restarting in {} s.", quiet.saturating_sub(idle));
         }
@@ -1617,16 +1626,27 @@ impl GdiSurface {
         );
         self.text(self.font_head, 9, 6, 300, "Settings", COL_TEXT);
         let lines = m.lines();
-        let at = lines.iter().position(|l| *l == Some(m.selected)).unwrap_or(0);
+        let at = lines
+            .iter()
+            .position(|l| *l == menu::Line::Row(m.selected))
+            .unwrap_or(0);
         let shown = lines.len().min(MENU_ROWS);
         let first = at.saturating_sub(shown - 1).min(lines.len() - shown);
         let count = format!("{}/{}", m.selected + 1, m.rows());
         self.text(self.font_reg, wide - 80, 8, 70, &count, COL_DIM);
         let mut y = MENU_HEAD as i32;
         for line in &lines[first..first + shown] {
-            let Some(i) = *line else {
-                y += MENU_ROW as i32;
-                continue;
+            let i = match *line {
+                menu::Line::Row(i) => i,
+                menu::Line::Header(name) => {
+                    self.text(self.font_bold, 9, y, wide - 18, name, COL_CYAN);
+                    y += MENU_ROW as i32;
+                    continue;
+                }
+                menu::Line::Blank => {
+                    y += MENU_ROW as i32;
+                    continue;
+                }
             };
             let chosen = i == m.selected;
             if let Some(action) = m.action_at(i) {
@@ -1656,7 +1676,7 @@ impl GdiSurface {
                 self.text(self.font_bold, 6, y, 10, ">", COL_CYAN);
             }
             let label = if chosen { COL_TEXT } else { COL_DIM };
-            self.text(self.font_reg, 18, y, 290, &m.settings[i].name, label);
+            self.text(self.font_reg, 18, y, 290, &m.settings[i].label, label);
             self.text(self.font_reg, 320, y, 330, &val, col);
             y += MENU_ROW as i32;
         }
@@ -1669,21 +1689,32 @@ impl GdiSurface {
             (None, Some(a)) => a.help(),
             _ => "",
         };
-        // Two lines of description, in characters of six units.
+        // Three lines of description, in characters of six units.
         let width = (wide - 18) as usize / 6 - 2;
-        for (i, line) in menu::wrap(help, width, 2).iter().enumerate() {
-            self.text(self.font_reg, 9, y + 8 + 14 * i as i32, wide - 18, line, COL_TEXT);
+        for (i, line) in menu::wrap(help, width, 3).iter().enumerate() {
+            self.text(
+                self.font_reg,
+                9,
+                y + 8 + 14 * i as i32,
+                wide - 18,
+                line,
+                COL_TEXT,
+            );
+        }
+        if let Some(s) = m.settings.get(m.selected) {
+            let note = format!("Changes the setting: {}", s.name);
+            self.text(self.font_reg, 9, y + 52, wide - 18, &note, COL_GREEN);
         }
         let footer = if saved {
             "Up/Down select  Left/Right change  Del reset  Enter apply  F10 save and restart  F1 close"
         } else {
             "VICTORY_MENU_FILE is not set: changes are not saved"
         };
-        self.text(self.font_reg, 9, y + 40, wide - 18, footer, COL_DIM);
+        self.text(self.font_reg, 9, y + 68, wide - 18, footer, COL_DIM);
         self.text(
             self.font_reg,
             9,
-            y + 54,
+            y + 82,
             wide - 18,
             "Changes are saved at once; they apply when the game restarts.",
             COL_AMBER,
@@ -1969,10 +2000,7 @@ fn blit(
             gpu.gdi.ten_chars as f32 / 60.0,
         ];
         cmd.SetGraphicsRoot32BitConstants(0, 3, dims.as_ptr().cast(), 0);
-        cmd.SetGraphicsRootDescriptorTable(
-            1,
-            gpu.srv_heap.GetGPUDescriptorHandleForHeapStart(),
-        );
+        cmd.SetGraphicsRootDescriptorTable(1, gpu.srv_heap.GetGPUDescriptorHandleForHeapStart());
         cmd.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: x as f32,
             TopLeftY: y as f32,
