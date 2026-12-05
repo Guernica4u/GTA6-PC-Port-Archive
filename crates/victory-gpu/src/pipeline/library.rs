@@ -707,7 +707,13 @@ fn library() -> Option<&'static Library> {
             }
             let (file_name, next_name, _) = active_names();
             let (delta_file, delta_next) = delta_names(file_name);
-            let fallback_legacy = victory_shader::emit::nvidia_mode();
+            // Migrate the legacy shared library on the first run for every
+            // adapter, not only under VICTORY_NVIDIA: an adapter-keyed library
+            // is new for AMD too, so AMD must find the old `host-pipelines.bin`
+            // once instead of compiling every pipeline again. #139 adds the
+            // legacy `.translator` sidecar check that keeps a stale migration
+            // source from being loaded; that check is not duplicated here.
+            let fallback_legacy = true;
             let (base_blob, migrated) = DIR
                 .get()
                 .map_or((Blob::None, false), |d| Blob::of_names(d, file_name, next_name, fallback_legacy));
@@ -1235,6 +1241,24 @@ mod tests {
         assert_eq!(nvidia_load_limit(true, None), Some(2));
         assert_eq!(nvidia_load_limit(true, Some("4")), Some(4));
         assert_eq!(nvidia_load_limit(true, Some("0")), None);
+    }
+
+    /// Every adapter has an adapter-keyed name that does not exist yet on the
+    /// first run of this build: `library()` asks for the legacy shared library
+    /// as the migration source for all of them now, so the next save writes the
+    /// adapter-keyed file instead of the pipelines being compiled again.
+    #[test]
+    fn the_first_run_migrates_the_legacy_library_to_the_adapter_keyed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"the shared library").unwrap();
+        let (file, next, _) = library_names(false, Some((0x1002, 0x7550)));
+        // What `library()` does now for AMD too: the legacy file is loaded as a
+        // migration, so the next save writes the adapter-keyed file.
+        let (blob, migrated) = Blob::of_names(dir.path(), &file, &next, true);
+        assert_eq!(blob.bytes(), b"the shared library");
+        assert!(migrated);
+        // Before this change AMD passed false: the shared library was ignored.
+        assert_eq!(Blob::of_names(dir.path(), &file, &next, false).0.bytes(), b"");
     }
 
     #[test]
