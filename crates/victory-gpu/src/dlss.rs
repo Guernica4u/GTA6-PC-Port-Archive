@@ -1877,7 +1877,10 @@ impl DlssSwap {
                 mvec_buffer_format: mv_fmt,
                 depth_buffer_format: depth_fmt,
                 hudless_buffer_format: if hudless.is_some() { self.format.0 as u32 } else { 0 },
-                ui_buffer_format: if ui_tex.is_some() { self.format.0 as u32 } else { 0 },
+                ui_buffer_format: match (&self.ui, ui_tex) {
+                    (Some((_, _, format)), Some(_)) => format.0 as u32,
+                    _ => 0,
+                },
                 on_error_callback: null(),
                 b_reserved15: ffi::BOOL_INVALID,
                 queue_parallelism_mode: 0,

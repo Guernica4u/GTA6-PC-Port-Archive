@@ -41,6 +41,24 @@ pub(crate) fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// The swap chain shows HDR10 (PQ, BT.2020).
+static PQ_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pq_active() -> bool {
+    PQ_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The format of the texture frame generation lays the overlay in over a
+/// back buffer of `format`. On HDR10 a float one holding PQ values, as the
+/// back buffer's 2 bits of alpha band translucent panels and text edges.
+pub(crate) fn frame_gen_overlay_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    if pq_active() && format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        format
+    }
+}
+
 /// [`paper_white`] as `f32` bits (0: not asked yet).
 static PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
 
@@ -446,6 +464,7 @@ pub(super) struct SwapColor {
 /// is set on it.
 pub(super) fn new_swap_chain() -> SwapColor {
     HDR_ACTIVE.store(false, Ordering::Relaxed);
+    PQ_ACTIVE.store(false, Ordering::Relaxed);
     SwapColor { set: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, refused: None }
 }
 
@@ -487,6 +506,7 @@ pub(super) fn show_color_space(swap_chain: &IDXGISwapChain3, color: &mut SwapCol
         want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || want == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
         Ordering::Relaxed,
     );
+    PQ_ACTIVE.store(want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, Ordering::Relaxed);
     if want == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
         PQ_REFUSED.store(false, Ordering::Relaxed);
     }

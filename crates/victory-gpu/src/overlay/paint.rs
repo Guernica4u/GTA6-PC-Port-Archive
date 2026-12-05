@@ -152,9 +152,13 @@ fn linear(format: DXGI_FORMAT) -> bool {
 }
 
 /// The shader's `out_mode` and `white` (nits) for a target of this format,
-/// on an output that shows HDR (`hdr`) at `paper_white` or not.
-fn output(format: DXGI_FORMAT, hdr: bool, paper_white: f32) -> (u32, f32) {
-    if linear(format) {
+/// on an output that shows HDR (`hdr`) at `paper_white` or not. On HDR10
+/// (`pq`) a float target holds PQ values: frame generation lays it over the
+/// back buffer as it is.
+fn output(format: DXGI_FORMAT, hdr: bool, pq: bool, paper_white: f32) -> (u32, f32) {
+    if linear(format) && pq {
+        (2, paper_white)
+    } else if linear(format) {
         (1, if hdr { paper_white } else { 80.0 })
     } else if hdr && format == DXGI_FORMAT_R10G10B10A2_UNORM {
         (2, paper_white)
@@ -505,7 +509,12 @@ impl Painter {
         }
         list.keep(&upload.buffer);
         let points = [width as f32 / pixels_per_point, height as f32 / pixels_per_point];
-        let (mode, white) = output(format, crate::host::hdr::hdr_active(), crate::host::hdr::paper_white());
+        let (mode, white) = output(
+            format,
+            crate::host::hdr::hdr_active(),
+            crate::host::hdr::pq_active(),
+            crate::host::hdr::paper_white(),
+        );
         let constants = [points[0].to_bits(), points[1].to_bits(), mode, white.to_bits()];
         let l = &list.list;
         // SAFETY: an open list; live resources it keeps; views made for
@@ -577,11 +586,12 @@ mod tests {
         assert_eq!(size_of::<Vertex>(), 20);
         assert!(linear(DXGI_FORMAT_R16G16B16A16_FLOAT));
         assert!(!linear(DXGI_FORMAT_R10G10B10A2_UNORM));
-        assert_eq!(output(DXGI_FORMAT_R8G8B8A8_UNORM, true, 203.0), (0, 0.0));
-        assert_eq!(output(DXGI_FORMAT_R10G10B10A2_UNORM, false, 203.0), (0, 0.0));
-        assert_eq!(output(DXGI_FORMAT_R10G10B10A2_UNORM, true, 203.0), (2, 203.0));
-        assert_eq!(output(DXGI_FORMAT_R16G16B16A16_FLOAT, false, 203.0), (1, 80.0));
-        assert_eq!(output(DXGI_FORMAT_R16G16B16A16_FLOAT, true, 203.0), (1, 203.0));
+        assert_eq!(output(DXGI_FORMAT_R8G8B8A8_UNORM, true, true, 203.0), (0, 0.0));
+        assert_eq!(output(DXGI_FORMAT_R10G10B10A2_UNORM, false, false, 203.0), (0, 0.0));
+        assert_eq!(output(DXGI_FORMAT_R10G10B10A2_UNORM, true, true, 203.0), (2, 203.0));
+        assert_eq!(output(DXGI_FORMAT_R16G16B16A16_FLOAT, false, false, 203.0), (1, 80.0));
+        assert_eq!(output(DXGI_FORMAT_R16G16B16A16_FLOAT, true, false, 203.0), (1, 203.0));
+        assert_eq!(output(DXGI_FORMAT_R16G16B16A16_FLOAT, true, true, 203.0), (2, 203.0));
     }
 
     /// A window drawn into a texture of ours on the card and read back: the
