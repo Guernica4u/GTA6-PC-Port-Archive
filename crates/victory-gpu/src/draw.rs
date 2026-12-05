@@ -5765,7 +5765,7 @@ impl State {
             None => None,
         };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| host_signature_ref(kind, stride))
             .flatten()
         else {
             why("no host signature");
@@ -5948,7 +5948,7 @@ impl State {
         );
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -6030,6 +6030,15 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    host_signature_ref(kind, stride).cloned()
+}
+
+/// [`host_signature`], by reference: the signature lives as long as the
+/// process, so a caller can use it without an AddRef/Release.
+pub(crate) fn host_signature_ref(
+    kind: u32,
+    stride: u32,
+) -> Option<&'static ID3D12CommandSignature> {
     static COMMON: [std::sync::OnceLock<ID3D12CommandSignature>; 4] =
         [const { std::sync::OnceLock::new() }; 4];
     let slot = match (kind, stride) {
@@ -6039,14 +6048,14 @@ pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSign
         (10, 12) => COMMON.get(3),
         _ => None,
     };
-    if let Some(signature) = slot.and_then(|s| s.get()) {
-        return Some(signature.clone());
+    if let Some(s) = slot.and_then(|s| s.get()) {
+        return Some(s);
     }
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+        return Some(*s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -6073,10 +6082,13 @@ pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSign
     }
     let signature = signature?;
     if let Some(slot) = slot {
-        let _ = slot.set(signature.clone());
+        let s: &'static _ = slot.get_or_init(|| signature);
+        made.push(((kind, stride), s));
+        return Some(s);
     }
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let s: &'static ID3D12CommandSignature = Box::leak(Box::new(signature));
+    made.push(((kind, stride), s));
+    Some(s)
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
