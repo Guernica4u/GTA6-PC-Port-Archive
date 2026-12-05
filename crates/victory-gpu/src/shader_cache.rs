@@ -477,6 +477,25 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_LEGACY_MUL=");
             bytes.extend_from_slice(form.as_bytes());
         }
+        // Console wave64 programs folded two lanes to a host lane
+        // (`VICTORY_WAVE_FOLDED=1`, off by default; `victory-shader`'s `fold.rs`, ported from
+        // longroad/Darner): the code it makes differs from every form without it, and its
+        // name filters pick which programs fold. Only when on, so existing caches keep
+        // their key.
+        if std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1") {
+            tracing::info!(
+                "VICTORY_WAVE_FOLDED: console wave64 compute programs are folded two lanes to a host lane (opt-in, off by default)"
+            );
+            bytes.extend_from_slice(b"VICTORY_WAVE_FOLDED=1");
+            for name in ["VICTORY_WAVE_FOLDED_ONLY", "VICTORY_WAVE_FOLDED_SKIP"] {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                if let Some(value) = std::env::var_os(name) {
+                    bytes.extend_from_slice(value.as_encoded_bytes());
+                }
+                bytes.push(0);
+            }
+        }
         // Guarded pixel quad reads (`VICTORY_QUAD_GUARD=1` or `2`), only when
         // enabled so existing caches keep their key.
         if let Some(mode) = victory_shader::emit::quad_guard_key() {

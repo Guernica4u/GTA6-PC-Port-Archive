@@ -19,6 +19,18 @@ thread_local! {
     pub(super) static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     pub(super) static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    pub(super) static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lowers a folded program (`crate::fold`, ported from Darner): one host wave is one console
+/// wave, so a mask written in a block every lane runs is a ballot of every console lane's bit,
+/// whatever lanes it holds outside EXEC ([`Lower::mask_dword`]).
+pub(crate) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number

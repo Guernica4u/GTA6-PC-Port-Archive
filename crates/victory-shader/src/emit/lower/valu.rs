@@ -331,7 +331,7 @@ impl Lower<'_> {
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
                     let mut r = self.s.m.i32(0);
-                    for k in 0..=255u8.saturating_sub(sreg) {
+                    for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
@@ -347,7 +347,7 @@ impl Lower<'_> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
-                for k in 0..=255u8.saturating_sub(dreg) {
+                for k in 0..=(crate::ir::MAX_VGPRS - 1).saturating_sub(dreg) {
                     let Some(_) = inst.write(Reg::V(dreg + k)) else {
                         break;
                     };
@@ -1104,8 +1104,11 @@ impl Lower<'_> {
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
-                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects;
+                // OP_SEL[2:3] (src2 and the result) select nothing in a 32-bit operation
+                // (`v_permlanex16_b32 v3, v2, -1, -1` with OP_SEL 0b1001, InstanceCulling and
+                // `CS_Tree_BatchCull`; from Darner).
+                if v.abs != 0 || v.neg != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;

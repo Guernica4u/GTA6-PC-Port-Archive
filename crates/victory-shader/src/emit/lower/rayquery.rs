@@ -667,7 +667,7 @@ fn read_op_word(inst: &Inst, op: &Operand, word: u8) -> Option<Value> {
         Operand::Scalar { code, .. } if code != crate::gfx10::NULL => {
             inst.read(Reg::S(code + word))
         }
-        Operand::Vector { reg, .. } => inst.read(Reg::V(reg.wrapping_add(word))),
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg.wrapping_add(u16::from(word)))),
         _ => None,
     }
 }
@@ -1242,7 +1242,7 @@ fn analyze_bvh64_structure(
     let mut addr_regs = Vec::new();
     for a in addr {
         if let Operand::Vector { reg, dwords } = *a {
-            addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(k)));
+            addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(u16::from(k))));
         }
     }
     if addr_regs.len() != 12 {
@@ -1468,7 +1468,7 @@ fn analyze_bvh32_structure(
     let mut outer_addr_regs = Vec::new();
     for a in outer_addr_ops {
         if let Operand::Vector { reg, dwords } = *a {
-            outer_addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(k)));
+            outer_addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(u16::from(k))));
         }
     }
     if outer_addr_regs.len() != 11 {
@@ -1498,7 +1498,7 @@ fn analyze_bvh32_structure(
     let mut inner_addr_regs = Vec::new();
     for a in inner_addr_ops {
         if let Operand::Vector { reg, dwords } = *a {
-            inner_addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(k)));
+            inner_addr_regs.extend((0..dwords).map(|k| reg.wrapping_add(u16::from(k))));
         }
     }
     if inner_addr_regs.len() != 11 {
@@ -4024,7 +4024,7 @@ fn callback_sites(p: &Program, cb: &Callback) -> Vec<Site> {
 /// as the implicit old-destination VGPR preserved for inactive lanes).
 fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
     let op_reads = |op: &Operand| match (*op, reg) {
-        (Operand::Vector { reg: r, dwords }, Reg::V(q)) => q >= r && u16::from(q) < u16::from(r) + u16::from(dwords),
+        (Operand::Vector { reg: r, dwords }, Reg::V(q)) => q >= r && q < r + u16::from(dwords),
         (Operand::Scalar { code: c, dwords }, Reg::S(q)) if c != crate::gfx10::NULL => {
             q >= c && q < c + dwords
         }
@@ -7482,7 +7482,7 @@ impl<'a> Lower<'a> {
             AttrKind::SynthTriVertex(0) => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
-                    self.write(inst, Reg::V(reg.wrapping_add(comp)), z, guard);
+                    self.write(inst, Reg::V(reg.wrapping_add(u16::from(comp))), z, guard);
                 }
                 return Ok(());
             }
@@ -7497,7 +7497,7 @@ impl<'a> Lower<'a> {
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
                 let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
                 for (comp, w) in words.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg.wrapping_add(comp as u8)), w, guard);
+                    self.write(inst, Reg::V(reg.wrapping_add(comp as u16)), w, guard);
                 }
             }
             AttrSource::Merged(midx) => {
@@ -7582,7 +7582,7 @@ impl<'a> Lower<'a> {
                     phis.push(phi);
                 }
                 for (comp, phi) in phis.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg.wrapping_add(comp as u8)), phi, guard);
+                    self.write(inst, Reg::V(reg.wrapping_add(comp as u16)), phi, guard);
                 }
             }
         }

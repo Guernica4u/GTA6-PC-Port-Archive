@@ -21,6 +21,33 @@ mod tests {
         }
     }
 
+    /// `VICTORY_WAVE_FOLDED` is the one switch here that is off unless it says
+    /// `1`: the fold changes every wave64 program it takes, so unset, `0` or a
+    /// typo must leave the retry ladder exactly as main's.
+    #[test]
+    fn the_wave_fold_is_off_unless_its_switch_is_1() {
+        use std::ffi::OsStr;
+        assert!(!super::wave_folded(None));
+        assert!(super::wave_folded(Some(OsStr::new("1"))));
+        for off in ["0", "", "true", "2", " 1", "1 "] {
+            assert!(!super::wave_folded(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
+
+    /// The name filters decide which programs the fold is tried on: `ONLY`, if
+    /// set, must name the container, the `SKIP` list (lightAtlas by default)
+    /// must not. A program in both lists is skipped.
+    #[test]
+    fn the_wave_fold_takes_only_the_programs_its_filters_name() {
+        let light = ["lightAtlas".to_string()];
+        let holds = |texts: &[String]| texts.iter().any(|t| t == "lightAtlas" || t == "CS_Foo");
+        assert!(super::folded_by_name(None, &[], holds));
+        assert!(!super::folded_by_name(None, &light, holds));
+        assert!(super::folded_by_name(Some(&["CS_Foo".to_string()]), &[], holds));
+        assert!(!super::folded_by_name(Some(&["CS_Bar".to_string()]), &[], holds));
+        assert!(!super::folded_by_name(Some(&["lightAtlas".to_string()]), &light, holds));
+    }
+
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]

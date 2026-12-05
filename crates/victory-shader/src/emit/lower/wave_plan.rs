@@ -270,7 +270,7 @@ pub(super) fn lane_uniform(
                 let operands_alike = ops.iter().all(|op| match *op {
                     Operand::Vector { reg, dwords } => {
                         (0..dwords).all(|i| {
-                            reg.checked_add(i)
+                            reg.checked_add(u16::from(i))
                                 .and_then(|r| inst.read(Reg::V(r)))
                                 .is_some_and(|v| known(&next, &v))
                         })
@@ -871,7 +871,7 @@ pub(super) fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) ->
         let Reg::V(x) = r else { return false };
         ops.iter().any(|op| {
             matches!(*op, Operand::Vector { reg, dwords }
-                if (u16::from(reg)..u16::from(reg) + u16::from(dwords.max(1))).contains(&u16::from(x)))
+                if (reg..reg + u16::from(dwords.max(1))).contains(&x))
         })
     };
     // per instruction: the registers it reads for its lanes, and those it writes in full

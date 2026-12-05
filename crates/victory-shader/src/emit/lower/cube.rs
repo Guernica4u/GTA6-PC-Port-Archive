@@ -165,7 +165,7 @@ impl Lower<'_> {
                 };
                 let face = addr.iter().any(|a| match *a {
                     Operand::Vector { reg, dwords } => (0..dwords)
-                        .filter_map(|k| inst.read(Reg::V(reg + k)))
+                        .filter_map(|k| inst.read(Reg::V(reg + u16::from(k))))
                         .any(|v| cube_face(&defs, v, 0)),
                     _ => false,
                 });
