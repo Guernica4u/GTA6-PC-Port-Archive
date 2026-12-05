@@ -1138,9 +1138,10 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         let mut ok = found;
         let mut at = 0;
         while at < planned.len() {
-            let mut physical = physical();
-            let mut ops: Vec<Op> = Vec::new();
-            let mut touched = std::collections::HashSet::new();
+            // The plan owns its slices and grouping reads no live mapping.
+            // Prepare the bounded group before taking the global locks.
+            let mut ops: Vec<Op> = Vec::with_capacity(GROUP);
+            let mut touched = std::collections::HashSet::with_capacity(GROUP);
             for (to, slice) in &planned[at..] {
                 if ops.len() == GROUP || !touched.insert(*to) {
                     break;
@@ -1148,6 +1149,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
                 ops.push(Op::new(*to, slice.clone()));
                 at += 1;
             }
+            let mut physical = physical();
             let _changing = victory_gpu::title_memory_remapping();
             ok &= bind::apply(&mut physical, ops);
         }
