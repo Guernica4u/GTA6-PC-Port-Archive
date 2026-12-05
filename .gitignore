@@ -14,8 +14,12 @@
 # Local configuration (contains paths to YOUR files)
 /victory.toml
 
-# Local developer notes (kept locally only, not tracked in the repository)
-/docs/
+# Local developer notes are kept locally only. The public policy documents
+# below are exceptions and are tracked in the repository.
+/docs/*
+!/docs/asset-policy.md
+!/docs/COMPLIANCE.md
+!/docs/INTEROPERABILITY.md
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/

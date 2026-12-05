@@ -4,9 +4,13 @@ A version of [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) tuned for **
 RX 7000 graphics cards** (RDNA 3: RX 7600 up to RX 7900 XTX). It runs the Xbox Series
 version of the game on a Windows PC from **your own copy** of the game.
 
-> **No game files are in this repository or its downloads.** You need your own copy of
-> the Xbox Series game, version 1.0.2.1, with its files readable on disk. This project is
-> not affiliated with or endorsed by the game's developer or publisher.
+> **No game files, keys or decryption tools are in this repository or its downloads.**
+> You need your own copy of the Xbox Series game, version 1.0.2.1, with its files readable
+> on disk, obtained lawfully for your own use. Official downloads come only from this
+> repository's [Releases](https://github.com/VGLALALA/ReVictory-RDNA3/releases); repacks
+> or bundles from elsewhere are not ours. This project is not affiliated with or endorsed
+> by the game's developer or publisher, AMD, NVIDIA or Microsoft/Xbox. It is provided
+> "as is", without warranty of any kind, and nothing here is legal advice.
 
 ## What to expect
 
@@ -215,3 +219,7 @@ watchdog switch is from [Leonida Continued](https://github.com/ProjectLeonida/ma
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). The AMD FidelityFX files the launcher
 carries are AMD's, under the MIT licence ([docs/asset-policy.md](docs/asset-policy.md)).
+The NVIDIA Streamline/DLSS files are NVIDIA's and remain under NVIDIA's terms; they are not
+covered by the GPL. See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for scope and distribution
+rules and [docs/INTEROPERABILITY.md](docs/INTEROPERABILITY.md) for how the layer works.
+Neither document is legal advice.
