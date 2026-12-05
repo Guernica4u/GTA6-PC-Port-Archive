@@ -2167,18 +2167,25 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
 /// A console wave32 program whose threads below s0 run `if (t < s0) { s15 = v_readlane(v0, lane);
 /// v7 = s15 }`, with `lane` made by the words of `pick` (into s14) inside the branch.
 fn a_lane_read_inside(pick: &[u32]) -> ir::Program {
+    a_lane_read_inside_of(pick, false)
+}
+
+/// The same for one console wave of 64 lanes when `wave64` is set (EXEC saved to s[12:13]).
+fn a_lane_read_inside_of(pick: &[u32], wave64: bool) -> ir::Program {
     let mut body = pick.to_vec();
     body.extend(vop3(0x360, 15, v(0), 14)); // v_readlane_b32 s15, v0, s14
     body.push(vop1(0x01, 7, 15)); // v_mov_b32 v7, s15
     let mut words = vec![
-        vopc(0xC4, 0, 0),              // v_cmp_gt_u32 vcc_lo, s0, v0
-        sop1(0x3C, 12, VCC),           // s_and_saveexec_b32 s12, vcc_lo
+        vopc(0xC4, 0, 0), // v_cmp_gt_u32 vcc, s0, v0
+        // s_and_saveexec_b64 s[12:13], vcc / s_and_saveexec_b32 s12, vcc_lo
+        sop1(if wave64 { 0x24 } else { 0x3C }, 12, VCC),
         sopp(0x08, body.len() as i16), // s_cbranch_execz past the body
     ];
     words.extend(body);
-    words.push(sop1(0x03, EXEC, 12)); // s_mov_b32 exec_lo, s12
+    // s_mov_b64 exec, s[12:13] / s_mov_b32 exec_lo, s12
+    words.push(sop1(if wave64 { 0x04 } else { 0x03 }, EXEC, 12));
     words.extend(stores([7, 0, 0, 0]));
-    let native = native_of(&words, false, 32);
+    let native = native_of(&words, wave64, if wave64 { 64 } else { 32 });
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
     assert_eq!(instructions(&p, "v_readlane_b32").len(), 1);
@@ -2188,6 +2195,11 @@ fn a_lane_read_inside(pick: &[u32]) -> ir::Program {
 /// `s_and_b32 sD, s0, s1`.
 const fn s_and_b32(d: u32, s0: u32, s1: u32) -> u32 {
     0x8000_0000 | 0x0E << 23 | d << 16 | s1 << 8 | s0
+}
+
+/// `s_and_b64 s[d:d+1], s[s0:s0+1], s[s1:s1+1]`.
+const fn s_and_b64(d: u32, s0: u32, s1: u32) -> u32 {
+    0x8000_0000 | 0x0F << 23 | d << 16 | s1 << 8 | s0
 }
 
 /// The branches [`lower::lane_op_splits`] takes wave-wide in `p`.
@@ -2219,4 +2231,41 @@ fn a_lane_read_of_any_other_lane_takes_its_branch_wave_wide() {
         sop1(0x13, 14, 13),  // s_ff1_i32_b32 s14, s13
     ]);
     assert_eq!(lane_splits(&masked).len(), 1);
+}
+
+#[test]
+fn a_lane_read_of_the_first_running_lane_of_64_keeps_its_branch_per_lane() {
+    let p = a_lane_read_inside_of(
+        &[
+            s_and_b64(16, 2, EXEC), // s_and_b64 s[16:17], s[2:3], exec
+            sop1(0x14, 14, 16),     // s_ff1_i32_b64 s14, s[16:17]
+        ],
+        true,
+    );
+    assert_eq!(instructions(&p, "s_ff1_i32_b64").len(), 1);
+    assert_eq!(lane_splits(&p), Vec::<usize>::new());
+}
+
+#[test]
+fn a_lane_read_of_64_lanes_whose_mask_or_exec_changed_high_takes_its_branch_wave_wide() {
+    // s17, the mask's high half, is replaced between the AND and s_ff1
+    let mask = a_lane_read_inside_of(
+        &[
+            s_and_b64(16, 2, EXEC), // s_and_b64 s[16:17], s[2:3], exec
+            sop1(0x03, 17, 1),      // s_mov_b32 s17, s1
+            sop1(0x14, 14, 16),     // s_ff1_i32_b64 s14, s[16:17]
+        ],
+        true,
+    );
+    assert_eq!(lane_splits(&mask).len(), 1);
+    // exec_hi is replaced after the AND, so the read runs under another EXEC than it masked
+    let exec = a_lane_read_inside_of(
+        &[
+            s_and_b64(16, 2, EXEC),  // s_and_b64 s[16:17], s[2:3], exec
+            sop1(0x03, EXEC + 1, 1), // s_mov_b32 exec_hi, s1
+            sop1(0x14, 14, 16),      // s_ff1_i32_b64 s14, s[16:17]
+        ],
+        true,
+    );
+    assert_eq!(lane_splits(&exec).len(), 1);
 }

@@ -999,9 +999,15 @@ fn reads_running_lane(
         return false;
     };
     let and = &block.insts[a];
+    let wide = ff1.name() == "s_ff1_i32_b64";
     matches!(and.name(), "s_and_b32" | "s_and_b64")
         && and.writes.first().is_some_and(|w| w.1 == mask)
         && and.read(Reg::S(EXEC)) == Some(exec)
+        && (!wide
+            || ff1
+                .read(Reg::S(m + 1))
+                .is_some_and(|hi| writer(hi, f) == Some(a))
+                && and.read(Reg::S(EXEC + 1)) == inst.read(Reg::S(EXEC + 1)))
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
