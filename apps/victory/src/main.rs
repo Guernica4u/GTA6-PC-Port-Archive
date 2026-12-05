@@ -345,8 +345,9 @@ enum Command {
     Config,
     /// Audit the game dump without changing anything: the top-level archives,
     /// a complete `pack\` folder, links that resolve, truncated (0-byte)
-    /// archives, and the dump's own `dump-manifest.log` (for information
-    /// only). Prints one line per check and fails when the game will not boot.
+    /// archives, every `.rpf`'s RPF9 header (the startup archive named), and
+    /// the dump's own `dump-manifest.log` (for information only). Prints one
+    /// line per check and fails when the game will not boot.
     Verify {
         /// The dump's folder (default: the configured game directory).
         #[arg(long)]

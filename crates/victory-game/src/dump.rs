@@ -1,9 +1,11 @@
 //! Read-only audit of a console dump folder: is it complete enough to run?
 //!
 //! The title crashes at boot when a top-level archive is missing, an archive
-//! is truncated (0 bytes), a link does not resolve, or `pack\` is absent,
-//! incomplete or split across drives. This module only reads metadata
-//! (`std::fs::metadata`, `read_dir`, `read_link`, `canonicalize`); it never
+//! is truncated (0 bytes), a `.rpf` is not really an RPF9 archive (an
+//! interrupted download can leave a right-sized file with zeroed blocks), a
+//! link does not resolve, or `pack\` is absent, incomplete or split across
+//! drives. This module only reads metadata (`std::fs::metadata`, `read_dir`,
+//! `read_link`, `canonicalize`) and each archive's 64-byte header; it never
 //! creates, moves, writes or deletes anything. The dump's own
 //! `dump-manifest.log` is compared for information only: dump tools often
 //! write a manifest that does not describe the files exactly, and that never
@@ -45,6 +47,74 @@ pub const PACKS: [&str; 9] = [
 
 /// The dump tool's own file list (advisory only).
 pub const MANIFEST: &str = "dump-manifest.log";
+
+/// The archive the title reads before anything else: its startup archive.
+pub const STARTUP_ARCHIVE: &str = "appdata0.rpf";
+
+/// RPF9's header, before the table of contents (`crate::rpf9`): the first
+/// 0x40 bytes, then the table the header's words at +4 and +8 size.
+pub const RPF9_HEADER_LEN: u64 = 0x40;
+
+/// What reading a file's RPF9 header says about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArchiveHealth {
+    /// Starts with `9FPR` and the table of contents the header sizes fits in
+    /// the file.
+    Ok,
+    /// Starts with `9FPR` but is shorter than the 0x40-byte header.
+    ShortHeader { len: u64 },
+    /// Starts with `9FPR` but the header sizes a table to `needed` bytes from
+    /// its start, past the `len` bytes there are.
+    TableCut { needed: u64, len: u64 },
+    /// Does not start with `9FPR`; these are its first bytes (zeros when
+    /// empty).
+    NotRpf9 { magic: [u8; 4] },
+}
+
+impl ArchiveHealth {
+    /// True for an archive that reads.
+    pub fn is_ok(self) -> bool {
+        self == ArchiveHealth::Ok
+    }
+
+    /// Why it is not a readable RPF9 archive, in words for the report.
+    pub fn describe(self) -> String {
+        match self {
+            ArchiveHealth::Ok => "reads as RPF9".to_owned(),
+            ArchiveHealth::ShortHeader { len } => format!(
+                "starts as RPF9 but is only {len} bytes, shorter than its 64-byte header"
+            ),
+            ArchiveHealth::TableCut { needed, len } => format!(
+                "starts as RPF9 but its header sizes a table to {needed} bytes and the file has {len}"
+            ),
+            ArchiveHealth::NotRpf9 { magic } => {
+                format!("does not start with 9FPR (starts with {magic:02X?})")
+            }
+        }
+    }
+}
+
+/// Whether `header` (a file's first bytes) and `len` (the file's size) read as
+/// an RPF9 archive whose table of contents lies inside the file. Pure, so the
+/// rules can be tested without files. A table-size word of 0 claims nothing
+/// and passes.
+pub fn rpf9_health(header: &[u8], len: u64) -> ArchiveHealth {
+    if !crate::rpf9::is_rpf9(header) {
+        let mut magic = [0u8; 4];
+        let read = header.len().min(magic.len());
+        magic[..read].copy_from_slice(&header[..read]);
+        return ArchiveHealth::NotRpf9 { magic };
+    }
+    if header.len() < RPF9_HEADER_LEN as usize {
+        return ArchiveHealth::ShortHeader { len };
+    }
+    let table = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
+    let needed = RPF9_HEADER_LEN + u64::from(table);
+    if needed > len {
+        return ArchiveHealth::TableCut { needed, len };
+    }
+    ArchiveHealth::Ok
+}
 
 /// How severe one finding is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,6 +226,28 @@ fn resolved_len(p: &Path) -> Result<u64, String> {
         .map_err(|e| e.to_string())
 }
 
+fn is_rpf(p: &Path) -> bool {
+    p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rpf"))
+}
+
+/// Reads an archive's first 64 bytes and nothing else (read-only): whether the
+/// file reads as an RPF9 archive whose table of contents fits inside it.
+fn archive_health(path: &Path) -> std::io::Result<ArchiveHealth> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut header = [0u8; RPF9_HEADER_LEN as usize];
+    let mut read = 0;
+    while read < header.len() {
+        match file.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rpf9_health(&header[..read], len))
+}
+
 fn is_link(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -201,13 +293,14 @@ fn pack_uses_dir(pack_dir: &Path, target_dir: &Path) -> bool {
     scan(pack_dir, &canon_target, 0)
 }
 
-/// Walks `dir` (following links), counting files and noting empty files and
-/// broken links.
+/// Walks `dir` (following links), counting files and noting empty files,
+/// broken links and the archives to pre-flight.
 fn walk(
     dir: &Path,
     report: &mut Report,
     empty: &mut Vec<PathBuf>,
     broken: &mut Vec<(PathBuf, String)>,
+    archives: &mut Vec<PathBuf>,
     depth: u32,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -224,7 +317,7 @@ fn walk(
         match std::fs::metadata(&path) {
             Ok(m) if m.is_dir() => {
                 if depth < 12 {
-                    walk(&path, report, empty, broken, depth + 1);
+                    walk(&path, report, empty, broken, archives, depth + 1);
                 }
             }
             Ok(m) => {
@@ -232,6 +325,8 @@ fn walk(
                 report.bytes += m.len();
                 if m.len() == 0 {
                     empty.push(path);
+                } else if is_rpf(&path) {
+                    archives.push(path);
                 }
             }
             Err(error) => broken.push((path, error.to_string())),
@@ -298,11 +393,20 @@ pub fn audit(dir: &Path) -> Report {
         );
     }
     if !missing.is_empty() {
+        let detail = if missing.contains(&STARTUP_ARCHIVE) {
+            format!(
+                "{} (appdata0.rpf is the startup archive, which the title reads before anything \
+                 else: it stops at its start without it)",
+                missing.join(", ")
+            )
+        } else {
+            missing.join(", ")
+        };
         push(
             &mut report,
             Level::Bad,
             format!("Missing {} top-level file(s)", missing.len()),
-            missing.join(", "),
+            detail,
             Some(dir.to_path_buf()),
         );
     }
@@ -407,6 +511,7 @@ pub fn audit(dir: &Path) -> Report {
     // folder is not game data).
     let mut empty = Vec::new();
     let mut broken = Vec::new();
+    let mut archives = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -416,12 +521,16 @@ pub fn audit(dir: &Path) -> Report {
             }
             let top = TOP.iter().any(|t| t.eq_ignore_ascii_case(&name));
             match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => walk(&path, &mut report, &mut empty, &mut broken, 0),
+                Ok(m) if m.is_dir() => {
+                    walk(&path, &mut report, &mut empty, &mut broken, &mut archives, 0)
+                }
                 Ok(m) => {
                     report.files += 1;
                     report.bytes += m.len();
                     if m.len() == 0 && !top {
                         empty.push(path);
+                    } else if m.len() > 0 && is_rpf(&path) {
+                        archives.push(path);
                     }
                 }
                 Err(error) if !top => broken.push((path, error.to_string())),
@@ -477,6 +586,61 @@ pub fn audit(dir: &Path) -> Report {
             format!("{} empty archive(s)", bad_empty.len()),
             format!("{} (0 bytes: re-copy from the console dump)", list.join(", ")),
             bad_empty.first().cloned(),
+        );
+    }
+
+    // Archive pre-flight: every `.rpf` beside the executable and under pack\
+    // starts as an RPF9 archive whose header's table of contents lies inside
+    // the file. Only the 64-byte header is read; the entries themselves are
+    // not (the title's table of contents is scrambled). A right-sized file
+    // with zeroed blocks, as a resumed download leaves, fails here instead of
+    // trapping later at an address that names nothing.
+    let mut damaged = Vec::new();
+    for path in &archives {
+        match archive_health(path) {
+            Ok(health) if health.is_ok() => {}
+            Ok(health) => damaged.push((path.clone(), health.describe())),
+            Err(error) => damaged.push((path.clone(), format!("cannot be read ({error})"))),
+        }
+    }
+    if damaged.is_empty() {
+        if !archives.is_empty() {
+            push(
+                &mut report,
+                Level::Ok,
+                format!("All {} archives read as RPF9", archives.len()),
+                "Each .rpf starts with 9FPR and its header's table of contents fits in the file."
+                    .to_owned(),
+                None,
+            );
+        }
+    } else {
+        let list: Vec<String> = damaged
+            .iter()
+            .take(6)
+            .map(|(path, why)| format!("{}: {why}", rel(dir, path)))
+            .collect();
+        let mut detail = format!(
+            "{}. Re-copy them from the console dump: an interrupted or resumed download can leave \
+             a file of the right size with zeroed blocks, and the title stops on one (at an \
+             address that names nothing) once it reads it.",
+            list.join("; ")
+        );
+        if damaged.iter().any(|(path, _)| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(STARTUP_ARCHIVE))
+        }) {
+            detail.push_str(
+                " The startup archive appdata0.rpf is one of them: the title reads it first, so \
+                 it stops at its start with it damaged.",
+            );
+        }
+        push(
+            &mut report,
+            Level::Bad,
+            format!("{} archive(s) are not readable RPF9 archives", damaged.len()),
+            detail,
+            damaged.first().map(|(path, _)| path.clone()),
         );
     }
 
@@ -568,13 +732,30 @@ mod tests {
         dir
     }
 
+    /// A readable RPF9 header: the magic, then words at +4/+8 of 0, which claim
+    /// no table, so a synthetic file of this header passes the pre-flight.
+    fn rpf9_header() -> [u8; 0x40] {
+        let mut header = [0u8; 0x40];
+        header[..4].copy_from_slice(b"9FPR");
+        header
+    }
+
     fn full_dump(dir: &Path) {
         for name in TOP {
-            std::fs::write(dir.join(name), b"x").unwrap();
+            let bytes: &[u8] = if name.ends_with(".rpf") {
+                &rpf9_header()
+            } else {
+                b"x"
+            };
+            std::fs::write(dir.join(name), bytes).unwrap();
         }
         for name in PACKS {
             std::fs::create_dir_all(dir.join("pack").join(name)).unwrap();
-            std::fs::write(dir.join("pack").join(name).join(format!("{name}.rpf")), b"x").unwrap();
+            std::fs::write(
+                dir.join("pack").join(name).join(format!("{name}.rpf")),
+                rpf9_header(),
+            )
+            .unwrap();
         }
     }
 
@@ -604,6 +785,116 @@ mod tests {
     }
 
     #[test]
+    fn the_rpf9_pre_flight_reads_headers_only() {
+        let mut ok = rpf9_header();
+        assert_eq!(rpf9_health(&ok, 0x40 + 1000), ArchiveHealth::Ok);
+        assert!(rpf9_health(&ok, 0x40 + 1000).is_ok());
+        // The header's table-size word (+8) must leave the table inside the file.
+        ok[8..12].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(
+            rpf9_health(&ok, 0x40 + 999),
+            ArchiveHealth::TableCut {
+                needed: 0x40 + 1000,
+                len: 0x40 + 999
+            }
+        );
+        assert_eq!(rpf9_health(&ok, 0x40 + 1000), ArchiveHealth::Ok);
+        // The magic alone is not a header.
+        assert_eq!(rpf9_health(b"9FPR", 4), ArchiveHealth::ShortHeader { len: 4 });
+        // Not RPF9: report the bytes it actually starts with.
+        assert_eq!(rpf9_health(b"XXXX", 4), ArchiveHealth::NotRpf9 { magic: *b"XXXX" });
+        assert_eq!(rpf9_health(b"", 0), ArchiveHealth::NotRpf9 { magic: [0; 4] });
+        assert!(
+            rpf9_health(b"XXXX", 4)
+                .describe()
+                .contains("does not start with 9FPR")
+        );
+    }
+
+    #[test]
+    fn a_damaged_archive_is_flagged_by_name() {
+        let dir = tmp("badarch");
+        full_dump(&dir);
+        std::fs::write(dir.join("data.rpf"), b"XXXX").unwrap();
+        let report = audit(&dir);
+        assert_eq!(report.worst(), Level::Bad);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("not readable RPF9"))
+            .expect("an archive finding");
+        assert!(
+            finding.detail.contains("data.rpf: does not start with 9FPR"),
+            "{}",
+            finding.detail
+        );
+        assert_eq!(finding.path.as_deref(), Some(dir.join("data.rpf").as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_startup_archive_is_called_out() {
+        // Right size, zeroed blocks: what a resumed download leaves.
+        let dir = tmp("badstart");
+        full_dump(&dir);
+        std::fs::write(dir.join(STARTUP_ARCHIVE), vec![0u8; 0x100]).unwrap();
+        let report = audit(&dir);
+        assert_eq!(report.worst(), Level::Bad);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("not readable RPF9"))
+            .expect("an archive finding");
+        assert!(
+            finding.detail.contains("appdata0.rpf: does not start with 9FPR")
+                && finding.detail.contains("startup archive appdata0.rpf"),
+            "{}",
+            finding.detail
+        );
+        assert_eq!(
+            finding.path.as_deref(),
+            Some(dir.join(STARTUP_ARCHIVE).as_path())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Missing entirely: the top-level finding names it as the startup archive.
+        let dir = tmp("nostart");
+        full_dump(&dir);
+        std::fs::remove_file(dir.join(STARTUP_ARCHIVE)).unwrap();
+        let report = audit(&dir);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.title.contains("Missing 1 top-level")
+                    && f.detail.contains("startup archive"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_table_that_runs_past_the_file_is_flagged() {
+        let dir = tmp("cuttable");
+        full_dump(&dir);
+        let mut header = rpf9_header();
+        header[8..12].copy_from_slice(&0x1000_u32.to_le_bytes());
+        std::fs::write(dir.join("packs.rpf"), header).unwrap();
+        let report = audit(&dir);
+        assert_eq!(report.worst(), Level::Bad);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("not readable RPF9"))
+            .expect("an archive finding");
+        assert!(
+            finding.detail.contains("packs.rpf")
+                && finding.detail.contains("table to 4160 bytes"),
+            "{}",
+            finding.detail
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn complete_dump_passes() {
         let dir = tmp("ok");
         full_dump(&dir);
@@ -617,6 +908,14 @@ mod tests {
         assert_eq!(report.problems(), 0);
         assert!(!report.pack_problem);
         assert!(report.files > 0);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.title.contains("All 21 archives read as RPF9")),
+            "{:?}",
+            report.findings
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -739,10 +1038,10 @@ ff | 83886080 | 2026-01-01T00:00:00Z | saves\profile_player.sav
         let other = tmp("split-ssd");
         full_dump(&dir);
         std::fs::create_dir_all(other.join("pack").join("core_licenses")).unwrap();
-        std::fs::write(other.join("shaders.rpf"), b"shaders").unwrap();
+        std::fs::write(other.join("shaders.rpf"), rpf9_header()).unwrap();
         std::fs::write(
             other.join("pack").join("core_licenses").join("core_licenses.rpf"),
-            b"lic",
+            rpf9_header(),
         )
         .unwrap();
         std::fs::remove_file(dir.join("shaders.rpf")).unwrap();
