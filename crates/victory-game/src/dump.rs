@@ -11,9 +11,15 @@
 //! write a manifest that does not describe the files exactly, and that never
 //! decides the result.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The title's top-level files (archives, the executable and its config).
+///
+/// Tied to the title version: update this list and [`PACKS`] when the dump's
+/// layout changes. The list cannot be derived from the dump itself:
+/// `dump-manifest.log` is advisory and often incomplete, and reading the
+/// folder only shows what is present, never what is missing.
 pub const TOP: [&str; 14] = [
     "game_scarlett_master.exe",
     "MicrosoftGame.config",
@@ -32,7 +38,7 @@ pub const TOP: [&str; 14] = [
 ];
 
 /// The packs under `pack\`, each a folder with at least one archive named
-/// after it.
+/// after it. Tied to the title version, like [`TOP`].
 pub const PACKS: [&str; 9] = [
     "core_bvh4",
     "core_licenses",
@@ -293,15 +299,90 @@ fn pack_uses_dir(pack_dir: &Path, target_dir: &Path) -> bool {
     scan(pack_dir, &canon_target, 0)
 }
 
+/// What identifies a folder on this machine, so a link that loops back to one
+/// already walked is seen: the volume serial and file id on Windows, the
+/// canonical path elsewhere.
+#[cfg(windows)]
+type DirId = (u32, u64);
+#[cfg(not(windows))]
+type DirId = PathBuf;
+
+/// The identity of the folder `path` (following links); `None` when it cannot
+/// be read.
+#[cfg(windows)]
+fn dir_id(path: &Path) -> Option<DirId> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is a terminated path, the flags are plain, and the
+    // handle is closed before this returns.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0, // only the attributes are read
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, // a directory cannot be opened without it
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a live handle and a plain structure the call fills in.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: the handle came from `CreateFileW` and is ours to close.
+    unsafe { CloseHandle(handle) };
+    (ok != 0).then_some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+#[cfg(not(windows))]
+fn dir_id(path: &Path) -> Option<DirId> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// Walks the folder `path` unless it was walked already: a directory link that
+/// points back at one (directly or through another folder) would otherwise be
+/// followed forever. Such a loop is noted in `cycles` and skipped.
+fn walk_folder(
+    path: &Path,
+    report: &mut Report,
+    empty: &mut Vec<PathBuf>,
+    broken: &mut Vec<(PathBuf, String)>,
+    archives: &mut Vec<PathBuf>,
+    visited: &mut HashSet<DirId>,
+    cycles: &mut Vec<PathBuf>,
+) {
+    let Some(id) = dir_id(path) else {
+        // A folder whose identity cannot be read (a permission, say) is left
+        // unwalked: walking it without an identity could loop.
+        return;
+    };
+    if !visited.insert(id) {
+        cycles.push(path.to_path_buf());
+        return;
+    }
+    walk(path, report, empty, broken, archives, visited, cycles);
+}
+
 /// Walks `dir` (following links), counting files and noting empty files,
-/// broken links and the archives to pre-flight.
+/// broken links and the archives to pre-flight. `dir` is already in `visited`.
 fn walk(
     dir: &Path,
     report: &mut Report,
     empty: &mut Vec<PathBuf>,
     broken: &mut Vec<(PathBuf, String)>,
     archives: &mut Vec<PathBuf>,
-    depth: u32,
+    visited: &mut HashSet<DirId>,
+    cycles: &mut Vec<PathBuf>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -316,9 +397,7 @@ fn walk(
         }
         match std::fs::metadata(&path) {
             Ok(m) if m.is_dir() => {
-                if depth < 12 {
-                    walk(&path, report, empty, broken, archives, depth + 1);
-                }
+                walk_folder(&path, report, empty, broken, archives, visited, cycles);
             }
             Ok(m) => {
                 report.files += 1;
@@ -388,7 +467,7 @@ pub fn audit(dir: &Path) -> Report {
             &mut report,
             Level::Ok,
             format!("All {} top-level files present", TOP.len()),
-            TOP[2..].join(", "),
+            TOP.join(", "),
             Some(dir.to_path_buf()),
         );
     }
@@ -507,23 +586,32 @@ pub fn audit(dir: &Path) -> Report {
         }
     }
 
-    // Every file: empty files and broken links (the port's own `_native_port`
-    // folder is not game data).
+    // Every file: empty files and broken links.
     let mut empty = Vec::new();
     let mut broken = Vec::new();
     let mut archives = Vec::new();
+    // Folders already walked, so a directory link that loops back is skipped
+    // instead of followed forever.
+    let mut visited: HashSet<DirId> = HashSet::new();
+    if let Some(id) = dir_id(dir) {
+        visited.insert(id);
+    }
+    let mut cycles = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name == "_native_port" {
-                continue;
-            }
             let top = TOP.iter().any(|t| t.eq_ignore_ascii_case(&name));
             match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => {
-                    walk(&path, &mut report, &mut empty, &mut broken, &mut archives, 0)
-                }
+                Ok(m) if m.is_dir() => walk_folder(
+                    &path,
+                    &mut report,
+                    &mut empty,
+                    &mut broken,
+                    &mut archives,
+                    &mut visited,
+                    &mut cycles,
+                ),
                 Ok(m) => {
                     report.files += 1;
                     report.bytes += m.len();
@@ -537,6 +625,20 @@ pub fn audit(dir: &Path) -> Report {
                 Err(_) => {}
             }
         }
+    }
+    if !cycles.is_empty() {
+        let list: Vec<String> = cycles.iter().take(6).map(|p| rel(dir, p)).collect();
+        push(
+            &mut report,
+            Level::Warn,
+            format!("{} folder link(s) loop back", cycles.len()),
+            format!(
+                "{} point at a folder the audit already walked; they are skipped, so the audit \
+                 ends instead of going around again.",
+                list.join(", ")
+            ),
+            cycles.first().cloned(),
+        );
     }
     if broken.is_empty() {
         push(
@@ -916,7 +1018,73 @@ mod tests {
             "{:?}",
             report.findings
         );
+        // The summary lists every top-level file, the executable and its
+        // config too, not just the archives.
+        let top = report
+            .findings
+            .iter()
+            .find(|f| f.title.contains("All 14 top-level"))
+            .expect("a top-level finding");
+        assert!(
+            top.detail.contains("game_scarlett_master.exe")
+                && top.detail.contains("MicrosoftGame.config"),
+            "{}",
+            top.detail
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nothing at the dump's top level is special-cased out: a folder beside
+    /// the dump's own files is audited like the rest.
+    #[test]
+    fn files_beside_the_dump_are_audited_too() {
+        let dir = tmp("nativeport");
+        full_dump(&dir);
+        std::fs::create_dir_all(dir.join("_native_port")).unwrap();
+        std::fs::write(dir.join("_native_port").join("port.rpf"), b"XXXX").unwrap();
+        let report = audit(&dir);
+        assert!(
+            report.findings.iter().any(|f| f.level == Level::Bad
+                && f.title.contains("not readable RPF9")
+                && f.detail.contains("_native_port")),
+            "{:?}",
+            report.findings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory link that points back at a folder already walked is noted
+    /// and skipped: the audit ends instead of following it around forever.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_link_loop_is_skipped_with_a_warning() {
+        let dir = tmp("loop");
+        full_dump(&dir);
+        let loops = dir.join("loops");
+        std::fs::create_dir_all(&loops).unwrap();
+        std::fs::write(loops.join("note.txt"), b"x").unwrap();
+        // Creating a directory link needs a privilege (Developer Mode); the
+        // audit itself is still covered where the link cannot be made.
+        if std::os::windows::fs::symlink_dir(&dir, loops.join("back")).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let report = audit(&dir);
+        let warning = report
+            .findings
+            .iter()
+            .find(|f| f.level == Level::Warn && f.title.contains("loop"))
+            .expect("a loop warning");
+        assert!(
+            warning.detail.contains("loops\\back") || warning.detail.contains("loops/back"),
+            "{}",
+            warning.detail
+        );
+        // The dump behind the loop was still walked: the audit ended with the
+        // files counted once, not the loop.
+        assert!(report.files > 0);
+        assert_eq!(report.worst(), Level::Warn, "{:?}", report.findings);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
