@@ -63,6 +63,7 @@ pub mod framegen;
 mod book;
 #[cfg(windows)]
 pub mod hdr;
+mod gpudetile;
 #[cfg(windows)]
 mod host;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
