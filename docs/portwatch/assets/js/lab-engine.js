@@ -628,6 +628,16 @@ export const LAB_NOTICES = {
       'pt-BR': 'Problema conhecido: a equipe do Whiplash diz que esta versão tem problemas com o ray tracing desligado. Os números com RT desligado podem não mostrar como ela roda de verdade; se puder, teste com RT ligado.',
     },
   },
+  // Owner, 2026-12-05: CNF crashes constantly on some PCs and needs a manual fix (owner asked to leave out where it is).
+  cnf: {
+    mode: null,
+    text: {
+      en: 'Known issue: CNF keeps crashing on some PCs and needs a manual fix. Apply it before you test.',
+      es: 'Problema conocido: CNF se cierra una y otra vez en algunos PC y necesita un arreglo manual. Aplícalo antes de probar.',
+      'pt-BR': 'Problema conhecido: o CNF trava sem parar em alguns PCs e precisa de uma correção manual. Aplique-a antes de testar.',
+      'zh-CN': '已知问题：CNF 在部分电脑上会反复崩溃，需要手动修复。测试前请先装上修复。',
+    },
+  },
 };
 export const labNotice = (id, lang = 'en') => {
   const n = LAB_NOTICES[id];
