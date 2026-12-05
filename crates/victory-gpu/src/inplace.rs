@@ -268,6 +268,14 @@ pub(crate) enum From {
 
 /// Opens a heap on memory the process has.
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
+    // Keep the working-set trim (`crate::trim`) off a heap opened here while it
+    // is being opened, and tell it the memory is the card's.
+    let _trim_guard = crate::trim::open_heap_guard();
+    match from {
+        From::Region(at) => crate::trim::opened_whole(at),
+        From::Part(at, bytes) => crate::trim::opened_part(at, bytes),
+        From::Section(_) => {}
+    }
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
     unsafe {
@@ -1084,7 +1092,7 @@ fn same(at: *const u8, bytes: &[u8]) -> bool {
 }
 
 /// The process's working set in MB.
-fn working_set_mb() -> u64 {
+pub(crate) fn working_set_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
     // SAFETY: our own process and a sized structure.

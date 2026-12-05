@@ -2805,12 +2805,39 @@ fn gpu_only_freed(at: usize, len: usize) {
 static WRITE_COMBINED: Bits = Bits::new();
 static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The ranges [`title_memory_write_combined`] was told of, for the working-set
+/// trim (`crate::trim`): that memory must not be let go of.
+static WRITE_COMBINED_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 /// The title reserved or committed `[at, at + len)` write-combined.
 pub fn title_memory_write_combined(at: usize, len: usize) {
     for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
         WRITE_COMBINED.set(block);
     }
     ANY_WRITE_COMBINED.store(true, std::sync::atomic::Ordering::Release);
+    WRITE_COMBINED_RANGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at, at.saturating_add(len)));
+    crate::trim::write_combined_changed();
+}
+
+/// The write-combined title ranges, joined, in order (for `crate::trim`; the
+/// ranges are only ever added to).
+pub(crate) fn write_combined_ranges() -> Vec<(usize, usize)> {
+    let mut ranges = WRITE_COMBINED_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        if a >= b {
+            continue;
+        }
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    joined
 }
 
 /// Whether `[start, end)` lies in write-combined title memory (by blocks).
@@ -3453,6 +3480,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::trim::title_allocated(at);
     if len == 0 || !known_holes() {
         return;
     }
@@ -6315,6 +6343,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::trim::title_freed(at, len);
     forget_watch_reservations(at, len);
     if len != 0 {
         note_our_write(at, len);
