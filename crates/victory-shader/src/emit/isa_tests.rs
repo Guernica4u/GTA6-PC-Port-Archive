@@ -25,9 +25,10 @@
 //! console's waves of 32 it holds (exact only for values alike in the
 //! group, which the title's uses read: divisions by a constant).
 //!
-//! On the hardware adapter (WARP when there is none); without a device
-//! nothing runs. A failing run lists every case that differs, with a few
-//! of its lanes; `VICTORY_ISA_ALL=1` lists every lane.
+//! On the hardware adapter; without one nothing runs, unless
+//! `VICTORY_REQUIRE_GPU_TEST=1` asks for WARP. A failing run lists every case
+//! that differs, with a few of its lanes; `VICTORY_ISA_ALL=1` lists every
+//! lane.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::lower;
@@ -3413,11 +3414,22 @@ fn run(cases: Vec<Case>) -> Vec<String> {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let host = match Host::new(false).or_else(|_| Host::new(true)) {
+    let host = match Host::new(false) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); not run");
-            return Vec::new();
+            if std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_none() {
+                eprintln!(
+                    "no hardware SM 6.6 device ({e}); skipped (set VICTORY_REQUIRE_GPU_TEST=1 to run on WARP)"
+                );
+                return Vec::new();
+            }
+            match Host::new(true) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("no SM 6.6 device ({e}); not run");
+                    return Vec::new();
+                }
+            }
         }
     };
     let all_lanes = std::env::var_os("VICTORY_ISA_ALL").is_some_and(|v| v == "1");

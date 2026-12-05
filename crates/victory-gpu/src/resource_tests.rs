@@ -140,9 +140,11 @@ fn those_that_wait_have_the_table_between_the_parts() {
     let longest = |parts: bool| {
         let table: Table = std::sync::Mutex::new((0..2000).collect());
         let wanted = AtomicU32::new(0);
-        let (begun, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (ready, begun, over) =
+            (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
         std::thread::scope(|s| {
             let waiter = s.spawn(|| {
+                ready.store(true, Release);
                 while !begun.load(Acquire) {
                     std::hint::spin_loop();
                 }
@@ -156,6 +158,9 @@ fn those_that_wait_have_the_table_between_the_parts() {
                 }
                 (longest, times)
             });
+            while !ready.load(Acquire) {
+                std::hint::spin_loop();
+            }
             in_parts(&table, &wanted, parts, 0, usize::MAX, |_| {
                 begun.store(true, Release);
                 let until = Instant::now() + Duration::from_micros(50);

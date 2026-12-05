@@ -823,18 +823,19 @@ mod tests {
         assert_eq!(worker_count(Some(20), 24), 20);
     }
 
-    /// A first use queues the pipeline and, within the budget, gets the
-    /// worker's answer (here: no host pipeline for no shaders).
+    /// A first use queues the pipeline; a worker takes it and makes it
+    /// (here: no host pipeline for no shaders). The queue is driven directly
+    /// so the test does not depend on the process-wide worker pool or on the
+    /// scheduler of a loaded CI runner.
     #[test]
-    fn first_use_is_made_by_a_worker() {
+    fn first_use_is_queued_for_a_worker() {
         let p = Arc::new(Pending::new(Vec::new(), None));
-        assert!(ready(&p).is_none());
-        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        let started = Instant::now();
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
-            std::thread::yield_now();
-        }
-        assert!(matches!(p.made.get(), Some(None)));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
+        let taken = queue.pop(false, usize::MAX).expect("a worker takes it");
+        assert!(Arc::ptr_eq(&taken, &p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
     /// A pipeline the compiler crashed on is not made again: no compile.

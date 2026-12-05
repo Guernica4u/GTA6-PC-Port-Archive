@@ -888,6 +888,7 @@ mod tests {
     #[test]
     fn real_waits_are_recorded_with_who_ended_them() {
         use super::super::{hooks, record, span};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
         hooks::wrap_own();
         record::make_room();
@@ -924,14 +925,23 @@ mod tests {
         let other = worker.join().unwrap();
         // A contended lock.
         let held = lock.lock().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
         let second = {
             let lock = lock.clone();
+            let ready = ready.clone();
             std::thread::spawn(move || {
+                // Wait until the main thread holds the lock, then announce
+                // that this thread is about to block on it.
+                while lock.try_lock().is_ok() {}
+                ready.store(true, Ordering::SeqCst);
                 drop(lock.lock().unwrap());
                 record::thread()
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        while !ready.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
         drop(held);
         let second = second.join().unwrap();
         let data = record::end();
