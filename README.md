@@ -196,7 +196,7 @@ in the `F1` menu).
 | `-DlssFrameGen` (`-DlssFgMult 2\|3\|4`) | NVIDIA DLSS Frame Generation + Reflex (2x RTX 40+, 3x/4x MFG RTX 50+) |
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
-| `-Borderless` | Borderless fullscreen window |
+| `-Borderless` | Borderless fullscreen window at launch (`F12` toggles it at runtime) |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
 | `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |
@@ -225,6 +225,13 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+
+**Borderless at runtime:** `F12` switches the game's window to borderless fullscreen over
+the monitor it is on, and back to the style and position it had before; the title never
+sees the key. `F11` is the diagnostics build's single-frame recorder, so it is not the
+default. `VICTORY_BORDERLESS_KEY` rebinds the toggle (`f11`, `alt+enter`, `ctrl+f9`,
+`space`, ...; `off` disables it); `-Borderless` still sets the window borderless from the
+start.
 
 ---
 
