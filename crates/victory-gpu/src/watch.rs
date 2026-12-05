@@ -5731,6 +5731,9 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     crate::soft::bytes_changed(at, len);
+    // The graphics heap's twin needs the same bytes before the card reads
+    // them (`crate::heap_twin`; nothing without the twin).
+    crate::heap_twin::ours(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let last = end.div_ceil(BLOCK);

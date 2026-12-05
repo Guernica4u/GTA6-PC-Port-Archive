@@ -589,6 +589,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
+    /// When the title last submitted it (`crate::heap_twin::stamp`; 0
+    /// without the twin).
+    pub(crate) twin_seq: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -715,6 +718,7 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            twin_seq: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -1200,6 +1204,7 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let seq = crate::heap_twin::stamp();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -1217,6 +1222,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.close();
             front.submitted = true;
             let recording = front.recording.clone();
+            // When the title submitted it, for the graphics heap's twin
+            // (`crate::heap_twin`; nothing without it).
+            if seq != 0
+                && let Some(r) = &recording
+            {
+                r.twin_seq.store(seq, SeqCst);
+            }
             if let Some(r) = &recording
                 && !r.done()
             {

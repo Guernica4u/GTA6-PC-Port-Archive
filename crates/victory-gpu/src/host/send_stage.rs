@@ -94,6 +94,9 @@ pub(super) struct Job {
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
+    /// The title's submission count its lists need in the graphics heap's
+    /// twin (`crate::heap_twin::needed`; 0 without the twin).
+    pub(super) twin_needed: u64,
     /// The value signalled on the host's fence behind them.
     pub(super) value: u64,
     /// For the timeline.
@@ -260,6 +263,7 @@ fn send(host: &super::Host, job: Job) {
         preludes,
         mut lists,
         cuts,
+        twin_needed,
         value,
         #[cfg(feature = "diagnostics")]
         stamp,
@@ -308,6 +312,9 @@ fn send(host: &super::Host, job: Job) {
     stage.next("send stage: slots that waited for a texture");
     let making = std::time::Instant::now();
     crate::descriptor::make_waiting_of(made);
+    // What the CPU wrote in the twinned graphics heap, up before the lists
+    // run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without).
+    crate::heap_twin::sync(twin_needed);
     STATS[2].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
     stage.next("send stage: sending");
     let sending_began = std::time::Instant::now();

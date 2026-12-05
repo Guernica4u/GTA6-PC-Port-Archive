@@ -1145,6 +1145,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
+        // Into the graphics heap's twin too, if it holds the bytes
+        // (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without): the card
+        // reads the twin, not this memory.
+        if title_dst {
+            crate::heap_twin::wrote_through(dst as usize, len);
+        }
         return true;
     }
     // The copy failed: a source page is not there, or the destination is

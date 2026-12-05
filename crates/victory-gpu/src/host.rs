@@ -1825,6 +1825,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// When the title last submitted the list, as `crate::heap_twin` counts
+    /// (0 without the twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// Like `epoch`, but only bumped on events that can invalidate buffer
     /// refreshes (list reset, title-memory copies/runs), not texture state
     /// transitions or twins.
@@ -5130,6 +5133,7 @@ impl Host {
                 coming: Mutex::default(),
                 picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 buffer_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 use_id: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: alive,
@@ -7124,6 +7128,10 @@ impl Host {
             // The slots that waited for a texture's host copy, before the
             // lists that may read them run.
             crate::descriptor::make_waiting();
+            // What the CPU wrote in the twinned graphics heap, up before the
+            // lists run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing
+            // without).
+            crate::heap_twin::sync(crate::heap_twin::needed(runs));
             None
         };
         #[cfg(feature = "diagnostics")]
@@ -7173,6 +7181,7 @@ impl Host {
                     preludes: prelude_plans,
                     lists,
                     cuts,
+                    twin_needed: crate::heap_twin::needed(runs),
                     value: *submitted,
                     #[cfg(feature = "diagnostics")]
                     stamp,

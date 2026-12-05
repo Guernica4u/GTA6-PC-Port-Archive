@@ -721,6 +721,17 @@ impl Work for Job {
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists, Some(prep));
+        // When the title submitted them, for the graphics heap's twin (the
+        // host lists exist once the lists are translated; none without the
+        // twin, and a list with no host list yet needs every sync).
+        if crate::heap_twin::active() {
+            for (r, &l) in recordings.iter().zip(&lists) {
+                if let Some(host) = crate::list::host_list(l) {
+                    let seq = r.twin_seq.load(std::sync::atomic::Ordering::SeqCst);
+                    host.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);

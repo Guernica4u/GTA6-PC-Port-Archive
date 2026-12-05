@@ -65,6 +65,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod port_cbv;
@@ -178,6 +180,21 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+/// With `VICTORY_HEAP_TWIN=1`: the allocation type and size of the reservation
+/// `xmem` makes private memory (`None`: the heap is reserved as always;
+/// `heap_twin`).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// The title's graphics heap is private memory the kernel watches at `[at, at
+/// + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made (`heap_twin`).
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
 #[cfg(windows)]
 pub use soft::{
     Coming, SoftHooks, soft_counts, soft_pages_level, soft_told, title_memory_asking, title_memory_coming, title_memory_leaving, title_memory_soft,
