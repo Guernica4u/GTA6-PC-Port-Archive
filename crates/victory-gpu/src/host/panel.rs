@@ -756,6 +756,9 @@ impl Panel {
         size: (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        if !self.showing() {
+            return;
+        }
         if format == DXGI_FORMAT_R10G10B10A2_UNORM && super::hdr::hdr_active() {
             let mut hdr = std::mem::take(&mut self.hdr_overlay);
             let drawn = hdr.draw(host, slot, list, back, size, |ui, ui_format, held| {
