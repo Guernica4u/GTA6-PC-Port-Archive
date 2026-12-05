@@ -683,6 +683,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
     if !super::super::hw_rt()
         || !lift_on()
+        || !super::lift_this()
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
     {

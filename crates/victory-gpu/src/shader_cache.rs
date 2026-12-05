@@ -475,6 +475,10 @@ fn build() -> [u8; 32] {
         // likewise only when set.
         if victory_shader::emit::hw_rt() {
             bytes.extend_from_slice(b"VICTORY_HW_RT=1");
+            if let Some(only) = crate::hwrt::only() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_ONLY=");
+                bytes.extend_from_slice(only.join(",").as_bytes());
+            }
         }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.

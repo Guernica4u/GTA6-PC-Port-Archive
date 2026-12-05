@@ -47,7 +47,7 @@ mod rayquery;
 pub use settings::{
     PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,
     nvidia_mode, parse_nvidia_mode, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
-    set_host_rdna, set_thread_max_wave, with_pixel_mask,
+    set_host_rdna, set_thread_max_wave, with_lift, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;

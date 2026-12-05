@@ -175,8 +175,14 @@ impl Shader {
             .get_or_init(|| {
                 let mut done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container, self.mask)
+                    let lift = crate::hwrt::lift_allowed(&self.hash);
+                    victory_shader::emit::with_lift(lift, || translate(&self.container, self.mask))
                 };
+                if let Ok(t) = &done
+                    && !t.host.tlas_srvs.is_empty()
+                {
+                    tracing::info!(stage = self.stage, hash = %self.hash, structures = t.host.tlas_srvs.len(), "hwrt: ray traversal lifted to RayQuery");
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {

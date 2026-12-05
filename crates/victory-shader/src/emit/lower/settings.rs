@@ -302,6 +302,29 @@ thread_local! {
     pub(super) static PIXEL_MASK: std::cell::Cell<Option<PixelMask>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// See [`with_lift`].
+    static LIFT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Translates in `f` with ray-traversal lifting (`VICTORY_HW_RT`) on or off for
+/// this thread: the GPU side names the programs it lifts (`VICTORY_HW_RT_ONLY`).
+pub fn with_lift<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LIFT.set(self.0);
+        }
+    }
+    let _back = Back(LIFT.replace(on));
+    f()
+}
+
+/// Whether this thread's translation lifts ray traversal loops ([`with_lift`]).
+pub(super) fn lift_this() -> bool {
+    LIFT.get()
+}
+
 /// Runs `f` (a translation, on this thread) with pixel programs made for draws under the
 /// console's sample mask (`OMSetSampleMaskX`): at entry each pixel whose place in its 2x2 quad
 /// has its bit clear in the dword the host sets ([`super::super::shader::USER_PIXEL_MASK`]) is

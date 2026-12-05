@@ -32,6 +32,24 @@ pub fn requested() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_HW_RT_ONLY=<hash>[,<hash>..]`: only these programs (16 hex digits,
+/// as the log names them) have their ray traversal lifted; the rest keep the
+/// software walk. Unset: every program. For finding the program a fault is in.
+/// The shader cache keys on it.
+pub(crate) fn only() -> Option<&'static [String]> {
+    static LIST: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let v = std::env::var("VICTORY_HW_RT_ONLY").ok()?;
+        Some(v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+    })
+    .as_deref()
+}
+
+/// Whether program `hash` has its ray traversal lifted ([`only`]).
+pub(crate) fn lift_allowed(hash: &str) -> bool {
+    only().is_none_or(|l| l.iter().any(|h| h.eq_ignore_ascii_case(hash)))
+}
+
 /// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled
 /// (on by default when `VICTORY_HW_RT=1`; set `VICTORY_HW_RT_REFIT=0` to
 /// force full BLAS rebuilds).

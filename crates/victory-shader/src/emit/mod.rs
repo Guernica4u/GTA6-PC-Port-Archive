@@ -140,7 +140,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::{PixelMask, with_pixel_mask};
+pub use lower::{PixelMask, with_lift, with_pixel_mask};
 pub use shader::{USER_PIXEL_MASK, quad_pixels, quad_place};
 
 /// Output row used for SV_Position by the stage preceding a masked pixel shader.
