@@ -13,8 +13,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow};
+use windows::Win32::Foundation::{HWND, LUID, POINT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+};
 
 use super::{Host, HostList, transition};
 
@@ -39,19 +41,31 @@ pub(crate) fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// [`paper_white`] as `f32` bits (0: not asked yet).
+static PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
+
 /// How bright SDR content (the game's interface, the overlay) is shown on
-/// an HDR output, in nits (`VICTORY_HDR_PAPER_WHITE`, 80 to 500, default
-/// 203 as ITU-R BT.2408 gives it).
+/// an HDR output, in nits: Windows' SDR content brightness of the window's
+/// display, kept up to date by [`watch_display`]; where Windows does not say,
+/// 203 as ITU-R BT.2408 gives it.
 pub(crate) fn paper_white() -> f32 {
-    static NITS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("VICTORY_HDR_PAPER_WHITE")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(203.0)
-            .clamp(80.0, 500.0)
-    })
+    match PAPER_WHITE.load(Ordering::Relaxed) {
+        0 => 203.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// Asks Windows' SDR content brightness of `monitor` for [`paper_white`].
+fn follow_paper_white(monitor: HMONITOR) {
+    let nits = sdr_white_level(monitor).and_then(white_level_nits).unwrap_or(203.0);
+    if PAPER_WHITE.swap(nits.to_bits(), Ordering::Relaxed) != nits.to_bits() {
+        tracing::info!(nits, "HDR: paper white (Windows' SDR content brightness of the display)");
+    }
+}
+
+/// Nits of Windows' SDR white level, where 1000 is 80 nits.
+fn white_level_nits(level: u32) -> Option<f32> {
+    (level > 0).then(|| (level as f32 * 0.08).clamp(80.0, 500.0))
 }
 
 /// The colour space of the scene plane of the title's last PresentX
@@ -106,6 +120,9 @@ pub(crate) fn hdr_display_info() -> Option<[f32; 3]> {
         .and_then(|factory| display_info(&factory, window_monitor()));
     *display = Some(info);
     drop(display);
+    if info.is_some() {
+        follow_paper_white(window_monitor());
+    }
     watch_display(info);
     info
 }
@@ -138,7 +155,8 @@ fn display_info(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<[f32; 3]> 
 /// switched or the display changed (the factory is no longer current: DXGI
 /// keeps what it first saw of the outputs) or the window moved to another
 /// display, and then asks again ([`display_info`]). `first` is what was found
-/// before it. Each look is a flag and a window query; the frame never waits.
+/// before it. With the display in HDR it also asks its SDR content brightness
+/// ([`follow_paper_white`]), which changes neither. The frame never waits.
 fn watch_display(first: Option<[f32; 3]>) {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::Relaxed) {
@@ -150,22 +168,24 @@ fn watch_display(first: Option<[f32; 3]>) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let monitor = window_monitor();
-            if let Some((factory, on)) = &seen
+            let same = seen.as_ref().is_some_and(|(factory, on)| {
                 // SAFETY: our own factory.
-                && unsafe { factory.IsCurrent() }.as_bool()
-                && *on == monitor.0 as usize
-            {
-                continue;
+                unsafe { factory.IsCurrent() }.as_bool() && *on == monitor.0 as usize
+            });
+            if !same {
+                // SAFETY: as in `hdr_display_info`.
+                let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { continue };
+                let found = display_info(&factory, monitor);
+                if found != info {
+                    tracing::info!(before = ?info, now = ?found, "HDR: the display changed (Windows HDR switched or the window moved)");
+                    info = found;
+                    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                }
+                seen = Some((factory, monitor.0 as usize));
             }
-            // SAFETY: as in `hdr_display_info`.
-            let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { continue };
-            let found = display_info(&factory, monitor);
-            if found != info {
-                tracing::info!(before = ?info, now = ?found, "HDR: the display changed (Windows HDR switched or the window moved)");
-                info = found;
-                *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+            if info.is_some() {
+                follow_paper_white(monitor);
             }
-            seen = Some((factory, monitor.0 as usize));
         }
     });
     if let Err(e) = watched {
@@ -279,43 +299,66 @@ fn ask_display_hdr() -> DisplayHdr {
     // SAFETY: a plain factory for asking about displays.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return DisplayHdr::Unknown };
     let Some(desc) = output_desc(&factory, window_monitor()) else { return DisplayHdr::Unknown };
-    let name = |n: &[u16]| n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())].to_vec();
-    let wanted = name(&desc.DeviceName);
-    let (mut paths, mut modes) = (0u32, 0u32);
-    // SAFETY: counts into our own integers.
-    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.is_err() {
+    let Some((adapter, id)) = display_target(&desc.DeviceName) else { return DisplayHdr::Unknown };
+    let mut colour = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    colour.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    colour.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+    colour.header.adapterId = adapter;
+    colour.header.id = id;
+    // SAFETY: a request of its own size.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut colour.header) } != 0 {
         return DisplayHdr::Unknown;
     }
+    // SAFETY: the union's only member.
+    let bits = unsafe { colour.Anonymous.Anonymous._bitfield };
+    advanced_colour(bits, desc.MaxLuminance)
+}
+
+/// Windows' SDR white level of `monitor` (`DisplayConfigGetDeviceInfo`,
+/// live): the SDR content brightness slider, where 1000 is 80 nits.
+fn sdr_white_level(monitor: HMONITOR) -> Option<u32> {
+    use windows::Win32::Devices::Display::*;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: a structure of the size it says.
+    if !unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        return None;
+    }
+    let (adapter, id) = display_target(&info.szDevice)?;
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+    white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+    white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+    white.header.adapterId = adapter;
+    white.header.id = id;
+    // SAFETY: a request of its own size.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0).then_some(white.SDRWhiteLevel)
+}
+
+/// The display config target (adapter, id) of the active display with GDI
+/// name `device` (`\\.\DISPLAY1`).
+fn display_target(device: &[u16]) -> Option<(LUID, u32)> {
+    use windows::Win32::Devices::Display::*;
+    let name = |n: &[u16]| n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())].to_vec();
+    let wanted = name(device);
+    let (mut paths, mut modes) = (0u32, 0u32);
+    // SAFETY: counts into our own integers.
+    unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.ok().ok()?;
     let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
     let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
     // SAFETY: arrays of the sizes asked for, and their lengths.
-    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) }.is_err() {
-        return DisplayHdr::Unknown;
-    }
-    for p in &path[..paths as usize] {
+    unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths, path.as_mut_ptr(), &mut modes, mode.as_mut_ptr(), None) }
+        .ok()
+        .ok()?;
+    path[..paths as usize].iter().find_map(|p| {
         let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
         source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
         source.header.adapterId = p.sourceInfo.adapterId;
         source.header.id = p.sourceInfo.id;
         // SAFETY: a request of its own size.
-        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 || name(&source.viewGdiDeviceName) != wanted {
-            continue;
-        }
-        let mut colour = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
-        colour.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-        colour.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
-        colour.header.adapterId = p.targetInfo.adapterId;
-        colour.header.id = p.targetInfo.id;
-        // SAFETY: as above.
-        if unsafe { DisplayConfigGetDeviceInfo(&mut colour.header) } != 0 {
-            return DisplayHdr::Unknown;
-        }
-        // SAFETY: the union's only member.
-        let bits = unsafe { colour.Anonymous.Anonymous._bitfield };
-        return advanced_colour(bits, desc.MaxLuminance);
-    }
-    DisplayHdr::Unknown
+        let found = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0 && name(&source.viewGdiDeviceName) == wanted;
+        found.then_some((p.targetInfo.adapterId, p.targetInfo.id))
+    })
 }
 
 /// [`DisplayHdr`] from the advanced colour bits: bit 0 supported, 1
@@ -659,6 +702,15 @@ mod tests {
         assert!(asked(Some(""), Some("1")));
         assert!(!asked(None, Some("0")));
         assert!(!asked(None, None));
+    }
+
+    #[test]
+    fn the_windows_white_level_is_80_nits_a_thousand() {
+        assert_eq!(white_level_nits(1000), Some(80.0));
+        assert_eq!(white_level_nits(2500), Some(200.0));
+        assert_eq!(white_level_nits(6000), Some(480.0));
+        assert_eq!(white_level_nits(9000), Some(500.0));
+        assert_eq!(white_level_nits(0), None);
     }
 
     #[test]

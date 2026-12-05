@@ -30,8 +30,8 @@
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
-# -Hdr          HDR10 output (VICTORY_HDR=1) when Windows HDR is on for the display; the interface at paper white
-#               (VICTORY_HDR_PAPER_WHITE, default 203 nits). Without -Hdr, what the menu chose last.
+# -Hdr          HDR10 output (VICTORY_HDR=1) when Windows HDR is on for the display; the interface at Windows'
+#               SDR content brightness for the display. Without -Hdr, what the menu chose last.
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
