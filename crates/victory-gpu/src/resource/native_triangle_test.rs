@@ -289,6 +289,10 @@ fn phase8_thin_translation_baseline() {
         ),
         S_OK
     );
+    let mut heap_other = null;
+    assert_eq!(crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &crate::object::IUNKNOWN, &mut heap_other), S_OK);
+    let mut pipeline_other = null;
+    assert_eq!(crate::device::native_graphics(desc.as_ptr() as usize, 124, &crate::object::IUNKNOWN, &mut pipeline_other), S_OK);
     let mut allocator = null;
     assert_eq!(
         crate::list::create_allocator(null, 0, &crate::object::IUNKNOWN, &mut allocator),
@@ -296,6 +300,7 @@ fn phase8_thin_translation_baseline() {
     );
     let workers = std::thread::available_parallelism().unwrap().get().min(10);
     for draws in [256u32, 1500, 4096] {
+        let mut split_samples = 0;
         let mut totals = Vec::new();
         let mut tails = Vec::new();
         let mut submits = Vec::new();
@@ -310,6 +315,11 @@ fn phase8_thin_translation_baseline() {
                 ),
                 S_OK
             );
+            let mut resource_other = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 4, null.cast(), &RESOURCE_IIDS[0], &mut resource_other), S_OK);
+            let mut other_slot = [0u64; 16];
+            let other_handle = other_slot.as_mut_ptr() as u64;
+            crate::descriptor::create_rtv(null, resource_other, null.cast(), other_handle);
             let mut descriptor_slot = [0u64; 16];
             let handle = descriptor_slot.as_mut_ptr() as u64;
             crate::descriptor::create_rtv(null, resource, null.cast(), handle);
@@ -322,6 +332,7 @@ fn phase8_thin_translation_baseline() {
             );
             let heaps = slot::<extern "system" fn(This, u32, *const This)>(title, 32 * 8);
             let targets = slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(title, 50 * 8);
+            let set_pipeline = slot::<extern "system" fn(This, This)>(title, 25 * 8);
             let topology = slot::<extern "system" fn(This, u32)>(title, 20 * 8);
             let viewports = slot::<extern "system" fn(This, u32, *const D3D12_VIEWPORT)>(title, 21 * 8);
             let scissors = slot::<extern "system" fn(This, u32, *const RECT)>(title, 22 * 8);
@@ -339,9 +350,24 @@ fn phase8_thin_translation_baseline() {
             heaps(title, 1, &heap);
             targets(title, 1, &handle, 0, null.cast());
             clear(title, handle, &[0.0; 4], 0, null.cast());
+            clear(title, other_handle, &[0.0; 4], 0, null.cast());
             for n in 0..draws {
+                if n % 32 == 0 {
+                    let other = n % 64 == 32;
+                    let selected_heap = if other { heap_other } else { heap };
+                    let selected_target = if other { other_handle } else { handle };
+                    heaps(title, 1, &selected_heap);
+                    set_pipeline(title, if other { pipeline_other } else { pipeline });
+                    targets(title, 1, &selected_target, 0, null.cast());
+                }
                 if n == draws * 2 / 3 {
                     clear(title, handle, &[0.0; 4], 0, null.cast());
+                    clear(title, other_handle, &[0.0; 4], 0, null.cast());
+                    // Ensure both target resources receive a final draw after the clear.
+                    targets(title, 1, &handle, 0, null.cast());
+                    scissors(title, 1, &left);
+                    draw(title, 3, 1, 0, 0);
+                    targets(title, 1, &other_handle, 0, null.cast());
                 }
                 topology(title, 4);
                 viewports(title, 1, &viewport);
@@ -351,12 +377,14 @@ fn phase8_thin_translation_baseline() {
                 draw(title, 3, 1, 0, 0);
             }
             let recordings = crate::list::thin::submitted(&[title]);
-            assert_eq!(recordings.len(), 1);
+            assert!((1..=2).contains(&recordings.len()));
+            split_samples += usize::from(recordings.len() > 1);
             let submitted = std::time::Instant::now();
-            recordings[0].wait();
+            recordings.iter().for_each(|recording| recording.wait());
             let translated = std::time::Instant::now();
-            assert_eq!(crate::draw::drawn() - before, u64::from(draws));
-            let parts = crate::list::detach_parts(&[recordings[0].back()]);
+            assert_eq!(crate::draw::drawn() - before, u64::from(draws) + 1);
+            let backs: Vec<_> = recordings.iter().map(|recording| recording.back()).collect();
+            let parts = crate::list::detach_parts(&backs);
             assert!(!parts.is_empty());
             let mut part_count = 0;
             let gpu_start = std::time::Instant::now();
@@ -369,10 +397,11 @@ fn phase8_thin_translation_baseline() {
                 crate::list::recycle(lists, &order);
             }
             let gpu_elapsed = gpu_start.elapsed();
+            for read_resource in [resource, resource_other] {
             let readback = host.read_back_buffer(1024).unwrap();
             let copy = host.new_list().unwrap();
-            let target = host_resource(resource).unwrap();
-            if let Some((texture, before)) = copy.transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32) {
+            let target = host_resource(read_resource).unwrap();
+            if let Some((texture, before)) = copy.transition(read_resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32) {
                 // SAFETY: the list tracks the preceding texture state.
                 unsafe {
                     copy.list.ResourceBarrier(&[crate::host::transition(
@@ -423,9 +452,11 @@ fn phase8_thin_translation_baseline() {
                 readback.Unmap(0, None);
             }
             drop(copy);
+            }
             drop(recordings);
             assert_eq!(slot::<Release>(title, 0x10)(title), 0);
             assert_eq!(slot::<Release>(resource, 0x10)(resource), 0);
+            assert_eq!(slot::<Release>(resource_other, 0x10)(resource_other), 0);
             if pass >= 2 {
                 let total = translated.duration_since(start).as_nanos();
                 let tail = translated.duration_since(submitted).as_nanos();
@@ -443,11 +474,11 @@ fn phase8_thin_translation_baseline() {
             (samples[3] + samples[4]) / 2
         };
         println!(
-            "PHASE8_THIN_BASELINE draws={draws} samples=8 workers={workers} total_median_ns={} tail_median_ns={} submit_median_ns={} oracle=exact",
+            "PHASE8_THIN_BASELINE draws={draws} samples=8 workers={workers} splits={split_samples} total_median_ns={} tail_median_ns={} submit_median_ns={} oracle=exact",
             median(&mut totals), median(&mut tails), median(&mut submits)
         );
     }
-    for object in [allocator, heap, pipeline] {
+    for object in [allocator, heap, heap_other, pipeline, pipeline_other] {
         assert_eq!(slot::<Release>(object, 0x10)(object), 0);
     }
 }
