@@ -3324,6 +3324,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "native Windows write-watch kernel timing"]
+    fn write_watch_reservation_native_benchmark() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Reserve an address window, then create two independent watched
+        // allocations with an unmapped gap. No title assets or device needed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE,
+            windows_sys::Win32::System::Memory::PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        for offset in [0, 4 * PAGE] {
+            let got = unsafe { VirtualAlloc((at + offset) as *const _, 2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+            assert_eq!(got, at + offset);
+        }
+        let first = at / PAGE;
+        let hints = BTreeMap::from([(first, first + 2), (first + 4, first + 6)]);
+        let pieces = [(first, first + 1), (first + 1, first + 2),
+                      (first + 4, first + 5), (first + 5, first + 6)];
+        let expected = vec![(first, 1u16), (first + 1, 1), (first + 4, 1), (first + 5, 1)];
+        let _hold = Asking::hold(first, first + 6);
+        let mut samples = [Vec::new(), Vec::new()];
+        for block in 0..8 {
+            let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+            for arm in order {
+                let mut elapsed = 0u128;
+                for _ in 0..32 {
+                    for &(page, _) in &expected {
+                        // SAFETY: committed pages owned by this test.
+                        unsafe { ((page * PAGE) as *mut u8).write_volatile(1) };
+                    }
+                    let mut asked = Vec::new();
+                    let mut written = Vec::new();
+                    let mut queries = 0;
+                    let mut query = |first, last| {
+                        queries += 1;
+                        kernel_written(first, last)
+                    };
+                    let mut hint = |pieces: &[(usize, usize)]| {
+                        if arm == 1 { watch_reservation_cut(pieces, &hints) } else { None }
+                    };
+                    let started = std::time::Instant::now();
+                    ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+                    elapsed += started.elapsed().as_nanos();
+                    assert_eq!(asked, [(first, first + 2), (first + 4, first + 6)]);
+                    assert_eq!(written, expected);
+                    assert_eq!(queries, if arm == 0 { 3 } else { 2 });
+                }
+                samples[arm].push(elapsed);
+            }
+        }
+        for offset in [0, 4 * PAGE] {
+            assert_ne!(unsafe { VirtualFree((at + offset) as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+        eprintln!("WRITE_WATCH_NATIVE_BENCH kernel_queries=3 -> 2 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
+    }
+
+    #[test]
     #[ignore = "synthetic reservation planner benchmark; not kernel timing"]
     fn write_watch_reservation_hint_benchmark() {
         let mut samples = [Vec::new(), Vec::new()];
