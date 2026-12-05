@@ -203,6 +203,9 @@ impl Hook {
 /// # Safety
 /// `at` is an aligned word of mapped memory.
 unsafe fn swap(at: *mut usize, value: usize) -> Option<usize> {
+    // Slots share pages: one swap's restore must not land in another's write.
+    static PROTECT: Mutex<()> = Mutex::new(());
+    let _protect = PROTECT.lock().unwrap_or_else(|e| e.into_inner());
     let size = size_of::<usize>();
     // SAFETY: a plain-data struct, all zeros.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
