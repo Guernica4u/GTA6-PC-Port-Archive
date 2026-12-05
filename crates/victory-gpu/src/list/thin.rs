@@ -40,6 +40,16 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
+const SPLIT_MIN_CHUNKS: usize = 8;
+const SPLIT_MAX_CHECKPOINT_WORDS: usize = 4096;
+
+fn split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1")
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    })
+}
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -60,6 +70,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    split: Option<SplitPlan>,
+    later: Option<Arc<Recording>>,
 }
 
 impl Drop for Front {
@@ -76,7 +88,12 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            if let Some(later) = &self.later {
+                later.abandoned.store(true, Release);
+            }
         }
+        self.later = None;
+        self.split = None;
         self.words.clear();
     }
 
@@ -86,6 +103,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.split = (kind == 0 && split_on()).then(SplitPlan::default);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -140,9 +158,13 @@ impl Front {
             .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
+        let checkpoint = self.split.as_ref().and_then(SplitPlan::checkpoint);
+        if self.split.as_mut().is_some_and(|plan| !plan.follow(&words)) {
+            self.split = None;
+        }
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back(Chunk { words, checkpoint });
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -158,7 +180,118 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+        if self.split.take().is_some() {
+            self.try_split_closed();
+        }
     }
+
+    /// Only split queued, complete recordings. No synchronous external call
+    /// can observe a different back list; the submission preserves both parts.
+    fn try_split_closed(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        let later = {
+            let mut inner = held(&recording.inner);
+            if !inner.scheduled || inner.waiting_for_back || inner.closed
+                || inner.chunks.len() < SPLIT_MIN_CHUNKS
+            {
+                return;
+            }
+            let at = inner.chunks.len() / 2;
+            if inner.chunks[at].checkpoint.is_none() {
+                return;
+            }
+            let mut chunks = inner.chunks.split_off(at);
+            let first = chunks.front_mut().expect("nonempty suffix");
+            let mut prefix = first.checkpoint.take().expect("checkpoint");
+            prefix.append(&mut first.words);
+            first.words = prefix;
+            // Every original word goes to exactly one worker. The prefix
+            // consists exclusively of copied title state-setting calls.
+            inner.chunks.push_back(Chunk { words: vec![CLOSE], checkpoint: None });
+            let later = Arc::new(Recording::new(recording.kind));
+            {
+                let mut next = held(&later.inner);
+                next.chunks = chunks;
+                next.scheduled = true;
+            }
+            later
+        };
+        self.later = Some(later.clone());
+        held(&READY).push_back(later);
+        WORK.notify_one();
+    }
+}
+
+/// A bounded checkpoint of the title state, not the host's caches or slots.
+/// Full replacements supersede older calls; partial root/vertex writes retain
+/// their order. The opt-in first stage refuses any unclassified operation.
+#[derive(Default)]
+struct SplitPlan {
+    state: Vec<Vec<u64>>,
+}
+
+impl SplitPlan {
+    fn checkpoint(&self) -> Option<Vec<u64>> {
+        (!self.state.is_empty()).then(|| self.state.concat())
+    }
+
+    fn follow(&mut self, stream: &[u64]) -> bool {
+        let mut i = 0;
+        while i < stream.len() {
+            let op = stream[i] & 0xffff;
+            let len = (stream[i] >> 16) as usize;
+            let Some(end) = i.checked_add(1).and_then(|i| i.checked_add(len)) else {
+                return false;
+            };
+            let Some(words) = stream.get(i..end) else { return false };
+            i = end;
+            if op == RESET {
+                if !self.state.is_empty() || len != 1 {
+                    return false;
+                }
+                self.state.push(words.to_vec());
+                continue;
+            }
+            // Only ordinary direct graphics draws and clears initially.
+            // In particular, do not split uploads, indirect/compute, copies,
+            // sync, waits or barriers whose translation has additional effects.
+            if op == CLOSE || op == CLEAR_RTV || op == CLEAR_DSV
+                || op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64
+            {
+                continue;
+            }
+            let replace = matches!(
+                op, VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | INDEX_BUFFER | TARGETS
+            ) || [
+                Plain::SET_PIPELINE as u64,
+                Plain::TOPOLOGY as u64,
+                Plain::STENCIL_REF as u64,
+                Plain::DEPTH_BOUNDS as u64,
+            ].contains(&op);
+            let partial = matches!(op, COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | VERTEX_BUFFERS)
+                || [
+                    Plain::COMPUTE_TABLE as u64, Plain::GRAPHICS_TABLE as u64,
+                    Plain::COMPUTE_CONSTANT as u64, Plain::GRAPHICS_CONSTANT as u64,
+                    Plain::COMPUTE_VIEW as u64, Plain::GRAPHICS_VIEW as u64,
+                ].contains(&op);
+            if !replace && !partial {
+                return false;
+            }
+            if replace {
+                self.state.retain(|old| old[0] & 0xffff != op);
+            }
+            self.state.push(words.to_vec());
+            if self.state.iter().map(Vec::len).sum::<usize>() > SPLIT_MAX_CHECKPOINT_WORDS {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Chunk {
+    words: Vec<u64>,
+    checkpoint: Option<Vec<u64>>,
 }
 
 /// Streams' memory to use again.
@@ -191,7 +324,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<Chunk>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -247,7 +380,7 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk.words, inner.back as This)
             };
             let began = crate::clock::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
@@ -276,6 +409,7 @@ impl Drop for Recording {
             inner
                 .chunks
                 .drain(..)
+                .map(|chunk| chunk.words)
                 .chain(std::mem::take(&mut inner.kept))
                 .collect(),
         );
@@ -362,17 +496,19 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            front.recording.clone()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for &list in lists {
+        if list.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let front = unsafe { &mut (*list.cast_mut().cast::<List>()).thin };
+        front.close();
+        front.submitted = true;
+        out.extend(front.recording.iter().cloned());
+        out.extend(front.later.iter().cloned());
+    }
+    out.into()
 }
 
 /// For the frame-rate line.
@@ -415,6 +551,8 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
+    // External recording must retain one back list and its exact state.
+    front.split = None;
     front.hand_over();
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
@@ -1035,6 +1173,44 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_checkpoint_keeps_last_full_binding_and_partial_order() {
+        let mut plan = SplitPlan::default();
+        let cmd = |op, args: &[u64]| {
+            let mut out = vec![op | ((args.len() as u64) << 16)];
+            out.extend_from_slice(args);
+            out
+        };
+        let reset = cmd(RESET, &[1]);
+        let old = cmd(Plain::SET_PIPELINE as u64, &[2]);
+        let a = cmd(Plain::GRAPHICS_CONSTANT as u64, &[0, 7, 0]);
+        let b = cmd(Plain::GRAPHICS_CONSTANT as u64, &[0, 8, 1]);
+        let new = cmd(Plain::SET_PIPELINE as u64, &[3]);
+        let draw = cmd(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(plan.follow(&[reset.clone(), old, a.clone(), draw, b.clone(), new.clone()].concat()));
+        assert_eq!(plan.checkpoint().unwrap(), [reset, a, b, new].concat());
+        assert!(!plan.follow(&cmd(Plain::WAIT_VALUE as u64, &[0, 0, 0])));
+        assert!(!plan.follow(&cmd(UPLOAD, &[1])));
+    }
+
+    #[test]
+    fn split_checkpoint_refuses_unbounded_partial_state_and_unknown_words() {
+        let mut plan = SplitPlan::default();
+        assert!(plan.follow(&[RESET | (1 << 16), 0]));
+        let command = [Plain::GRAPHICS_CONSTANT as u64 | (3 << 16), 0, 1, 0];
+        let mut accepted = true;
+        for _ in 0..SPLIT_MAX_CHECKPOINT_WORDS {
+            if !plan.follow(&command) {
+                accepted = false;
+                break;
+            }
+        }
+        assert!(!accepted);
+        let mut plan = SplitPlan::default();
+        assert!(!plan.follow(&[0xffff]));
+        assert!(!plan.follow(&[RESET | (1 << 16)]));
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
