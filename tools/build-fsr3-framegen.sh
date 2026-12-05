@@ -3,6 +3,11 @@
 # for AMD's (crates/victory-gpu/src/framegen/edge.rs), from the FidelityFX
 # SDK source setup.sh fetches:
 #   fg-edge/interpolation.dxil  the screen-edge fade (patches/fsr3-edge-fade.patch)
+#   fg-vehicle/                 the player-vehicle correction
+#                               (patches/fsr3-vehicle-mask.patch, on top of the
+#                               edge fade), with or without the edge fade, and the
+#                               passes that mark the vehicle
+#                               (tools/fsr3-vehicle-mask.hlsl)
 # usage: build-fsr3-framegen.sh <dxc> <fidelityfx-sdk> <output-directory>
 set -euo pipefail
 
@@ -43,6 +48,19 @@ pass() {
 mkdir -p "$work/out/fg-edge"
 patched edge fsr3-edge-fade
 pass edge fg-edge/interpolation.dxil pass
+
+mkdir -p "$work/out/fg-vehicle"
+patched vehicle fsr3-edge-fade fsr3-vehicle-mask
+pass vehicle fg-vehicle/interpolation.dxil pass
+pass vehicle fg-vehicle/interpolation-no-edge.dxil pass -DVICTORY_NO_EDGE_FADE=1
+# The disocclusion pass compares depths by the depth's direction: one of
+# each, the generator's flags pick one.
+pass vehicle fg-vehicle/disocclusion.dxil disocclusion_mask_pass
+pass vehicle fg-vehicle/disocclusion-inverted.dxil disocclusion_mask_pass -DFFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1
+# Their root signature stays in: the host makes it from the bytecode.
+for entry in Nearest:vehicle-nearest Mark:vehicle-mask Rows:vehicle-rows Columns:vehicle-columns Field:vehicle-field; do
+  "$dxc" -T cs_6_0 -E "CS${entry%%:*}" -O3 -HV 2018 -Fo "$work/out/fg-vehicle/${entry#*:}.dxil" "$root/tools/fsr3-vehicle-mask.hlsl"
+done
 
 for f in "$work"/out/*/*.dxil; do
   if [[ $(head -c 4 "$f") != DXBC ]]; then

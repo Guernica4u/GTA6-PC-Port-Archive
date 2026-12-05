@@ -294,7 +294,7 @@ fsr3_sdk() {
 }
 
 # The patched frame-generation passes victory-gpu swaps in for AMD's
-# (VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE).
+# (VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE, VICTORY_FIDELITYFX_FRAMEGEN_FIX_VEHICLE).
 fsr3_framegen() {
   local dxc=$deps/dxc-linux/bin/dxc stamp_file=$deps/fsr4/fg-passes.stamp
   local stamp="${DXC_LINUX[1]} $FSR3_SDK_REVISION $(cat "$root"/patches/fsr3-*.patch "$root"/tools/*fsr3* | sha256sum)"

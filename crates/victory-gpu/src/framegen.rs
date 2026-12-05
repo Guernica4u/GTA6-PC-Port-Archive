@@ -38,6 +38,7 @@ use crate::resource::HostTexture;
 pub(crate) mod camera;
 pub(crate) mod edge;
 mod slot;
+mod vehicle;
 pub(crate) use slot::Trigger;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -54,6 +55,7 @@ const OVERRIDE_VERSION: u64 = 5;
 const PROVIDER_VERSION: u64 = 6;
 const CREATE: u64 = 0x20001;
 const CONFIGURE: u64 = 0x20002;
+const REGISTER_DISTORTION: u64 = 0x20008;
 const DISPATCH: u64 = 0x20003;
 const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
@@ -167,6 +169,14 @@ struct Configure {
     id: u64,
 }
 
+/// ffxConfigureDescFrameGenerationRegisterDistortionFieldResource, chained
+/// to a configure: the generator forgets it at the next configure.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
 #[repr(C)]
 struct Prepare {
     header: Header,
@@ -231,6 +241,8 @@ const _: () = {
     assert!(size_of::<Configure>() == 144);
     assert!(offset_of!(Configure, enabled) == 56);
     assert!(offset_of!(Configure, id) == 136);
+    assert!(size_of::<RegisterDistortion>() == 64);
+    assert!(offset_of!(RegisterDistortion, resource) == 16);
     assert!(size_of::<Prepare>() == 232);
     assert!(offset_of!(Prepare, depth) == 88);
     assert!(offset_of!(Prepare, motion) == 136);
@@ -799,6 +811,10 @@ pub(crate) struct Presentation {
     ui_texture: Option<ID3D12Resource>,
     retry_after: Option<Instant>,
     ml_configured: bool,
+    /// The generator's passes are the player-vehicle ones ([`edge::create`]).
+    vehicle_on: bool,
+    /// Its mark pass, made at the first frame that needs it.
+    vehicle: Option<vehicle::Vehicle>,
 }
 
 impl Presentation {
@@ -881,6 +897,8 @@ impl Presentation {
                 ui_texture: None,
                 retry_after: None,
                 ml_configured: false,
+                vehicle_on: false,
+                vehicle: None,
             },
         ))
     }
@@ -1095,7 +1113,26 @@ impl Presentation {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
         }
-        let code = g.context.configure(&mut self.config(chain, true, rect));
+        let vehicle = if self.vehicle_on {
+            Self::vehicle_mark(
+                &mut self.vehicle,
+                &mut self.vehicle_on,
+                device,
+                list,
+                &input,
+            )
+        } else {
+            None
+        };
+        let mut config = self.config(chain, true, rect);
+        let mut distortion = vehicle.map(|resource| RegisterDistortion {
+            header: header(REGISTER_DISTORTION),
+            resource,
+        });
+        if let Some(d) = &mut distortion {
+            config.header.next = &mut d.header;
+        }
+        let code = g.context.configure(&mut config);
         if ml_active() && !self.ml_configured {
             if code != OK {
                 ml_unavailable(&format!(
@@ -1197,6 +1234,53 @@ impl Presentation {
         true
     }
 
+    /// Records the player-vehicle mark of `input` into `list`, which reads its
+    /// depth and motion already: the distortion field to register.
+    fn vehicle_mark(
+        vehicle: &mut Option<vehicle::Vehicle>,
+        vehicle_on: &mut bool,
+        device: &ID3D12Device,
+        list: &HostList,
+        input: &Inputs,
+    ) -> Option<Resource> {
+        let render = input.frame.render;
+        if vehicle.as_ref().is_some_and(|c| c.size() != render) {
+            // Its marks may still be read by queued presents.
+            crate::host::settle_for_present();
+            *vehicle = None;
+        }
+        if vehicle.is_none() {
+            let made = edge::vehicle_mask_shaders()
+                .ok_or_else(|| "no vehicle-mask shaders".to_string())
+                .and_then(|shaders| vehicle::Vehicle::new(device, shaders, render));
+            match made {
+                Ok(c) => *vehicle = Some(c),
+                Err(why) => {
+                    tracing::warn!(
+                        "FidelityFX frame generation: player-vehicle correction off ({why})"
+                    );
+                    *vehicle_on = false;
+                    return None;
+                }
+            }
+        }
+        let mark = vehicle.as_mut()?.record(
+            device,
+            list,
+            &input.depth,
+            &input.motion,
+            input.frame.motion_scale,
+            input.frame.flags & DEPTH_INVERTED != 0,
+        );
+        if mark.is_none() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("FidelityFX frame generation: the upscale's depth has no stencil or its motion an unknown format; no player-vehicle correction")
+            });
+        }
+        mark
+    }
+
     /// The inputs the last [`Presentation::prepare`] recorded, for the
     /// caller to hold until that list has run.
     pub(crate) fn take_held(&mut self) -> Option<Inputs> {
@@ -1221,6 +1305,9 @@ impl Presentation {
         self.key = Some(key);
         self.retry_after = None;
         self.ml_configured = false;
+        self.vehicle_on = false;
+        // Settled above: no present still reads its marks.
+        self.vehicle = None;
         self.next_id = 0;
         self.continuous = 0;
         self.logged = false;
@@ -1266,15 +1353,18 @@ impl Presentation {
             max_render: render,
             format: RGBA8_UNORM,
         };
-        // The screen-edge fade is for the built-in FSR 3.1 generator only:
-        // the driver's ML one has no such band.
-        let made = if ml.is_none() {
-            edge::create(|| Context::create(self.api, &mut args.header))
+        // The edge fade and the player-vehicle correction are for the built-in
+        // FSR 3.1 generator only: the driver's ML one has neither artifact.
+        let (made, vehicle_on) = if ml.is_none() {
+            edge::create(flags & DEPTH_INVERTED != 0, || {
+                Context::create(self.api, &mut args.header)
+            })
         } else {
-            Context::create(self.api, &mut args.header)
+            (Context::create(self.api, &mut args.header), false)
         };
         match made {
             Ok(context) => {
+                self.vehicle_on = vehicle_on;
                 let provider = context.provider();
                 tracing::info!(
                     provider,
@@ -1561,6 +1651,8 @@ impl Presentation {
             ui_texture: None,
             retry_after: None,
             ml_configured: false,
+            vehicle_on: false,
+            vehicle: None,
         })
     }
 

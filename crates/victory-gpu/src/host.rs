@@ -822,7 +822,8 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
         // Also before anything is made with it, and after the recorder, which
-        // then keeps it (`VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE`).
+        // then keeps it (`VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE`,
+        // `VICTORY_FIDELITYFX_FRAMEGEN_FIX_VEHICLE`).
         crate::framegen::edge::install(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,

@@ -70,6 +70,13 @@ VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 # label: Frame generation edge fade
 VICTORY_FIDELITYFX_FRAMEGEN_FIX_EDGE=
 
+# With FSR 3.1 frame generation (not ML): generated frames show the real one
+# on the player's vehicle and the road around it, so its tail doesn't smear
+# across the road. On when ./setup.sh fsr4 built the shaders; 0 turns it off.
+# choices: 0
+# label: Frame generation vehicle fix
+VICTORY_FIDELITYFX_FRAMEGEN_FIX_VEHICLE=
+
 # Separate 4K HUD plane, including with host FSR.
 # choices: 3840x2160
 # label: Separate 4K HUD

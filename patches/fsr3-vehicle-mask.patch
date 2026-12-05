@@ -1,0 +1,227 @@
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+index 7e1f044..6affe1e 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
+@@ -82,6 +82,11 @@ void updateInPaintingWeight(inout FfxFloat32 fInPaintingWeight, FfxFloat32 fFact
+ 
+ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fOffsetPx)
+ {
++#if defined(VICTORY_NO_EDGE_FADE)
++    // The player-vehicle correction alone: no fade, so every path the edge
++    // fade added takes AMD's colour as it was.
++    return 0.0f;
++#else
+     // The nearer of the two opposite warps is |offset| closer to either edge.
+     // Cap the 12-display-pixel feather by displacement so a static border is unchanged.
+     const FfxFloat32x2 fMotionPx = abs(fOffsetPx);
+@@ -89,6 +94,23 @@ FfxFloat32 ComputeGenerationEdgeFade(FfxFloat32x2 fRectMarginPx, FfxFloat32x2 fO
+     const FfxFloat32x2 fFeatherPx = clamp(fMotionPx, ffxBroadcast2(FFX_FRAMEINTERPOLATION_EPSILON), ffxBroadcast2(12.0f));
+     const FfxFloat32x2 fFade = 1.0f - smoothstep(ffxBroadcast2(0.0f), fFeatherPx, fWarpMarginPx);
+     return ffxMax(fFade.x, fFade.y);
++#endif
++}
++
++// The disocclusion bits under the stock binarization, reading a vehicle tag as
++// the bit it keeps: a tagged neighbour must not look like a depth failure.
++FfxFloat32x2 SampleDisocclusionFactors(FfxFloat32x2 fUv)
++{
++    const FfxFloat32x2 fMask = ffxSaturate(SampleDisocclusionMask(fUv).xy);
++    FfxFloat32x2 fFactors = FfxFloat32x2(FFX_EQUAL(fMask, FfxFloat32x2(1.0f, 1.0f)));
++    if (fMask.x > 0.0f && fMask.x < 1.0f)
++    {
++        const FfxFloat32x4 fRed = GatherDisocclusionMaskRed(fUv);
++        const BilinearSamplingData data = GetBilinearSamplingData(fUv, GetMaxRenderSize());
++        const FfxFloat32x4 fWeights = FfxFloat32x4(data.fWeights[0], data.fWeights[1], data.fWeights[2], data.fWeights[3]);
++        fFactors.x = FfxFloat32(!any((fRed < 0.5f) & (fWeights > 0.0f)));
++    }
++    return fFactors;
+ }
+ 
+ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolatedColor, inout FfxFloat32 fInPaintingWeight)
+@@ -120,8 +142,18 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+         return;
+     }
+ 
++    // A player-vehicle tag of the disocclusion pass, at this pixel only.
++    const FfxFloat32 fVehicleTag = LoadDisocclusionMask(FfxInt32x2(fLrUvInUpscalerOutputSpace * GetMaxRenderSize())).x;
++    const FfxUInt32 vehicleCorrection = FfxUInt32(round(ffxMin(fVehicleTag, 1.0f - fVehicleTag) * 255.0f));
++    if (vehicleCorrection == VEHICLE_USE_CURRENT_PIXEL)
++    {
++        fInterpolatedColor = LoadCurrentBackbuffer(iPxPos).rgb;
++        fInPaintingWeight = 0.0f;
++        return;
++    }
++
+     // Binarize disucclusion factor
+-    FfxFloat32x2 fDisocclusionFactor = FfxFloat32x2(FFX_EQUAL(ffxSaturate(SampleDisocclusionMask(fLrUvInUpscalerOutputSpace).xy), FfxFloat32x2(1.0, 1.0)));
++    FfxFloat32x2 fDisocclusionFactor = SampleDisocclusionFactors(fLrUvInUpscalerOutputSpace);
+ 
+     InterpolationSourceColor fPrevColorGame = SampleTextureBilinear(false, fUvInScreenSpace, +gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get in previous frame buffer, the color of interpolated pixel
+     InterpolationSourceColor fCurrColorGame = SampleTextureBilinear(true, fUvInScreenSpace, -gameMv.fMotionVector * fUvLetterBoxScale, DisplaySize()); // Get color in current framebuffer, of color of interpolated pixel
+@@ -227,6 +259,20 @@ void computeFrameinterpolation(FfxInt32x2 iPxPos)
+     else
+     {
+         computeInterpolatedColor(iPxPos, fColor, fInPaintingWeight);
++        {
++            // The road beside the player's vehicle, kept still (see
++            // PlayerVehicleCorrection): toward the current frame as it is.
++            const FfxFloat32x2 fUv = (FfxFloat32x2(iPxPos - ColorRectBase()) + 0.5f) / ColorRectSize();
++            const FfxFloat32x2 fLrUv = fUv * (FfxFloat32x2(RenderSize()) / GetMaxRenderSize());
++            const FfxFloat32 fTag = LoadDisocclusionMask(FfxInt32x2(fLrUv * GetMaxRenderSize())).x;
++            const FfxUInt32 tag = FfxUInt32(round(ffxMin(fTag, 1.0f - fTag) * 255.0f));
++            const FfxFloat32 fStill = VehicleStillWeight(tag);
++            if (fStill > 0.0f)
++            {
++                fColor = ffxLerp(fColor, LoadCurrentBackbuffer(iPxPos).rgb, fStill);
++                fInPaintingWeight *= 1.0f - fStill;
++            }
++        }
+     }
+ 
+     StoreFrameinterpolationOutput(FfxInt32x2(iPxPos), FfxFloat32x4(fColor, fInPaintingWeight));
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+index 67a8f9c..5d67101 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h
+@@ -346,6 +346,11 @@ SamplerState s_LinearClamp FFX_DECLARE_SAMPLER(0);
+     {
+         return r_disocclusion_mask.SampleLevel(s_LinearClamp, fUv, 0);
+     }
++    FfxFloat32x4 GatherDisocclusionMaskRed(FFX_PARAMETER_IN FfxFloat32x2 fUv)
++    {
++        // Top-left, top-right, bottom-left, bottom-right, as GetBilinearSamplingData orders its taps.
++        return r_disocclusion_mask.GatherRed(s_LinearClamp, fUv).wzxy;
++    }
+ #endif
+ 
+ #if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_GAME_MOTION_VECTOR_FIELD_X) && \
+@@ -529,6 +534,18 @@ FfxFloat32x2 LoadInputMotionVector(FfxInt32x2 iPxDilatedMotionVectorPos)
+     {
+         return r_input_distortion_field.SampleLevel(s_LinearClamp, fUv, 0);
+     }
++    // Victory's player-vehicle mask rides in the distortion field's x, under half
++    // a pixel of offset, so the passes that offset by it move nothing: how
++    // near the vehicle, 1 on it (tools/fsr3-vehicle-mask.hlsl).
++    FfxFloat32 LoadPlayerVehicleNear(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
++    {
++        const FfxInt32x2 iSize = GetDistortionFieldSize();
++        return ffxSaturate(r_input_distortion_field.Load(FfxInt32x3(iPxPos, 0)).x * 2.0f * ffxMax(iSize.x, iSize.y));
++    }
++    FfxBoolean LoadPlayerVehicle(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
++    {
++        return LoadPlayerVehicleNear(iPxPos) > 0.995f;
++    }
+ #endif
+ 
+ ///////////////////////////////////////////////
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
+index afa5c5c..9b1674a 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_common.h
+@@ -33,6 +33,22 @@ FFX_STATIC const FfxFloat32 FFX_FRAMEINTERPOLATION_FLT_MIN = 1.175494351e-38f;
+ 
+ FFX_STATIC const FfxFloat32 fReconstructedDepthBilinearWeightThreshold = FFX_FRAMEINTERPOLATION_EPSILON;
+ 
++// Player-vehicle corrections, tagged in the R8G8_UNORM disocclusion mask's red
++// channel. The stock pass stores only 0 or 1 there, so a tag is k/255 when
++// the original bit was 0 and (255 - k)/255 when it was 1: the bit survives.
++FFX_STATIC const FfxUInt32 VEHICLE_USE_CURRENT_PIXEL = 1;  // the vehicle itself: it stays put on screen
++// Either lookup lands on the vehicle or near it: the road beside the vehicle is
++// kept still, the current frame as it is, by a weight of (tag - 1) / 16.
++FFX_STATIC const FfxUInt32 VEHICLE_USE_CURRENT_STILL = 2;
++FFX_STATIC const FfxUInt32 VEHICLE_STILL_LEVELS = 16;      // tags 2 to 17
++
++FfxFloat32 VehicleStillWeight(FfxUInt32 tag)
++{
++    return (tag >= VEHICLE_USE_CURRENT_STILL && tag < VEHICLE_USE_CURRENT_STILL + VEHICLE_STILL_LEVELS)
++        ? FfxFloat32(tag - VEHICLE_USE_CURRENT_STILL + 1) / VEHICLE_STILL_LEVELS
++        : 0.0f;
++}
++
+ FfxFloat32 RGBToLuma(FfxFloat32x3 fLinearRgb)
+ {
+     return dot(fLinearRgb, FfxFloat32x3(0.2126f, 0.7152f, 0.0722f));
+diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
+index 1ee2cf9..dfe3d92 100644
+--- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
++++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
+@@ -115,6 +115,68 @@ FfxFloat32 ComputeDepthClip(FfxUInt32 estimatedIndex, FfxFloat32x2 fUvSample, Ff
+     return (fWeightSum > 0.0f) ? ffxSaturate(1.0f - fDepth / fWeightSum) : 0.0f;
+ }
+ 
++// How much of the bilinear footprint at fUv is the player's vehicle.
++FfxFloat32 PlayerVehicleCoverage(FfxFloat32x2 fUv)
++{
++    const FfxInt32x2 iSize = RenderSize();
++    const BilinearSamplingData data = GetBilinearSamplingData(fUv, iSize);
++    FfxFloat32 fCoverage = 0.0f;
++    FFX_UNROLL
++    for (FfxInt32 i = 0; i < 4; ++i)
++    {
++        const FfxInt32x2 iTap = data.iBasePos + data.iOffsets[i];
++        if (IsOnScreen(iTap, iSize) && LoadPlayerVehicle(iTap))
++            fCoverage += data.fWeights[i];
++    }
++    return fCoverage;
++}
++
++// How near the vehicle the bilinear footprint at fUv comes: 1 on it.
++FfxFloat32 PlayerVehicleNear(FfxFloat32x2 fUv)
++{
++    const FfxInt32x2 iSize = RenderSize();
++    const BilinearSamplingData data = GetBilinearSamplingData(fUv, iSize);
++    FfxFloat32 fNear = 0.0f;
++    FFX_UNROLL
++    for (FfxInt32 i = 0; i < 4; ++i)
++    {
++        const FfxInt32x2 iTap = data.iBasePos + data.iOffsets[i];
++        if (IsOnScreen(iTap, iSize))
++            fNear = ffxMax(fNear, LoadPlayerVehicleNear(iTap));
++    }
++    return fNear;
++}
++
++// The vehicle keeps its place on screen while the world streams past it. Where
++// the warp of the world borrows the vehicle's colour from either real frame,
++// the current frame as it is (the vehicle's shadow stays with the vehicle), fading
++// out over the near band. On the vehicle itself, the current frame.
++FfxUInt32 PlayerVehicleCorrection(FfxFloat32x2 fUv, VectorFieldEntry gameMv)
++{
++    if (any(GetDistortionFieldSize() != RenderSize()))
++        return 0;
++    if (PlayerVehicleCoverage(fUv) >= 0.5f)
++        return VEHICLE_USE_CURRENT_PIXEL;
++    // Inpainted vectors too (bValid is false for them): behind the vehicle,
++    // where the vehicle hides the road the field is scattered from, every vector
++    // is inpainted, and the interpolation pass warps by it all the same.
++    const FfxFloat32x2 fMotionPx = gameMv.fMotionVector * RenderSize();
++    if (dot(fMotionPx, fMotionPx) < 1.0f)
++        return 0;
++    const FfxBoolean bPrevious = !gameMv.bPosOutside && PlayerVehicleCoverage(fUv + gameMv.fMotionVector) > 0.0f;
++    const FfxBoolean bCurrent = !gameMv.bNegOutside && PlayerVehicleCoverage(fUv - gameMv.fMotionVector) > 0.0f;
++    if (bPrevious && bCurrent)
++        return VEHICLE_USE_CURRENT_PIXEL;
++    FfxFloat32 fNear = (bPrevious || bCurrent) ? 1.0f : 0.0f;
++    if (!gameMv.bPosOutside)
++        fNear = ffxMax(fNear, PlayerVehicleNear(fUv + gameMv.fMotionVector));
++    if (!gameMv.bNegOutside)
++        fNear = ffxMax(fNear, PlayerVehicleNear(fUv - gameMv.fMotionVector));
++    if (fNear <= 0.0f)
++        return 0;
++    return VEHICLE_USE_CURRENT_STILL + FfxUInt32(round(fNear * (VEHICLE_STILL_LEVELS - 1)));
++}
++
+ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+ {
+     FfxFloat32 fDilatedDepth = LoadEstimatedInterpolationFrameDepth(iPxPos);
+@@ -139,6 +201,10 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+     const FfxInt32x2 iSamplePosCurrent = FfxInt32x2((fDepthUv - fSrcMotionVector) * RenderSize());
+     fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));
+ 
++    const FfxUInt32 correction = PlayerVehicleCorrection(fDepthUv, gameMv);
++    if (correction != 0)
++        fDisocclusionMask.x = (fDisocclusionMask.x == 1.0f ? 255 - correction : correction) / 255.0f;
++
+     StoreDisocclusionMask(iPxPos, fDisocclusionMask);
+ 
+ }
