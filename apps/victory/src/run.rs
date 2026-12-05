@@ -166,7 +166,8 @@ pub fn run(
         } else {
             &display_mode
         };
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+        // 4: the driver's ML generator, on the direct path only (3.x direct if it is unavailable).
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
             match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
                 Ok(dll) => println!("frame gen      {dll}"),
                 Err(why) => eprintln!("VIctory: no frame generation: {why}"),
@@ -431,6 +432,10 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::memory_budget::apply_asked(image.base(), size) };
+        // The title's 16-bit range allocator: serialize +0xbc0380 and reject
+        // 0xffff in is_free_node (+0xad52e2).
+        // SAFETY: as above.
+        unsafe { victory_loader::range_allocator::apply(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
