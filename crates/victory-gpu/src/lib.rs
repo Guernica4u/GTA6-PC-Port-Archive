@@ -102,6 +102,7 @@ pub mod replay;
 mod residency;
 #[cfg(windows)]
 mod commit;
+pub mod report;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

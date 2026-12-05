@@ -224,6 +224,7 @@ enum What {
     Log,
     ToolsLogs,
     ToolsPagefile,
+    ToolsReport,
     // Settings -> Game & Cache
     Browse,
     SkipIntro,
@@ -286,7 +287,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 58] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -348,6 +349,7 @@ const WIDGETS: [Widget; 57] = [
     button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
     button(What::ClearCaches, Scope::Settings(SettingsSub::Game), "CLEAR CACHES", [260, 500, 274, 40], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
     button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [551, 500, 274, 40], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    button(What::ToolsReport, Scope::Settings(SettingsSub::Game), "SAVE REPORT", [842, 500, 274, 40], "Writes hardware-report.txt to the logs folder: Windows build, CPU, GPU and driver, RAM/VRAM, display mode, the settings this launcher would give the game, and the last run log. Attach it to a bug report; paths and the user name are removed."),
     // --- Profiles tab ---
     button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
     button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
@@ -2608,6 +2610,34 @@ fn open_logs_folder(window: HWND) {
     open_folder_in_explorer(window, &logs, "logs");
 }
 
+/// Writes a hardware report (the machine, this launcher's settings and the
+/// last run's log, scrubbed) into the logs folder and opens it.
+fn save_hardware_report(window: HWND) {
+    let logs = match home() {
+        Result::Ok(h) => h.join("logs"),
+        Err(e) => {
+            say(window, &format!("Could not locate the logs folder: {e:#}"));
+            return;
+        }
+    };
+    let mut pairs: std::collections::BTreeMap<String, String> =
+        victory_gpu::report::switches().into_iter().collect();
+    if let Some(settings) = with(|s| s.choices.settings(cfg!(feature = "diagnostics"))) {
+        pairs.extend(settings);
+    }
+    let switches = victory_gpu::report::switches_from(pairs);
+    let log = victory_gpu::report::newest_log(&logs)
+        .map(|path| victory_gpu::report::log_tail(&path, 200).unwrap_or_default())
+        .unwrap_or_default();
+    match victory_gpu::report::write_with(&logs, env!("CARGO_PKG_VERSION"), &switches, &log) {
+        Result::Ok(path) => {
+            status(window, &format!("Saved hardware report to {}", path.display()));
+            open_folder_in_explorer(window, &logs, "logs");
+        }
+        Err(e) => say(window, &format!("Could not write the hardware report: {e:#}")),
+    }
+}
+
 fn refresh_profiles(window: HWND) {
     let exe = with(|s| s.choices.exe.clone()).unwrap_or_default();
     let (title_dir, list) = load_save_profiles(&exe);
@@ -3139,6 +3169,10 @@ fn act(window: HWND, what: What) {
         }
         What::ToolsPagefile => {
             open_pagefile_helper(window);
+            return;
+        }
+        What::ToolsReport => {
+            save_hardware_report(window);
             return;
         }
         What::ClearCaches => {

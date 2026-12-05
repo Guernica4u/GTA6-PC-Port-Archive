@@ -356,6 +356,7 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
+| Hardware report (`victory report`, launcher **SAVE REPORT**) | `%LOCALAPPDATA%\revictory\logs\hardware-report.txt` |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
@@ -367,6 +368,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 3. Delete `%LOCALAPPDATA%\revictory\overlay.txt` to clear saved menu overrides.
 4. Clearing the shader cache is **not** needed — caches are versioned by translator &
    settings hash automatically.
+
+**Hardware report:** `victory report --out report.txt` writes the machine (Windows build,
+CPU, GPU and driver version, RAM/VRAM, display mode), the `VICTORY_*` switches set, and
+optionally the last 200 lines of a run log (`--log`) into one text file; paths and the
+user name are removed. The launcher's **Settings → Game & Cache → SAVE REPORT** does the
+same with the settings it would launch with and the last run's log, into the logs folder.
 
 **Diagnostics (`diag` build):**
 - **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`

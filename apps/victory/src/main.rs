@@ -23,7 +23,7 @@ mod warm;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// D3D12 Agility SDK opt-in. Windows 10's in-box D3D12 runtime stops at
@@ -342,6 +342,18 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Write a hardware report for a bug report: Windows build, CPU, GPU and
+    /// driver, RAM/VRAM, the current display mode, the `VICTORY_*` switches
+    /// set in this session, and optionally the last lines of a run log. Paths
+    /// and the user name are removed; nothing is changed.
+    Report {
+        /// Write the report here instead of printing it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Append the last 200 lines of this run log (scrubbed).
+        #[arg(long, value_name = "LOG")]
+        log: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -458,11 +470,11 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
+        Command::Report { out, log } => show_report(out, log),
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = victory_core::Config::load()?;
+fn show_config() -> Result<()> {    let cfg = victory_core::Config::load()?;
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
@@ -486,6 +498,29 @@ fn show_config() -> Result<()> {
             .chain(&cfg.test_titles)
             .chain([&cfg.cache_dir, &cfg.data_dir]),
     )
+}
+
+/// `victory report`: a hardware report to a file or to stdout.
+fn show_report(out: Option<PathBuf>, log: Option<PathBuf>) -> Result<()> {
+    let log_lines = match log {
+        Some(path) => victory_gpu::report::log_tail(&path, 200)
+            .with_context(|| format!("reading {}", path.display()))?,
+        None => Vec::new(),
+    };
+    let text = victory_gpu::report::build(env!("CARGO_PKG_VERSION"), &log_lines);
+    match out {
+        Some(path) => {
+            if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
+            std::fs::write(&path, text)
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("Hardware report written to {}", path.display());
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
 }
 
 /// Each path that breaks the repository rule, on stderr; an error (so a
