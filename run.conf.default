@@ -307,6 +307,12 @@ VICTORY_PARTS_ONE_CALL=
 # label: Keep command memory
 VICTORY_KEEP_HOST_BUFFERS=
 
+# Milliseconds a frame waits for pipelines met for the first time before
+# their draws are dropped until made, 0 to 10000. Unset: 500.
+# choices: 0|50|100|250|1000
+# label: Pipeline wait per frame
+VICTORY_PIPELINE_WAIT_MS=
+
 # With submissions sent ahead (frame generation), the once-a-second sweep waits
 # for the card to drain every 1.5 s, as before. Off: it runs behind flights.
 # label: Drain the card for the sweep

@@ -360,9 +360,33 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// The wait allowed per title frame without `VICTORY_PIPELINE_WAIT_MS`.
+const DEFAULT_WAIT_MS: u64 = 500;
+
+/// `VICTORY_PIPELINE_WAIT_MS` as milliseconds: a whole number, 10000 at
+/// most; anything else is the default.
+fn wait_ms(asked: Option<&str>) -> u64 {
+    asked
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_WAIT_MS, |ms| ms.min(10_000))
+}
+
+/// Waiting allowed per title frame, over all threads: half a second, or
+/// `VICTORY_PIPELINE_WAIT_MS` (0: a draw whose pipeline is not made is
+/// dropped at once, as one past the budget is). Passes over the screen keep
+/// their own ([`screen_budget`]).
 fn wait_budget() -> Duration {
-    std::time::Duration::from_millis(500)
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = wait_ms(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        if ms != DEFAULT_WAIT_MS {
+            tracing::info!(
+                ms,
+                "draws wait this long a frame for host pipelines met for the first time (VICTORY_PIPELINE_WAIT_MS)"
+            );
+        }
+        Duration::from_millis(ms)
+    })
 }
 
 /// As [`wait_budget`], for passes over the screen. Below the title's 30 s
@@ -940,5 +964,16 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn the_wait_budget_is_parsed() {
+        assert_eq!(wait_ms(None), 500);
+        assert_eq!(wait_ms(Some("")), 500);
+        assert_eq!(wait_ms(Some("abc")), 500);
+        assert_eq!(wait_ms(Some("-5")), 500);
+        assert_eq!(wait_ms(Some("0")), 0);
+        assert_eq!(wait_ms(Some(" 60 ")), 60);
+        assert_eq!(wait_ms(Some("999999")), 10_000);
     }
 }
