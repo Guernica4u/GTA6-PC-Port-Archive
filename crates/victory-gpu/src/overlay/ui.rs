@@ -2113,7 +2113,7 @@ fn hdr_row(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorIn
         vice_toggle(ui, &mut on);
     });
     if active {
-        let about = "Presents the game in HDR10 on the next launch when Windows HDR is on for the display the game is on. The game's interface and this overlay are shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits).";
+        let about = "Presents the game in HDR10 on the next launch when Windows HDR is on for the display the game is on. The game's interface and this overlay are shown at Windows' SDR content brightness for the display.";
         *inspector = InspectorInfo {
             title: "HDR Output".to_owned(),
             body: match warning {

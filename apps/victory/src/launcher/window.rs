@@ -316,7 +316,7 @@ const WIDGETS: [Widget; 58] = [
     disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
     disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
-    disp_row(What::Hdr, Kind::Switch, "HDR output", 396, "HDR10 output when Windows HDR is on for the display. The interface is shown at paper white (VICTORY_HDR_PAPER_WHITE, default 203 nits). Synced with the in-game F1 overlay."),
+    disp_row(What::Hdr, Kind::Switch, "HDR output", 396, "HDR10 output when Windows HDR is on for the display. The interface is shown at Windows' SDR content brightness for the display. Synced with the in-game F1 overlay."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
