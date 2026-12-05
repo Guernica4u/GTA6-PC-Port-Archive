@@ -10,6 +10,10 @@ use std::path::Path;
 /// when nothing sets it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
+    /// What the menu calls it (its `# label:` line, else `name`).
+    pub label: String,
+    /// The section it is listed under (the last `# group:` line; may be empty).
+    pub group: String,
     pub name: String,
     pub help: String,
     pub choices: Vec<String>,
@@ -17,15 +21,21 @@ pub struct Setting {
 }
 
 /// The settings in the text of `run.conf.default`: comment lines above a
-/// `NAME=default` line describe it, and `# choices: a|b|c` lists its values
-/// (else `0|1`). Anything that isn't a plain variable name is skipped.
+/// `NAME=default` line describe it, `# label: Name` is what the menu calls
+/// it, `# group: Name` starts a section, and `# choices: a|b|c` lists its
+/// values (else `0|1`). Anything that isn't a plain variable name is skipped.
 pub fn parse_defs(text: &str) -> Vec<Setting> {
     let mut out = Vec::new();
     let (mut help, mut choices): (Vec<&str>, Option<Vec<String>>) = (Vec::new(), None);
+    let (mut label, mut group): (Option<&str>, &str) = (None, "");
     for line in text.lines().map(str::trim) {
         if let Some(c) = line.strip_prefix('#') {
             let c = c.trim();
-            if let Some(list) = c.strip_prefix("choices:") {
+            if let Some(name) = c.strip_prefix("label:") {
+                label = Some(name.trim());
+            } else if let Some(name) = c.strip_prefix("group:") {
+                group = name.trim();
+            } else if let Some(list) = c.strip_prefix("choices:") {
                 choices = Some(list.split('|').map(|v| v.trim().to_owned()).collect());
             } else if !c.is_empty() {
                 help.push(c);
@@ -37,6 +47,8 @@ pub fn parse_defs(text: &str) -> Vec<Setting> {
             };
             if !name.is_empty() && plain(name, "_") && plain(default, "-_.") {
                 out.push(Setting {
+                    label: label.unwrap_or(name).to_owned(),
+                    group: group.to_owned(),
                     name: name.to_owned(),
                     help: help.join(" "),
                     choices: choices
@@ -46,13 +58,23 @@ pub fn parse_defs(text: &str) -> Vec<Setting> {
                 });
             }
             help.clear();
-            choices = None;
+            (choices, label) = (None, None);
         } else {
             help.clear();
-            choices = None;
+            (choices, label) = (None, None);
         }
     }
     out
+}
+
+/// One line of the menu as drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Line<'a> {
+    Blank,
+    /// The name of the section that starts here.
+    Header(&'a str),
+    /// A setting or an action, by row.
+    Row(usize),
 }
 
 /// The rows below the settings.
@@ -322,18 +344,29 @@ impl Menu {
         ACTIONS.get(row.checked_sub(self.settings.len())?).copied()
     }
 
-    /// The lines as drawn, top to bottom: a row, or a blank line (before the
-    /// benchmark rows, and before restart and quit).
-    pub fn lines(&self) -> Vec<Option<usize>> {
+    /// The lines as drawn, top to bottom: rows, each section's name before its
+    /// first row (after a blank line, but for the first), and a blank line
+    /// before the benchmark rows and before restart and quit.
+    pub fn lines(&self) -> Vec<Line<'_>> {
         let mut lines = Vec::new();
+        let mut group = "";
         for row in 0..self.rows() {
+            if let Some(setting) = self.settings.get(row)
+                && setting.group != group
+            {
+                group = &setting.group;
+                if !lines.is_empty() {
+                    lines.push(Line::Blank);
+                }
+                lines.push(Line::Header(group));
+            }
             if matches!(
                 self.action_at(row),
                 Some(Action::BenchMode | Action::Restart)
             ) {
-                lines.push(None);
+                lines.push(Line::Blank);
             }
-            lines.push(Some(row));
+            lines.push(Line::Row(row));
         }
         lines
     }
@@ -828,9 +861,41 @@ mod tests {
         m.down();
         assert_eq!(m.enter(), Some(None));
         let blanks: Vec<usize> = (0..m.lines().len())
-            .filter(|&i| m.lines()[i].is_none())
+            .filter(|&i| m.lines()[i] == Line::Blank)
             .collect();
         assert_eq!(blanks, [3, 6]);
+    }
+
+    #[test]
+    fn sections_are_named_before_their_rows() {
+        let m = menu("");
+        assert_eq!(m.lines()[0], Line::Row(0));
+        let defs = "# group: A\n\n# One.\n# label: First one\nONE=\n\n# Two.\nTWO=\n\n# group: B\n\n# Three.\nTHREE=\n";
+        let m = Menu::new(parse_defs(defs), "");
+        assert_eq!(m.settings[0].label, "First one");
+        assert_eq!(m.settings[1].label, "TWO");
+        assert_eq!(
+            m.lines()[..6],
+            [
+                Line::Header("A"),
+                Line::Row(0),
+                Line::Row(1),
+                Line::Blank,
+                Line::Header("B"),
+                Line::Row(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_real_setting_has_a_name_and_a_section() {
+        let settings = parse_defs(include_str!("../../../run.conf.default"));
+        let mut groups: Vec<&str> = settings.iter().map(|s| s.group.as_str()).collect();
+        groups.dedup();
+        assert_eq!(groups, ["Graphics", "Performance", "Misc", "Menu"]);
+        for s in &settings {
+            assert_ne!(s.label, s.name, "{} has no label", s.name);
+        }
     }
 
     #[test]
