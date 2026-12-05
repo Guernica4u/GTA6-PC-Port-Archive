@@ -3681,7 +3681,7 @@ pub(super) fn run() -> Result<()> {
         title_data_dir,
         profiles,
     });
-    let class = wide("ReVIctoryLauncher");
+    let class = wide(super::LAUNCHER_CLASS);
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
     unsafe {
         let instance = GetModuleHandleW(null());

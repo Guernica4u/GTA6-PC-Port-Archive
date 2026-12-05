@@ -2326,8 +2326,6 @@ struct FreeCamState {
     last_frame: Option<Instant>,
     /// Screen-space recenter anchor while Free-Cam owns mouse aim (menu closed).
     mouse_anchor: Option<(i32, i32)>,
-    /// Previous cursor position while holding RMB to drag-aim with menu open.
-    rmb_anchor: Option<(i32, i32)>,
     /// Tracks whether we posted `WM_SETCURSOR` to hide the cursor on Free-Cam entry.
     cursor_hidden: bool,
 }
@@ -2339,7 +2337,6 @@ static FREECAM_STATE: Mutex<FreeCamState> = Mutex::new(FreeCamState {
     pitch: 0.0,
     last_frame: None,
     mouse_anchor: None,
-    rmb_anchor: None,
     cursor_hidden: false,
 });
 
@@ -2538,7 +2535,6 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
                 st.active = false;
                 st.last_frame = None;
                 st.mouse_anchor = None;
-                st.rmb_anchor = None;
                 if st.cursor_hidden {
                     st.cursor_hidden = false;
                     if let Some(hwnd) = freecam_foreground_window() {
@@ -2575,7 +2571,6 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             st.active = true;
             st.last_frame = Some(Instant::now());
             st.mouse_anchor = None;
-            st.rmb_anchor = None;
             if viewport != 0
                 && let Some(flags) = peek(viewport + 0x8a0, 1)
             {
@@ -2593,11 +2588,11 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
         let fg_hwnd = freecam_foreground_window();
 
         // Mouse aim:
-        // - When F1 drawer is closed and game window is focused: lock & recenter
-        //   the cursor automatically for direct 1:1 mouse aim.
-        // - When F1 drawer is open with Move: ON: keep cursor free for UI clicks,
-        //   and allow holding Right Mouse Button to drag-aim without warping.
-        const VK_RBUTTON: i32 = 0x02;
+        // - When the overlay menu is closed and game window is focused: lock &
+        //   recenter the cursor automatically for direct 1:1 mouse aim.
+        // - Whenever the overlay menu is open (even with Move: ON), release the
+        //   cursor completely and disable Free-Cam mouse aim so UI toggles
+        //   (including disabling Free-Cam) remain freely clickable.
         const VK_SHIFT: i32 = 0x10;
         const VK_CONTROL: i32 = 0x11;
         const VK_MENU: i32 = 0x12; // Alt
@@ -2614,7 +2609,6 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             && let Some(hwnd) = fg_hwnd
             && let Some((cx, cy)) = freecam_client_center(hwnd)
         {
-            st.rmb_anchor = None;
             if !st.cursor_hidden {
                 st.cursor_hidden = true;
                 freecam_refresh_cursor(hwnd);
@@ -2641,18 +2635,6 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
                 if let Some(hwnd) = fg_hwnd {
                     freecam_refresh_cursor(hwnd);
                 }
-            }
-            if menu_open && feed::menu_passthrough() && fg_hwnd.is_some() && key_down(VK_RBUTTON) {
-                let mut pos = windows_sys::Win32::Foundation::POINT::default();
-                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pos) } != 0 {
-                    if let Some((ax, ay)) = st.rmb_anchor {
-                        st.yaw += ((pos.x - ax) as f32) * mouse_sens;
-                        st.pitch -= ((pos.y - ay) as f32) * mouse_sens;
-                    }
-                    st.rmb_anchor = Some((pos.x, pos.y));
-                }
-            } else {
-                st.rmb_anchor = None;
             }
         }
 

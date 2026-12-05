@@ -3793,7 +3793,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
         state.tab = Tab::Display;
     }
 
-    super::feed::set_menu_open(super::captured());
+    super::feed::set_menu_open(super::overlay_active());
 
     // Q / E keyboard tab cycling when no text field has focus and pass-through is off.
     if !wants_keyboard() && !crate::live::MENU_PASSTHROUGH.get() {
@@ -3850,7 +3850,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 {
                     crate::live::MENU_PASSTHROUGH.store(!pt);
                     crate::live::menu_passthrough_changed();
-                    super::feed::set_menu_open(super::captured());
+                    super::feed::set_menu_open(super::overlay_active());
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

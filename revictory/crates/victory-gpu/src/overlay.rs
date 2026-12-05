@@ -160,7 +160,7 @@ pub(crate) fn set_menu(open: bool) {
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;
     }
-    feed::set_menu_open(captured());
+    feed::set_menu_open(overlay_active());
     tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse unless pass-through is on");
     input::menu_changed(open);
 }
@@ -235,5 +235,25 @@ mod tests {
         assert!(hud_initial_state(None, Some("1")));
         assert!(hud_initial_state(Some(OsStr::new("1")), Some("0")));
         assert!(!hud_initial_state(Some(OsStr::new("0")), Some("1")));
+    }
+
+    #[test]
+    fn menu_open_feed_stays_true_with_passthrough_enabled() {
+        let prev_pt = crate::live::MENU_PASSTHROUGH.get();
+        let prev_menu = MENU.load(Relaxed);
+        crate::live::MENU_PASSTHROUGH.store(true);
+        MENU.store(false, Relaxed);
+        feed::set_menu_open(false);
+
+        set_menu(true);
+        assert!(feed::menu_open(), "feed::menu_open must stay true while menu is open even with Move: ON");
+        assert!(!captured(), "captured stays false with Move: ON and no focused text box");
+
+        set_menu(false);
+        assert!(!feed::menu_open());
+
+        MENU.store(prev_menu, Relaxed);
+        crate::live::MENU_PASSTHROUGH.store(prev_pt);
+        feed::set_menu_open(overlay_active());
     }
 }
