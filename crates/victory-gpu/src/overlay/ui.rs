@@ -1871,6 +1871,7 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
 
     section_label(ui, "Interface & Extra Tabs");
     entry_row_by_name(ui, state, "VICTORY_STARTUP_CARD", None, inspector);
+    entry_row_by_name(ui, state, "VICTORY_HIDE_CURSOR", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 drawer", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev telemetry, tools & deep tuning tab", DIM)), inspector);
 }
