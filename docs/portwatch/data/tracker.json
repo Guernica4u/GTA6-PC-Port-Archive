@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-05T15:58:15.440Z",
+  "updated": "2026-12-05T19:09:13.737Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1871,7 +1871,7 @@
         "drycheetah84/TomBox"
       ],
       "stats": {
-        "stars": 1835,
+        "stars": 1834,
         "forks": 117,
         "openIssues": 58,
         "createdAt": "2026-11-21T08:08:39Z",
@@ -3018,19 +3018,19 @@
       },
       "verification": "self-reported",
       "stats": {
-        "stars": 6,
-        "forks": 1,
+        "stars": 11,
+        "forks": 2,
         "openIssues": 1,
         "createdAt": "2026-11-22T14:40:55Z",
-        "pushedAt": "2026-12-05T15:45:03Z",
-        "commits7d": 48,
+        "pushedAt": "2026-12-05T18:06:45Z",
+        "commits7d": 58,
         "archived": false,
         "missing": false
       },
       "assessedAt": "2026-11-24",
       "assessedBy": "claude",
       "claims": [],
-      "readmeSha": "4633ea22642ba09ab155bc46f1875605180cd1cfb832edb5dd76c3c9b2d8b77e",
+      "readmeSha": "87a8d9413ce57bd389c201a516fc98469d5dba2ead512c1793a43ae12c13bcf2",
       "readmeChangedAt": "2026-12-05"
     },
     {
@@ -3530,7 +3530,7 @@
         "openIssues": 0,
         "createdAt": "2026-11-24T22:05:23Z",
         "pushedAt": "2026-11-28T17:49:11Z",
-        "commits7d": 11,
+        "commits7d": 0,
         "archived": true,
         "missing": false,
         "mentions7d": 1
@@ -3559,7 +3559,7 @@
       "kind": "Coordination hub",
       "desc": "Shared notes for port projects: package inventory, shader census format, common blockers.",
       "stats": {
-        "stars": 10,
+        "stars": 11,
         "pushedAt": "2026-11-22T19:08:36Z"
       }
     },
@@ -3569,7 +3569,7 @@
       "kind": "Asset extractor",
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
-        "stars": 166,
+        "stars": 168,
         "pushedAt": "2026-12-05T14:33:48Z"
       }
     },
@@ -3640,7 +3640,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1057,
+        "stars": 1056,
         "pushedAt": "2026-12-05T08:16:35Z"
       }
     },
@@ -3996,9 +3996,9 @@
       "name": "openrage",
       "description": "OpenRage Cross platform App & Cli for GTA VI, GTA V, GTA V Enhanced, RDR 2",
       "language": "Rust",
-      "stars": 36,
+      "stars": 37,
       "createdAt": "2026-11-23T00:25:30Z",
-      "pushedAt": "2026-12-05T15:41:00Z",
+      "pushedAt": "2026-12-05T19:06:53Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4278,7 +4278,7 @@
       "language": "C++",
       "stars": 1,
       "createdAt": "2026-11-28T19:14:45Z",
-      "pushedAt": "2026-12-05T16:00:10Z",
+      "pushedAt": "2026-12-05T17:04:59Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -10831,13 +10831,6 @@
       "pushedAt": "2026-12-05T14:58:42Z"
     },
     {
-      "repo": "DinosaurPlanetRecomp/dino-recomp",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-05",
-      "pushedAt": "2026-11-25T08:54:44Z"
-    },
-    {
       "repo": "gitlab.com/MechtaFork/LiveFeed-deletion_scheduled-89031663",
       "reason": "no real README",
       "auto": true,
@@ -10864,6 +10857,27 @@
       "auto": true,
       "seenAt": "2026-12-05",
       "pushedAt": "2026-12-05T15:15:04.444Z"
+    },
+    {
+      "repo": "TechFixFL/Console-Repair-Toolkit",
+      "reason": "thin (substance 4)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-12-05T18:24:38Z"
+    },
+    {
+      "repo": "jystervinou/insert-pizza",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-12-04T19:54:16Z"
+    },
+    {
+      "repo": "DinosaurPlanetRecomp/dino-recomp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-05",
+      "pushedAt": "2026-11-25T08:54:44Z"
     }
   ],
   "changes": [
@@ -10910,12 +10924,17 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 61)."
+      "text": "Scout spotted Rohitghosh14/gta6-review-sentiment (tool, substance 47)."
     },
     {
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted aashiqkhan9568-ctrl/project-leonida-gta-vi-port (possible effort, substance 67)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 61)."
     },
     {
       "date": "2026-12-05",
@@ -10926,11 +10945,6 @@
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted Lumice/victory-linux (possible effort, substance 74)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted Rohitghosh14/gta6-review-sentiment (tool, substance 46)."
     },
     {
       "date": "2026-12-05",
@@ -10975,7 +10989,7 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted Noamb15/gta6-ps5-to-victory (possible effort, substance 70)."
+      "text": "Scout spotted Noamb15/gta6-ps5-to-victory (possible effort, substance 69)."
     },
     {
       "date": "2026-12-05",
@@ -11060,6 +11074,16 @@
     {
       "date": "2026-12-05",
       "kind": "new",
+      "text": "Scout spotted elaboratecl/VIctory-AMD-4K (possible effort, substance 83)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted hanpa111/leonida-meshcompute (possible effort, substance 72)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
       "text": "Scout spotted ProjectAmbrosia/AmbrosiaVI (possible effort, substance 83)."
     },
     {
@@ -11075,27 +11099,12 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted yavuzgta/leonida-windows-rt (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
       "text": "Scout spotted DamiMV3/Project-Nyxaris (possible effort, substance 73)."
     },
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted elaboratecl/VIctory-AMD-4K (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
       "text": "Scout spotted whyujjwal/macbox-gdk (possible effort, substance 90)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted lazamanus13-bit/VIcki (possible effort, substance 57)."
     },
     {
       "date": "2026-12-05",
@@ -11135,12 +11144,7 @@
     {
       "date": "2026-12-05",
       "kind": "new",
-      "text": "Scout spotted hanpa111/leonida-meshcompute (possible effort, substance 72)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted viper-community/viper (possible effort, substance 70)."
+      "text": "Scout spotted viper-community/viper (possible effort, substance 69)."
     },
     {
       "date": "2026-12-05",
@@ -11170,12 +11174,22 @@
     {
       "date": "2026-12-05",
       "kind": "new",
+      "text": "Scout spotted VictoryX-dev/ProjectZero (possible effort, substance 90)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
       "text": "Scout spotted cat-project-hat/wave64 (possible effort, substance 77)."
     },
     {
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted blockgameentity/Bloody (possible effort, substance 83)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted dhannyell/chomp (tool, substance 72)."
     },
     {
       "date": "2026-12-05",
@@ -11191,11 +11205,6 @@
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted 0x000NULL/vicerpf (possible effort, substance 78)."
-    },
-    {
-      "date": "2026-12-05",
-      "kind": "new",
-      "text": "Scout spotted dhannyell/chomp (tool, substance 72)."
     },
     {
       "date": "2026-12-05",
@@ -11231,6 +11240,11 @@
       "date": "2026-12-05",
       "kind": "new",
       "text": "Scout spotted VGLALALA/ReVictory-RDNA3 (possible effort, substance 77)."
+    },
+    {
+      "date": "2026-12-05",
+      "kind": "new",
+      "text": "Scout spotted ReTerryDavis/ReVIctory (possible effort, substance 90)."
     },
     {
       "date": "2026-12-05",
@@ -11429,12 +11443,19 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-05T15:58:15.440Z",
-    "lastSummary": "17 refreshed, 1 READMEs changed, 145 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-05T15:58:15.440Z",
+    "lastRun": "2026-12-05T19:09:13.737Z",
+    "lastSummary": "17 refreshed, 1 READMEs changed, 146 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-05T19:09:13.737Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "Take-Two references a commercial GTA VI PC release in takedown notices",
+      "outlet": "Online Tech Tips",
+      "link": "https://news.google.com/rss/articles/CBMigwFBVV95cUxPeE9kMDEwcWc2UVFwbVJhbzUybHZ3NUpDVDMtM0VqWjNGYnc4ay0wR01iVnpONkluc0F0b1NoeUdXQldvTHcxRG1CN3hxQ3phUXVyUjg3eHNuSEhpN2Y1N2txWFVhbHRmVHpMaFBPRm9VeDZHX1N4V01HVW1OSWRlQ0dOaw?oc=5",
+      "date": "2026-12-05T13:59:26.000Z",
+      "via": "Google News"
+    },
     {
       "title": "These ‘GTA 6 Online’ Leaks Can’t Be Trusted But Do Raise A Key Question",
       "outlet": "Forbes",
@@ -11443,17 +11464,24 @@
       "via": "Google News"
     },
     {
-      "title": "Take-Two DMCA notice hints GTA 6 PC release is coming",
-      "outlet": "Gamereactor UK",
-      "link": "https://news.google.com/rss/articles/CBMie0FVX3lxTE5KVFNsTUtIcmFaSUUzdzQzWHUzLW5ZNEpXY0ZDUVdPRUNVZl8zZW1rOEJMSVBlLUtndHByRjROanREUEw5dXZ2aDB2a1p5YUhFTlRuSTZTdUdTOEJVbi1fOE9UelVnUnd4S09oeG1tMUtfMXJidGpzdzlIbw?oc=5",
-      "date": "2026-12-05T10:19:27.000Z",
-      "via": "Google News"
+      "title": "Take-Two DMCA Notice Hints GTA 6 PC Release Is Coming",
+      "outlet": "GameLuster",
+      "link": "https://gameluster.com/gta-6-pc-release-dmca-hint/",
+      "date": "2026-12-05T10:35:00.000Z",
+      "via": "Bing News"
     },
     {
       "title": "Take-Two DMCA notices spread to 7,000 GitHub projects tied to GTA 6",
       "outlet": "A 90s Kid",
       "link": "https://news.google.com/rss/articles/CBMilwFBVV95cUxOX1ZGZ2ZMRmItTlZ4dHlRRFR0RktteGhETlRRUDUzdUk2Y3BoeWNBa1lSTEZhS2pvS3c4Nm1tUXZhZUJjc2otdDZEdmNnS1NVQUJxX3F0ekExQ0dxczBral9OZU5MWGpqQUxiS1ZDcDBNRVhIVEo4ZnJ2ZVVGY2hjNmFMOXFHUDFkdTgydVdwRXE4V0l0d0Iw?oc=5",
       "date": "2026-12-05T08:47:43.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "Cyberleek Leaks Lucia Customization & GTA 6 NPC Density",
+      "outlet": "TechJuice",
+      "link": "https://news.google.com/rss/articles/CBMihgFBVV95cUxPYU91VnJldnVFcV9OZ1p6NHNoM3FJZFFJbGpWWnVoUmEtM3h3ellYa0xnZ2Y0UDA2R2JkU0N6YW9LVXpiNGxRMWNrMFNUUGcyaDFyWWo0MkdxTEtaOTc3bTBUWUNOTjVILUxZSmZIdEd0eVZ3cWJXVnlHYTA5aTRicDNkNmVlUQ?oc=5",
+      "date": "2026-12-05T08:29:06.000Z",
       "via": "Google News"
     },
     {
@@ -11469,6 +11497,13 @@
       "link": "https://news.google.com/rss/articles/CBMif0FVX3lxTE9RSmkxUWNRNjFhaGxLaDZoTmM2UTFtNEVteWktZ1NPaUFRTkRxU3QzM2JudldaTldqZ2c4QWJ3OHYwSHFRNFNWNENtVmhsSDJiYjJvTmx1eE5pMEs1ZTRGSFowSTNZbEVKVFFoa0xoMVRhd0plek9BZ3lhTTJ5b28?oc=5",
       "date": "2026-12-05T08:24:11.000Z",
       "via": "Google News"
+    },
+    {
+      "title": "Take-Two confirms it is working on a commercial PC release for Grand Theft Auto 6",
+      "outlet": "Men's Journal on MSN",
+      "link": "https://www.msn.com/en-us/gaming/gaming-platforms/take-two-confirms-it-is-working-on-a-commercial-pc-release-for-grand-theft-auto-6/ar-AA2iVlOn",
+      "date": "2026-12-05T08:05:00.000Z",
+      "via": "Bing News"
     },
     {
       "title": "GTA 6 PC Release: Take-Two Hints at Official Version",
@@ -11622,27 +11657,6 @@
       "outlet": "Inven Global",
       "link": "https://news.google.com/rss/articles/CBMiwgFBVV95cUxNcU90NjVwTzZHMU5VX2JLSW9oTnd4aC1QUDdzdmV3T0lxQXZJeUpBVXZUVWllMmpMYlN4dVYwdFNZSm1NM2ZZSlpGOFpxMkU5SVVYZWhld2ZscE9LaUNIT1ZLM0FBaWM1WnhMTXBOOTlqNDExTS1GRHlXTUtxSVFPV0ZPWTA1YjJpVGVzTWtTem9jRWxaMG1NTFIxRVdHSk5OdzM5aDJCNFkwd0lodDdhMWpPNFVrbmkwcGFrNHBXVFRkQQ?oc=5",
       "date": "2026-12-04T16:15:14.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 at 60fps or Even 120fps: Veyra PC Frame Generation Tested",
-      "outlet": "Digital Foundry",
-      "link": "https://news.google.com/rss/articles/CBMipAFBVV95cUxPZHh1TURtZi1aR1BDZVhiT19yM1k2cG5CV2J6bDg4MW0zaDlRbEV5NzdsNi1iQnhoTGdFZk5QSzg5N2twbEZkX1pCbENqbkNYZzUzWWZ6NmszclhQNVY2UDUyU01nTDhzYjhTVXJVR0FHQ0tndm0zeC1DWkxCcFJBNGtlbUV2R1JhR3NjQmc3VGdjMmJLTVBwSUp6OG56YzVxb1lVcA?oc=5",
-      "date": "2026-12-04T16:03:34.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 Online Details Leak Online",
-      "outlet": "GameRant",
-      "link": "https://news.google.com/rss/articles/CBMib0FVX3lxTFBhdjA4dC1STjdwQ1dHTVJpaGV3amxVTlVMVkE4RWxrb2RXM2VwT0lTRDloRmJCRU5jWHJpUXN6bEtMSnpITGpyZFVZMjQ3MDNMSHdjLUhPVTVaS3JrV0JaZkZWM2RUMmJ4bzVsenNnOA?oc=5",
-      "date": "2026-12-04T15:58:07.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Take-Two Confirms GTA 6 PC Version Through DMCA Takedowns",
-      "outlet": "MP1st",
-      "link": "https://news.google.com/rss/articles/CBMiaEFVX3lxTFAwUU9fNXZDVmFpLVYtUTVhRWxCbHY3TnZuYV83WVB3TFlaTm9id0RwRTlxN2hQN0JLaVdyU3p3MlBOTVE4MDhSTWw4ZVFOQnc2X1J2WHptMHJuZUQ5ODF5UllBc3RVV05R?oc=5",
-      "date": "2026-12-04T15:33:08.000Z",
       "via": "Google News"
     }
   ],
