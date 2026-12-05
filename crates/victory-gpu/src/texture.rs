@@ -86,6 +86,11 @@ pub(crate) struct Staging {
     /// Levels on demand (`crate::tiles`): the texture's host copy was made
     /// without memory of its own when the staging buffer was made.
     on_demand: bool,
+    /// GPU-detiled upload (`crate::gpudetile`): this staging buffer holds
+    /// the title's raw tiled bytes, not the detiled linear image.
+    gpu_detile: bool,
+    /// For such an upload, the bytes of the linear image it detiles to.
+    linear_bytes: u64,
     /// For such a texture: the levels that were the title's at the last
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
@@ -1540,6 +1545,11 @@ impl PreludeUpload {
     /// buffer with the others.
     pub(crate) fn card(&self, free: impl Fn(&crate::resource::HostTexture) -> bool) -> Option<CardCopy> {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.staging.gpu_detile {
+            // Raw tiled staging: no level of an old copy can be kept for it.
+            *self.staging.card.lock().unwrap_or_else(|e| e.into_inner()) = Card::None;
+            return None;
+        }
         let kept = {
             let mut card = self.staging.card.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *card, Card::None) {
@@ -1559,6 +1569,41 @@ impl PreludeUpload {
         None
     }
 
+    /// Records the larger levels a host copy made whole from the store
+    /// (`crate::texstore`) holds, before the ones from title memory.
+    pub(crate) fn record_prefill(&self, cmd_list: &ID3D12GraphicsCommandList, keep: &mut impl FnMut(&ID3D12Resource)) {
+        let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((levels, bytes)) = prefill
+            && prefill_levels(cmd_list, &self.copy, levels, &bytes, keep)
+        {
+            crate::texlate::whole(self.resource);
+        }
+    }
+
+
+    /// A GPU compute detile job when this upload was staged as raw tiled
+    /// console bytes (`Staging::gpu_detile`, `crate::gpudetile`).
+    pub(crate) fn gpu_detile_job(&self) -> Option<crate::gpudetile::UploadJob<'_>> {
+        if !self.staging.gpu_detile {
+            return None;
+        }
+        Some(crate::gpudetile::UploadJob {
+            src_buffer: &self.staging.buffer,
+            src_base: self.staging.base,
+            src_data: self.staging.data.cast_const(),
+            src_bytes: self.staging.read,
+            dst_texture: &self.copy.texture,
+            footprints: &self.staging.footprints,
+            rows: &self.staging.rows,
+            linear_bytes: self.staging.linear_bytes,
+            layout: &self.staging.layout,
+            mips: self.staging.mips,
+            first: self.staging.first,
+            level0: self.staging.level0,
+            held: if self.on_demand.is_some() { self.staging.detiled.load(std::sync::atomic::Ordering::Relaxed) } else { u32::MAX },
+            spared: self.spared,
+        })
+    }
     /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`; with `card` ([`PreludeUpload::card`]),
@@ -2351,6 +2396,19 @@ impl Staging {
         } else {
             u32::MAX
         };
+        // GPU compute detiling: the staging buffer holds the title's raw
+        // tiled bytes as they are; the card detiles them in the prelude
+        // (`crate::gpudetile`), with the levels judged above zeroed there.
+        if self.gpu_detile {
+            let n = tiled.len().min(self.bytes as usize);
+            // SAFETY: `data` maps `bytes` of the staging buffer, and `tiled`
+            // is the memory read, of `n` bytes or more.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, n) };
+            use std::sync::atomic::Ordering::Release;
+            self.dirty.store(true, Release);
+            self.staged.store(true, Release);
+            return;
+        }
         // The levels from this one on are copied on the card from the host
         // copy this one's replaced ([`Staging::card`]).
         let kept = self.keep_from(tiled);
@@ -2986,7 +3044,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    // GPU compute detiling (`crate::gpudetile`): eligible uploads stage the
+    // title's raw tiled bytes and the card detiles them in the list's
+    // prelude; the CPU path stages the detiled image.
+    let gpu_detile = crate::gpudetile::eligible(host, &layout, read, total, first, mips);
+
+    let staged_bytes = if gpu_detile { (read as u64).next_multiple_of(4).max(256) } else { total };
+    let (piece, buffer, base, data) = match crate::pool::staging(host, staged_bytes) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
             // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
@@ -2998,7 +3062,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer(staged_bytes)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -3015,7 +3079,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None => Card::None,
     };
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(staged_bytes, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -3033,7 +3097,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         levels: copy.levels.clone(),
         parts: Mutex::default(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
-        bytes: total,
+        bytes: staged_bytes,
         shape: desc.shape(),
         memory,
         last: Mutex::default(),
@@ -3043,6 +3107,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
+        gpu_detile,
+        linear_bytes: if gpu_detile { total } else { 0 },
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),

@@ -352,14 +352,17 @@ impl Worker {
         }
     }
 
-    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
+    fn record_batch(&self, jobs: &[Arc<Job>], linear: &[(usize, ID3D12Resource)]) -> windows::core::Result<ID3D12CommandList> {
         // SAFETY: this worker owns the allocator and list, and its previous
         // batch has completed.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
+            for (i, job) in jobs.iter().enumerate() {
+                match linear.iter().find(|(at, _)| *at == i) {
+                    Some((_, buffer)) => job.record_from(&self.list, buffer, 0),
+                    None => job.record(&self.list),
+                }
             }
             self.list.Close()?;
             self.list.cast()
@@ -367,14 +370,38 @@ impl Worker {
     }
 
     fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        let list = self.record_batch(jobs).or_else(|error| {
+        // Raw tiled staging (`VICTORY_GPU_DETILE`) is detiled here, on this
+        // upload thread, into a linear buffer the copies below read: the
+        // detiler's list copies already detiled staging, so a copy from the
+        // raw bytes would read them as a linear image.
+        let mut linear: Vec<(usize, ID3D12Resource)> = Vec::new();
+        let mut failure = None;
+        for (i, job) in jobs.iter().enumerate() {
+            if !job.staging.gpu_detile {
+                continue;
+            }
+            match detile_linear(host_ok()?, job) {
+                Some(buffer) => linear.push((i, buffer)),
+                None => {
+                    failure = Some(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "a raw tiled texture upload could not be detiled ahead",
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let list = self.record_batch(jobs, &linear).or_else(|error| {
             // Nothing was submitted yet; a list that failed Close cannot be reset.
             let host = crate::host::host().ok_or_else(|| error.clone())?;
             // SAFETY: querying the existing device before retrying on it.
             unsafe { host.device.GetDeviceRemovedReason()? };
             tracing::warn!(%error, "retrying background texture upload with a new copy list");
             *self = Self::new(&host.device, self.queue.clone())?;
-            self.record_batch(jobs)
+            self.record_batch(jobs, &linear)
         })?;
         // SAFETY: the jobs hold the copy resources until this worker confirms
         // its fence.
@@ -385,10 +412,56 @@ impl Worker {
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
             verify_copy_fence(value, self.fence.GetCompletedValue())?;
         }
+        // (The detiled linear buffers die with the batch, which has run.)
+        drop(linear);
         Ok(())
     }
 }
 
+/// The host, as an error the copy path can return.
+fn host_ok() -> windows::core::Result<&'static crate::host::Host> {
+    crate::host::host().ok_or_else(|| {
+        windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "no host for the uploads ahead",
+        )
+    })
+}
+
+/// Detiles a raw tiled staging buffer into a linear upload buffer, as the
+/// background uploads did before `VICTORY_GPU_DETILE` made such staging
+/// raw: the copies that follow read it as the host's image.
+fn detile_linear(host: &crate::host::Host, job: &Job) -> Option<ID3D12Resource> {
+    let s = &job.staging;
+    if s.data.is_null() || s.read == 0 || s.linear_bytes == 0 {
+        return None;
+    }
+    let mips = s.mips.saturating_sub(s.first);
+    if mips == 0 || s.footprints.len() != s.rows.len() {
+        return None;
+    }
+    let mut tiled = vec![0u8; s.read];
+    // SAFETY: `data` maps `read` bytes of the staging buffer, which the job
+    // keeps alive until this batch has run.
+    unsafe { std::ptr::copy_nonoverlapping(s.data, tiled.as_mut_ptr(), s.read) };
+    let (buffer, data) = host.upload_buffer(s.linear_bytes)?;
+    // SAFETY: `data` maps `linear_bytes` writable bytes of the upload buffer.
+    let linear = unsafe { std::slice::from_raw_parts_mut(data, s.linear_bytes as usize) };
+    for (i, (footprint, &rows)) in s.footprints.iter().zip(&s.rows).enumerate() {
+        let mip = s.first + (i as u32 % mips);
+        let slice = i as u32 / mips;
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let depth_pitch = pitch * rows as usize;
+        let start = footprint.Offset as usize;
+        let end = start
+            .saturating_add(depth_pitch.saturating_mul(f.Depth as usize))
+            .min(linear.len());
+        let piece = linear.get_mut(start..end)?;
+        s.layout.detile(&tiled, mip, slice, piece, pitch, depth_pitch).ok()?;
+    }
+    Some(buffer)
+}
 fn verify_copy_fence(expected: u64, completed: u64) -> windows::core::Result<()> {
     if completed == u64::MAX {
         return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
@@ -450,6 +523,35 @@ impl Job {
     }
 }
 
+impl Job {
+    /// Records this job's copies from `buffer` at `base` (a detiled linear
+    /// image made by [`detile_linear`]) rather than from the staging buffer.
+    ///
+    /// # Safety
+    /// `list` is an open copy list; `buffer` holds this job's linear image
+    /// and lives until the list has run.
+    unsafe fn record_from(&self, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, base: u64) {
+        let (s, texture) = (&self.staging, &self.copy.texture);
+        for (i, footprint) in s.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s.first - s.level0 + i as u32 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + footprint.Offset, ..*footprint },
+                },
+            };
+            // SAFETY: the caller's.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+}
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {

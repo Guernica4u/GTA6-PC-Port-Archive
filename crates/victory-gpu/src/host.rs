@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -1503,6 +1503,13 @@ impl Host {
         })
     }
 
+    /// The last fence value the card has completed (`crate::gpudetile`'s
+    /// scratch ring gives back what such a submission wrote).
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: a free-threaded D3D12 fence read.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -2254,7 +2261,12 @@ impl PreludePlan {
     /// # Safety
     /// `list` must be an open direct command list and every resource named by
     /// the plan must remain alive until execution completes.
-    unsafe fn record_into(&self, list: &ID3D12GraphicsCommandList, keep: &mut impl FnMut(&ID3D12Resource)) {
+    unsafe fn record_into(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        submission: u64,
+        keep: &mut impl FnMut(&ID3D12Resource),
+    ) {
         // SAFETY: caller upholds open list and resource lifetimes.
         unsafe {
             if !self.aliasing.is_empty() {
@@ -2266,8 +2278,24 @@ impl PreludePlan {
             for (depth, twin, colour) in &self.syncs {
                 record_twin_copy(list, &depth.texture, twin, *colour);
             }
+            // GPU compute detiling (`crate::gpudetile`): uploads staged as
+            // raw tiled bytes go in one batched compute pass first, the
+            // others as before.
+            let mut gpu: Vec<crate::texture::PreludeUpload> = Vec::new();
             for (upload, card) in &self.uploads {
-                upload.record(list, card.as_ref(), keep);
+                if upload.gpu_detile_job().is_some() {
+                    gpu.push(upload.clone());
+                } else {
+                    upload.record(list, card.as_ref(), keep);
+                }
+            }
+
+            if !gpu.is_empty()
+                && let Some(host) = host()
+            {
+                crate::gpudetile::record_uploads(host, submission, list, &gpu, keep);
+            } else if !gpu.is_empty() {
+                tracing::warn!(gpu = gpu.len(), "gpudetile: no host for the prelude");
             }
             if !self.barriers.is_empty() {
                 list.ResourceBarrier(&self.barriers);
@@ -2290,7 +2318,7 @@ impl PreludePlan {
         // SAFETY: pooled prelude list is freshly reset and open; referenced
         // resources are owned by this plan and the submission's `Flight`.
         let recorded = unsafe {
-            self.record_into(&list, keep);
+            self.record_into(&list, submission, keep);
             list.Close()
         };
         if let Err(e) = recorded {
@@ -4585,6 +4613,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
+    crate::gpudetile::line(frames);
     prep::line(frames);
     crate::picked::log(frames);
     crate::bake::log();
@@ -8546,7 +8575,7 @@ impl HostList {
         // for; a pooled one's submission finished); the textures are live.
         let recorded = unsafe {
             (if pooled.is_some() { Ok(()) } else { allocator.Reset().and_then(|()| list.Reset(allocator, None)) }).and_then(|()| {
-                plan.record_into(list, &mut |r| self.keep(r));
+                plan.record_into(list, submission, &mut |r| self.keep(r));
                 list.Close()
             })
         };
