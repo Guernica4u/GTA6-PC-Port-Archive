@@ -16,6 +16,9 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_F12, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -97,6 +100,10 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// Set on a window the title made for its pictures (a top-level one of at
+/// least 1280x720): only those get the runtime borderless toggle.
+const PICTURE: PCWSTR = w!("victory.picture");
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -111,6 +118,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let picture = is_picture_window(parent, width, height);
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
     let title = if is_picture_window(parent, width, height) { w!("Revictory") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
@@ -120,7 +128,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, picture);
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -142,6 +150,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let picture = is_picture_window(parent, width, height);
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
     let title = if is_picture_window(parent, width, height) {
         c"Revictory".as_ptr().cast()
@@ -155,7 +164,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, picture);
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -317,8 +326,9 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+/// Puts our procedure in front of the title's. `picture`: the window shows
+/// the title's pictures and gets the runtime borderless toggle.
+fn hook(hwnd: HWND, picture: bool) {
     if hwnd.is_null() {
         return;
     }
@@ -327,8 +337,126 @@ fn hook(hwnd: HWND) {
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        if picture {
+            // A non-null marker; the value is never dereferenced.
+            wm::SetPropW(hwnd, PICTURE, std::ptr::dangling_mut::<c_void>());
+        }
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+}
+
+/// The runtime borderless toggle's key. F11 is the diagnostics builds'
+/// single-frame recorder (`victory_gpu::flashrec`), so F12 is the default.
+const DEFAULT_BORDERLESS_KEY: Hotkey = Hotkey {
+    vk: VK_F12,
+    alt: false,
+    ctrl: false,
+    shift: false,
+};
+
+/// A virtual key and the modifiers that must be down with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hotkey {
+    vk: u16,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+}
+
+/// What `VICTORY_BORDERLESS_KEY` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySpec {
+    /// The toggle is disabled.
+    Off,
+    Key(Hotkey),
+    /// Not a key specification at all.
+    Invalid,
+}
+
+/// The runtime borderless toggle's key: `VICTORY_BORDERLESS_KEY`, read once,
+/// else [`DEFAULT_BORDERLESS_KEY`]; `off` disables it; a bad value warns and
+/// keeps the default.
+fn borderless_key() -> Option<Hotkey> {
+    static CONFIGURED: std::sync::OnceLock<Option<Hotkey>> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let Some(value) = std::env::var_os("VICTORY_BORDERLESS_KEY") else {
+            return Some(DEFAULT_BORDERLESS_KEY);
+        };
+        let value = value.to_str().unwrap_or_default().trim().to_owned();
+        if value.is_empty() {
+            return Some(DEFAULT_BORDERLESS_KEY);
+        }
+        match parse_hotkey(&value) {
+            KeySpec::Key(key) => Some(key),
+            KeySpec::Off => None,
+            KeySpec::Invalid => {
+                tracing::warn!(
+                    value,
+                    "ignoring VICTORY_BORDERLESS_KEY; expected a key (f1..f24, enter, space) with optional \
+                     alt/ctrl/shift, or off"
+                );
+                Some(DEFAULT_BORDERLESS_KEY)
+            }
+        }
+    })
+}
+
+/// Parses `f12`, `alt+enter`, `ctrl+shift+f9`, `off`, ...
+fn parse_hotkey(spec: &str) -> KeySpec {
+    let spec = spec.trim().to_ascii_lowercase();
+    if matches!(spec.as_str(), "off" | "none" | "0" | "false" | "disabled") {
+        return KeySpec::Off;
+    }
+    let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+    let Some((key, modifiers)) = parts.split_last().filter(|(key, _)| !key.is_empty()) else {
+        return KeySpec::Invalid;
+    };
+    let mut hotkey = Hotkey {
+        vk: 0,
+        alt: false,
+        ctrl: false,
+        shift: false,
+    };
+    for modifier in modifiers {
+        match *modifier {
+            "alt" => hotkey.alt = true,
+            "ctrl" | "control" => hotkey.ctrl = true,
+            "shift" => hotkey.shift = true,
+            _ => return KeySpec::Invalid,
+        }
+    }
+    hotkey.vk = if *key == "enter" || *key == "return" {
+        VK_RETURN
+    } else if *key == "space" {
+        VK_SPACE
+    } else {
+        let Some(number) = key.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) else {
+            return KeySpec::Invalid;
+        };
+        if !(1..=24).contains(&number) {
+            return KeySpec::Invalid;
+        }
+        0x70 + (number - 1)
+    };
+    KeySpec::Key(hotkey)
+}
+
+/// Whether `hotkey` is exactly the key pressed (the modifiers that are down
+/// must be the ones it asks for, and no others).
+fn hotkey_matches(hotkey: Hotkey, vk: u16, alt: bool, ctrl: bool, shift: bool) -> bool {
+    hotkey.vk == vk && hotkey.alt == alt && hotkey.ctrl == ctrl && hotkey.shift == shift
+}
+
+/// Whether `vk` is down now.
+fn key_down(vk: u16) -> bool {
+    // SAFETY: a plain key-state query.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// Whether `hwnd` is a window the runtime borderless toggle applies to.
+fn is_toggleable_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain property query on a window this thread owns.
+    unsafe { !wm::GetPropW(hwnd, PICTURE).is_null() }
 }
 
 extern "system" fn window_proc(
@@ -348,6 +476,30 @@ extern "system" fn window_proc(
     #[cfg(windows)]
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
+    }
+    // The runtime borderless toggle (F12 by default, `VICTORY_BORDERLESS_KEY`):
+    // handled here so the title never sees the key, and only on the window
+    // that shows the pictures. Repeats are ignored; the key-up goes with it.
+    if let Some(binding) = borderless_key() {
+        let down = matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN);
+        let up = matches!(message, wm::WM_KEYUP | wm::WM_SYSKEYUP);
+        // Keyboard messages carry the virtual key in `wparam`.
+        let vk = wparam as u16;
+        if (down || up) && is_toggleable_window(hwnd) && vk == binding.vk {
+            static CONSUMED: AtomicBool = AtomicBool::new(false);
+            if down {
+                let alt = message == wm::WM_SYSKEYDOWN || key_down(VK_MENU);
+                if hotkey_matches(binding, vk, alt, key_down(VK_CONTROL), key_down(VK_SHIFT)) {
+                    CONSUMED.store(true, Ordering::Relaxed);
+                    if lparam & (1 << 30) == 0 {
+                        toggle_borderless(hwnd);
+                    }
+                    return 0;
+                }
+            } else if CONSUMED.swap(false, Ordering::Relaxed) {
+                return 0;
+            }
+        }
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
@@ -444,6 +596,87 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// The window's frame, which borderless fullscreen drops; the system menu
+/// and the minimize box stay, so the window can still be minimized and
+/// closed from the taskbar.
+const FRAME_BITS: u32 = wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX;
+
+/// The style of `style` as a borderless popup: no frame, still visible,
+/// clip flags kept.
+fn fullscreen_style(style: u32) -> u32 {
+    (style & !FRAME_BITS) | wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_VISIBLE
+}
+
+/// The window's style and placement before borderless fullscreen.
+struct Saved {
+    style: u32,
+    placement: wm::WINDOWPLACEMENT,
+}
+
+/// Borderless fullscreen over the monitor the window is on, or back to the
+/// style and placement it had before. What the title draws is stretched to
+/// the window by the swap chain, as with any window size.
+fn toggle_borderless(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    // The window's style and placement before fullscreen; `None` while
+    // windowed.
+    static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `hwnd` is the title's picture window, on the thread that owns
+    // it; the structures are sized as the calls require.
+    unsafe {
+        if let Some(saved) = saved.take() {
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, saved.style as i32);
+            wm::SetWindowPlacement(hwnd, &saved.placement);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE
+                    | wm::SWP_NOSIZE
+                    | wm::SWP_NOZORDER
+                    | wm::SWP_NOOWNERZORDER
+                    | wm::SWP_FRAMECHANGED,
+            );
+            tracing::info!("borderless: windowed");
+            return;
+        }
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let mut placement: wm::WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32;
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if wm::GetWindowPlacement(hwnd, &mut placement) == 0 || GetMonitorInfoW(monitor, &mut info) == 0
+        {
+            return;
+        }
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, fullscreen_style(style) as i32);
+        let monitor = info.rcMonitor;
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            monitor.left,
+            monitor.top,
+            monitor.right - monitor.left,
+            monitor.bottom - monitor.top,
+            wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
+        );
+        *saved = Some(Saved { style, placement });
+        tracing::info!(
+            width = monitor.right - monitor.left,
+            height = monitor.bottom - monitor.top,
+            "borderless: fullscreen ({} toggles it back)",
+            borderless_key().map_or("VICTORY_BORDERLESS_KEY=off".to_owned(), |key| format!("{key:?}"))
+        );
     }
 }
 
@@ -949,8 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_menu_never_reaches_the_title() {
-        let null = std::ptr::null_mut();
+    fn the_keyboard_menu_never_reaches_the_title() {        let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
             0,
             w!("STATIC"),
@@ -985,5 +1217,145 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn the_borderless_key_parses() {
+        assert_eq!(
+            parse_hotkey("f12"),
+            KeySpec::Key(Hotkey {
+                vk: VK_F12,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey(" F11 "),
+            KeySpec::Key(Hotkey {
+                vk: 0x7A,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Alt+Enter"),
+            KeySpec::Key(Hotkey {
+                vk: VK_RETURN,
+                alt: true,
+                ctrl: false,
+                shift: false
+            })
+        );
+        assert_eq!(
+            parse_hotkey("ctrl + shift + f9"),
+            KeySpec::Key(Hotkey {
+                vk: 0x78,
+                alt: false,
+                ctrl: true,
+                shift: true
+            })
+        );
+        assert_eq!(
+            parse_hotkey("space"),
+            KeySpec::Key(Hotkey {
+                vk: VK_SPACE,
+                alt: false,
+                ctrl: false,
+                shift: false
+            })
+        );
+        for off in ["off", "none", "0", "false", "disabled"] {
+            assert_eq!(parse_hotkey(off), KeySpec::Off, "{off}");
+        }
+        for bad in ["", "f0", "f25", "alt+", "hyper+f1", "f1+alt", "enter+alt", "f+1"] {
+            assert_eq!(parse_hotkey(bad), KeySpec::Invalid, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_borderless_key_needs_exactly_its_modifiers() {
+        let f12 = Hotkey {
+            vk: VK_F12,
+            alt: false,
+            ctrl: false,
+            shift: false,
+        };
+        assert!(hotkey_matches(f12, VK_F12, false, false, false));
+        assert!(!hotkey_matches(f12, VK_F12, true, false, false), "Alt+F12");
+        assert!(!hotkey_matches(f12, VK_F12, false, true, false), "Ctrl+F12");
+        assert!(!hotkey_matches(f12, VK_F12, false, false, true), "Shift+F12");
+        assert!(!hotkey_matches(f12, 0x7A, false, false, false), "F11 is the recorder");
+        let alt_enter = Hotkey {
+            vk: VK_RETURN,
+            alt: true,
+            ctrl: false,
+            shift: false,
+        };
+        assert!(hotkey_matches(alt_enter, VK_RETURN, true, false, false));
+        assert!(!hotkey_matches(alt_enter, VK_RETURN, false, false, false), "plain Enter");
+        // F11 is the diagnostics frame recorder: the default must not be it.
+        assert_eq!(DEFAULT_BORDERLESS_KEY.vk, VK_F12);
+        assert_ne!(DEFAULT_BORDERLESS_KEY.vk, 0x7A);
+    }
+
+    #[test]
+    fn borderless_fullscreen_drops_the_frame() {
+        let overlapped = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN;
+        let full = fullscreen_style(overlapped);
+        assert_ne!(full & wm::WS_POPUP, 0);
+        assert_eq!(full & FRAME_BITS, 0);
+        for kept in [wm::WS_SYSMENU, wm::WS_MINIMIZEBOX, wm::WS_VISIBLE, wm::WS_CLIPCHILDREN] {
+            assert_ne!(full & kept, 0, "{kept:#x} kept");
+        }
+        // Already borderless: nothing more changes.
+        assert_eq!(fullscreen_style(full), full);
+        // A plain style becomes a visible popup without a frame.
+        let popup = fullscreen_style(0);
+        assert_eq!(popup & wm::WS_POPUP, wm::WS_POPUP);
+        assert_ne!(popup & wm::WS_VISIBLE, 0);
+    }
+
+    #[test]
+    fn only_picture_windows_get_the_borderless_toggle() {
+        let null = std::ptr::null_mut();
+        let picture = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("picture"),
+            0,
+            0,
+            0,
+            1280,
+            720,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        let small = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("small"),
+            0,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!picture.is_null());
+        assert!(!small.is_null());
+        // SAFETY: windows this test made, on this thread.
+        unsafe {
+            assert!(is_toggleable_window(picture));
+            assert!(!is_toggleable_window(small));
+            wm::DestroyWindow(picture);
+            wm::DestroyWindow(small);
+        }
     }
 }
