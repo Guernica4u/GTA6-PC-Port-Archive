@@ -219,6 +219,7 @@ Useful `-More` overrides:
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
 | `VICTORY_TILE_HEAP_MB = '3977'` | Series X streaming heap size in MiB (1,024-6,236; the title asks for 6,236, Series S for 3,977) - less pinned RAM on 16 GB hosts |
+| `VICTORY_TRIM_BELOW_MB = '1536'` | **Experimental and off by default** (unset/`0` = off; no RAM-size default). Opt in to trimming cold title-private committed pages from the process working set in paced 16 MiB `VirtualUnlock` chunks while available physical RAM is below `<MB>` MiB. Needs an in-game run on a constrained-RAM host before it is trusted |
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |

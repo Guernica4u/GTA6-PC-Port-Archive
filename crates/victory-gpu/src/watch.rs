@@ -2811,6 +2811,11 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
         WRITE_COMBINED.set(block);
     }
     ANY_WRITE_COMBINED.store(true, std::sync::atomic::Ordering::Release);
+    // The working-set trim never lets go of write-combined memory: it journals
+    // these ranges itself (`crate::trim`), only while its switch is armed, and
+    // prunes them on `title_memory_freed` so nothing accumulates while it is
+    // off (the default).
+    crate::trim::write_combined(at, len);
 }
 
 /// Whether `[start, end)` lies in write-combined title memory (by blocks).
@@ -3453,6 +3458,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::trim::title_allocated(at);
     if len == 0 || !known_holes() {
         return;
     }
@@ -6315,6 +6321,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::trim::title_freed(at, len);
     forget_watch_reservations(at, len);
     if len != 0 {
         note_our_write(at, len);
