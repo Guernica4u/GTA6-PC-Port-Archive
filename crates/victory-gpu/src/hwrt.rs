@@ -10233,15 +10233,26 @@ mod tests {
     fn sanitize_graph_native_exact_paired() {
         let host = crate::host::host().expect("native D3D12 device");
         let (root, fused) = sanitize_graph_pipeline(&host.device).expect("graph pipeline");
+        let (hroot, homogeneous) = sanitize_homogeneous_pipeline(&host.device).expect("homogeneous graph pipeline");
+        let frequency = host.test_timestamp_frequency();
+        assert!(frequency > 0);
+        let mut stamps = None;
+        unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut stamps).unwrap(); }
+        let stamps: ID3D12QueryHeap = stamps.unwrap();
+        let time_rb = host.read_back_buffer(16).unwrap();
+        let blocks = std::env::var("VICTORY_GRAPH_BLOCKS").unwrap_or("4".into()).parse::<usize>().unwrap();
+        assert!(blocks == 4 || blocks == 8);
         let code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1")).unwrap();
         let base_root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
         let clamp = root_pipeline(&host.device, &code, &base_root).unwrap();
         let code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1")).unwrap();
         let copy = root_pipeline(&host.device, &code, &base_root).unwrap();
 
-        for count in [65u32, 1024, 8192] {
-            let stride = u64::from(count).checked_mul(16).unwrap().next_multiple_of(256);
-            let bytes = 7 * stride;
+        for n in 2..=7u32 {
+        for case in 0..6u32 {
+            let max_count = match case { 4 => 1024u32, 5 => 8192, 3 => 128, _ => 65 };
+            let stride = u64::from(max_count).checked_mul(16).unwrap().next_multiple_of(256);
+            let bytes = u64::from(n) * stride;
             let (src, src_ptr) = host.upload_buffer(bytes).unwrap();
             let (initial, init_ptr) = host.upload_buffer(bytes).unwrap();
             let (rb, rb_ptr) = host.shared_buffer(bytes).unwrap();
@@ -10255,10 +10266,11 @@ mod tests {
             let mut expected_counts = [0u32; 5];
             let mut tasks = Vec::new();
             unsafe { std::ptr::write_bytes(src_ptr, 0, bytes as usize); std::ptr::write_bytes(init_ptr, 0xA5, bytes as usize); }
-            for j in 0..7u32 {
+            for j in 0..n {
                 let base = u64::from(j) * stride;
-                let kind = u32::from(j >= 3);
-                let mode = if kind == 0 { j % 2 } else { 2 + j % 2 };
+                let count = if case == 3 { [17,65,128,32,96,63,127][j as usize] } else { max_count };
+                let kind = match case { 1 => 0, 2 => 1, _ => j % 2 };
+                let mode = match case { 1 => 0, 2 => 3, _ => if kind == 0 { j % 2 } else { 2 + j % 2 } };
                 let limit = if kind == 0 { 32 } else { mode * 4 };
                 let offset = if kind == 0 && mode == 0 { 2 } else { 0 };
                 let task = SanitizeTask::checked(base + offset, base, bytes, bytes, count, limit, mode, kind).unwrap();
@@ -10293,6 +10305,10 @@ mod tests {
                 }
             }
             let (params, groups) = pack_sanitize_graph(&tasks).unwrap();
+            let compact = pack_homogeneous_graph(&tasks);
+            let admitted = sanitize_graph_profitable(&tasks);
+            assert_eq!(admitted, match case { 1 | 2 => true, 0 | 3 => n >= 4, _ => false });
+            let saved = if admitted { n - 1 } else { 0 };
             let run = |graph: bool| {
                 unsafe { std::ptr::write_bytes(count_ptr, 0, 256); }
                 let list = host.new_list().unwrap();
@@ -10304,8 +10320,14 @@ mod tests {
                     l.CopyBufferRegion(&dst, 0, &initial, 0, bytes);
                     l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 }
-                if graph {
-                    record_sanitize_graph(&l, &root, &fused, src_va, dst_va, counts_va, &params, groups);
+                unsafe { l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+                let record_start = std::time::Instant::now();
+                if graph && admitted {
+                    if let Some((params, x, y)) = &compact {
+                        record_sanitize_homogeneous(&l, &hroot, &homogeneous, src_va, dst_va, counts_va, params, *x, *y);
+                    } else {
+                        record_sanitize_graph(&l, &root, &fused, src_va, dst_va, counts_va, &params, groups);
+                    }
                 } else {
                     for t in &tasks {
                         let va = src_va + u64::from(t.src);
@@ -10322,7 +10344,10 @@ mod tests {
                         }
                     }
                 }
+                let record_ns = record_start.elapsed().as_nanos();
                 unsafe {
+                    l.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    l.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &time_rb, 0);
                     l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     l.CopyBufferRegion(&rb, 0, &dst, 0, bytes);
                     l.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -10333,15 +10358,28 @@ mod tests {
                 assert_eq!(host.log_messages(), None);
                 assert_eq!(unsafe { std::slice::from_raw_parts(rb_ptr, bytes as usize) }, expected.as_slice());
                 assert_eq!(unsafe { std::slice::from_raw_parts(count_ptr.cast::<u32>(), 5) }, &expected_counts);
+                let mut ptr = std::ptr::null_mut();
+                let gpu_ns = unsafe {
+                    time_rb.Map(0, None, Some(&mut ptr)).unwrap();
+                    let a = ptr.cast::<u64>().read_unaligned();
+                    let b = ptr.cast::<u64>().add(1).read_unaligned();
+                    time_rb.Unmap(0, None);
+                    assert!(b >= a && b != 0, "timestamp ordering");
+                    (u128::from(b-a)*1_000_000_000)/u128::from(frequency)
+                };
                 list.reset();
-                ns
+                (ns, gpu_ns, record_ns)
             };
             run(false); run(true);
-            for block in 0..8 {
+            for block in 0..blocks {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let ns = order.map(|arm| run(arm == 1));
-                println!("SANITIZE_GRAPH_PAIRED count={count} block={block} order={order:?} ns={ns:?} oracle=exact dispatches=7:1");
+                let times = order.map(|arm| run(arm == 1));
+                let ns = times.map(|t| t.0);
+                let gpu_ns = times.map(|t| t.1);
+                let record_ns = times.map(|t| t.2);
+                println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
+        }
         }
     }
 
