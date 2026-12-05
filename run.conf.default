@@ -63,6 +63,17 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
+# Experimental: frame generation of the title's own 1920x1080 frames, with no
+# upscale of ours (needs VICTORY_FIDELITYFX_FRAMEGEN=1 and
+# VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1, no VICTORY_FSR_4K, and a 1920x1080
+# render). The depth, motion vectors, jitter and camera are the title's own
+# FidelityFX dispatch, which it makes only when it upscales: without one, real
+# frames keep presenting (FG:NATIVE:WAIT) for 60 s, then "no native inputs
+# possible" (FG:NATIVE:NONE) says so until a dispatch arrives. Never the proxy,
+# never an upscale, no input made up or defaulted.
+# label: Native frame generation
+VICTORY_FIDELITYFX_FRAMEGEN_NATIVE=
+
 # Separate 4K HUD plane, including with host FSR.
 # choices: 3840x2160
 # label: Separate 4K HUD
