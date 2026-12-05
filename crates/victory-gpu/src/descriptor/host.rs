@@ -6699,7 +6699,7 @@ mod tests {
     #[test]
     #[ignore = "native device clean, sparse, dense and contention comparison"]
     fn idle_dynamic_scan_policy_benchmark() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::Ordering;
         use std::time::Instant;
         let host = host().expect("native D3D12 device");
         let (buffer, _) = host.shared_buffer(4096).expect("buffer");
@@ -6748,32 +6748,34 @@ mod tests {
         for block in 0..4 {
             let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
             for arm in order {
-                let stopped = AtomicBool::new(false);
+                const ROUNDS: usize = 32;
+                const ALLOCS: usize = 128;
+                heap.reclaim_cursor.store(0, Ordering::Relaxed);
                 let ready = std::sync::Barrier::new(2);
                 let samples = std::thread::scope(|scope| {
                     let worker = scope.spawn(|| {
-                        let mut samples = Vec::new();
-                        ready.wait();
-                        loop {
-                            let start = Instant::now();
-                            let first = heap.dynamic(4).expect("four free slots");
-                            samples.push(start.elapsed().as_nanos());
-                            heap.release(first, 4);
-                            if stopped.load(Ordering::Acquire) {
-                                break;
+                        let mut samples = Vec::with_capacity(ROUNDS * ALLOCS);
+                        for _ in 0..ROUNDS {
+                            ready.wait();
+                            for _ in 0..ALLOCS {
+                                let start = Instant::now();
+                                let first = heap.dynamic(4).expect("four free slots");
+                                samples.push(start.elapsed().as_nanos());
+                                heap.release(first, 4);
                             }
+                            ready.wait();
                         }
                         samples
                     });
-                    ready.wait();
-                    for _ in 0..32 {
+                    for _ in 0..ROUNDS {
+                        ready.wait();
                         let work = arms[arm](&heap);
                         assert_eq!(work.reclaimed, 0);
-                        std::thread::yield_now();
+                        ready.wait();
                     }
-                    stopped.store(true, Ordering::Release);
                     worker.join().unwrap()
                 });
+                assert_eq!(samples.len(), ROUNDS * ALLOCS);
                 assert_eq!(heap.free.load(Ordering::Relaxed), heap.dynamic);
                 let mut samples = samples;
                 samples.sort_unstable();
