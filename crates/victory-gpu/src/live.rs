@@ -219,6 +219,15 @@ pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 pub(crate) static REFLECT_SKYLIT: LiveBool = LiveBool::new("VICTORY_REFLECT_SKYLIT", || {
     std::env::var("VICTORY_REFLECT_SKYLIT").map_or(true, |v| !matches!(v.trim(), "0" | "off"))
 });
+/// Indoor air and glass froxels over windows and open doors seen from inside
+/// (`crate::ambient`, `VICTORY_AMBIENT_WINDOW_AIR`; off unless `1` or `on`:
+/// only interior columns are bounded, as before). With the camera indoors, the room's
+/// air in front of a window kept the window's unshadowed light: a white haze
+/// over every window seen from inside.
+pub(crate) static AMBIENT_WINDOW_AIR: LiveBool = LiveBool::new("VICTORY_AMBIENT_WINDOW_AIR", || {
+    std::env::var("VICTORY_AMBIENT_WINDOW_AIR").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+});
+
 /// Reflections and alpha froxels evaluate the outdoors/sky-lit gate per place
 /// from the smoothed local title diffuse light (`crate::ambient`,
 /// `VICTORY_AMBIENT_LOCAL_GATE`; on, `0` or `off`: whole-view median as before).
@@ -847,6 +856,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Reflections: sky-lit test",
             description: "A view keeps the title's sky in its reflections (as out of doors) only where the game's own diffuse light is the sky's. Off: a room whose lamps light the screen, or with a window, may count as out of doors, and smooth surfaces there (eyes, glossy floors) reflect the sky.",
             kind: Kind::Bool(&REFLECT_SKYLIT),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Window haze fix",
+            description: "Indoors, the air and glass in front of windows and open doors are bounded like the rest of the room, up to the window, so windows seen from inside do not wear a white haze. Off by default (VICTORY_AMBIENT_WINDOW_AIR=1 at launch).",
+            kind: Kind::Bool(&AMBIENT_WINDOW_AIR),
             apply: None,
         },
         Entry {
