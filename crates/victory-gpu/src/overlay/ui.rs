@@ -1289,6 +1289,7 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
 
 /// Draws crisp text with a dark outline and subtle drop shadow matching the
 /// in-game HUD typography (e.g. cash readout and map clock).
+#[allow(clippy::too_many_arguments)]
 fn draw_outlined_text(
     painter: &egui::Painter,
     pos: Pos2,
@@ -1317,6 +1318,7 @@ fn draw_outlined_text(
 
 /// Appends a filled circular arc band (`r_inner..r_outer`) from `a0` to `a1`
 /// radians (screen coords: `0` = right, `+PI/2` = down, clockwise).
+#[allow(clippy::too_many_arguments)]
 fn paint_arc_band(
     painter: &egui::Painter,
     center: Pos2,
@@ -2485,6 +2487,7 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
 
     section_label(ui, "Interface & Extra Tabs");
     entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 menu is open", DIM)), inspector);
+    entry_row_by_name(ui, state, "VICTORY_HIDE_CURSOR", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 menu", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_DEV_MODE", Some(("Adds Dev & Tunables tabs (telemetry, tools & live tunables)", DIM)), inspector);
 }
@@ -4261,7 +4264,7 @@ fn dev_tab(
     // 4. Lighting Stand-in Tunables (only shown when stand-in is active)
     if ambient_on {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("LIGHTING STAND-IN TUNABLES (21)").size(10.5).strong().color(ROSE_TEXT))
+        egui::CollapsingHeader::new(RichText::new("LIGHTING STAND-IN TUNABLES (22)").size(10.5).strong().color(ROSE_TEXT))
             .default_open(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -4275,6 +4278,13 @@ fn dev_tab(
                     state,
                     "VICTORY_REFLECT_STANDIN",
                     Some(("Prevents sky bleed on indoor floors when RT is off", DIM)),
+                    inspector,
+                );
+                entry_row_by_name(
+                    ui,
+                    state,
+                    "VICTORY_AMBIENT_WINDOW_AIR",
+                    Some(("Window haze fix: no white haze over windows seen from inside", DIM)),
                     inspector,
                 );
                 ui.horizontal(|ui| {
@@ -5088,8 +5098,7 @@ pub(crate) mod tests {
         for (w, h) in [(1920.0, 1080.0), (1280.0, 720.0)] {
             let ctx = egui::Context::default();
             apply_style(&ctx);
-            let mut state = MenuState::default();
-            state.tab = Tab::Dev;
+            let mut state = MenuState { tab: Tab::Dev, ..Default::default() };
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
             let drawer = compute_menu_rect(screen, crate::live::menu_layout());
             let min_x = drawer.left();

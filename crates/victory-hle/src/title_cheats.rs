@@ -3300,7 +3300,7 @@ fn scan_tunables(base: usize) -> Result<String, String> {
         }
     }
 
-    groups.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    groups.sort_by_key(|g| g.name.to_ascii_lowercase());
     let n_groups = groups.len();
     feed::publish_tunables(groups);
     Ok(format!("Loaded {n_groups} tunable groups ({total_fields} fields, {named_fields} named)."))

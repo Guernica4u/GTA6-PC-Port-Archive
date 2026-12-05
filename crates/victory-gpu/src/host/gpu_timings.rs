@@ -296,7 +296,7 @@ pub(crate) fn line(frames: f64) {
         to_ms(cats[Cat::Other as usize]),
     );
     let mut ranked: Vec<(String, u64, u64)> = by_pso.into_iter().map(|(k, (ns, c))| (k, ns, c)).collect();
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
     let mut top = String::new();
     for (idx, (name, ns, calls)) in ranked.into_iter().take(25).enumerate() {
         if idx > 0 {

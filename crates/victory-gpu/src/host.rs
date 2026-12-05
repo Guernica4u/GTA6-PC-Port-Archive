@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -7154,7 +7154,19 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
                 prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
             }
-            let cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The compare list goes in its own ExecuteCommandLists call: promoted to
+            // COPY_DEST by an earlier list of the same call, a buffer it reads as a
+            // root SRV is in an invalid state (debug layer id 538), which removes the
+            // device on RDNA 2 (RX 6800 XT) about 15 s into play.
+            if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
+                && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
+                && at > 0
+                && !cuts.contains(&at)
+            {
+                cuts.push(at);
+                cuts.sort_unstable();
+            }
             if gpu_timings::on() {
                 for l in runs {
                     l.mark_submitted();
@@ -10258,7 +10270,7 @@ pub(crate) fn load_app_icon(small: bool) -> HICON {
         };
         LoadImageW(
             Some(module.into()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             cx,
             cy,

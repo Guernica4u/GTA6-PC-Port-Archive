@@ -374,6 +374,14 @@ pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
+/// The shaders the pipelines in `dir` name (`known-shaders.bin`), which the
+/// warm's workers read ([`WarmWorker::open`] gives up without it): its path,
+/// or the path and why it cannot be opened.
+pub fn shaders_file(dir: &Path) -> Result<PathBuf, (PathBuf, std::io::Error)> {
+    let path = dir.join(SHADERS);
+    std::fs::File::open(&path).map(|_| path.clone()).map_err(|e| (path, e))
+}
+
 /// Whether a live host D3D12 device is available (false if `VICTORY_D3D12_ADAPTER`
 /// matched no installed GPU or D3D12 initialization failed).
 pub fn has_host_device() -> bool {
@@ -904,6 +912,16 @@ mod fault_log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaders_file_names_the_file_it_cannot_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, e) = shaders_file(tmp.path()).unwrap_err();
+        assert_eq!(path, tmp.path().join(SHADERS));
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(&path, [1]).unwrap();
+        assert_eq!(shaders_file(tmp.path()).unwrap(), path);
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {
