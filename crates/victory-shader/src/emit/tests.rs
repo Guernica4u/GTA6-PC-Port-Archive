@@ -11,7 +11,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -2073,6 +2073,107 @@ mod barycentric_tests {
         )
         .unwrap();
         validate(&shader);
+    }
+
+    /// A counted loop whose latch is a block of its own: `VICTORY_LOOP_EXIT`
+    /// has the branch before the latch count the iteration and test the limit,
+    /// so the loop leaves through its own exit instead of returning from the
+    /// program at the latch (which kept AMD's compiler from letting the
+    /// program's values die through the loop). The switch is off by default;
+    /// the test forces it on for one translation and off for another.
+    #[test]
+    fn the_loop_exit_fold_leaves_the_loop_through_its_exit() {
+        let words = [
+            // (entry)
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            // H: the loop header
+            0x7D88_0101, // v_cmp_gt_u32 vcc, v0, v1
+            0xBF86_0003, // s_cbranch_vccz EXIT
+            // B: the body, branching to its own latch or out of the loop
+            0x0600_00F2, // v_add_f32 v0, v0, 1.0
+            0x7D88_0101, // v_cmp_gt_u32 vcc, v0, v1
+            0xBF87_0003, // s_cbranch_vccnz LATCH
+            // EXIT:
+            0xF800_180F, 0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+            // LATCH: empty, only back to H
+            0xBF82_FFF7, // s_branch H
+        ];
+        let translate = |on: bool| {
+            crate::emit::with_test_switches(Some(on), None, || pixel(&words, 0)).expect("translate")
+        };
+        let off = translate(false);
+        let off_blocks = crate::emit::last_blocks();
+        validate(&off);
+        let on = translate(true);
+        let on_blocks = crate::emit::last_blocks();
+        validate(&on);
+        assert_ne!(off.dxil, on.dxil, "the fold must change the translation");
+        assert!(
+            on_blocks < off_blocks,
+            "the abort return leaves the loop: {on_blocks} blocks against {off_blocks}"
+        );
+        // Where dxc is installed, the shape itself: the abort block's discard
+        // and return are gone, and only the program's final return is left.
+        #[cfg(windows)]
+        {
+            if let Some(off_llvm) = super::tests::dump_dxil(&off.dxil) {
+                let on_llvm = super::tests::dump_dxil(&on.dxil)
+                    .expect("dxc -dumpbin of the folded program");
+                assert!(
+                    off_llvm.contains("dx.op.discard"),
+                    "the limit lane used to return from inside the loop"
+                );
+                assert!(
+                    !on_llvm.contains("dx.op.discard"),
+                    "the limit lane now leaves through the loop's exit"
+                );
+                assert!(
+                    on_llvm.matches("ret void").count() < off_llvm.matches("ret void").count(),
+                    "the folded program returns in fewer places"
+                );
+            }
+        }
+    }
+
+    /// `VICTORY_JOIN_EDGES`: the empty critical-edge blocks the lowering adds
+    /// for a join (here both edges into the loop's exit) are left out of the
+    /// module, so a loop has one exit block per edge as DXC writes it, not one
+    /// empty block per edge for the driver's compiler to join behind flags.
+    #[test]
+    fn join_edges_leaves_the_empty_edge_blocks_out() {
+        let words = [
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            // H: the loop header
+            0x7D88_0101, // v_cmp_gt_u32 vcc, v0, v1
+            0xBF86_0003, // s_cbranch_vccz EXIT
+            // B: the body
+            0x0600_00F2, // v_add_f32 v0, v0, 1.0
+            0x7D88_0101, // v_cmp_gt_u32 vcc, v0, v1
+            0xBF87_0003, // s_cbranch_vccnz LATCH
+            // EXIT: two forward edges reach it (H's and B's), each through a
+            // block of its own that only jumps on.
+            0xF800_180F, 0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+            // LATCH:
+            0xBF82_FFF7, // s_branch H
+        ];
+        let translate = |on: bool| {
+            crate::emit::with_test_switches(None, Some(on), || pixel(&words, 0)).expect("translate")
+        };
+        let off = translate(false);
+        validate(&off);
+        let on = translate(true);
+        validate(&on);
+        assert_ne!(off.dxil, on.dxil, "leaving edge blocks out changes the module");
+        assert!(
+            on.dxil.len() < off.dxil.len(),
+            "the module is shorter without the empty blocks: {} against {}",
+            on.dxil.len(),
+            off.dxil.len()
+        );
     }
 
     /// The translation's `SFI0` features and `ISG1` rows.

@@ -147,6 +147,9 @@ enum Stop {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     #[cfg(test)]
     record_test_ops(parts);
+    // A lowering attempt that fails is made again; only the counts of the
+    // attempt whose module is written are kept (`VICTORY_SHADER_CENSUS`).
+    super::bitcode::census::reset_extra();
     lower_counted(parts, counted_in_threads(parts))
 }
 
@@ -604,6 +607,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `VICTORY_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that
+    /// only jump back to a counted header) whose one predecessor counted the
+    /// iteration and folded the limit into its own exit branch
+    /// ([`Lower::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Early-exit block for out-of-bounds lanes when `counted` splits the entry
@@ -1257,6 +1265,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             counted_done: None,
         }

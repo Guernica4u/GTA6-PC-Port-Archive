@@ -1074,6 +1074,20 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // `VICTORY_JOIN_EDGES` (off by default): empty edge blocks are left out
+        // of the module, so a loop whose exits all lead to one join has one
+        // exit block as DXC writes it (with it off, `VICTORY_SHADER_CENSUS`
+        // counts what it would leave out). Ported from gamingwithhomie/larp #247
+        // (GPL-3.0-or-later, Darner lineage).
+        if super::join_edges() {
+            let left_out = self.m.skip_empty_edges();
+            super::census::note_empty_edges(left_out);
+        } else if super::census::enabled() {
+            let left_out = self.m.empty_edges();
+            super::census::note_empty_edges(left_out);
+        }
+        #[cfg(test)]
+        super::note_last_blocks(self.m.block_count());
         self.m.f32_denorm = super::f32_denorm();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);

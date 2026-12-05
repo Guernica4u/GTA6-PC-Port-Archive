@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 28] = [
     "total",
     "arith",
     "math_call",
@@ -36,6 +36,10 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    // The loop passes' dry runs: blocks `VICTORY_JOIN_EDGES` would leave out,
+    // and counted latches `VICTORY_LOOP_EXIT` would fold.
+    "empty_edges",
+    "latch_folds",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
@@ -75,13 +79,66 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
         .map(|w| w.2)
 }
 
+/// The counts of a program's loop passes, taken with its census: the blocks
+/// `VICTORY_JOIN_EDGES` would leave out and the counted latches
+/// `VICTORY_LOOP_EXIT` would fold (or did, when the switch is on). They are
+/// gathered while the program is translated ([`note_empty_edges`],
+/// [`note_latch_fold`]) and belong to the next module [`note`] sees.
+#[derive(Debug, Clone, Copy, Default)]
+struct Extra {
+    empty_edges: u32,
+    latch_folds: u32,
+}
+
+thread_local! {
+    static EXTRA: std::cell::Cell<Extra> = const {
+        std::cell::Cell::new(Extra {
+            empty_edges: 0,
+            latch_folds: 0,
+        })
+    };
+}
+
+/// Notes that the program being translated has a counted latch that
+/// `VICTORY_LOOP_EXIT` folds: the loop leaves through its own exit at the
+/// iteration limit instead of returning from the program inside the loop.
+/// Counted whether the switch is on (the fold is made) or off (the census
+/// reports what it would fold).
+pub fn note_latch_fold() {
+    EXTRA.with(|e| {
+        let mut x = e.get();
+        x.latch_folds += 1;
+        e.set(x);
+    });
+}
+
+/// Notes how many blocks `VICTORY_JOIN_EDGES` would leave out of the module
+/// [`note`] is about to count.
+pub fn note_empty_edges(n: usize) {
+    EXTRA.with(|e| {
+        let mut x = e.get();
+        x.empty_edges = u32::try_from(n).unwrap_or(u32::MAX);
+        e.set(x);
+    });
+}
+
+/// Forgets the counts gathered for a lowering attempt: one that fails is
+/// made again (with more known), and only the attempt that is written counts.
+pub fn reset_extra() {
+    EXTRA.with(|e| e.set(Extra::default()));
+}
+
 /// Counts `m`, whose written form is `bitcode`, and keeps the result for
 /// [`take`].
 pub fn note(m: &Module, bitcode: &[u8]) {
     if !enabled() {
         return;
     }
-    let c = m.census();
+    let mut c = m.census();
+    let extra = EXTRA.with(|e| e.take());
+    let at = |name: &str| KINDS.iter().position(|k| *k == name).expect("kind");
+    c.counts[at("empty_edges")] = extra.empty_edges;
+    c.counts[at("latch_folds")] = extra.latch_folds;
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
 }
 

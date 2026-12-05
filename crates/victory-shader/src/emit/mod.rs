@@ -185,11 +185,106 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// `VICTORY_LOOP_EXIT` (off by default): a loop whose back edge is a block of its own (a latch
+/// reached from one branch whose other side leaves the loop) meets its iteration limit
+/// ([`loop_limit`]) in that branch and leaves through the loop's own exit, as a loop whose
+/// branch goes straight back already does, instead of returning from the program at the latch.
+/// That return inside each loop made AMD's compiler keep the values of the whole program live
+/// through its loops (in the fork this comes from: 256 VGPRs and spills to 144 on one compute
+/// program). A lane stopped by the limit then goes on after the loop (a pixel lane is no longer
+/// discarded there): only a runaway loop that hits the limit sees the difference. Like every
+/// switch that changes a translation, the shader cache keys on its value. Ported from
+/// gamingwithhomie/larp #247 (GPL-3.0-or-later, Darner lineage).
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = test_switches::loop_exit() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_EXIT").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_JOIN_EDGES` (off by default): empty edge blocks are left out of a module
+/// ([`bitcode::Module::skip_empty_edges`]), so a loop whose exits all lead to one join has one
+/// exit block, as DXC's code has, not one empty block per exit, which AMD's compiler joined
+/// behind per-lane flags (in the fork this comes from: 144 to 72 VGPRs and 5 to 10 waves on
+/// one compute program). Exact: no instruction moves. Like every switch that changes a
+/// translation, the shader cache keys on its value. Ported from gamingwithhomie/larp #247
+/// (GPL-3.0-or-later, Darner lineage).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some(on) = test_switches::join_edges() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_EDGES").is_some_and(|v| v == "1"))
+}
+
+/// Test-only overrides of [`loop_exit`] and [`join_edges`]: the switches are process-wide
+/// ([`std::sync::OnceLock`]), so a test that runs a synthetic program with one on or off sets a
+/// thread-local through [`with_test_switches`] instead.
+#[cfg(test)]
+mod test_switches {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOOP_EXIT: Cell<Option<bool>> = const { Cell::new(None) };
+        static JOIN_EDGES: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn loop_exit() -> Option<bool> {
+        LOOP_EXIT.with(|c| c.get())
+    }
+
+    pub(super) fn join_edges() -> Option<bool> {
+        JOIN_EDGES.with(|c| c.get())
+    }
+
+    pub(super) fn set(loop_exit: Option<bool>, join_edges: Option<bool>) {
+        LOOP_EXIT.with(|c| c.set(loop_exit));
+        JOIN_EDGES.with(|c| c.set(join_edges));
+    }
+}
+
+/// Runs `f` with [`loop_exit`] / [`join_edges`] forced for this thread and restores them after
+/// (tests only: the real switches are process-wide).
+#[cfg(test)]
+pub(crate) fn with_test_switches<T>(
+    loop_exit: Option<bool>,
+    join_edges: Option<bool>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let (old_loop, old_join) = (test_switches::loop_exit(), test_switches::join_edges());
+    test_switches::set(loop_exit, join_edges);
+    let out = f();
+    test_switches::set(old_loop, old_join);
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The blocks of the module [`shader::Shader::finish`] wrote last on this
+    /// thread (tests: the IR shape of one program before [`bitcode::Module::write`]
+    /// lays it out).
+    static LAST_BLOCKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes the blocks [`shader::Shader::finish`] is about to write (tests only).
+#[cfg(test)]
+pub(crate) fn note_last_blocks(n: usize) {
+    LAST_BLOCKS.with(|c| c.set(n as u32));
+}
+
+/// The blocks the last translation on this thread had before writing (tests only).
+#[cfg(test)]
+pub(crate) fn last_blocks() -> u32 {
+    LAST_BLOCKS.with(|c| c.get())
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
-pub fn helper_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub fn helper_own() -> bool {    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 

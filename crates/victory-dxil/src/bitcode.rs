@@ -631,6 +631,102 @@ impl Module {
         live
     }
 
+    /// `VICTORY_JOIN_EDGES` (off by default, `emit::join_edges`): a block with no phi and no
+    /// instruction that only jumps on (the lowering gives a forward edge into a join a block of
+    /// its own for what it computes on that edge, and most stay empty) is left out: the block
+    /// before it goes straight on and the target's phis name that block. A loop whose exits all
+    /// lead to one join then has one exit block, as DXC's code has, not one empty block per
+    /// exit, which AMD's compiler joined behind per-lane flags (in the fork this comes from:
+    /// 144 VGPRs to 72 on one compute program). Exact: no instruction moves. Not where the
+    /// block before already reaches the target (its two sides would be one block with two
+    /// values), nor for the entry. A block left out keeps no way in, so [`Self::write`] (blocks
+    /// reached from the entry) leaves it out. Returns how many blocks it left out; a dry run
+    /// is [`Self::empty_edges`]. Ported from gamingwithhomie/larp #247
+    /// (GPL-3.0-or-later, Darner lineage).
+    pub fn skip_empty_edges(&mut self) -> usize {
+        let plan = self.empty_edge_rewrites();
+        for &(t, p, target) in &plan {
+            let to = |x: usize| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            // (no way in: not written)
+            self.blocks[t].term = Some(Term::Ret);
+        }
+        plan.len()
+    }
+
+    /// [`Self::skip_empty_edges`]'s rewrites, made on a copy of the terms and predecessors:
+    /// (block left out, its one predecessor, its target).
+    fn empty_edge_rewrites(&self) -> Vec<(usize, usize, usize)> {
+        let n = self.blocks.len();
+        let mut terms: Vec<Option<Term>> = self.blocks.iter().map(|b| b.term).collect();
+        let mut reached = vec![false; n];
+        let mut stack = Vec::new();
+        if n > 0 {
+            reached[0] = true;
+            stack.push(0usize);
+        }
+        while let Some(b) = stack.pop() {
+            for &s in successors(terms[b]).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(terms[b]).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut plan = Vec::new();
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = terms[t] else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || successors(terms[p]).contains(&target) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            terms[p] = match terms[p] {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            terms[t] = Some(Term::Ret);
+            plan.push((t, p, target));
+        }
+        plan
+    }
+
+    /// How many blocks [`Self::skip_empty_edges`] would leave out: the dry run
+    /// `VICTORY_SHADER_CENSUS` reports as `empty_edges` (the pass itself is
+    /// `VICTORY_JOIN_EDGES`).
+    pub fn empty_edges(&self) -> usize {
+        self.empty_edge_rewrites().len()
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -1340,6 +1436,55 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn empty_edge_blocks_are_left_out() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (b0, e1, b2, e2, j, e3, k) = (
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+            m.new_block(),
+        );
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let c = m.cmp(b0, pred::EQ, zero, one);
+        m.terminate(b0, Term::CondBr(c, e1, b2));
+        m.terminate(e1, Term::Br(j));
+        let x = m.call(b2, f, vec![zero, one]);
+        m.terminate(b2, Term::Br(e2));
+        m.terminate(e2, Term::Br(j));
+        let p = m.phi(j, i32t);
+        m.set_phi(p, vec![(zero, e1), (x, e2)]);
+        // j also reaches k directly: its edge block on the other side stays
+        m.terminate(j, Term::CondBr(c, e3, k));
+        m.terminate(e3, Term::Br(k));
+        let q = m.phi(k, i32t);
+        m.set_phi(q, vec![(p, e3), (one, j)]);
+        let _ = m.call(k, f, vec![q, p]);
+        m.terminate(k, Term::Ret);
+        // The two empty edge blocks into j; k's edge block stays (j reaches
+        // k itself already).
+        assert_eq!(m.empty_edges(), 2);
+        assert_eq!(m.skip_empty_edges(), 2);
+        assert_eq!(m.empty_edges(), 0, "nothing left to leave out");
+        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
+        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
+        let V::Inst(pi) = p else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
+        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
+        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
+        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
+        let _ = m.write();
     }
 
     #[test]

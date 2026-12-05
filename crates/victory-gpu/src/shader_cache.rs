@@ -450,6 +450,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_CUBE_ARRAYS",
             "VICTORY_F32_DENORM",
+            // The AMD register-pressure passes (default off).
+            "VICTORY_LOOP_EXIT",
+            "VICTORY_JOIN_EDGES",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
