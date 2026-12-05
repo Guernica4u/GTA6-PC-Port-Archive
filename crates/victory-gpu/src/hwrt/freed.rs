@@ -1,5 +1,5 @@
 use std::collections::{HashMap, hash_map::Entry};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -80,8 +80,8 @@ impl Spans {
     }
 }
 
-pub(super) fn invalidate<K, V>(
-    map: &mut HashMap<K, V>,
+pub(super) fn invalidate<K, V, S>(
+    map: &mut HashMap<K, V, S>,
     spans: &Spans,
     mut address: impl FnMut(&K) -> u64,
     mut removed: impl FnMut(u64, &V, Span),
@@ -243,10 +243,66 @@ fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
     true
 }
 
+/// Seeded integer hash for address-partitioned tables. Aligned guest VAs
+/// need entropy in both the bucket bits and the control-byte fingerprint.
+/// Keep the ordinary flat and overflow tables on RandomState.
+#[derive(Clone, Copy)]
+struct DirectHashBuilder(u64);
+
+struct DirectHash(u64);
+
+impl BuildHasher for DirectHashBuilder {
+    type Hasher = DirectHash;
+
+    #[inline]
+    fn build_hasher(&self) -> DirectHash {
+        DirectHash(self.0)
+    }
+}
+
+impl Hasher for DirectHash {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // SplitMix64 finalizer: diffuse high address bits into low bucket bits.
+        let mut h = self.0;
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(21) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_i32(&mut self, value: i32) {
+        self.write_u32(value as u32);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u8(byte);
+        }
+    }
+}
+
+type DirectMap<K, V> = HashMap<K, V, DirectHashBuilder>;
+
 struct Partitions<K, V> {
     base: u64,
     // Direct shard bounds are implied by the slot; keep only the hot map here.
-    direct: [HashMap<K, V>; DIRECT_SHARDS],
+    direct: [DirectMap<K, V>; DIRECT_SHARDS],
     overflow: Overflow<K, V>,
 }
 
@@ -337,7 +393,10 @@ impl<K: AddressKey, V> Partitions<K, V> {
         let base = home << BAND_SHIFT;
         Self {
             base,
-            direct: std::array::from_fn(|_| HashMap::new()),
+            direct: {
+                let seed = RandomState::new().hash_one(base);
+                std::array::from_fn(|_| HashMap::with_hasher(DirectHashBuilder(seed)))
+            },
             overflow: Overflow::new(),
         }
     }
@@ -346,24 +405,6 @@ impl<K: AddressKey, V> Partitions<K, V> {
     fn direct_at(&self, address: u64) -> Option<usize> {
         let slot = (address >> BLOCK_SHIFT).wrapping_sub(self.base >> BLOCK_SHIFT);
         (slot < DIRECT_SHARDS as u64).then_some(slot as usize)
-    }
-
-    #[inline]
-    fn map(&self, address: u64) -> Option<&HashMap<K, V>> {
-        if let Some(slot) = self.direct_at(address) {
-            Some(&self.direct[slot])
-        } else {
-            self.overflow.shard(address).map(|shard| &shard.map)
-        }
-    }
-
-    #[inline]
-    fn map_mut(&mut self, address: u64) -> Option<&mut HashMap<K, V>> {
-        if let Some(slot) = self.direct_at(address) {
-            Some(&mut self.direct[slot])
-        } else {
-            self.overflow.shard_mut(address).map(|shard| &mut shard.map)
-        }
     }
 
     fn insert(&mut self, key: K, value: V) -> (Option<V>, bool) {
@@ -379,7 +420,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
     }
 
     fn flatten_early(&mut self) -> Option<HashMap<K, V>> {
-        let count = self.iter().map(HashMap::len).sum::<usize>();
+        let count = self.len();
         if count > MAX_FLATTEN_KEYS {
             return None;
         }
@@ -394,10 +435,15 @@ impl<K: AddressKey, V> Partitions<K, V> {
         Some(map)
     }
 
-    fn iter(&self) -> impl Iterator<Item = &HashMap<K, V>> {
-        self.direct
-            .iter()
-            .chain(self.overflow.iter().map(|shard| &shard.map))
+    fn len(&self) -> usize {
+        self.direct.iter().map(HashMap::len).sum::<usize>()
+            + self.overflow.iter().map(|shard| shard.map.len()).sum::<usize>()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.direct.iter().flat_map(|map| map.iter()).chain(
+            self.overflow.iter().flat_map(|shard| shard.map.iter()),
+        )
     }
 
     fn keys_in(&self, (lo, hi): Span) -> Vec<K> {
@@ -520,14 +566,26 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
-            Layout::Partitioned(parts) => parts.map(key.address())?.get(key),
+            Layout::Partitioned(parts) => {
+                if let Some(slot) = parts.direct_at(key.address()) {
+                    parts.direct[slot].get(key)
+                } else {
+                    parts.overflow.shard(key.address())?.map.get(key)
+                }
+            }
         }
     }
 
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get_mut(key),
-            Layout::Partitioned(parts) => parts.map_mut(key.address())?.get_mut(key),
+            Layout::Partitioned(parts) => {
+                if let Some(slot) = parts.direct_at(key.address()) {
+                    parts.direct[slot].get_mut(key)
+                } else {
+                    parts.overflow.shard_mut(key.address())?.map.get_mut(key)
+                }
+            }
         }
     }
 
@@ -606,7 +664,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn len(&self) -> usize {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.len(),
-            Layout::Partitioned(parts) => parts.iter().map(HashMap::len).sum(),
+            Layout::Partitioned(parts) => parts.len(),
         }
     }
 
@@ -616,10 +674,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             Layout::Partitioned(parts) => (None, Some(parts)),
         };
         flat.into_iter().flatten().chain(
-            parts
-                .into_iter()
-                .flat_map(|parts| parts.iter())
-                .flat_map(|map| map),
+            parts.into_iter().flat_map(|parts| parts.iter()),
         )
     }
 
@@ -1110,6 +1165,42 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&0), Some(&0));
         assert_eq!(map.get(&u64::MAX), Some(&u64::MAX));
+    }
+
+    #[test]
+    fn seeded_direct_hash_preserves_composite_keys_and_aligned_addresses() {
+        let home = (1u64 << 40) >> BAND_SHIFT;
+        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(home))));
+        let mut reference = HashMap::new();
+        let base = home << BAND_SHIFT;
+        for i in 0..1536u64 {
+            for tail in [i32::MIN, -1, 0, i32::MAX] {
+                let key = (base + (i << 16), (i % 7) as u32, tail);
+                assert_eq!(map.insert(key, i), reference.insert(key, i));
+                assert_eq!(map.get(&key), reference.get(&key));
+            }
+        }
+        let spans = Spans::joined(vec![
+            (base + (16 << 16), base + (64 << 16)),
+            (base + (512 << 16), base + (1024 << 16)),
+        ]);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        assert_eq!(
+            map.invalidate(&spans, |va, value, span| actual.push((va, *value, span))),
+            invalidate(&mut reference, &spans, |key| key.address(), |va, value, span| {
+                expected.push((va, *value, span));
+            })
+        );
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        for (key, value) in &reference {
+            assert_eq!(map.get(key), Some(value));
+        }
+        let mut visited = HashMap::new();
+        map.visit(|key, value| { assert!(visited.insert(*key, *value).is_none()); });
+        assert_eq!(visited, reference);
     }
 
     #[test]
