@@ -471,6 +471,11 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::bvh_page_reuse() {
             bytes.extend_from_slice(b"VICTORY_BVH_PAGE_REUSE=0");
         }
+        // Ray traversal loops lifted to hardware ray queries (`VICTORY_HW_RT=1`),
+        // likewise only when set.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1");
+        }
         // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
         // when set: a set of translations of its own per form.
         if let Some(form) = victory_shader::emit::legacy_mul_key() {
@@ -974,6 +979,15 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Only under `VICTORY_HW_RT` (a key of its own): caches made without it keep their form.
+    if victory_shader::emit::hw_rt() {
+        word(&mut out, s.tlas_srvs.len() as u32);
+        for &(tlas_slot, table_slot, dword) in &s.tlas_srvs {
+            word(&mut out, u32::from(tlas_slot));
+            word(&mut out, u32::from(table_slot));
+            word(&mut out, dword);
+        }
+    }
     out
 }
 
@@ -1044,8 +1058,17 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut tlas_srvs = Vec::new();
+    if victory_shader::emit::hw_rt() {
+        let n = r.word()? as usize;
+        tlas_srvs.reserve(n.min(16));
+        for _ in 0..n {
+            tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
+        tlas_srvs,
         stage,
         dxil,
         user_data,
@@ -1084,6 +1107,7 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
+            tlas_srvs: Vec::new(),
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,

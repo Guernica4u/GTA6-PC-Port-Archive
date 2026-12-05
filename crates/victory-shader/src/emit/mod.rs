@@ -479,6 +479,19 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
+/// Whether hardware ray tracing is on (`VICTORY_HW_RT=1`): the title's BVH
+/// traversal loops become SM 6.6 `RayQuery` instructions over host DXR 1.1
+/// acceleration structures (from longroad; upstream VIctory PR #262). Part of
+/// the translation, so the shader cache keys on it.
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -530,6 +543,12 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Host acceleration structures the lifted ray queries trace
+    /// (`VICTORY_HW_RT`): `(tlas_root_slot, table_root_slot, table_dword)`.
+    /// Each `tlas_root_slot` is in `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in
+    /// `root_srvs`); the host binds there the structure whose title address
+    /// the table at `table_root_slot` holds at `table_dword`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 impl HostShader {
@@ -1243,6 +1262,7 @@ fn emit_program(
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
+        tlas_srvs: l.tlas_srvs,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l

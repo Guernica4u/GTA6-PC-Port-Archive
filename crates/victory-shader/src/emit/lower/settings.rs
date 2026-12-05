@@ -256,6 +256,8 @@ pub fn host_native_fp16() -> bool {
 thread_local! {
     /// A test's choice for [`Lower::native_f16_on`], for its thread only.
     pub(crate) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`super::super::hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

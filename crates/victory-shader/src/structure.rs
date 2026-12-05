@@ -242,6 +242,73 @@ impl Bools {
         self.meet_seen(all, &mut Meets::default())
     }
 
+    /// Exact O(|BDD|) ROBDD satisfiability check: returns `true` iff
+    /// `(root == want)` is satisfiable when every `(atom, val)` in `fixed` is
+    /// held to `val`.
+    ///
+    /// Unlike [`Self::meet_seen`] (which emulates an un-memoized tree search
+    /// and can exhaust `MAX_MEET` on deep BDDs with many upstream diamonds),
+    /// memoizing per BDD node visits each node at most once.
+    pub fn sat_under_atoms(
+        &self,
+        root: Bool,
+        want: bool,
+        fixed: &HashMap<Atom, bool>,
+    ) -> bool {
+        if root == Bool::FALSE {
+            return !want;
+        }
+        if root == Bool::TRUE {
+            return want;
+        }
+        let mut fixed_vars: Map<u32, bool> = Map::default();
+        let mut max_v = 0u32;
+        for (&atom, &val) in fixed {
+            if let Some(&v) = self.ids.get(&atom) {
+                fixed_vars.insert(v, val);
+                max_v = max_v.max(v);
+            }
+        }
+        if fixed_vars.is_empty() {
+            // Canonical ROBDD: every non-terminal node is both satisfiable and falsifiable.
+            return true;
+        }
+        fn go(
+            bools: &Bools,
+            b: Bool,
+            want: bool,
+            fixed_vars: &Map<u32, bool>,
+            max_v: u32,
+            memo: &mut Map<Bool, bool>,
+        ) -> bool {
+            if b == Bool::FALSE {
+                return !want;
+            }
+            if b == Bool::TRUE {
+                return want;
+            }
+            let (v, lo, hi) = bools.nodes[b.0 as usize];
+            if v > max_v {
+                // No remaining fixed variable appears below `b`; non-terminal ROBDD
+                // nodes reach both `FALSE` and `TRUE`.
+                return true;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if let Some(&val) = fixed_vars.get(&v) {
+                go(bools, if val { hi } else { lo }, want, fixed_vars, max_v, memo)
+            } else {
+                go(bools, lo, want, fixed_vars, max_v, memo)
+                    || go(bools, hi, want, fixed_vars, max_v, memo)
+            };
+            memo.insert(b, r);
+            r
+        }
+        let mut memo = Map::default();
+        go(self, root, want, &fixed_vars, max_v, &mut memo)
+    }
+
     /// [`Self::meet`], which looks up in `seen` what earlier calls on these
     /// `Bools` found out and adds what it finds. The answer is the one
     /// `meet` gives.

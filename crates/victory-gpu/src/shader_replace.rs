@@ -245,6 +245,7 @@ mod tests {
             root_srvs: vec![5],
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            tlas_srvs: Vec::new(),
         };
         let b = |kind, space, lower, upper| Binding { kind, space, lower, upper };
         assert!(undeclared(&host, &[b(2, USER_DATA_SPACE, 0, 0), b(2, ROOT_CBV_SPACE, 3, 3), b(4, ROOT_CBV_SPACE, 5, 5)]).is_none());
