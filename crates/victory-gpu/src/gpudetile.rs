@@ -1235,6 +1235,121 @@ mod tests {
     }
 
     #[test]
+    fn gpudetile_production_prepared_copy_exact_and_paired() {
+        use std::time::Instant;
+        assert!(enabled(), "run with VICTORY_GPU_DETILE=1");
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let host = crate::host::host().expect("native host");
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 1024, height: 512, depth: 1,
+            mips: 1, element_bytes: 4, block: 1, samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        }).expect("layout");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024, Height: 512, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0u32;
+        let mut total = 0u64;
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp),
+                Some(&mut rows), None, Some(&mut total));
+        }
+        let pitch = fp.Footprint.RowPitch as usize;
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i,b) in tiled.iter_mut().enumerate() { *b = (i.wrapping_mul(131) ^ (i >> 7)) as u8; }
+        let mut expected = vec![0u8; pitch * rows as usize];
+        layout.detile(&tiled, 0, 0, &mut expected, pitch, pitch * rows as usize).unwrap();
+        assert!(plan(&layout, tiled.len(), fp, rows).is_some());
+        assert!(plan(&layout, tiled.len()-1, fp, rows).is_none());
+        let run = |gpu: bool| -> (u128,u128) {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut tex: Option<ID3D12Resource> = None;
+            unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex).unwrap(); }
+            let tex = tex.unwrap();
+            let readback = host.read_back_buffer(total).unwrap();
+            let list = host.new_list().unwrap();
+            let mut input = tiled.clone();
+            let start = Instant::now();
+            let prepared = gpu.then(|| Prepared::prepare(&layout, &input, fp, rows).expect("production eligibility"));
+            let cpu = if gpu { None } else {
+                let (buffer, ptr) = host.texture_staging(total).expect("CPU staging");
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
+                layout.detile(&input, 0, 0, dst, pitch, pitch * rows as usize).unwrap();
+                Some(buffer)
+            };
+            let prep_ns = start.elapsed().as_nanos();
+            // The input can change immediately; the recorded upload must use the snapshot.
+            input.fill(0x5a);
+            std::hint::black_box(&input);
+            let buffer = if let Some(p) = &prepared {
+                p.keep(&list);
+                p.record(&list.list)
+            } else {
+                let b = cpu.as_ref().unwrap();
+                list.keep(b);
+                b
+            };
+            list.keep(&tex);
+            list.keep(&readback);
+            unsafe {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                };
+                list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                if let Some(p) = &prepared { p.finish(&list.list); }
+                list.list.ResourceBarrier(&[transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let rb = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                };
+                list.list.CopyTextureRegion(&rb, 0, 0, 0, &to, None);
+            }
+            // Only list-held resource references may be needed after recording.
+            drop(prepared);
+            drop(cpu);
+            list.close();
+            host.execute(&[&list]);
+            let elapsed_ns = start.elapsed().as_nanos();
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let result = std::slice::from_raw_parts(ptr.cast::<u8>(), total as usize);
+                for y in 0..rows as usize {
+                    let off = y * pitch;
+                    assert_eq!(&result[off..off+4096], &expected[off..off+4096]);
+                }
+                readback.Unmap(0,None);
+            }
+            (prep_ns, elapsed_ns)
+        };
+        run(false); run(true);
+        for block in 0..4 {
+            let order = if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] };
+            let mut prep = [0u128;4]; let mut total = [0u128;4];
+            for (i,arm) in order.iter().enumerate() {
+                (prep[i],total[i]) = run(*arm == 1);
+            }
+            println!("GPU_DETILE_PREPARED block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} oracle=exact");
+        }
+    }
+
+    #[test]
     fn gpudetile_exhaustive_byte_exact_warp_and_hardware() {
         let mut warp = TestGpu::open(true).expect("WARP D3D12 adapter");
         run_exhaustive_matrix(&mut warp);
