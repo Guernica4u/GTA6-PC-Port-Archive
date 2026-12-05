@@ -1017,6 +1017,7 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         return None;
     }
     let mut in_plane: Option<bool> = None;
+    let in_menu = in_menu_now(base);
     for &id in actions {
         if PLANE_ONLY_ACTIONS.contains(&id) && !*in_plane.get_or_insert_with(|| in_plane_now(base)) {
             continue;
@@ -1029,8 +1030,8 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         };
         let state = read32(action + 0x158);
 
-        // if in menu, use bit 3 to allow input on override save menu and certain storyline menus, otherwise use old detection logic
-        let eligible = if in_menu_now(base) {
+        // if in menu, use bit 4 to allow input on override save menu and certain storyline menus, otherwise use old detection logic
+        let eligible = if in_menu {
             state & (2 | 8) != 0
         } else {
             state & 2 != 0
