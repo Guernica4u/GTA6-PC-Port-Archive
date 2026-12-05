@@ -600,51 +600,6 @@ fn retranslate(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_check_takes_its_runs_or_three() {
-        use clap::Parser;
-        let parse = |args: &[&str]| {
-            let Ok(crate::Cli {
-                command: crate::Command::Replay(r),
-            }) = crate::Cli::try_parse_from(
-                ["victory", "replay", "capture"]
-                    .into_iter()
-                    .chain(args.iter().copied()),
-            )
-            else {
-                panic!("{args:?}");
-            };
-            r
-        };
-        let r = parse(&[]);
-        assert_eq!(
-            (r.check, r.check_limit, r.check_tolerance),
-            (None, 1e4, 0.02)
-        );
-        assert!(!r.check_clean && r.check_report.is_none());
-        assert_eq!(parse(&["--check"]).check, Some(3));
-        let r = parse(&[
-            "--check",
-            "5",
-            "--check-limit",
-            "100",
-            "--check-tolerance",
-            "0.5",
-            "--check-clean",
-            "--check-report",
-            "out/check.txt",
-        ]);
-        assert_eq!(
-            (r.check, r.check_limit, r.check_tolerance),
-            (Some(5), 100.0, 0.5)
-        );
-        assert!(r.check_clean);
-        assert_eq!(
-            r.check_report.as_deref(),
-            Some(std::path::Path::new("out/check.txt"))
-        );
-    }
-
-    #[test]
     fn xbox_comparison_and_legacy_pixel_replay_have_distinct_arguments() {
         use clap::Parser;
         let parse = |args: &[&str]| {
@@ -701,5 +656,50 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    #[test]
+    fn the_check_takes_its_runs_or_three() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let Ok(crate::Cli {
+                command: crate::Command::Replay(r),
+            }) = crate::Cli::try_parse_from(
+                ["victory", "replay", "capture"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            else {
+                panic!("{args:?}");
+            };
+            r
+        };
+        let r = parse(&[]);
+        assert_eq!(
+            (r.check, r.check_limit, r.check_tolerance),
+            (None, 1e4, 0.02)
+        );
+        assert!(!r.check_clean && r.check_report.is_none());
+        assert_eq!(parse(&["--check"]).check, Some(3));
+        let r = parse(&[
+            "--check",
+            "5",
+            "--check-limit",
+            "100",
+            "--check-tolerance",
+            "0.5",
+            "--check-clean",
+            "--check-report",
+            "out/check.txt",
+        ]);
+        assert_eq!(
+            (r.check, r.check_limit, r.check_tolerance),
+            (Some(5), 100.0, 0.5)
+        );
+        assert!(r.check_clean);
+        assert_eq!(
+            r.check_report.as_deref(),
+            Some(std::path::Path::new("out/check.txt"))
+        );
     }
 }
