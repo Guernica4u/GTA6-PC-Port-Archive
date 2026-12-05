@@ -1067,6 +1067,7 @@ fn tick(ticks: u64, budget: &mut usize, study: Option<&mut shadow::Study>) {
                 } else {
                     returned(
                         &paged.promoted[index],
+                        &paged.note[index],
                         (id, index),
                         pass_ms,
                         what == DOWN_TOUCHED,
@@ -1084,6 +1085,7 @@ fn tick(ticks: u64, budget: &mut usize, study: Option<&mut shadow::Study>) {
                         count(DOWN_TOUCHED, 1);
                         returned(
                             &paged.promoted[index],
+                            &paged.note[index],
                             (id, index),
                             pass_ms,
                             true,
@@ -1129,6 +1131,7 @@ fn tick(ticks: u64, budget: &mut usize, study: Option<&mut shadow::Study>) {
 
 fn returned(
     promoted: &AtomicU64,
+    note: &AtomicU8,
     page: (usize, usize),
     now_ms: u64,
     touched: bool,
@@ -1142,7 +1145,7 @@ fn returned(
         }
     }
     if touched {
-        let origin = paged.note[index].load(Ordering::Relaxed) & ORIGIN;
+        let origin = note.load(Ordering::Relaxed) & ORIGIN;
         BACK_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1155,6 +1158,7 @@ mod tests {
     #[test]
     fn only_a_first_cpu_demotion_within_two_seconds_enters_the_shadow_sample() {
         let stamp = AtomicU64::new(100);
+        let note = AtomicU8::new(0);
         let mut events = shadow::Events::new(0, 4);
         for (page, now, cpu) in [
             (0, 100, true),
@@ -1163,8 +1167,8 @@ mod tests {
             (3, 150, false),
         ] {
             stamp.store(100, Ordering::Relaxed);
-            returned(&stamp, (1, page), now, cpu, Some(&mut events));
-            returned(&stamp, (1, page), now, true, Some(&mut events));
+            returned(&stamp, &note, (1, page), now, cpu, Some(&mut events));
+            returned(&stamp, &note, (1, page), now, true, Some(&mut events));
         }
         assert_eq!(events.quick, vec![(100, (1, 0)), (100, (1, 1))]);
     }
