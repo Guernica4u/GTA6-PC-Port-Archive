@@ -9,6 +9,10 @@ use crate::{Console, Unimplemented};
 mod fsr_4k;
 
 #[cfg(any(windows, test))]
+#[path = "native_framegen.rs"]
+mod native_framegen;
+
+#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
 #[cfg(any(windows, test))]
@@ -138,6 +142,27 @@ pub fn run(
         unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
         fsr = None;
     }
+    // `VICTORY_FIDELITYFX_FRAMEGEN_NATIVE=1`: frame generation of the title's
+    // own 1920x1080 frames. Its inputs are the title's FidelityFX dispatch,
+    // which the host serves for them alone (no render scale, no upscale of
+    // ours), and its DLL is loaded below instead of in the FSR 4 branch. A
+    // switch that cannot work this way is turned off for the run, and says so.
+    let mut native_fg = native_framegen::requested();
+    if native_fg
+        && let Some(why) = native_framegen::refusal(
+            fsr.is_some(),
+            native_framegen::frame_generation(),
+            native_framegen::direct(),
+            cfg.fidelityfx_dir.is_none(),
+        )
+    {
+        victory_core::menu::needs_attention(native_framegen::SWITCH, why);
+        eprintln!("VIctory: frame generation (native) is off: {why}");
+        // SAFETY: nothing of the title has run, and the switches are read when
+        // the host's swap chain is made.
+        unsafe { std::env::set_var(native_framegen::SWITCH, "0") };
+        native_fg = false;
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -187,20 +212,39 @@ pub fn run(
         // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
         // the title's own upscaling at its own sizes, on any console
         // profile; on Series S that is the title's 720p -> 1080p FSR, whose
-        // console programs are translated otherwise.
+        // console programs are translated otherwise. Native frame generation
+        // serves it for the title's own depth, motion, jitter and camera only
+        // (`VICTORY_FSR_HOST=1`'s semantics, without asking for an upscale).
         let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
-        if host_fsr && cfg.fidelityfx_dir.is_none() {
+        let serving = host_fsr || native_fg;
+        if serving && cfg.fidelityfx_dir.is_none() {
             victory_core::menu::needs_attention(
                 "VICTORY_FSR_HOST",
                 "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
             );
-        } else if host_fsr {
+        } else if serving {
             let dir = cfg.fidelityfx_dir.as_deref().context(
                 "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
             )?;
-            victory_hle::modules::fidelityfx::use_host_dir(dir)
-                .map_err(anyhow::Error::msg)
-                .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            // The frame generation DLL first: a native run whose DLL will not
+            // load stays a plain native run, rather than one whose host
+            // FidelityFX serves the title's upscaling for nothing.
+            if native_fg {
+                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => {
+                        eprintln!("VIctory: frame generation (native) is off: {why}");
+                        // SAFETY: nothing of the title has run yet.
+                        unsafe { std::env::set_var(native_framegen::SWITCH, "0") };
+                        native_fg = false;
+                    }
+                }
+            }
+            if host_fsr || native_fg {
+                victory_hle::modules::fidelityfx::use_host_dir(dir)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            }
         }
         victory_loader::load(&prepared, &images)?
     };
