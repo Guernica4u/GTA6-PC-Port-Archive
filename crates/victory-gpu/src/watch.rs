@@ -3339,7 +3339,8 @@ mod tests {
             assert_eq!(got, at + offset);
         }
         let first = at / PAGE;
-        let hints = BTreeMap::from([(first, first + 2), (first + 4, first + 6)]);
+        title_memory_watched(at, 2 * PAGE);
+        title_memory_watched(at + 4 * PAGE, 2 * PAGE);
         let pieces = [(first, first + 1), (first + 1, first + 2),
                       (first + 4, first + 5), (first + 5, first + 6)];
         let expected = vec![(first, 1u16), (first + 1, 1), (first + 4, 1), (first + 5, 1)];
@@ -3362,7 +3363,7 @@ mod tests {
                         kernel_written(first, last)
                     };
                     let mut hint = |pieces: &[(usize, usize)]| {
-                        if arm == 1 { watch_reservation_cut(pieces, &hints) } else { None }
+                        if arm == 1 { known_watch_cut(pieces) } else { None }
                     };
                     let started = std::time::Instant::now();
                     ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
@@ -3375,6 +3376,7 @@ mod tests {
             }
         }
         for offset in [0, 4 * PAGE] {
+            forget_watch_hints(at + offset, 2 * PAGE);
             assert_ne!(unsafe { VirtualFree((at + offset) as *mut _, 0, MEM_RELEASE) }, 0);
         }
         eprintln!("WRITE_WATCH_NATIVE_BENCH kernel_queries=3 -> 2 base_ns={:?} candidate_ns={:?}", samples[0], samples[1]);
