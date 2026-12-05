@@ -910,6 +910,11 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
         .iter()
         .enumerate()
         .filter(|&(b, block)| {
+            let lane_op =
+                |x: &crate::ir::Inst| matches!(x.name(), "v_writelane_b32" | "v_readlane_b32");
+            if !block.insts.iter().any(lane_op) {
+                return false;
+            }
             let sections = if halves {
                 HashMap::new()
             } else {
