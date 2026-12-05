@@ -95,12 +95,12 @@ fn use_fsr(
     cfg: &victory_core::Config,
     from_menu: bool,
 ) -> Result<std::path::PathBuf> {
-    fsr_4k::prepare_fsr_4k(prepared, preset)?;
     let asked = victory_loader::resolution::asked_output();
     let display_mode = asked
         .map(|(w, h)| format!("{w}x{h}"))
         .unwrap_or_else(|| "3840x2160".to_owned());
     let output = asked.unwrap_or((3840, 2160));
+    fsr_4k::prepare_fsr_4k(prepared, preset, [output.0, output.1])?;
     tracing::info!(
         console = match console {
             Console::SeriesX => "Series X",
@@ -109,7 +109,7 @@ fn use_fsr(
         preset = preset.name(),
         expected_render = ?preset.render_size_for([output.0, output.1]),
         output = ?[output.0, output.1],
-        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
+        "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S); the scene sides are multiples of VICTORY_FFX_RENDER_ALIGN"
     );
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
