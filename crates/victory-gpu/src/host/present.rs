@@ -18,6 +18,18 @@ pub(super) const BUFFERS: u32 = 3;
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Microseconds of the frame being presented, for the frame CSV
+/// (`VICTORY_FRAME_CSV`): preparing its submissions on the CPU (0), waiting
+/// for the GPU (1), and in `Present` (2). Reset when the CSV notes the frame.
+static FRAME_US: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Adds to [`FRAME_US`]: `kind` 0 is preparing a frame, 1 waiting for the GPU,
+/// 2 the time in `Present`.
+pub(super) fn frame_us(kind: usize, us: u64) {
+    FRAME_US[kind].fetch_add(us, Ordering::Relaxed);
+}
+
 pub(super) struct Presenter {
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) allow_tearing: bool,
@@ -126,11 +138,16 @@ pub(super) struct Meter {
     pub(super) copy_stats_frames: u64,
     pub(super) drawn: u64,
     pub(super) logged: std::time::Instant,
+    /// The frame-times CSV (`VICTORY_FRAME_CSV`; `None`: off).
+    pub(super) csv: Option<crate::frame_csv::FrameCsv>,
+    /// Draws recorded at the last frame [`Meter::csv`] noted.
+    pub(super) csv_drawn: u64,
 }
 
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
@@ -139,8 +156,10 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
             logged: now,
+            csv: crate::frame_csv::FrameCsv::from_env(),
+            csv_drawn: drawn,
         }
     }
 
@@ -179,6 +198,18 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+        }
+        // The frame-times CSV (`VICTORY_FRAME_CSV`): the frame just presented,
+        // and what the counters took since the one before it.
+        if self.csv.is_some() {
+            let drawn = crate::draw::drawn();
+            let draws = drawn.saturating_sub(self.csv_drawn);
+            self.csv_drawn = drawn;
+            let [prep_us, gpu_us, present_us] =
+                FRAME_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            if let Some(csv) = self.csv.as_mut() {
+                csv.row(now, dt_ms, prep_us, gpu_us, present_us, draws);
+            }
         }
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -1067,7 +1098,9 @@ impl Host {
             if p.allow_tearing && status == DXGI_ERROR_INVALID_CALL {
                 status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             }
-            PRESENT_US.fetch_add(present_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let present_us = present_began.elapsed().as_micros() as u64;
+            PRESENT_US.fetch_add(present_us, Ordering::Relaxed);
+            frame_us(2, present_us);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(fg) = p.framegen.as_mut() {

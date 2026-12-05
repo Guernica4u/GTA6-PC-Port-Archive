@@ -369,6 +369,9 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
    settings hash automatically.
 
 **Diagnostics (`diag` build):**
+- **Frame-times CSV:** `-More @{ VICTORY_FRAME_CSV = 'D:\logs\frames.csv' }` writes one line
+  per presented frame (`elapsed_s,frame_ms,prep_ms,gpu_ms,present_ms,draws`) for A/B runs; off
+  by default, kept outside the repository, and rotated to `<path>.1` at 8 MiB.
 - **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
   and press `F4` for a `PLAYER_MARK` (`SLOW_PRESENT` logs gaps ≥ 150 ms).
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
