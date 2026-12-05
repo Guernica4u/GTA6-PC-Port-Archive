@@ -3,6 +3,18 @@
 //! thread of its own ("victory-send"), strictly in the order the
 //! submissions were prepared.
 //!
+//! `VICTORY_SUBMIT_SPLIT=1` is Darner's `DARNER_SUBMIT_SPLIT` here: preparing
+//! a submission and sending it run on two threads, so the next is prepared
+//! while this one is sent. It asks for this stage; like it, it needs
+//! submissions sent ahead ([`super::late`]: `VICTORY_LATE_WAIT` or the relay,
+//! on by default; `VICTORY_RELAY=0` takes it away) and logs that it does
+//! nothing without them. Darner measured submit-thread prep 43.4 → 27.3 ms and
+//! frames over 50 ms 8.5 → 2.2 a second with it, but left it off in play mode:
+//! distant trees flickered out now and then. What its mode 2 names as the
+//! causes is what stays with the preparing thread here (fills made, copies'
+//! CPU sides read, blocks armed, look-again hashes made: all before a
+//! submission is handed over); A/B it for flicker before trusting it.
+//!
 //! The thread that prepares submissions ("victory-submit") was the frame's
 //! limit: 30-38 ms of work a frame in busy scenes while the title waited
 //! 13-26 ms at each present and the card stood idle 22-35 ms. The last part
@@ -42,31 +54,44 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
 
-/// Whether the send stage is on: `VICTORY_SEND_STAGE=1`, submissions are
-/// sent ahead ([`super::late`]) and its thread could be started.
+/// Whether the send stage is on: `VICTORY_SEND_STAGE=1` or the submit split
+/// (`VICTORY_SUBMIT_SPLIT=1`), submissions are sent ahead ([`super::late`])
+/// and its thread could be started.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_SEND_STAGE").is_some_and(|v| v == "1") {
-            return false;
-        }
-        if !super::late() {
-            tracing::info!("VICTORY_SEND_STAGE=1 does nothing: submissions are not sent ahead (VICTORY_LATE_WAIT, VICTORY_RELAY)");
+        let asked = std::env::var_os("VICTORY_SEND_STAGE").is_some_and(|v| v == "1");
+        let split = super::submit_split();
+        if !wanted(asked, split, super::late()) {
+            if asked || split {
+                tracing::info!(
+                    "VICTORY_SEND_STAGE=1/VICTORY_SUBMIT_SPLIT=1 does nothing: submissions are not sent ahead (VICTORY_LATE_WAIT, VICTORY_RELAY)"
+                );
+            }
             return false;
         }
         match std::thread::Builder::new().name("victory-send".into()).spawn(worker) {
             Ok(_) => {
                 tracing::info!(
-                    "the end of each submission (the wait for the heaps' records, the lists sent, the landed lists reset) is done by a thread of its own (VICTORY_SEND_STAGE=1)"
+                    "the end of each submission (the wait for the heaps' records, the lists sent, the landed lists reset) is done by a thread of its own (VICTORY_SEND_STAGE=1 or VICTORY_SUBMIT_SPLIT=1)"
                 );
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "no thread for the send stage: submissions are sent by the preparing thread (VICTORY_SEND_STAGE=1)");
+                tracing::warn!(error = %e, "no thread for the send stage: submissions are sent by the preparing thread (VICTORY_SEND_STAGE=1 or VICTORY_SUBMIT_SPLIT=1)");
                 false
             }
         }
     })
+}
+
+/// Whether the send stage is used, from what asks for it (`VICTORY_SEND_STAGE`,
+/// `VICTORY_SUBMIT_SPLIT`) and whether submissions go to the card without a
+/// wait ([`super::late`], which the split turns on unless `VICTORY_LATE_WAIT`
+/// says otherwise): nothing is sent ahead otherwise, and there is no sent
+/// submission to finish on another thread.
+fn wanted(send_stage: bool, split: bool, late: bool) -> bool {
+    (send_stage || split) && late
 }
 
 /// Deferred `card_before` sync work executed on `victory-send` before the
@@ -178,6 +203,12 @@ pub(super) fn hand(job: Job) {
     MORE.notify_one();
 }
 
+/// Whether a job handed to the sender is still on its way to the drawing
+/// queue: what would go there next waits until it is (`drain`).
+fn behind(given: u64, done: u64) -> bool {
+    done < given
+}
+
 /// Waits until every job handed so far is on the queue. Nothing if the
 /// stage is off, or on its own thread.
 pub(super) fn drain() {
@@ -185,7 +216,7 @@ pub(super) fn drain() {
         return;
     }
     let mut s = sends();
-    if s.done == s.given {
+    if !behind(s.given, s.done) {
         return;
     }
     let target = s.given;
@@ -353,4 +384,33 @@ pub(super) fn split_text(frames: f64) -> String {
         s[7] / frames,
         ms(8),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The split asks for the send stage by itself, and neither does anything
+    /// unless submissions go ahead (the late stage, which the split turns on
+    /// unless `VICTORY_LATE_WAIT` says otherwise).
+    #[test]
+    fn the_split_asks_for_the_send_stage() {
+        assert!(wanted(false, true, true));
+        assert!(wanted(true, false, true));
+        assert!(wanted(true, true, true));
+        assert!(!wanted(false, false, true));
+        assert!(!wanted(true, false, false));
+        assert!(!wanted(false, true, false));
+    }
+
+    /// What goes to the drawing queue after a submission waits for the sends
+    /// before it: every job handed to the sender, in the order it was handed
+    /// (a job is never dropped; the count done never passes the count given).
+    #[test]
+    fn a_submission_waits_for_the_sends_before_it() {
+        assert!(!behind(0, 0));
+        assert!(behind(1, 0));
+        assert!(behind(3, 2));
+        assert!(!behind(3, 3));
+    }
 }

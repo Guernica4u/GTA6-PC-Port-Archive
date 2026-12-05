@@ -3048,6 +3048,29 @@ pub(crate) fn late() -> bool {
     late_stage() > 0
 }
 
+/// Whether the two-thread submit split is asked for
+/// (`VICTORY_SUBMIT_SPLIT=1`; off by default).
+///
+/// Darner's `DARNER_SUBMIT_SPLIT`: a submission's preparing and its sending run
+/// on two threads, the next prepared while the current is sent. It measured
+/// submit-thread prep 43.4 → 27.3 ms, frames over 50 ms 8.5 → 2.2 a second and
+/// about +1.3 fps on a city route, but stayed off in play mode: distant trees
+/// flickered out now and then (its mode 2 names four causes: fills made after a
+/// submission was published, copies' CPU sides read after a later write,
+/// GPU-owned blocks armed late, and look-again hashes made late).
+///
+/// Here the split is the send stage ([`send_stage`]): the preparing thread
+/// hands a submission over only once everything the queue can observe is made,
+/// and the sender takes them in the order of their fence values, so what goes
+/// to the card is in the line's order. This switch asks for that stage; like
+/// `VICTORY_SEND_STAGE` it needs submissions sent ahead ([`late`]: on by
+/// default through the relay, and `VICTORY_RELAY=0` takes it away) and does
+/// nothing without them. A/B it for flicker before trusting it: no run of ours
+/// has yet.
+pub(crate) fn submit_split() -> bool {
+    crate::switch::on("VICTORY_SUBMIT_SPLIT")
+}
+
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
