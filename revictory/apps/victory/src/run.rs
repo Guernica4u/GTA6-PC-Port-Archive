@@ -671,6 +671,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Optional: tell the Discord app on this PC what is being played
+    // (`VICTORY_DISCORD_APP_ID`; never fails the run).
+    crate::discord::start();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

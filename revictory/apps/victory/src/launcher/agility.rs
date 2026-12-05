@@ -210,6 +210,10 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     );
 
     let out = Command::new("powershell.exe")
+        // (Windows PowerShell started from PowerShell 7 inherits its module path and then
+        // finds none of its own cmdlets; the Agility SDK script loads .NET assemblies and
+        // should not depend on which shell the launcher was started from.)
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

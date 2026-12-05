@@ -602,12 +602,48 @@ impl Choices {
 }
 
 /// The settings typed in: `VICTORY_` names only, the rest is left out.
+/// Settings are split by `;` or a new line, and also where a blank is
+/// followed by another `VICTORY_NAME=` (several typed on one line); one pair
+/// of quotes around a value is taken off.
 pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
     text.split([';', '\n'])
+        .flat_map(one_line_settings)
         .filter_map(|part| part.split_once('='))
-        .map(|(k, v)| (k.trim().to_uppercase(), v.trim().to_owned()))
+        .map(|(k, v)| (k.trim().to_uppercase(), unquoted(v.trim()).to_owned()))
         .filter(|(k, _)| k.strip_prefix("VICTORY_").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
         .collect()
+}
+
+/// `part` cut before each blank-led `VICTORY_NAME=` after its start, so that
+/// `VICTORY_A=1 VICTORY_B=2` is two settings; a value with blanks in it (a
+/// path) stays whole unless a setting name follows a blank inside it.
+fn one_line_settings(part: &str) -> Vec<&str> {
+    let starts_setting = |rest: &str| {
+        let Some((name, _)) = rest.split_once('=') else { return false };
+        name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_"))
+            && name.len() > 8
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut cuts = vec![0];
+    let mut prev_blank = false;
+    for (i, c) in part.char_indices() {
+        if prev_blank && !c.is_whitespace() && i > 0 && starts_setting(&part[i..]) {
+            cuts.push(i);
+        }
+        prev_blank = c.is_whitespace();
+    }
+    cuts.push(part.len());
+    cuts.windows(2).map(|w| &part[w[0]..w[1]]).collect()
+}
+
+/// `value` without one pair of matching quotes around it.
+fn unquoted(value: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    value
 }
 
 #[cfg(test)]
@@ -829,5 +865,43 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn several_settings_on_one_line_and_quoted_values() {
+        // Typed on one line with a blank between them (issue #7): both are
+        // read, and the quotes around the path are taken off.
+        let s = extra(r#"VICTORY_DLSSG=3 VICTORY_DLSSG_DIR="D:\Games\dlss5nr""#);
+        assert_eq!(s["VICTORY_DLSSG"], "3");
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"D:\Games\dlss5nr");
+        // A value with blanks stays whole, and one in quotes keeps its blanks.
+        let s = extra(r"VICTORY_DLSSG_DIR=D:\My Games\dlss5nr; victory_x='a b'");
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"D:\My Games\dlss5nr");
+        assert_eq!(s["VICTORY_X"], "a b");
+        let s = extra(r#"VICTORY_DLSSG_DIR="C:\My Games\dlss5nr""#);
+        assert_eq!(s["VICTORY_DLSSG_DIR"], r"C:\My Games\dlss5nr");
+        // The only value, with blanks in it to its end, is not cut.
+        let s = extra("VICTORY_A=hello world");
+        assert_eq!(s["VICTORY_A"], "hello world");
+        // A blank before something that is not a setting name does not cut.
+        let s = extra("VICTORY_A=1 2 VICTORY_ B=3");
+        assert_eq!(s["VICTORY_A"], "1 2 VICTORY_ B=3");
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn semicolons_new_lines_and_bad_fragments_read_as_before() {
+        // `;` and a new line still split settings, quoted or not.
+        let s = extra("VICTORY_A=1;VICTORY_B=2\nVICTORY_C=3;");
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str(), s["VICTORY_C"].as_str()), ("1", "2", "3"));
+        // Lone or mismatched quotes are left as typed.
+        let s = extra("VICTORY_A=\"x\nVICTORY_B=\"y'");
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str()), ("\"x", "\"y'"));
+        // Names that are not ours, empty names and names with blanks are out.
+        let s = extra("PATH=x; VICTORY_=2; VICTORY_A B=1; VICTORY_OK=1; VICTORY_BAD-NAME=2");
+        assert_eq!(s.len(), 1);
+        assert_eq!(s["VICTORY_OK"], "1");
+        // Typed in any case, ours are read as before.
+        assert_eq!(extra("victory_relay = 1")["VICTORY_RELAY"], "1");
     }
 }

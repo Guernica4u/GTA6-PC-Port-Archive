@@ -17,6 +17,7 @@ fn sd_rounded_box(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
 
 /// Signed distance to a triangle with counter-clockwise vertices `(ax, ay)`,
 /// `(bx, by)`, `(cx, cy)` (negative inside).
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
     let d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);

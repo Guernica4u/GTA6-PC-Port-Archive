@@ -516,6 +516,7 @@ fn sd_rounded_box(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
     let d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
@@ -685,6 +686,7 @@ fn sample_splash_bgra(
 
 /// Sample either the live WebView2 BGRA buffer or the active app's loading
 /// splash + spinner while launching or waiting for WebView2.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn sample_source_bgra(
     src: &LatestFrame,
@@ -934,10 +936,9 @@ fn blit_internal(
     unsafe {
         list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
     }
-    // Note: prevent `ManuallyDrop` drop from releasing our borrowed COM pointers
-    // (`D3D12_TEXTURE_COPY_LOCATION::pResource` is `ManuallyDrop<Option<ID3D12Resource>>`).
-    std::mem::forget(dst_loc);
-    std::mem::forget(src_loc);
+    // (`D3D12_TEXTURE_COPY_LOCATION::pResource` is `ManuallyDrop<Option<ID3D12Resource>>`,
+    // so letting the locations go here releases nothing of the borrowed COM pointers;
+    // no explicit drop is needed.)
 
     if transition_to_srv {
         crate::list::ensure_state(list, tracked, SHADER_READ);

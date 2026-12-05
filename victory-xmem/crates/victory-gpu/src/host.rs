@@ -4262,12 +4262,13 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, backlog) = {
             let mut line = line();
             let Line {
                 line: items,
                 written,
                 lists: flying,
+                landed,
                 ..
             } = &mut *line;
             join_ranges(written, sent.texture_back_ranges.iter().copied());
@@ -4285,7 +4286,8 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            let backlog = landed.len() > (BURY_LAG as usize) * 4;
+            (*flying >= LATE_MOST, backlog)
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4298,8 +4300,9 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if backlog {
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -7789,6 +7792,8 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 
 struct Meter {
     last_present: windows::core::HRESULT,
+    /// A covered window's frames count too (`VICTORY_METER_OCCLUDED=1`).
+    occluded: bool,
     since: crate::clock::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -7804,6 +7809,7 @@ impl Meter {
         let now = crate::clock::Instant::now();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
+            occluded: crate::switch::on("VICTORY_METER_OCCLUDED"),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -7819,14 +7825,20 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Record a frame once the swap chain has accepted it.
+    /// Record a frame once the swap chain has accepted it. A frame the swap
+    /// chain did not show because the window is covered is made like any
+    /// other: it counts for the meter's lines when asked (for timing runs
+    /// behind other windows), and is still not a shown one.
     fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
-        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
         if status != S_OK {
+            if self.occluded && status == DXGI_STATUS_OCCLUDED {
+                self.frame(hwnd);
+            }
             return false;
         }
         self.frame(hwnd);
@@ -7960,6 +7972,11 @@ impl Meter {
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+            );
+            tracing::info!(
+                "texture slots shown the neutral texture while their view is not made, since the start: {} unmade (memory another texture's, or gone), {} whose null view the host would have written",
+                crate::descriptor::host::UNMADE_NEUTRAL.load(Ordering::Relaxed),
+                crate::descriptor::host::NULL_NEUTRAL.load(Ordering::Relaxed)
             );
             image_fence::status();
             {
@@ -8229,6 +8246,7 @@ mod present_status_tests {
     #[test]
     fn the_meter_counts_successful_presents_across_a_failure() {
         let mut meter = Meter::new();
+        meter.occluded = false;
         let hwnd = HWND::default();
         assert!(meter.record_present(hwnd, S_OK));
         assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
@@ -8237,6 +8255,19 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    #[test]
+    fn a_covered_windows_frames_count_when_asked() {
+        let mut meter = Meter::new();
+        meter.occluded = true;
+        let hwnd = HWND::default();
+        assert!(meter.record_present(hwnd, S_OK));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, E_FAIL));
+        assert_eq!(meter.frames, 3);
+        assert_eq!(meter.last_present, E_FAIL);
     }
 }
 
@@ -8292,6 +8323,26 @@ impl Host {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "no swap chain");
+                    // SteamOS game mode: Steam's environment can leave the gamescope
+                    // Wayland WSI switched on, and the surface then never becomes a
+                    // swap chain. The only symptom is this warn repeating, so name the
+                    // suspect once instead of leaving it to guesswork.
+                    static SAID_WSI: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    let wsi_active = std::env::var("ENABLE_GAMESCOPE_WSI")
+                        .map(|v| v != "0")
+                        .unwrap_or(false)
+                        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some();
+                    if wsi_active
+                        && !SAID_WSI.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::warn!(
+                            "the gamescope Wayland/WSI path is active (ENABLE_GAMESCOPE_WSI / \
+                             GAMESCOPE_WAYLAND_DISPLAY); if this warn repeats, launch with \
+                             ENABLE_GAMESCOPE_WSI=0 and GAMESCOPE_WAYLAND_DISPLAY unset — \
+                             see docs/STEAMOS.md"
+                        );
+                    }
                     return None;
                 }
             };

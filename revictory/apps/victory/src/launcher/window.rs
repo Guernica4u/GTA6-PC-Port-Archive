@@ -3691,7 +3691,7 @@ pub(super) fn run() -> Result<()> {
         let instance = GetModuleHandleW(null());
         let icon_big = LoadImageW(
             instance,
-            1 as *const u16,
+            std::ptr::without_provenance(1),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON),
             GetSystemMetrics(SM_CYICON),
@@ -3699,7 +3699,7 @@ pub(super) fn run() -> Result<()> {
         );
         let icon_small = LoadImageW(
             instance,
-            1 as *const u16,
+            std::ptr::without_provenance(1),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),

@@ -929,7 +929,11 @@ impl<'a> Lower<'a> {
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
-                } else {
+                } else if host_max_wave() == 32 {
+                    // Only emulate 64-lane waves as two exchanging 32-lane waves on
+                    // 32-lane-max GPUs (NVIDIA). On native Wave64 GPUs (AMD RDNA 2/3/4),
+                    // `VICTORY_WAVE32_RELAX=1` must never inject split-LDS barriers or a
+                    // cross-half LDS exchange: keep the hardware Wave64 instead.
                     // (Groups of several console waves too: each console wave is two host
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
