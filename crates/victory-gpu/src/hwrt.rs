@@ -12562,3 +12562,6 @@ mod tests {
         assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
     }
 }
+
+#[cfg(test)]
+mod wave_bench;
