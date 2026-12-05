@@ -56,6 +56,136 @@ const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
 
+/// `VICTORY_RESIDENCY_STICKY=1` (off unless asked): stop the page
+/// ping-pong. On the downtown route of #554, 121k pages went up a run and
+/// 100k (82%) came back down because the processor touched them, 27% of those
+/// within two seconds, none for room; nearly all of them went up never
+/// touched by the processor, so the per-page strikes and probation, which
+/// only begin after a first bounce, never stopped the first round trip.
+/// With the switch:
+/// - a pool that is not write-combined, whose recent promotions number
+///   [`STICKY_FLOOR`] or more and came back for a touch half the time or
+///   more, is gated: only its [`STICKY_PROBE`] hottest candidates go up a
+///   pass (so its share stays known), until the share falls under a
+///   quarter. Recent promotions and touch-backs are halved every
+///   [`STICKY_DECAY_MS`]. Warm promotions are gated as well as the seen ones;
+/// - a page that a touch brought down waits [`STICKY_COOL_MS`] of wall time
+///   before it goes up again;
+/// - at most [`STICKY_DOWN_MOST`] pages go down for a touch a pass (was
+///   [`DOWN_MOST`]); the rest stay marked, and on the card, for the next.
+fn sticky() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_RESIDENCY_STICKY");
+        if on {
+            tracing::info!(
+                down_most = STICKY_DOWN_MOST,
+                cool_ms = STICKY_COOL_MS,
+                decay_ms = STICKY_DECAY_MS,
+                probe = STICKY_PROBE,
+                "page residency: pools whose promoted pages the processor touches back are gated (VICTORY_RESIDENCY_STICKY=1)"
+            );
+        }
+        on
+    })
+}
+
+/// [`sticky`]: touch-demotions a pass.
+const STICKY_DOWN_MOST: usize = 64;
+/// [`sticky`]: a page a touch brought down stays down so long.
+const STICKY_COOL_MS: u64 = 10_000;
+/// [`sticky`]: a pool's recent promotions and touch-backs are halved so often.
+const STICKY_DECAY_MS: u64 = 2_000;
+/// [`sticky`]: pages a gated pool still sends up a pass, its hottest.
+const STICKY_PROBE: usize = 16;
+/// [`sticky`]: a pool's recent promotions before its touch-back share counts.
+const STICKY_FLOOR: u64 = 64;
+
+/// [`sticky`]'s gate for a pool with `ups` recent promotions and `backs`
+/// recent touch-backs, `gated` before: on at half, off under a quarter.
+fn gate_for(gated: bool, ups: u64, backs: u64) -> bool {
+    if ups < STICKY_FLOOR {
+        // Too few to tell: as it was (a gated pool sends only its probes).
+        return gated;
+    }
+    if gated {
+        backs.saturating_mul(4) >= ups
+    } else {
+        backs.saturating_mul(2) >= ups
+    }
+}
+
+/// `VICTORY_KICK_SPLIT=<pages>` (unset or 0: off): the moves of a pass go to
+/// the card in kicks of at most so many pages. Each chunk is prepared,
+/// placed under `lazy::moving` and kicked (the kick waits for its moves)
+/// before the next, so no kick validates more than that while it holds the
+/// VM's root reservation (57-145 us a page measured), which the title's
+/// submissions and every CPU fault on a mapping of the card's wait behind.
+/// Without it a pass is one kick.
+fn kick_split() -> usize {
+    static PAGES: OnceLock<usize> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let pages = std::env::var("VICTORY_KICK_SPLIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |n| n.min(16384) as usize);
+        if pages != 0 {
+            tracing::info!(
+                pages,
+                "page residency: a pass's moves are kicked in chunks (VICTORY_KICK_SPLIT)"
+            );
+        }
+        pages
+    })
+}
+
+/// [`kick_split`]: consecutive chunks of runs of `pages` pages each, each
+/// chunk at most `most` pages (a run larger than that is a chunk alone);
+/// `most` 0: one chunk.
+fn chunks(pages: &[usize], most: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    if pages.is_empty() {
+        return out;
+    }
+    if most == 0 {
+        out.push(0..pages.len());
+        return out;
+    }
+    let (mut start, mut sum) = (0, 0);
+    for (k, &n) in pages.iter().enumerate() {
+        if k > start && sum + n > most {
+            out.push(start..k);
+            (start, sum) = (k, 0);
+        }
+        sum += n;
+    }
+    out.push(start..pages.len());
+    out
+}
+
+/// [`sticky`] and [`kick_split`] counts for [`line`], since the start.
+static TOUCH_BACKS: AtomicU64 = AtomicU64::new(0);
+static REPROMOTED: AtomicU64 = AtomicU64::new(0);
+static REPROMOTED_QUICK: AtomicU64 = AtomicU64::new(0);
+static STICKY_CAPPED: AtomicU64 = AtomicU64::new(0);
+static COOLED: AtomicU64 = AtomicU64::new(0);
+static GATED: AtomicU64 = AtomicU64::new(0);
+static PROBES: AtomicU64 = AtomicU64::new(0);
+static KICKS: AtomicU64 = AtomicU64::new(0);
+static KICK_PAGES: AtomicU64 = AtomicU64::new(0);
+static KICK_MOST: AtomicU64 = AtomicU64::new(0);
+static KICK_US_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// A page of `paged` on the card was touched (by the title or by a read of
+/// ours) for the first time since it came there: a touch-back if it was
+/// promoted, not opened on the card.
+fn touched_back(paged: &Paged, index: usize) {
+    if paged.promoted[index].load(Ordering::Relaxed) != 0 {
+        paged.recent_backs.fetch_add(1, Ordering::Relaxed);
+        TOUCH_BACKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 const ON_CARD: u8 = 1;
 const RETIRED: u8 = 2;
 const CROWDED: u8 = 4;
@@ -209,6 +339,16 @@ struct Paged {
     views: Box<[AtomicU32]>,
     /// For the log alone: `ORIGIN` and `HEATED_UP`.
     note: Box<[AtomicU8]>,
+    /// When a touch last brought the page down (`host::now_ms`), 0 never or
+    /// since it went up again ([`sticky`]).
+    down_at: Box<[AtomicU64]>,
+    /// Promotions and touch-backs of late ([`touched_back`]), halved every
+    /// [`STICKY_DECAY_MS`]; counted whether or not [`sticky`] is on.
+    recent_ups: AtomicU64,
+    recent_backs: AtomicU64,
+    /// [`gate_for`]'s state, and since when (`host::now_ms`, 0 not gated).
+    gated: AtomicBool,
+    gated_since: AtomicU64,
 }
 
 impl Paged {
@@ -284,6 +424,11 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         promoted: (0..pages).map(|_| AtomicU64::new(0)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
         note: bytes_of(pages),
+        down_at: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+        recent_ups: AtomicU64::new(0),
+        recent_backs: AtomicU64::new(0),
+        gated: AtomicBool::new(false),
+        gated_since: AtomicU64::new(0),
     });
     if card {
         UP_FROM[OPENED as usize].fetch_add(pages as u64, Ordering::Relaxed);
@@ -439,11 +584,18 @@ fn placed(paged: &Paged, index: usize, card: bool) {
     }
 }
 
-fn kick() {
+/// Sends the moves placed so far (`pages` of them) to the card and waits for
+/// them.
+fn kick(pages: u64) {
     if let Some(um) = get() {
         let started = Instant::now();
         um.place(0, 0, 0, false, false);
-        count(MOVE_MICROS, started.elapsed().as_micros() as u64);
+        let us = started.elapsed().as_micros() as u64;
+        count(MOVE_MICROS, us);
+        KICKS.fetch_add(1, Ordering::Relaxed);
+        KICK_PAGES.fetch_add(pages, Ordering::Relaxed);
+        KICK_MOST.fetch_max(pages, Ordering::Relaxed);
+        KICK_US_MOST.fetch_max(us, Ordering::Relaxed);
     }
 }
 
@@ -480,7 +632,9 @@ pub(super) fn touched(at: usize) {
         return;
     }
     if flags & ON_CARD != 0 {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        if paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel) & TOUCHED == 0 {
+            touched_back(&paged, index);
+        }
         return;
     }
     strike(&paged, index);
@@ -512,8 +666,10 @@ pub(crate) fn read_through(at: usize, len: usize) {
         let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
             continue;
         };
-        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
-            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
+            && paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel) & TOUCHED == 0
+        {
+            touched_back(paged, index);
         }
     }
 }
@@ -668,8 +824,37 @@ fn tick(ticks: u64, budget: &mut usize) {
     let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
+    let sticky = sticky();
+    let now_ms = crate::host::now_ms() + 1;
+    let decay = ticks.is_multiple_of((STICKY_DECAY_MS / TICK.as_millis() as u64).max(1));
+    let mut probes: Vec<Move> = Vec::new();
     for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
+        if decay {
+            for recent in [&paged.recent_ups, &paged.recent_backs] {
+                let n = recent.load(Ordering::Relaxed);
+                if n != 0 {
+                    recent.store(n / 2, Ordering::Relaxed);
+                }
+            }
+        }
+        // [`sticky`]'s gate: only the pool's probes go up.
+        let gated = sticky && !combined && {
+            let was = paged.gated.load(Ordering::Relaxed);
+            let now = gate_for(
+                was,
+                paged.recent_ups.load(Ordering::Relaxed),
+                paged.recent_backs.load(Ordering::Relaxed),
+            );
+            if now != was {
+                paged.gated.store(now, Ordering::Relaxed);
+                paged
+                    .gated_since
+                    .store(if now { now_ms } else { 0 }, Ordering::Relaxed);
+            }
+            now
+        };
+        let mut pool_probes: Vec<Move> = Vec::new();
         let settled = BUSY_TICKS
             .load(Ordering::Relaxed)
             .saturating_sub(paged.opened)
@@ -708,6 +893,10 @@ fn tick(ticks: u64, budget: &mut usize) {
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
                 {
+                    if gated {
+                        GATED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     seen.push(Move {
                         id,
                         index,
@@ -759,15 +948,41 @@ fn tick(ticks: u64, budget: &mut usize) {
                     continue;
                 }
             }
+            // [`sticky`]: a page a touch brought down waits out its
+            // cool-down (wall time; its probation counts candidate ticks).
+            if sticky {
+                let down = paged.down_at[index].load(Ordering::Relaxed);
+                if down != 0 && now_ms.saturating_sub(down) < STICKY_COOL_MS {
+                    if pass {
+                        COOLED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            }
             if pass {
-                up.push(Move {
+                let m = Move {
                     id,
                     index,
                     weight: hits,
-                });
+                };
+                if gated {
+                    pool_probes.push(m);
+                } else {
+                    up.push(m);
+                }
             }
         }
+        if !pool_probes.is_empty() {
+            // A gated pool's hottest go up as probes.
+            pool_probes.sort_unstable_by_key(|m| std::cmp::Reverse(m.weight));
+            let over = pool_probes.len().saturating_sub(STICKY_PROBE);
+            GATED.fetch_add(over as u64, Ordering::Relaxed);
+            pool_probes.truncate(STICKY_PROBE);
+            PROBES.fetch_add(pool_probes.len() as u64, Ordering::Relaxed);
+            probes.append(&mut pool_probes);
+        }
     }
+    up.append(&mut probes);
     if !pass {
         return;
     }
@@ -784,7 +999,15 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut freed = 0;
     if !reached.is_empty() {
         let mut all = usize::MAX;
-        freed += planned(reached, DOWN_MOST, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+        // [`sticky`]: at most `STICKY_DOWN_MOST` a pass, the oldest first;
+        // the rest stay marked (and on the card) for the next.
+        let most = if sticky { STICKY_DOWN_MOST } else { DOWN_MOST };
+        let touched = reached.len() as u64;
+        let pages = planned(reached, most, false, DOWN_TOUCHED, &mut all);
+        if sticky {
+            STICKY_CAPPED.fetch_add(touched.saturating_sub(pages), Ordering::Relaxed);
+        }
+        freed += pages * K64 as u64;
     }
     if pressed && moves() {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
@@ -825,8 +1048,8 @@ fn tick(ticks: u64, budget: &mut usize) {
     let started = Instant::now();
     let moving_before = COUNTS[MOVE_MICROS].load(Ordering::Relaxed);
     let quick_before = COUNTS[QUICK_RETURN].load(Ordering::Relaxed);
-    for (runs, card, _) in &plan {
-        for &(id, first, n) in runs {
+    let prepare = |runs: &[(usize, usize, usize, bool, usize)]| {
+        for &(id, first, n, card, _) in runs {
             let Some(paged) = by_id(id) else {
                 continue;
             };
@@ -847,19 +1070,12 @@ fn tick(ticks: u64, budget: &mut usize) {
                 }
             }
         }
-    }
-    let mut moved = 0u64;
-    let pass_ms = crate::host::now_ms() + 1;
-    let moving = lazy::moving();
-    for (runs, card, what) in plan {
-        for (id, first, n) in runs {
-            let Some(paged) = by_id(id) else {
-                continue;
-            };
+    };
+    let place_run =
+        |paged: &Paged, first: usize, n: usize, card: bool, what: usize, pass_ms: u64| {
             if !place(paged, first, n, card, true) {
-                continue;
+                return (0, 0);
             }
-            moved += n as u64;
             count(what, n as u64);
             for index in first..first + n {
                 if card {
@@ -870,34 +1086,94 @@ fn tick(ticks: u64, budget: &mut usize) {
                     );
                     paged.note[index].store(origin, Ordering::Relaxed);
                     UP_FROM[origin as usize].fetch_add(1, Ordering::Relaxed);
+                    // Up again after a touch brought it down: a re-promotion.
+                    let down = paged.down_at[index].swap(0, Ordering::Relaxed);
+                    if down != 0 {
+                        REPROMOTED.fetch_add(1, Ordering::Relaxed);
+                        if pass_ms.saturating_sub(down) <= QUICK_MS {
+                            REPROMOTED_QUICK.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 } else {
                     returned(paged, index, pass_ms, what == DOWN_TOUCHED);
                     if what == DOWN_TOUCHED {
                         strike(paged, index);
+                        paged.down_at[index].store(pass_ms, Ordering::Relaxed);
                     }
                 }
             }
+            if card {
+                paged.recent_ups.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            let mut extra = 0u64;
             if card && !paged.combined.load(Ordering::Relaxed) {
                 for index in first..first + n {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-                    if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
+                    if !touched_by_processor(paged, index) {
+                        continue;
+                    }
+                    // Touched while it went up: a touch-back at once.
+                    paged.recent_backs.fetch_add(1, Ordering::Relaxed);
+                    TOUCH_BACKS.fetch_add(1, Ordering::Relaxed);
+                    if place(paged, index, 1, false, true) {
                         count(DOWN_TOUCHED, 1);
                         returned(paged, index, pass_ms, true);
                         strike(paged, index);
+                        paged.down_at[index].store(pass_ms, Ordering::Relaxed);
+                        extra += 1;
                     }
                 }
             }
+            (n as u64, extra)
+        };
+    let flat: Vec<(usize, usize, usize, bool, usize)> = plan
+        .iter()
+        .flat_map(|(runs, card, what)| {
+            runs.iter()
+                .map(move |&(id, first, n)| (id, first, n, *card, *what))
+        })
+        .collect();
+    let sizes: Vec<usize> = flat.iter().map(|run| run.2).collect();
+    // Without VICTORY_KICK_SPLIT one chunk: all prepared, then all placed
+    // under the guard, then one kick.
+    let split = kick_split();
+    let parts = chunks(&sizes, split);
+    let last = parts.len().saturating_sub(1);
+    let mut moved = 0u64;
+    let mut unkicked = 0u64;
+    let mut pass_ms = 0;
+    for (k, part) in parts.into_iter().enumerate() {
+        let runs = &flat[part];
+        prepare(runs);
+        if k == 0 {
+            pass_ms = crate::host::now_ms() + 1;
         }
-    }
-    // Every placement of the pass is told and every view it retired is
-    // marked: the guard goes before the kick. The kick is where the kernel
-    // moves the pages (and waits up to a second for that): under the guard,
-    // every title thread that touched a page for the first time meanwhile
-    // (`lazy::materialize`), any page, waited for the whole move. Now only
-    // a thread that touches a page being moved waits, in the kernel.
-    drop(moving);
-    if moved != 0 {
-        kick();
+        let moving = lazy::moving();
+        for &(id, first, n, card, what) in runs {
+            let Some(paged) = by_id(id) else {
+                continue;
+            };
+            let (placed, extra) = place_run(paged, first, n, card, what, pass_ms);
+            moved += placed;
+            unkicked += placed + extra;
+        }
+        // Every placement of the chunk is told and every view it retired is
+        // marked: the guard goes before the kick. The kick is where the
+        // kernel moves the pages (and waits up to a second for that): under
+        // the guard, every title thread that touched a page for the first
+        // time meanwhile (`lazy::materialize`), any page, waited for the
+        // whole move. Now only a thread that touches a page being moved
+        // waits, in the kernel.
+        drop(moving);
+        if unkicked != 0 && (split != 0 || k == last) {
+            kick(unkicked);
+            unkicked = 0;
+            if k != last {
+                // Between two kicks: a submission that waited for the VM's
+                // root reservation behind one gets it before the next.
+                std::thread::yield_now();
+            }
+        }
     }
     let pass_us = started.elapsed().as_micros() as u64;
     COUNTS[PASS_MICROS].store(pass_us, Ordering::Relaxed);
@@ -962,6 +1238,46 @@ mod tests {
         assert!(runs(moves(), 0).is_empty());
         assert_eq!(runs(moves(), 3), [(0, 1, 2), (2, 4, 1)]);
         assert_eq!(runs(moves(), 4), [(0, 0, 3), (2, 4, 1)]);
+    }
+
+    #[test]
+    fn kick_split_chunks_runs_up_to_its_pages() {
+        assert!(chunks(&[], 64).is_empty());
+        // Off: one chunk, one kick, as before.
+        assert_eq!(chunks(&[16, 16, 16], 0), vec![0..3]);
+        assert_eq!(chunks(&[16; 5], 32), vec![0..2, 2..4, 4..5]);
+        assert_eq!(chunks(&[16; 5], 64), vec![0..4, 4..5]);
+        assert_eq!(chunks(&[5, 5, 5], 10), vec![0..2, 2..3]);
+        // A run larger than a chunk is a chunk alone.
+        assert_eq!(chunks(&[1, 40, 1], 32), vec![0..1, 1..2, 2..3]);
+        // Every run lands in exactly one chunk, in order.
+        let sizes = [3, 16, 16, 1, 9, 16, 2, 16, 16, 16, 7];
+        for most in [1, 8, 16, 17, 32, 64, 1000] {
+            let parts = chunks(&sizes, most);
+            assert_eq!(parts.first().unwrap().start, 0);
+            assert_eq!(parts.last().unwrap().end, sizes.len());
+            for pair in parts.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+            }
+            for part in parts {
+                let pages: usize = sizes[part.clone()].iter().sum();
+                assert!(pages <= most || part.len() == 1, "{most}: {part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sticky_gate_closes_at_half_and_opens_under_a_quarter() {
+        // Too few promotions of late: as it was.
+        assert!(!gate_for(false, STICKY_FLOOR - 1, STICKY_FLOOR));
+        assert!(gate_for(true, 0, 0));
+        assert!(gate_for(false, 100, 50));
+        assert!(!gate_for(false, 100, 49));
+        // Once gated it stays so down to a quarter.
+        assert!(gate_for(true, 100, 25));
+        assert!(!gate_for(true, 100, 24));
+        // The downtown route: 121k promotions, 100k back for a touch.
+        assert!(gate_for(false, 121_000, 100_000));
     }
 
     #[test]
@@ -1090,7 +1406,7 @@ pub(super) fn line() -> Option<String> {
             );
         }
     }
-    Some(format!(
+    let mut line = format!(
         "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
@@ -1120,7 +1436,60 @@ pub(super) fn line() -> Option<String> {
         BUSY_TICKS.load(Ordering::Relaxed),
         n[PASS_MICROS],
         n[HELD_BACK],
-    ))
+    );
+    line.push_str(&sticky_text(&pools));
+    Some(line)
+}
+
+/// [`line`]'s tail while [`sticky`] or [`kick_split`] is on, else empty:
+/// the counts since the start.
+fn sticky_text(pools: &[Option<Arc<Paged>>]) -> String {
+    use std::fmt::Write;
+    let split = kick_split();
+    if !sticky() && split == 0 {
+        return String::new();
+    }
+    let mut gated = String::new();
+    for (id, p) in pools.iter().enumerate() {
+        let Some(p) = p else {
+            continue;
+        };
+        let since = p.gated_since.load(Ordering::Relaxed);
+        if since != 0 {
+            let _ = write!(
+                gated,
+                " {id} for {:.0} s ({}/{})",
+                crate::host::now_ms().saturating_sub(since) as f64 / 1000.0,
+                p.recent_backs.load(Ordering::Relaxed),
+                p.recent_ups.load(Ordering::Relaxed),
+            );
+        }
+    }
+    if gated.is_empty() {
+        gated.push_str(" none");
+    }
+    let kicks = KICKS.load(Ordering::Relaxed);
+    format!(
+        "; sticky {}: {} touches of promoted pages on the card, {} promoted again after a touch brought them down ({} of them within two seconds), {} page-passes left on the card by the cap of {} a pass, {} page-passes cooling, {} page-passes gated, {} probes; gated pools (recent touch-backs/promotions):{gated}; kick split {}: {} kicks of {:.1} pages on average, most pages in one kick {}, longest kick {} us",
+        if sticky() { "on" } else { "off" },
+        TOUCH_BACKS.load(Ordering::Relaxed),
+        REPROMOTED.load(Ordering::Relaxed),
+        REPROMOTED_QUICK.load(Ordering::Relaxed),
+        STICKY_CAPPED.load(Ordering::Relaxed),
+        STICKY_DOWN_MOST,
+        COOLED.load(Ordering::Relaxed),
+        GATED.load(Ordering::Relaxed),
+        PROBES.load(Ordering::Relaxed),
+        if split == 0 {
+            "off".to_string()
+        } else {
+            format!("{split} pages")
+        },
+        kicks,
+        KICK_PAGES.load(Ordering::Relaxed) as f64 / kicks.max(1) as f64,
+        KICK_MOST.load(Ordering::Relaxed),
+        KICK_US_MOST.load(Ordering::Relaxed),
+    )
 }
 
 /// A second line after [`line`]: the pages on the card by what is known of

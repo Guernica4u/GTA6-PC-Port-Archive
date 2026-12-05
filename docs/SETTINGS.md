@@ -63,6 +63,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
+| `VICTORY_RESIDENCY_STICKY` | unset | 0, 1 | Stops pages going to the card only to come back when the CPU touches them: a pool (not write-combined) whose recent promotions mostly came back sends only its 16 hottest pages a pass until that falls under a quarter, a page a touch brought down waits 10 s before it goes up again, and at most 64 pages go down for a touch a pass. Paging (AMD with this repo's Mesa) only |
+| `VICTORY_KICK_SPLIT` | unset | 0, 32, 64, 128 (pages) | Sends a paging pass's moves to the driver in chunks of at most so many 64 KiB pages instead of all at once, so no single move holds the card's page tables for long. Paging only |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
