@@ -538,13 +538,17 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
 /// A pinned canonical texture slot, retaining the ordinary texture refresh path.
 pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
+/// dword is an index into the exact translated root_indexed_views proof.
+pub const USER_NATIVE_DYNAMIC_CBV: u32 = 0x10D;
+/// Root-indexed texture SRV with the same exact proof and a retained canonical lease.
+pub const USER_NATIVE_DYNAMIC_TEXTURE: u32 = 0x10E;
 
 /// Explicit variant request. The caller must bind every native word to a
 /// generation-validated, retained raw SRV before selecting this pipeline.
 pub fn translate_native_resource(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
     let host = lower::with_native_fixed(|| translate(container))?;
     Ok(host.user_data.iter().any(|u| matches!(u.root,
-        RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))).then_some(host))
+        RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE))).then_some(host))
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {

@@ -156,6 +156,9 @@ pub struct Resources {
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
+    /// Parallel source load identities, used only during lowering. Do not
+    /// infer a load's index from a different descriptor in the same table.
+    pub root_indexed_sites: Vec<Site>,
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
@@ -420,11 +423,14 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
-    out.root_indexed_views = out
-        .descriptors
-        .iter()
-        .filter_map(|d| t.root_indexed_view(d, &out.scalar))
-        .collect();
+    for d in &out.descriptors {
+        if let Some(view)=t.root_indexed_view(d,&out.scalar)
+            && let Source::Loaded {load,..}=d.source
+        {
+            out.root_indexed_views.push(view);
+            out.root_indexed_sites.push(load);
+        }
+    }
     Ok(out)
 }
 

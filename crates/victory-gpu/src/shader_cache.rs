@@ -128,6 +128,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::records_carry_ranges() {
             bytes.extend_from_slice(b"record ranges carried\0");
         }
+        if std::env::var_os("VICTORY_NATIVE_DYNAMIC_TEXTURE").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"native dynamic texture v1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {
