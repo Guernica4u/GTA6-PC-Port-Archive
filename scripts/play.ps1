@@ -30,6 +30,14 @@
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
+# -WindowMode   windowed|borderless|fullscreen (VICTORY_WINDOW_MODE): borderless is -Borderless; fullscreen is
+#               EXPERIMENTAL: it asks for that frame-less window exclusive at the title's own buffer size, but the
+#               host refuses the exclusive switch safely (logged) and stays borderless until it can be made on the
+#               window's own thread with a display mode the screen offers. Without either, the window is what it
+#               was; its title bar is left as it is unless VICTORY_DARK_TITLE=auto follows the Windows theme or =1
+#               is always dark.
+# -Refresh      refresh rate in Hz, only for -WindowMode fullscreen (-Refresh 120; VICTORY_REFRESH, 24-500),
+#               not applied yet while exclusive full screen is refused.
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
@@ -154,6 +162,8 @@ param(
     [switch]$DlssFrameGen,
     [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
     [switch]$Borderless,
+    [ValidateSet('windowed', 'borderless', 'fullscreen')][string]$WindowMode,
+    [ValidateRange(24, 500)][int]$Refresh,
     [switch]$SkipIntro,
     [switch]$DualSense,
     [switch]$DualShock,
@@ -264,6 +274,8 @@ if ($DlssFrameGen) {
     }
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
+if ($WindowMode) { $settings.VICTORY_WINDOW_MODE = $WindowMode }
+if ($Refresh) { $settings.VICTORY_REFRESH = "$Refresh" }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
 if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }

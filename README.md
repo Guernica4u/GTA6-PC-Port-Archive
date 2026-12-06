@@ -197,6 +197,7 @@ in the `F1` menu).
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
 | `-Borderless` | Borderless fullscreen window |
+| `-WindowMode windowed\|borderless\|fullscreen` (`-Refresh <hz>`) | Window mode (`VICTORY_WINDOW_MODE`) and the exclusive full-screen refresh rate in Hz (`VICTORY_REFRESH`, 24–500); `borderless` is `-Borderless`, and without either the window is what it was. `fullscreen` is **EXPERIMENTAL**: the host refuses the exclusive switch safely and logs it, keeping the borderless window (never a crash) until it can be made on the window's own thread with a display mode the picture fits |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
 | `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |
@@ -213,6 +214,7 @@ Useful `-More` overrides:
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
+| `VICTORY_WINDOW_MODE = 'fullscreen'` / `VICTORY_REFRESH = '120'` / `VICTORY_DARK_TITLE = 'auto'` | Window mode (`windowed`, `borderless`, `fullscreen`; `VICTORY_BORDERLESS = '1'` still works), the exclusive full-screen rate in Hz (24–500), and the game window's title bar: unset or `0` leaves it as it is, `auto` follows the Windows theme, `1` is always dark. `fullscreen` is **EXPERIMENTAL**: refused safely with a logged warning (borderless stays shown) until exclusive full screen can be entered on the window's own thread with a display mode the picture fits |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |

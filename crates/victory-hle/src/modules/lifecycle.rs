@@ -112,7 +112,8 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
-    let title = if is_picture_window(parent, width, height) { w!("Revictory") } else { name };
+    let picture = is_picture_window(parent, width, height);
+    let title = if picture { w!("Revictory") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -121,6 +122,9 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    if picture {
+        super::theme::apply(hwnd);
+    }
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -143,7 +147,8 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
-    let title = if is_picture_window(parent, width, height) {
+    let picture = is_picture_window(parent, width, height);
+    let title = if picture {
         c"Revictory".as_ptr().cast()
     } else {
         name
@@ -156,6 +161,9 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    if picture {
+        super::theme::apply(hwnd);
+    }
     if parent.is_null() {
         apply_app_icon(hwnd);
     }
@@ -214,7 +222,13 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
             (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
         };
         if screen.0 > 0 && screen.1 > 0 {
-            tracing::info!(width, height, screen = ?screen, "title window borderless over the primary screen (VICTORY_BORDERLESS)");
+            tracing::info!(
+                width,
+                height,
+                screen = ?screen,
+                mode = ?victory_gpu::window_mode(),
+                "title window covers the primary screen without a frame (VICTORY_WINDOW_MODE / VICTORY_BORDERLESS)"
+            );
             return (0, 0, screen.0, screen.1);
         }
     }
@@ -348,6 +362,11 @@ extern "system" fn window_proc(
     #[cfg(windows)]
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
+    }
+    // Windows changed to another theme: the game window's title bar follows
+    // it (`VICTORY_DARK_TITLE`, auto by default).
+    if message == wm::WM_SETTINGCHANGE {
+        super::theme::apply_for_setting(hwnd, lparam);
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.

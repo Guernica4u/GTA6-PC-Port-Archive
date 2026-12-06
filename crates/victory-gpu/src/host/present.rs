@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -1221,6 +1221,9 @@ impl Host {
             });
             let (framegen, dlss_fg, swap_chain) = made?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            // `VICTORY_WINDOW_MODE=fullscreen`: refused safely and said loudly
+            // (the window the mode made stays borderless); see the function.
+            refuse_exclusive_fullscreen(width, height);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");
@@ -1243,6 +1246,42 @@ impl Host {
             })
         }
     }
+}
+
+/// `VICTORY_WINDOW_MODE=fullscreen`: exclusive full screen is **not** taken;
+/// the request is refused here, loudly, and the window the mode already made
+/// stays borderless over the primary screen (never a crash).
+///
+/// DXGI enters exclusive full screen with `ResizeTarget`/`SetFullscreenState`
+/// on the swap chain, and both move the title's window with a synchronous
+/// window message to the thread that owns it. The swap chain is made on the
+/// presenting thread, not that one, and the title's window thread is waiting
+/// for the first frame just then, so the call blocks in `NtUserSetWindowPos`:
+/// the title stops presenting and its "no frame" watchdog aborts it with an
+/// access violation (`0xC0000005`) about 30 s later. That is the failure the
+/// tier-1 in-game check of #200 found (2/2). Exclusive full screen would also
+/// need a display mode the picture fits: the title's picture is 3840x2160,
+/// the check's display offers at most 2560x1440, and the host presents the
+/// title's own buffers unscaled in full screen.
+///
+/// Until the switch is made on the window's own thread with a display mode the
+/// screen offers (EXPERIMENTAL, see the README), refusing it is the safe
+/// behaviour; `borderless` gives the same picture. `windowed` and `borderless`
+/// do nothing here, and `VICTORY_REFRESH` is only full screen's.
+fn refuse_exclusive_fullscreen(picture_width: u32, picture_height: u32) {
+    let refresh = crate::window_mode::refresh_hz();
+    if crate::window_mode::window_mode() != crate::WindowMode::Fullscreen {
+        if refresh.is_some() {
+            tracing::warn!("VICTORY_REFRESH: only used with VICTORY_WINDOW_MODE=fullscreen; the display's own rate is kept");
+        }
+        return;
+    }
+    tracing::warn!(
+        picture_width,
+        picture_height,
+        ?refresh,
+        "display mode: exclusive full screen is EXPERIMENTAL and refused safely (it deadlocked the title's window thread, see #200); the window stays borderless over the primary screen — no display mode or refresh changed"
+    );
 }
 
 /// A visible top-level window of this process: the one the title made, if
