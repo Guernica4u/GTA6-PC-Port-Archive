@@ -726,6 +726,8 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 /// A painter for the overlay giving `strip`, if it was painted for that output.
 fn shows(strip: Strip) -> super::Painter {
     let painted_for = output();
+    // (Squeezed here, on the painting thread: the present takes it as it is.)
+    let strip = if strip.1 > 0 { Arc::new(super::squeezed(strip.0, strip.1, strip.2.clone(), painted_for)) } else { strip };
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
