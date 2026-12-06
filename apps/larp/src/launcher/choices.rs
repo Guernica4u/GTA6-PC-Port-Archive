@@ -10,8 +10,9 @@ use crate::support::adapters::GpuVendor;
 /// adaptive triggers and the trainer (F1 menu).
 const BASE: &[(&str, &str)] = &[("LARP_DS_TRIGGERS", "1"), ("LARP_TRAINER", "1")];
 /// The output sizes larp's `LARP_RESOLUTION` takes (the title's own list).
-const LARP_SIZES: [(u32, u32); 5] = [
+const LARP_SIZES: [(u32, u32); 6] = [
     (3840, 2160),
+    (3440, 1440),
     (2560, 1440),
     (1920, 1080),
     (1664, 936),
@@ -92,13 +93,14 @@ pub(super) const CAPS: [(&str, &str); 4] = [
 /// Empty key (`""`) leaves larp's own size (its `settings.ini`, else 4K);
 /// `"native"` is the primary monitor's size where it is one of the title's
 /// own. Only the title's own sizes: those `LARP_RESOLUTION` takes.
-pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 6] = [
+pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 7] = [
     ("", "3840\u{00d7}2160 (4K \u{00b7} Default)"),
     ("native", "Native (Monitor)"),
     ("1280x720", "1280\u{00d7}720 (720p \u{00b7} 16:9)"),
     ("1664x936", "1664\u{00d7}936 (16:9)"),
     ("1920x1080", "1920\u{00d7}1080 (1080p \u{00b7} 16:9)"),
     ("2560x1440", "2560\u{00d7}1440 (1440p \u{00b7} 16:9)"),
+    ("3440x1440", "3440\u{00d7}1440 (21:9 Ultrawide)"),
 ];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
@@ -689,7 +691,7 @@ mod tests {
         );
         assert!(
             !Choices {
-                output: "3440x1440".into(),
+                output: "2560x1080".into(),
                 ..Choices::default()
             }
             .settings(false)
