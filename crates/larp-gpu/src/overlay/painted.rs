@@ -695,11 +695,14 @@ fn paint_loop(from: Receiver<Ask>) {
                 let Some((top, bottom)) = strips(&s, &extra) else {
                     continue;
                 };
+                // The painters made (and their bars squeezed) before the record's lock: each of the
+                // title's frames takes that lock, and would wait for the squeeze.
+                let (top, bottom) = (top.map(shows), bottom.map(shows));
                 // Under the record's lock, which a change of size takes: a bar made as the panel
                 // is hidden is not shown after.
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_some() && super::perf::size() == Size::Large {
-                    super::show_on_edges(top.map(shows), bottom.map(shows));
+                    super::show_on_edges(top, bottom);
                 }
             }
             _ => {
@@ -711,9 +714,11 @@ fn paint_loop(from: Receiver<Ask>) {
                 shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
                 let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
                 LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                // (As above: squeezed before the lock.)
+                let painter = shows(strip);
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_some() && super::perf::size() == size {
-                    super::show_painted_in_corner(shows(strip));
+                    super::show_painted_in_corner(painter);
                 }
             }
         }
