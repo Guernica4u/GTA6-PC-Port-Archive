@@ -58,6 +58,11 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
+/// Whether a panel shows (F9 on): the host's timings kept only for the panels are taken then.
+pub(crate) fn on() -> bool {
+    size() != Size::Off
+}
+
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

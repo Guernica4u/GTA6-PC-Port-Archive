@@ -1391,9 +1391,12 @@ impl Presenting {
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let called = std::time::Instant::now();
+        // (Timed only while a panel shows it.)
+        let called = crate::overlay::perf::on().then(std::time::Instant::now);
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        crate::host::present_took(called.elapsed());
+        if let Some(called) = called {
+            crate::host::present_took(called.elapsed());
+        }
         PRESENTED.fetch_add(1, Relaxed);
     }
 
