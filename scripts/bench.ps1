@@ -141,13 +141,31 @@ param(
     [switch]$Report,
     [switch]$Warm,
     [switch]$WarmRetry,
+    # Warming is the default: a bench that measures a cold configuration measures
+    # compilation, not the game. -NoWarm skips both the throwaway warm-up lap and
+    # the warm retry; -Warm still runs play.ps1's own -Shaders/-Warm pre-steps.
+    [switch]$NoWarm,
+    # Keep the title window in the foreground during the laps (a background title
+    # throttles, and the layer logs focused=false). -NoFocus leaves the desktop as
+    # it is, for a lap whose numbers do not depend on it.
+    [switch]$NoFocus,
+    # Leave the Windows power plan as it is (by default the laps run on High
+    # performance and the previous plan is restored afterwards).
+    # A storm of pipelines built during the spots means the lap measured the
+    # driver's compiler; the layer's steady lazy re-creations (about 50-90 a
+    # lap, mostly answered from the driver's cache) are not a storm. 0 refuses
+    # any compile (the strictest reading).
+    [int]$MaxPipelineCompiles = 200,
+    [switch]$NoPowerPlan,
     [ValidateRange(1, 100)][int]$Repeats = 1,
     [double]$TimeoutMin = 20,
     [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
-$script:exitCode = 0   # 0 clean, 2 no spots parsed, 3 shaders translated during spots, 4 device removed, 5 timed out, 6 not in the world
+$script:exitCode = 0   # 0 clean, 2 no spots parsed, 3 shaders translated or pipelines built during spots, 4 device removed, 5 timed out, 6 not in the world
+$script:autoWarm = -not $NoWarm
+$script:doWarmRetry = (-not $NoWarm) -or [bool]$WarmRetry
 $script:gpuAsked = $Gpu
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
@@ -245,6 +263,11 @@ function Get-BenchSpots {
         Exists                  = $false
         Spots                   = @()
         TranslationsDuringSpots = 0
+        # Pipeline compiles between the first spot start and the last spot end: a
+        # lap that builds host pipelines while it is being measured is measuring
+        # the driver's compiler, not the game (a new switch or build re-translates
+        # every shader, and each new shader needs its pipelines made).
+        PipelineCompilesDuringSpots = 0
         DeviceRemoved           = $false
         # In-world guard: the title's focused=... state and the spots' draw counts
         # tell a world lap from a pause/MAP-menu lap (see Test-BenchInWorld).
@@ -264,6 +287,7 @@ function Get-BenchSpots {
     $firstSpotLine = $null
     $lastSpotEndLine = $null
     $cacheSamples = [System.Collections.Generic.List[object]]::new()
+    $compileLines = [System.Collections.Generic.List[int]]::new()
     $focusFalseLines = [System.Collections.Generic.List[int]]::new()
     $deviceRemoved = $false
 
@@ -273,6 +297,7 @@ function Get-BenchSpots {
             $cacheSamples.Add([PSCustomObject]@{ Line = $lineNo; Misses = [int]$Matches[1] })
         }
         if ($line -match 'focused=false') { $focusFalseLines.Add($lineNo) }
+        if ($line -match '\[pipe\].*host (mesh|pixel|compute) pipeline shaders=') { $compileLines.Add($lineNo) }
         if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
             if ($null -eq $firstSpotLine) { $firstSpotLine = $lineNo }
             $cur = [PSCustomObject]@{
@@ -340,6 +365,13 @@ function Get-BenchSpots {
             $translationsDuringSpots = [Math]::Max(0, [int]$after[0].Misses - [int]$before[0].Misses)
         }
     }
+    # Pipeline compiles inside the same window: the driver's compiler running
+    # under the spots is as incomparable as a shader translation (and is what a
+    # cold configuration actually costs: thousands of pipelines, CPU pegged).
+    $compilesDuringSpots = 0
+    if ($null -ne $firstSpotLine -and $null -ne $lastSpotEndLine) {
+        $compilesDuringSpots = @($compileLines | Where-Object { $_ -ge $firstSpotLine -and $_ -le $lastSpotEndLine }).Count
+    }
     # In-world guard (Test-BenchInWorld): count the title's focused=false lines before
     # the first spot and inside the measured window, and the highest per-spot average
     # draw count, then let the pure decision say whether this was the world or a menu.
@@ -358,6 +390,7 @@ function Get-BenchSpots {
     $result.Spots = @($spots)
     $result.DeviceRemoved = $deviceRemoved
     $result.TranslationsDuringSpots = $translationsDuringSpots
+    $result.PipelineCompilesDuringSpots = $compilesDuringSpots
     $result.TitleInWorld = $inWorld.InWorld
     $result.OutOfWorldReasons = @($inWorld.Reasons)
     $result.FocusFalseBeforeSpots = $focusFalseBefore
@@ -415,6 +448,7 @@ function Get-BenchLapCode {
     if (-not $Parse.TitleInWorld) { return 6 }
     if ($Parse.DeviceRemoved) { return 4 }
     if ($Parse.TranslationsDuringSpots -gt 0) { return 3 }
+    if ($Parse.PipelineCompilesDuringSpots -gt $MaxPipelineCompiles) { return 3 }
     return 0
 }
 
@@ -445,6 +479,11 @@ function Write-BenchSummary {
         Write-Host ""
         Write-Host ("WARNING: {0} shaders were translated while the spots ran - this lap's numbers are not comparable. " -f $Parse.TranslationsDuringSpots) -ForegroundColor Yellow
         Write-Host "A new VICTORY_* switch (or a new build) changes the shader cache key; re-run, or pass -Warm." -ForegroundColor Yellow
+    }
+    if ($Parse.PipelineCompilesDuringSpots -gt $MaxPipelineCompiles) {
+        Write-Host ""
+        Write-Host ("WARNING: {0} host pipelines were compiled while the spots ran (limit {1}) - this lap measured the driver's compiler, not the game (exit code 3)." -f $Parse.PipelineCompilesDuringSpots, $MaxPipelineCompiles) -ForegroundColor Yellow
+        Write-Host "The first lap of a new configuration always does this: the bench runs a throwaway warm-up lap for it (drop -NoWarm), then measures." -ForegroundColor Yellow
     }
 
     $summaryLabel = if (-not $LapLabel) { $null } elseif ($Parse.TitleInWorld) { $LapLabel } else { $LapLabel + ', NOT IN WORLD' }
@@ -693,7 +732,7 @@ function ConvertTo-BenchPsString {
 # The measured lap runs in a child pwsh (so the watchdog can kill its whole tree):
 # play.ps1 gets the exact same switches and -More hashtable this script would pass.
 function New-BenchChildScript {
-    param([string]$PlayScript, [hashtable]$PlayArgs)
+    param([string]$PlayScript, [hashtable]$PlayArgs, [bool]$Focus = $true)
     $invoke = [System.Collections.Generic.List[string]]::new()
     $invoke.Add('& ' + (ConvertTo-BenchPsString $PlayScript))
     $invoke.Add('-Exe ' + (ConvertTo-BenchPsString ([string]$PlayArgs.Exe)))
@@ -713,12 +752,72 @@ function New-BenchChildScript {
     $body = @(
         '# Temporary child script of scripts\bench.ps1: one measured lap (deleted after the lap).'
         '$ErrorActionPreference = ''Continue'''
-        ($invoke -join ' ')
+    )
+    if ($Focus) {
+        # A title whose window is not in the foreground throttles and logs
+        # focused=false, which is a measurement error, not a result. Bring it to
+        # the front as soon as its window exists (best effort: Windows may refuse
+        # a background process the foreground, and the lap then reports it).
+        $body += @(
+            '# Keep the title window in the foreground for this lap (bench.ps1 -NoFocus skips it).'
+            '# The job reports what happened to a file the bench prints, so "did it focus?" is answered.'
+            '$focusReport = Join-Path $env:TEMP ''revictory-bench-focus.txt'''
+            'Remove-Item -LiteralPath $focusReport -ErrorAction SilentlyContinue'
+            '$focusJob = Start-Job -ScriptBlock {'
+            '    param($Report)'
+            '    Add-Type -Namespace Bench -Name Focus -MemberDefinition ''[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool on); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool alt); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();'''
+            '    for ($i = 0; $i -lt 600; $i++) {'
+            '        $p = Get-Process -Name victory,game_scarlett_master -ErrorAction SilentlyContinue |'
+            '            Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1'
+            '        if ($p) {'
+            '            $h = $p.MainWindowHandle'
+            '            if ([Bench.Focus]::IsIconic($h)) { [void][Bench.Focus]::ShowWindow($h, 9) }'
+            '            $method = "plain"'
+            '            $fgPid = 0'
+            '            $fg = [Bench.Focus]::GetForegroundWindow()'
+            '            $fgThread = [Bench.Focus]::GetWindowThreadProcessId($fg, [ref]$fgPid)'
+            '            $us = [Bench.Focus]::GetCurrentThreadId()'
+            '            [void][Bench.Focus]::AttachThreadInput($us, $fgThread, $true)'
+            '            [void][Bench.Focus]::SetForegroundWindow($h)'
+            '            [void][Bench.Focus]::AttachThreadInput($us, $fgThread, $false)'
+            '            Start-Sleep -Milliseconds 300'
+            '            if ([Bench.Focus]::GetForegroundWindow() -ne $h) {'
+            '                $method = "alt+attach"'
+            '                [Bench.Focus]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)'
+            '                [Bench.Focus]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)'
+            '                [void][Bench.Focus]::SwitchToThisWindow($h, $true)'
+            '                [void][Bench.Focus]::SetForegroundWindow($h)'
+            '                Start-Sleep -Milliseconds 300'
+            '            }'
+            '            if ([Bench.Focus]::GetForegroundWindow() -ne $h) {'
+            '                $method = "switch"'
+            '                [Bench.Focus]::SwitchToThisWindow($h, $true)'
+            '                Start-Sleep -Milliseconds 300'
+            '            }'
+            '            $now = [Bench.Focus]::GetForegroundWindow()'
+            '            $state = if ($now -eq $h) { "foreground" } else { "refused" }'
+            '            Set-Content -LiteralPath $Report -Value ("{0} ({1}) hwnd=0x{2:x} asked=0x{3:x}" -f $state, $method, $h, $now) -Encoding utf8'
+            '            break'
+            '        }'
+            '        Start-Sleep -Milliseconds 250'
+            '    }'
+            '    if (-not (Test-Path -LiteralPath $Report)) { Set-Content -LiteralPath $Report -Value "no-window" -Encoding utf8 }'
+            '} -ArgumentList $focusReport'
+        )
+    }
+    $body += ($invoke -join ' ')
+    $body += @(
         ''
         '# play.ps1 exits on its own usage errors; a normal lap ends with victory.exe''s code.'
         '# Either way the summary judges the lap from its log; the code is only a diagnostic.'
-        'exit $LASTEXITCODE'
     )
+    if ($Focus) {
+        $body += @(
+            'Stop-Job $focusJob -ErrorAction SilentlyContinue'
+            'Remove-Job $focusJob -Force -ErrorAction SilentlyContinue'
+        )
+    }
+    $body += 'exit $LASTEXITCODE'
     return ($body -join "`r`n")
 }
 
@@ -745,7 +844,7 @@ function Invoke-BenchChild {
     }
     $child = Join-Path ([System.IO.Path]::GetTempPath()) ('revictory-bench-' + [guid]::NewGuid().ToString('N') + '.ps1')
     $result.Script = $child
-    Set-Content -LiteralPath $child -Value (New-BenchChildScript -PlayScript $playScript -PlayArgs $PlayArgs) -Encoding utf8
+    Set-Content -LiteralPath $child -Value (New-BenchChildScript -PlayScript $playScript -PlayArgs $PlayArgs -Focus (-not $NoFocus)) -Encoding utf8
     $started = Get-Date
     try {
         $pwshPath = $null
@@ -800,8 +899,10 @@ function Invoke-BenchChild {
 
 function Invoke-BenchWarm {
     param([hashtable]$Pre)
-    Write-Host "Warm-up: translating every shader for these settings (play.ps1 -Shaders) ..." -ForegroundColor Cyan
-    & $playScript @Pre -Shaders
+    # Not play.ps1 -Shaders: translation happens inside a run for the settings it
+    # is given (the warm-up lap does it), while -Shaders needs a configured title
+    # path this bench does not own. Only the pipelines are made ahead here, from
+    # what the runs so far drew (play.ps1 -Warm reads that book).
     Write-Host "Warm-up: making the pipelines earlier runs drew with (play.ps1 -Warm) ..." -ForegroundColor Cyan
     & $playScript @Pre -Warm
 }
@@ -813,6 +914,15 @@ function Get-BenchLap {
     Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
         ForEach-Object { $before[$_.FullName] = $true }
     $run = Invoke-BenchChild -PlayArgs $PlayArgs -TimeoutMin $TimeoutMin -Label $Label
+    # What the lap's focus job made of the title window (see New-BenchChildScript).
+    $focus = $null
+    if (-not $NoFocus) {
+        $focusFile = Join-Path $env:TEMP 'revictory-bench-focus.txt'
+        if (Test-Path -LiteralPath $focusFile) {
+            $focus = (Get-Content -LiteralPath $focusFile -Raw).Trim()
+            Remove-Item -LiteralPath $focusFile -ErrorAction SilentlyContinue
+        }
+    }
     $after = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
         Where-Object { -not $before.ContainsKey($_.FullName) } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -826,6 +936,7 @@ function Get-BenchLap {
         Seconds  = $run.Seconds
         LogPath  = if ($after) { $after.FullName } else { $null }
         Parse    = $parse
+        Focus    = $focus
         Code     = 0
     }
     return $lap
@@ -847,6 +958,7 @@ function Write-BenchAggregate {
         elseif ($lap.Parse.Spots.Count -eq 0) { $reason = 'no spots parsed' }
         elseif (-not $lap.Parse.TitleInWorld) { $reason = 'the title was not in the world (pause/menu lap)' }
         elseif ($lap.Parse.TranslationsDuringSpots -gt 0) { $reason = ('translated {0} shaders during the spots' -f $lap.Parse.TranslationsDuringSpots) }
+        elseif ($lap.Parse.PipelineCompilesDuringSpots -gt $MaxPipelineCompiles) { $reason = ('built {0} pipelines during the spots (limit {1})' -f $lap.Parse.PipelineCompilesDuringSpots, $MaxPipelineCompiles) }
         elseif ($lap.Parse.DeviceRemoved) { $reason = 'device removed' }
         if ($reason) { $excluded.Add(('lap {0}: {1}' -f $lap.Index, $reason)) } else { $valid[$lap.Index] = $true }
     }
@@ -1053,6 +1165,12 @@ if ($Bookmark) {
     if ($Build -eq 'diag' -and -not $envOverrides.ContainsKey('VICTORY_STATS_LOG')) {
         $envOverrides['VICTORY_STATS_LOG'] = '1'
     }
+    # Record the pipelines each lap creates, so the warm-up lap's own set can be
+    # made ahead by play.ps1 -Warm: without the book, -Warm only knows what some
+    # earlier -Fast run drew and every lap compiles 60-80 pipelines of its own.
+    if (-not $envOverrides.ContainsKey('VICTORY_PIPELINE_BOOK')) {
+        $envOverrides['VICTORY_PIPELINE_BOOK'] = '1'
+    }
 }
 
 if ($GpuTiming) {
@@ -1108,11 +1226,60 @@ if ($Gpu) {
 }
 
 $laps = [System.Collections.Generic.List[object]]::new()
+$prevPowerPlan = $null
 try {
+    # A power plan that parks cores or caps the clock moves the numbers more than
+    # the code under test: select High performance for the laps and put the user's
+    # plan back afterwards (-NoPowerPlan leaves it alone). Before the preflight,
+    # so its power-plan warning has nothing to say.
+    if (-not $NoPowerPlan -and -not $Bookmark) {
+        $active = (& powercfg /getactivescheme 2>$null | Out-String)
+        if ($active -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+            $prevPowerPlan = $Matches[1]
+            if ($prevPowerPlan -ne '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c') {
+                & powercfg /setactive SCHEME_MIN 2>$null | Out-Null
+                Write-Host "Power plan: High performance for the laps (was $prevPowerPlan; restored afterwards)." -ForegroundColor Cyan
+            }
+        }
+    }
+
     Invoke-BenchPreflight -Overrides $envOverrides -Warm:(($Warm -or $WarmRetry) -and -not $Bookmark)
 
     if ($Warm -and -not $Bookmark) {
         Invoke-BenchWarm -Pre $warmPre
+    }
+
+    # Warming on by default: one throwaway lap for this exact configuration, so
+    # every measured lap starts with its shaders translated and the pipelines the
+    # route asks for already made. Its numbers are never reported: a cold first
+    # lap is the driver's compiler at 100 % CPU with the pipeline banner climbing,
+    # which reads as a huge regression if it is mistaken for a measurement.
+    if ($script:autoWarm -and -not $Bookmark) {
+        Write-Host ""
+        Write-Host "Warm-up: throwaway laps until one compiles nothing during its spots ..." -ForegroundColor Cyan
+        $warmClean = $false
+        for ($w = 1; $w -le 3; $w++) {
+            $warmLap = Get-BenchLap -PlayArgs $playArgs -TimeoutMin $TimeoutMin -Index 0 -Total $Repeats -Label ("warm-up {0}" -f $w)
+            if ($warmLap.TimedOut) {
+                Write-Host ("Warm-up lap {0}: timed out; the measured laps follow and are flagged if they compile." -f $w) -ForegroundColor Yellow
+                break
+            }
+            if (-not $warmLap.Parse -or $warmLap.Parse.Spots.Count -eq 0) {
+                Write-Host ("Warm-up lap {0}: no usable log; the measured laps follow." -f $w) -ForegroundColor Yellow
+                break
+            }
+            Write-Host ("Warm-up lap {0}: {1} shaders translated, {2} pipelines built during its spots." -f $w, $warmLap.Parse.TranslationsDuringSpots, $warmLap.Parse.PipelineCompilesDuringSpots) -ForegroundColor DarkGray
+            if ($warmLap.Parse.TranslationsDuringSpots -eq 0 -and $warmLap.Parse.PipelineCompilesDuringSpots -le $MaxPipelineCompiles) {
+                $warmClean = $true
+                break
+            }
+            # The lap drew pipelines no earlier run had: make those from the book
+            # it just wrote, then try again.
+            Invoke-BenchWarm -Pre $warmPre
+        }
+        if (-not $warmClean) {
+            Write-Host "Warm-up: still compiling after the warm-up laps; the measured laps are checked and refused (exit code 3) if they compile too." -ForegroundColor Yellow
+        }
     }
 
     if ($Bookmark) {
@@ -1126,6 +1293,10 @@ try {
                 Write-Host ("Measured lap {0} of {1} ..." -f $i, $Repeats) -ForegroundColor Cyan
             }
             $lap = Get-BenchLap -PlayArgs $playArgs -TimeoutMin $TimeoutMin -Index $i -Total $Repeats -Label $label
+            if ($lap.Focus) {
+                $colour = if ($lap.Focus -like 'foreground*') { 'Green' } else { 'Yellow' }
+                Write-Host ("Window: {0}" -f $lap.Focus) -ForegroundColor $colour
+            }
             if ($lap.TimedOut) {
                 Write-Host ("Watchdog: {0} timed out after {1:N1} min; the process tree and the title were killed, the partial log (if any) is parsed (exit code 5)." -f $label, $TimeoutMin) -ForegroundColor Red
             }
@@ -1141,8 +1312,8 @@ try {
 
             # -WarmRetry: a lap that translated shaders during the spots is repeated once,
             # after the -Warm pre-steps, and a clean repeat replaces it.
-            if ($WarmRetry -and -not $lap.TimedOut -and $lap.Parse -and $lap.Parse.TranslationsDuringSpots -gt 0) {
-                Write-Host ("Warm retry: {0} translated {1} shaders during the spots; running the -Warm pre-steps once and repeating this lap." -f $label, $lap.Parse.TranslationsDuringSpots) -ForegroundColor Yellow
+            if ($script:doWarmRetry -and -not $lap.TimedOut -and $lap.Parse -and ($lap.Parse.TranslationsDuringSpots -gt 0 -or $lap.Parse.PipelineCompilesDuringSpots -gt $MaxPipelineCompiles)) {
+                Write-Host ("Warm retry: {0} translated {1} shaders and built {2} pipelines during the spots; running the warm pre-steps once and repeating this lap." -f $label, $lap.Parse.TranslationsDuringSpots, $lap.Parse.PipelineCompilesDuringSpots) -ForegroundColor Yellow
                 Invoke-BenchWarm -Pre $warmPre
                 $retryLabel = if ($Repeats -gt 1) { $label + ' (warm retry)' } else { 'warm retry' }
                 $retry = Get-BenchLap -PlayArgs $playArgs -TimeoutMin $TimeoutMin -Index $i -Total $Repeats -Label $retryLabel
@@ -1155,7 +1326,8 @@ try {
                     $retry.Code = Write-BenchSummary -Parse $retry.Parse -LapLabel $retryLabel
                 }
                 $retryClean = (-not $retry.TimedOut) -and $retry.Parse -and $retry.Parse.Spots.Count -gt 0 -and
-                    $retry.Parse.TitleInWorld -and $retry.Parse.TranslationsDuringSpots -eq 0 -and -not $retry.Parse.DeviceRemoved
+                    $retry.Parse.TitleInWorld -and $retry.Parse.TranslationsDuringSpots -eq 0 -and
+                    $retry.Parse.PipelineCompilesDuringSpots -le $MaxPipelineCompiles -and -not $retry.Parse.DeviceRemoved
                 if ($retryClean) {
                     Write-Host ("Warm retry: the repeated lap translated 0 shaders during the spots; it replaces {0}." -f $label) -ForegroundColor Green
                     $lap = $retry
@@ -1171,6 +1343,10 @@ try {
         }
     }
 } finally {
+    if ($prevPowerPlan) {
+        & powercfg /setactive $prevPowerPlan 2>$null | Out-Null
+        Write-Host "Power plan: restored $prevPowerPlan." -ForegroundColor DarkGray
+    }
     if ($Gpu) {
         if ($hadPrevAdapter) {
             $env:VICTORY_D3D12_ADAPTER = $prevAdapter
