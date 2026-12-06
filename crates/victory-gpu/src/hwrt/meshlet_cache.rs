@@ -3,6 +3,8 @@
 //! drops the cache's reference, using the existing fence retirement path.
 use super::freed::{AddressMap, Spans};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::num::NonZeroU64;
 
 pub(super) const BUDGET: u64 = 512 << 20;
 const IDLE_MS: u64 = 30_000;
@@ -12,6 +14,7 @@ type Key = (u64, u32, bool);
 struct Entry<T> {
     value: T,
     charge: u64,
+    group: Option<NonZeroU64>,
     used: AtomicU64,
 }
 
@@ -28,12 +31,16 @@ pub(super) struct Stats {
 }
 
 pub(super) struct MeshletCache<T> {
-    map: AddressMap<Key, Entry<T>>,
+    // One pointer per map slot, as in the original Arc<DecodedIb> table.
+    map: AddressMap<Key, Box<Entry<T>>>,
     budget: u64,
+    track_at: u64,
+    // committed block address -> (charge, number of cache entries)
+    groups: HashMap<u64, (u64, usize)>,
     bytes: u64,
     peak: u64,
     hits: AtomicU64,
-    misses: AtomicU64,
+    misses: u64,
     evicted: u64,
     expired: u64,
     freed: u64,
@@ -44,66 +51,135 @@ pub(super) struct MeshletCache<T> {
 impl<T> MeshletCache<T> {
     pub(super) fn new(indexed: bool, budget: u64) -> Self {
         Self {
-            map: AddressMap::new(indexed), budget, bytes: 0, peak: 0,
-            hits: AtomicU64::new(0), misses: AtomicU64::new(0),
+            map: AddressMap::new(indexed), budget, track_at: 0, groups: HashMap::new(), bytes: 0, peak: 0,
+            hits: AtomicU64::new(0), misses: 0,
             evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0,
         }
     }
 
+    pub(super) fn new_packed(indexed: bool, budget: u64) -> Self {
+        let mut cache = Self::new(indexed, budget);
+        cache.track_at = budget / 2;
+        cache
+    }
+
+    #[cfg(test)]
     pub(super) fn get(&self, key: &Key, now: u64) -> Option<&T> {
-        match self.map.get(key) {
-            Some(entry) => {
+        self.get_lazy(key, || now)
+    }
+
+    // Most cache hits do not need a clock or atomics. Start recording
+    // recency only as ownership approaches the budget, before eviction.
+    #[inline]
+    pub(super) fn get_lazy(&self, key: &Key, clock: impl FnOnce() -> u64) -> Option<&T> {
+        let entry = self.map.get(key)?;
+        if self.bytes >= self.track_at {
+            let now = clock();
+            if now > entry.used.load(Ordering::Relaxed) {
                 entry.used.fetch_max(now, Ordering::Relaxed);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(&entry.value)
             }
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                None
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(&entry.value)
+    }
+
+    fn release_charge(groups: &mut HashMap<u64, (u64, usize)>, bytes: &mut u64, entry: &Entry<T>) {
+        if let Some(group) = entry.group {
+            let group = group.get();
+            let (charge, count) = groups.get_mut(&group).expect("owned block");
+            debug_assert_eq!(*charge, entry.charge);
+            *count -= 1;
+            if *count == 0 {
+                *bytes -= *charge;
+                groups.remove(&group);
             }
+        } else {
+            *bytes -= entry.charge;
         }
     }
 
     fn remove(&mut self, key: &Key, dropped: &mut Vec<T>) -> bool {
         let Some(entry) = self.map.remove(key) else { return false };
-        self.bytes -= entry.charge;
+        let entry = *entry;
+        Self::release_charge(&mut self.groups, &mut self.bytes, &entry);
         dropped.push(entry.value);
         true
     }
 
     // Evict the least recently used entries in a batch rather than sorting
     // on every miss once the budget fills. Never invalidate a list's lease.
+    #[cfg(test)]
     pub(super) fn insert(&mut self, key: Key, value: T, charge: u64, now: u64) -> Vec<T> {
+        self.insert_inner(key, value, None, charge, now)
+    }
+
+    pub(super) fn insert_shared(&mut self, key: Key, value: T, group: u64, charge: u64, now: u64) -> Vec<T> {
+        self.insert_inner(key, value, Some(NonZeroU64::new(group).expect("nonzero committed GPU address")), charge, now)
+    }
+
+    fn add_charge(&mut self, group: Option<NonZeroU64>, charge: u64) -> u64 {
+        use std::collections::hash_map::Entry as GroupEntry;
+        if let Some(group) = group {
+            match self.groups.entry(group.get()) {
+                GroupEntry::Occupied(mut e) => {
+                    let (old_charge, count) = e.get_mut();
+                    debug_assert_eq!(*old_charge, charge);
+                    *count += 1;
+                    0
+                }
+                GroupEntry::Vacant(e) => { e.insert((charge,1)); charge }
+            }
+        } else { charge }
+    }
+
+    fn insert_inner(&mut self, key: Key, value: T, group: Option<NonZeroU64>, charge: u64, now: u64) -> Vec<T> {
+        self.misses += 1;
         let mut dropped = Vec::new();
-        self.remove(&key, &mut dropped);
         if charge == 0 || charge > self.budget {
+            self.remove(&key, &mut dropped);
             self.oversized += 1;
             dropped.push(value);
             return dropped;
         }
-        let room = self.budget - charge;
-        if self.bytes > room {
-            let target = room.min(self.budget - self.budget / 4);
-            let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
-                (entry.used.load(Ordering::Relaxed), *key)
-            }).collect();
-            candidates.sort_unstable();
-            for (_, key) in candidates {
-                if self.bytes <= target { break; }
-                if self.remove(&key, &mut dropped) { self.evicted += 1; }
+        // Common admission: one map insertion, not a remove+insert.
+        // The returned old entry handles a concurrent miss/replacement.
+        // Plenty of room: the group entry operation both discovers whether
+        // the block is shared and admits it; no duplicate hash lookup.
+        let added = if self.bytes <= self.budget - charge {
+            self.add_charge(group, charge)
+        } else if let Some(g) = group.filter(|g| self.groups.contains_key(&g.get())) {
+            self.add_charge(Some(g), charge)
+        } else {
+            self.remove(&key, &mut dropped);
+            let room = self.budget - charge;
+            if self.bytes > room {
+                let target = room.min(self.budget - self.budget / 4);
+                let mut candidates: Vec<_> = self.map.iter().map(|(key, entry)| {
+                    (entry.used.load(Ordering::Relaxed), *key)
+                }).collect();
+                candidates.sort_unstable();
+                for (_, key) in candidates {
+                    if self.bytes <= target { break; }
+                    if self.remove(&key, &mut dropped) { self.evicted += 1; }
+                }
             }
+            self.add_charge(group, charge)
+        };
+        debug_assert!(self.bytes <= self.budget - added);
+        self.bytes += added;
+        if let Some(old) = self.map.insert(key, Box::new(Entry { value, charge, group, used: AtomicU64::new(now) })) {
+            let old = *old;
+            Self::release_charge(&mut self.groups, &mut self.bytes, &old);
+            dropped.push(old.value);
         }
-        debug_assert!(self.bytes <= room);
-        self.map.insert(key, Entry { value, charge, used: AtomicU64::new(now) });
-        self.bytes += charge;
         self.peak = self.peak.max(self.bytes);
         dropped
     }
 
     pub(super) fn invalidate(&mut self, spans: &Spans) {
-        let mut bytes = 0;
-        let removed = self.map.invalidate(spans, |_, entry, _| bytes += entry.charge);
-        self.bytes -= bytes;
+        let groups = &mut self.groups;
+        let bytes = &mut self.bytes;
+        let removed = self.map.invalidate(spans, |_, entry, _| Self::release_charge(groups, bytes, entry));
         self.freed += removed as u64;
     }
 
@@ -123,7 +199,7 @@ impl<T> MeshletCache<T> {
     pub(super) fn stats(&self) -> Stats {
         Stats {
             entries: self.map.len(), bytes: self.bytes, peak: self.peak,
-            hits: self.hits.load(Ordering::Relaxed), misses: self.misses.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed), misses: self.misses,
             evicted: self.evicted, expired: self.expired, freed: self.freed, oversized: self.oversized,
         }
     }
@@ -133,6 +209,47 @@ impl<T> MeshletCache<T> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn hwrt_meshlet_cache_packed_hot_hits_do_not_read_clock() {
+        let mut cache = MeshletCache::new_packed(true, 1024);
+        let key = (256, 3, false);
+        cache.insert_shared(key, 1, 1, 64, 1);
+        assert_eq!(cache.get_lazy(&key, || panic!("clock below pressure threshold")), Some(&1));
+        for page in 2..=8u64 {
+            cache.insert_shared((page*256, 3, false), page, page, 64, page);
+        }
+        assert_eq!(cache.get_lazy(&key, || 100), Some(&1));
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 8);
+        assert_eq!(cache.insert_shared(key, 99, 1, 64, 101), vec![1]);
+        assert_eq!(cache.stats().bytes, 512);
+    }
+
+    #[test]
+    fn hwrt_meshlet_cache_shared_blocks_charge_once_until_last_owner() {
+        for indexed in [false, true] {
+            let mut cache = MeshletCache::new(indexed, 256);
+            for i in 0..8 {
+                cache.insert_shared((0x1000+i*256, 3, false), i, 100, 64, i);
+            }
+            assert_eq!(cache.stats().bytes, 64);
+            cache.invalidate(&Spans::One((0x1000, 0x1700)));
+            assert_eq!(cache.stats().bytes, 64);
+            cache.invalidate(&Spans::One((0x1700, 0x1800)));
+            assert_eq!(cache.stats().bytes, 0);
+            for page in 0..16u64 {
+                for j in 0..16u64 {
+                    cache.insert_shared((0x2000+(page*16+j)*256, 3, false), j, page+1, 64, page);
+                    assert!(cache.stats().bytes <= 256);
+                }
+            }
+            assert!(cache.stats().evicted > 0);
+            cache.invalidate(&Spans::One((0, u64::MAX)));
+            assert_eq!(cache.stats().bytes, 0);
+            assert!(cache.groups.is_empty());
+        }
+    }
 
     #[test]
     fn hwrt_meshlet_cache_repeated_laps_remain_bounded() {
