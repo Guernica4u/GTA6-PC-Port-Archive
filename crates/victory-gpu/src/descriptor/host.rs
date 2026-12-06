@@ -1153,6 +1153,11 @@ impl TextureQueue {
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
     fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+        if max == 0 || (again.is_empty() && fresh.is_empty()) { return Vec::new(); }
+        if again.len() + fresh.len() == 1 {
+            let (_,index,write)=again.pop().or_else(||fresh.pop()).unwrap();
+            return vec![(index,write)];
+        }
         again.sort_unstable_by_key(|v| v.2);
         fresh.sort_unstable_by_key(|v| v.2);
         let count = max.min(again.len() + fresh.len());
@@ -1345,9 +1350,13 @@ impl TextureQueue {
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
+        if self.by_due.is_empty() { return (Due::default(), [0; 7]); }
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        for w in self.by_due.range(..=DueEntry::key(frame,u32::MAX)) {
+        // The set is ordered by due frame. Stop at the first future record.
+        // This avoids a second tree descent to construct a bounded range.
+        for w in &self.by_due {
+            if w.due > frame { break; }
             count += 1;
             oldest = oldest.max(frame.saturating_sub(w.written));
             // A write due immediately uses zero. Its wait only starts
@@ -2229,6 +2238,10 @@ impl HostHeap {
     ) -> (Vec<(u32, u64)>, [u64; 7]) {
         let (due, census, mut priority) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, census) = textures.scan(frame, max != 0);
+            if max == 0 || census[1] == 0 {
+                return (Vec::new(), census);
+            }
             let priority: Vec<_> = wanted
                 .iter()
                 .filter_map(|&(slot, stamp)| {
@@ -2237,7 +2250,6 @@ impl HostHeap {
                         .then_some((slot, w.write))
                 })
                 .collect();
-            let (due, census) = textures.scan(frame, max != 0);
             (due, census, priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
