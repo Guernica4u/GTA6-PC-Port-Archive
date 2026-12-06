@@ -195,39 +195,68 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         for (id, col, value, half) in stores {
-            let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
-                let c = self.cur;
-                if high {
-                    let k16 = self.s.m.i32(16);
-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
-                }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
-            }
-            let el = &mut elements(self, primitive)[id];
-            el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
-                9 => {
-                    let f = match self.floats.get(&value) {
-                        Some(&f) => f,
-                        None => self.as_float(x),
-                    };
-                    let f = if self.s.pixel && matches!(e.target, Target::Color(_)) {
-                        let f = self.scrub_nan(f);
-                        self.clamp_hdr(f)
+            let native_half = elements(self, primitive)[id].comp == 8;
+            let (suffix, x) = if native_half {
+                let f16_ty = self.s.f16_ty();
+                let h = if let Some(high) = half {
+                    if let Some(cached) = self.f16_vals.get(&value).and_then(|p| p[usize::from(high)]) {
+                        cached
                     } else {
-                        f
+                        let mut bits = self.i32_of(value)?;
+                        if high {
+                            let k16 = self.s.m.i32(16);
+                            bits = self.s.m.bin(self.cur, Bin::LShr, bits, k16);
+                        }
+                        self.i32_low16_to_half(bits)
+                    }
+                } else {
+                    let mut f = match self.floats.get(&value) {
+                        Some(&f) => f,
+                        None => {
+                            let bits = self.i32_of(value)?;
+                            self.as_float(bits)
+                        }
                     };
-                    (".f32", f)
+                    if self.s.pixel && matches!(e.target, Target::Color(_)) {
+                        f = self.scrub_nan(f);
+                        f = self.clamp_hdr(f);
+                    }
+                    self.s.m.cast(self.cur, Cast::FpTrunc, f, f16_ty)
+                };
+                (".f16", h)
+            } else {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    // Fallback when host lacks SM 6.2 16-bit ops: widen to f32.
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
                 }
-                _ => (".i32", x),
+                let el = &elements(self, primitive)[id];
+                match el.comp {
+                    9 if half.is_some() => (".f32", self.as_float(x)),
+                    9 => {
+                        let mut f = match self.floats.get(&value) {
+                            Some(&f) => f,
+                            None => self.as_float(x),
+                        };
+                        if self.s.pixel && matches!(e.target, Target::Color(_)) {
+                            f = self.scrub_nan(f);
+                            f = self.clamp_hdr(f);
+                        }
+                        (".f32", f)
+                    }
+                    _ => (".i32", x),
+                }
             };
+            elements(self, primitive)[id].usage |= 1 << col;
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

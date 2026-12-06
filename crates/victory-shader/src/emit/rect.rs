@@ -81,7 +81,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         // outputs; a geometry shader's inputs carry the same modes.
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         };
@@ -175,7 +175,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     // What the six emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
-        let float = s.inputs[id].comp == 9;
+        let float = matches!(s.inputs[id].comp, 8 | 9);
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
             // The fourth vertex: `a + b - corner`. Integers (flat), and
@@ -212,10 +212,10 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
         for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
+            let name = match s.outputs[id].comp {
+                8 => "storeOutput.f16",
+                9 => "storeOutput.f32",
+                _ => "storeOutput.i32",
             };
             for (col, values) in columns.iter().enumerate() {
                 let args = [
@@ -243,10 +243,10 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = if s.inputs[id].comp == 9 {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
+    let (name, ty) = match s.inputs[id].comp {
+        8 => ("loadInput.f16", s.f16_ty()),
+        9 => ("loadInput.f32", s.t.f32),
+        _ => ("loadInput.i32", s.t.i32),
     };
     let args = [
         s.m.i32(id as u32),

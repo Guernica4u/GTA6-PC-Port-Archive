@@ -238,6 +238,8 @@ thread_local! {
     pub(crate) static TEST_BVH_VA_CACHE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for native SM 6.2 FP16 codegen, for its thread only.
     pub(crate) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`host_native_fp16`], for its thread only.
+    pub(crate) static TEST_HOST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Hardware BVH opcode active for lowering (`0` = software BVH fallback).
@@ -356,6 +358,10 @@ pub fn set_host_native_fp16(supported: bool) {
 /// Whether the host device supports native SM 6.2 16-bit shader ops (defaults
 /// to `true` when no device was probed yet).
 pub fn host_native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_NATIVE_FP16.get() {
+        return on;
+    }
     HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -403,7 +409,9 @@ pub(crate) fn float_forms() -> u32 {
 /// so a cache made without them still serves).
 pub(crate) fn host_key() -> u32 {
     let rdna = host_rdna();
-    if rdna != 0 { rdna } else { float_forms() << 8 }
+    let float = if rdna != 0 { rdna } else { float_forms() << 8 };
+    let no_fp16 = if host_native_fp16() { 0 } else { 1 << 16 };
+    float | no_fp16
 }
 
 /// The refusal of a first half of an interpolation whose result is read

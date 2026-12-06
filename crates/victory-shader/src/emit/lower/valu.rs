@@ -1611,7 +1611,7 @@ impl Lower<'_> {
 
     /// Writes a native `half` into the low or high half of `v.dst` and caches it
     /// in `self.halves` (preserving the untouched half when cached).
-    fn write_half_f16(&mut self, inst: &Inst, h: V, guard: Option<V>) -> Result<(), Why> {
+    pub(super) fn write_half_f16(&mut self, inst: &Inst, h: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };

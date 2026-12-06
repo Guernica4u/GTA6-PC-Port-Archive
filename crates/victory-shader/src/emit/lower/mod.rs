@@ -3016,8 +3016,27 @@ impl<'a> Lower<'a> {
         self.load_any_input(id, col)
     }
 
-    /// An input element's channel as declared (16-bit ones as 32-bit floats).
+    /// Loads a native SM 6.2 `half` (`comp == 8`) input element channel.
+    pub(super) fn load_half_input(&mut self, id: usize, col: u8) -> V {
+        let e = &mut self.s.inputs[id];
+        e.usage |= 1 << col;
+        let ty = self.s.f16_ty();
+        let entry = self.s.entry;
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col),
+            self.s.m.undef(self.s.t.i32),
+        ];
+        self.s.op(entry, "loadInput.f16", Attr::ReadNone, ty, 4, &args)
+    }
+
+    /// An input element's channel as declared (`i32` / `f32` / native `half` bits).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        if self.s.inputs[id].comp == 8 {
+            let h = self.load_half_input(id, col);
+            return Val::I32(self.half_to_i32_low16(h));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);

@@ -178,7 +178,7 @@ fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
 fn format(e: &SigElement) -> DXGI_FORMAT {
     let i = usize::from(e.cols.clamp(1, 4)) - 1;
     match e.comp {
-        9 => [
+        8 | 9 => [
             DXGI_FORMAT_R32_FLOAT,
             DXGI_FORMAT_R32G32_FLOAT,
             DXGI_FORMAT_R32G32B32_FLOAT,
@@ -201,6 +201,7 @@ fn format(e: &SigElement) -> DXGI_FORMAT {
 
 fn target_format(e: &SigElement) -> DXGI_FORMAT {
     match e.comp {
+        8 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
         4 => DXGI_FORMAT_R32G32B32A32_SINT,
         _ => DXGI_FORMAT_R32G32B32A32_UINT,
@@ -1260,10 +1261,13 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     let b = s.entry;
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if e.comp == 9 {
-                (".f32", s.m.f32(0))
-            } else {
-                (".i32", s.m.i32(0))
+            let (suffix, zero) = match e.comp {
+                8 => {
+                    let _ = s.f16_ty();
+                    (".f16", s.m.f16(0))
+                }
+                9 => (".f32", s.m.f32(0)),
+                _ => (".i32", s.m.i32(0)),
             };
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), zero];
             s.op(

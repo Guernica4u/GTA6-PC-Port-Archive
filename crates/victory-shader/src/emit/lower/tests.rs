@@ -1282,3 +1282,301 @@ fn mesh_dynamic_counts_rejects_divergent_and_cross_wave_m0() {
         assert!(line.contains("i32 64, i32 64)"), "expected static fallback for wave-dependent phi branch: {line}");
     }
 }
+
+#[test]
+fn mesh_native_f16_exports_avoid_f32_widening_and_eliminate_mesh_split() {
+    use super::super::container::{SigElement, signature};
+    use super::super::shader::USER_MESH_SPLIT;
+    use super::super::validator::Validator;
+    use crate::native::{MeshIo, Usage, VsOutput};
+
+    let lower_custom_ms = |words: &[u32], outputs_meta: Vec<VsOutput>, sig_outs: Vec<SigElement>, validate_dxil: bool| -> Lowered {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(MeshIo {
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                clip_cntl: 0,
+                lds_bytes: 0,
+                outputs: outputs_meta,
+            }),
+            code,
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mut s = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: sig_outs,
+            prims: vec![],
+            mesh_stride: 128,
+        })
+        .expect("custom f16 MS lowers");
+        if validate_dxil
+            && let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok())
+        {
+            v.validate(&mut s.dxil).expect("f16 MS DXIL validates");
+        }
+        s
+    };
+
+    // Part 1: `exp param0` (packed pairs: `pack2: true`) and `exp param1` (`pack2: false`)
+    // into `comp == 8` (`half`) elements emit `storeVertexOutput.f16` without
+    // `legacyF16ToF32`, set SM 6.2 `NATIVE_LOW_PRECISION` flags, and validate.
+    let words = [
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xF800_0141, 0x0000_0000, // exp prim
+        0xF800_020F, 0x0101_0000, // exp param0 v0, v0, v1, v1 (packed row 1 & row 2)
+        0xF800_021F, 0x0101_0101, // exp param1 v1..v1 (unpacked row 3)
+        0xF800_08CF, 0x0000_0000, // exp pos0 done
+        S_ENDPGM,
+    ];
+    let pos = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 1,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let f16_el = |idx: u32| SigElement {
+        name: "TEXCOORD".into(),
+        index: idx,
+        kind: 0,
+        comp: 8,
+        interp: 2,
+        row: Some(idx + 1),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: true,
+    };
+    let meta = vec![
+        VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: true, pack2: true },
+        VsOutput { usage: Usage::Generic, row: 3, param: 1, fp16: true, pack2: false },
+    ];
+    let s = lower_custom_ms(&words, meta, vec![pos.clone(), f16_el(0), f16_el(1), f16_el(2)], true);
+    let c = crate::dxbc::Container::parse(&s.dxil).unwrap();
+    let sfi0 = u64::from_le_bytes(c.part(crate::dxbc::FourCC::SFI0).unwrap().data.try_into().unwrap());
+    assert_ne!(sfi0 & 0x4_0000, 0, "expected SFI0 NATIVE_LOW_PRECISION feature bit");
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&s.dxil) {
+        assert!(ll.contains("@dx.op.storeVertexOutput.f16("), "expected native f16 vertex store:\n{ll}");
+        assert!(!ll.contains("legacyF16ToF32"), "unexpected legacyF16ToF32 expansion:\n{ll}");
+    }
+
+    // Part 2: 1 f32x4 + 16 f16x4 (17 vectors) at 128 verts -> fits in 18,432 B
+    // (`MESH_SPLIT` eliminated), whereas widening to `comp == 9` triggers split to 96 verts.
+    let mut split_words = vec![0xF800_0141u32, 0x0000_0000];
+    let mut half_meta = Vec::new();
+    let mut wide_meta = Vec::new();
+    let mut half_sigs = vec![pos.clone()];
+    let mut wide_sigs = vec![pos];
+    for r in 0..16u32 {
+        let tgt = (32 + r) << 4;
+        split_words.push(0xF800_000F | tgt);
+        split_words.push(0x0000_0000);
+        half_meta.push(VsOutput { usage: Usage::Generic, row: (r + 1) as u8, param: r as u8, fp16: true, pack2: false });
+        wide_meta.push(VsOutput { usage: Usage::Generic, row: (r + 1) as u8, param: r as u8, fp16: true, pack2: false });
+        half_sigs.push(f16_el(r));
+        wide_sigs.push(SigElement { comp: 9, ..f16_el(r) });
+    }
+    split_words.extend([0xF800_08CF, 0x0000_0000, S_ENDPGM]);
+    let native_big = lower_custom_ms(&split_words, half_meta, half_sigs, false);
+    assert!(
+        native_big.user_data.iter().all(|u| u.root != RootType::Other(USER_MESH_SPLIT)),
+        "expected MESH_SPLIT eliminated for native f16 outputs"
+    );
+    let psv_native = crate::dxbc::Container::parse(&native_big.dxil)
+        .unwrap()
+        .part(crate::dxbc::FourCC::PSV0)
+        .unwrap()
+        .data;
+    assert_eq!(u16::from_le_bytes(psv_native[16..18].try_into().unwrap()), 128);
+
+    let wide_big = lower_custom_ms(&split_words, wide_meta, wide_sigs, false);
+    assert!(
+        wide_big.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_SPLIT)),
+        "expected widened f32 fallback to still split"
+    );
+    let psv_wide = crate::dxbc::Container::parse(&wide_big.dxil)
+        .unwrap()
+        .part(crate::dxbc::FourCC::PSV0)
+        .unwrap()
+        .data;
+    assert_eq!(u16::from_le_bytes(psv_wide[16..18].try_into().unwrap()), 96);
+    let _ = signature;
+}
+
+#[test]
+fn ps_native_f16_inputs_and_fallback_when_unsupported() {
+    use super::super::container::{SigElement, signature};
+    use super::super::validator::Validator;
+    use crate::native::{PsInput, Usage};
+
+    let lower_ps = |words: &[u32], input_addr: u32, interp_mode: u8| -> Lowered {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: interp_mode == 1,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code,
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 8,
+            interp: interp_mode,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: true,
+        }];
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let mut s = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs,
+            outputs,
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("f16 PS lowers");
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+            v.validate(&mut s.dxil).expect("f16 PS DXIL validates");
+        }
+        s
+    };
+
+    // Part 1: direct v_interp_p2_f16 with native FP16 active -> loadInput.f16
+    // directly with zero legacyF32ToF16 / legacyF16ToF32 round-trips.
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            super::TEST_NATIVE_FP16.set(self.0);
+        }
+    }
+    let _g = Guard(super::TEST_NATIVE_FP16.replace(Some(true)));
+    let vgpr = |n: u32| 256 + n;
+    let w0 = 0x35u32 << 26 | 0x35au32 << 16 | 3;
+    let w1 = vgpr(1) << 9 | vgpr(2) << 18;
+    let interp_words = [
+        0x7E06_0301, // v_mov_b32 v3, v1
+        0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+        w0,
+        w1,          // v_interp_p2_f16 v3, attr0, v1, v2
+        0xF800_180F, 0x0303_0303, // exp mrt0 done vm
+        S_ENDPGM,
+    ];
+    let ps_interp = lower_ps(&interp_words, 2, 2);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&ps_interp.dxil) {
+        assert!(ll.contains("@dx.op.loadInput.f16("), "expected loadInput.f16:\n{ll}");
+        assert!(!ll.contains("legacyF32ToF16"), "unexpected legacyF32ToF16 round-trip:\n{ll}");
+        assert!(!ll.contains("legacyF16ToF32"), "unexpected legacyF16ToF32 round-trip:\n{ll}");
+    }
+
+    // Part 2: weighted per-vertex interpolation (`v_interp_p1ll_f16` + `v_interp_p2_f16`)
+    // on comp == 8 -> attributeAtVertex.f16 + fpext.
+    let w1_w = vgpr(4) << 9 | vgpr(2) << 18;
+    let weighted_words = [
+        0x1006_00F0, // v_mul_f32 v3, 0.5, v0
+        0x1008_02F0, // v_mul_f32 v4, 0.5, v1
+        0xD742_0002,
+        vgpr(3) << 9, // v_interp_p1ll_f16 v2, attr0.x, v3
+        w0,
+        w1_w,        // v_interp_p2_f16 v3, attr0, v4, v2
+        0xF800_180F, 0x0303_0303,
+        S_ENDPGM,
+    ];
+    let ps_weighted = lower_ps(&weighted_words, 2, 1);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&ps_weighted.dxil) {
+        assert!(ll.contains("@dx.op.attributeAtVertex.f16("), "expected attributeAtVertex.f16:\n{ll}");
+    }
+
+    // Part 3: host_native_fp16 == false falls back to comp = 9 widening + distinct cache key.
+    struct HostGuard(Option<bool>);
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            super::TEST_HOST_NATIVE_FP16.set(self.0);
+        }
+    }
+    let key_on = super::host_key();
+    let osg1 = signature(
+        &[SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 8,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: true,
+        }],
+        false,
+    );
+    let _hg = HostGuard(super::TEST_HOST_NATIVE_FP16.replace(Some(false)));
+    assert!(!super::host_native_fp16());
+    let recovered = super::super::signature(&osg1).unwrap();
+    assert_eq!(recovered[0].comp, 9);
+    assert!(recovered[0].half);
+    assert_ne!(super::host_key(), key_on);
+}

@@ -963,7 +963,7 @@ impl Shader {
                     .filter(|e| e.row == unused.row && e.usage != 0)
                     .map(|e| e.interp);
                 if let Some(mode) = modes.next()
-                    && (mode == 1 || unused.comp == 9)
+                    && (mode == 1 || matches!(unused.comp, 8 | 9))
                     && modes.all(|other| other == mode)
                 {
                     self.inputs[index].interp = mode;

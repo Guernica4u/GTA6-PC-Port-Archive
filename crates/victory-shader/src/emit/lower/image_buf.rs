@@ -183,15 +183,18 @@ impl<'a> Lower<'a> {
                 self.as_int(x)
             }
             Some((pack2, packs)) => {
-                // 16-bit values: one in the low half of each dword, or two
-                // per dword (`packed_half`); the host's are 32-bit floats.
-                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
-                    let src = if pack2 {
+                // 16-bit values: one in the low half of each dword, or two per
+                // dword (`packed_half`); native SM 6.5 `comp == 8` inputs arrive
+                // directly as DXIL `half` without f32 widening round-trips.
+                let half_slot = |l: &Self, h: u8| -> Option<(u8, u8)> {
+                    if pack2 {
                         packed_half(&l.s.inputs, &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
-                    };
-                    match src {
+                    }
+                };
+                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
+                    match half_slot(l, h) {
                         Some((row, ch)) => total(l, row, ch).map(Some),
                         None => Ok(None),
                     }
@@ -207,6 +210,35 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
+                    if add.is_none()
+                        && matches!(eval, Eval::Mode(_))
+                        && let Some((row, ch)) = half_slot(self, h)
+                        && let Some(mut hv) = self.eval_half_channel(row, ch, eval)?
+                    {
+                        if let Fields::Valu(v) = &inst.fields {
+                            if v.omod != 0 {
+                                let k = self.s.m.f16([0x3C00, 0x4000, 0x4400, 0x3800][usize::from(v.omod)]);
+                                hv = self.s.m.bin(c, Bin::Mul, hv, k);
+                            }
+                            if v.clamp {
+                                hv = self.unary_f16(7, hv);
+                            }
+                            if self.native_f16_on() {
+                                return self.write_half_f16(inst, hv, None);
+                            }
+                            let lo = self.half_to_i32_low16(hv);
+                            return self.write_half(inst, lo, None);
+                        }
+                        let lo = self.half_to_i32_low16(hv);
+                        let x = self.low_half(inst, reg, lo);
+                        self.write(inst, Reg::V(reg), x, None);
+                        if self.native_f16_on()
+                            && let Some(new) = inst.write(Reg::V(reg))
+                        {
+                            self.f16_vals.insert(new, [Some(hv), None]);
+                        }
+                        return Ok(());
+                    }
                     let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if let Fields::Valu(v) = &inst.fields {
                         // omod, then clamp, before the one rounding to 16 bits; op_sel[3]
@@ -230,14 +262,18 @@ impl<'a> Lower<'a> {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
                     let z = self.s.m.i32(0);
-                    let lo = match half(self, h)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
+                    let half_bits = |l: &mut Self, slot: u8| -> Result<V, Why> {
+                        let Some((row, ch)) = half_slot(l, slot) else {
+                            return Ok(z);
+                        };
+                        if let Some(hv) = l.eval_half_channel(row, ch, eval)? {
+                            return Ok(l.half_to_i32_low16(hv));
+                        }
+                        let f = total(l, row, ch)?;
+                        Ok(to_f16(l, f))
                     };
-                    let hi = match half(self, h + 1)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
-                    };
+                    let lo = half_bits(self, h)?;
+                    let hi = half_bits(self, h + 1)?;
                     let k16 = self.s.m.i32(16);
                     let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
                     self.s.m.bin(c, Bin::Or, lo, hi)
@@ -275,8 +311,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
-    pub(super) fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
+    fn interp_slot(&mut self, row: u8, ch: u8, eval: Eval) -> Result<(usize, u8), Why> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
@@ -289,7 +324,31 @@ impl<'a> Lower<'a> {
             return Err("one input interpolated two ways");
         }
         e.interp = mode;
+        Ok((id, col))
+    }
+
+    /// Reads channel `ch` of native SM 6.5 `f16` (`comp == 8`) input `row` as
+    /// DXIL `half`, or `None` when not an interpolated `comp == 8` input.
+    fn eval_half_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<Option<V>, Why> {
+        if !matches!(eval, Eval::Mode(_)) {
+            return Ok(None);
+        }
+        let (id, col) = self.interp_slot(row, ch, eval)?;
+        if self.s.inputs[id].comp != 8 {
+            return Ok(None);
+        }
+        Ok(Some(self.load_half_input(id, col)))
+    }
+
+    /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
+    pub(super) fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
+        let (id, col) = self.interp_slot(row, ch, eval)?;
         let Eval::Weights { p0, i, j } = eval else {
+            if self.s.inputs[id].comp == 8 {
+                let h = self.load_half_input(id, col);
+                let f = self.s.m.cast(self.cur, Cast::FpExt, h, self.s.t.f32);
+                return Ok(self.as_int(f));
+            }
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),
                 _ => Err("an input"),
@@ -316,11 +375,10 @@ impl<'a> Lower<'a> {
     pub(super) fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
-        let int = e.comp != 9;
-        let (ty, suffix) = if int {
-            (self.s.t.i32, ".i32")
-        } else {
-            (self.s.t.f32, ".f32")
+        let (ty, suffix, is_f16, int) = match e.comp {
+            8 => (self.s.f16_ty(), ".f16", true, false),
+            9 => (self.s.t.f32, ".f32", false, false),
+            _ => (self.s.t.i32, ".i32", false, true),
         };
         self.s.flags |= flags::BARYCENTRICS;
         let entry = self.s.entry;
@@ -338,7 +396,9 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        if is_f16 {
+            self.s.m.cast(self.cur, Cast::FpExt, v, self.s.t.f32)
+        } else if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
