@@ -226,7 +226,10 @@ pub fn load_mfg() {
             "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
-        warn_ampere_external_unlocker_dlss(streamline_fg_active(choice.streamline));
+        warn_ampere_external_unlocker_dlss(streamline_fg_active(
+            choice.streamline,
+            streamline.is_ok(),
+        ));
         return;
     }
     let Some(dll) = dll else { return };
@@ -251,7 +254,10 @@ pub fn load_mfg() {
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
-            warn_ampere_external_unlocker_dlss(streamline_fg_active(choice.streamline));
+            warn_ampere_external_unlocker_dlss(streamline_fg_active(
+                choice.streamline,
+                streamline.is_ok(),
+            ));
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -261,12 +267,30 @@ pub fn load_mfg() {
 }
 
 /// Whether Streamline FG is (or will be) the active backend: auto-pick via
-/// [`fg_choice`], or an explicit `LARP_FG_BACKEND=streamline|sl`.
-fn streamline_fg_active(auto_picked: bool) -> bool {
-    auto_picked
-        || std::env::var("LARP_FG_BACKEND").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl")
-        })
+/// [`fg_choice`], or an explicit `LARP_FG_BACKEND=streamline|sl` **and** a
+/// usable Streamline runtime from [`larp_hle::slfg::find_runtime`]. Explicit
+/// backend alone is not enough: in the already-loaded beside-proxy path the
+/// unlocker can still detour NGX while Streamline discovery failed.
+fn streamline_fg_active(auto_picked: bool, runtime_found: bool) -> bool {
+    streamline_fg_active_with(
+        auto_picked,
+        runtime_found,
+        std::env::var("LARP_FG_BACKEND").ok().as_deref(),
+    )
+}
+
+fn streamline_fg_active_with(
+    auto_picked: bool,
+    runtime_found: bool,
+    backend: Option<&str>,
+) -> bool {
+    if auto_picked {
+        return true;
+    }
+    if !runtime_found {
+        return false;
+    }
+    backend.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl"))
 }
 
 /// External MFG Unlocker detours NGX; on Ampere/Turing that historically broke
@@ -570,5 +594,27 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+
+    #[test]
+    fn streamline_fg_active_auto_pick_does_not_need_backend_env() {
+        assert!(streamline_fg_active_with(true, true, None));
+        assert!(streamline_fg_active_with(true, false, None));
+        assert!(!streamline_fg_active_with(false, true, None));
+        assert!(!streamline_fg_active_with(false, false, None));
+    }
+
+    #[test]
+    fn streamline_fg_active_explicit_backend_requires_runtime() {
+        // already_loaded_beside + LARP_FG_BACKEND=streamline without find_runtime:
+        // must stay "not active" so the Ampere warn stays hard.
+        assert!(!streamline_fg_active_with(false, false, Some("streamline")));
+        assert!(!streamline_fg_active_with(false, false, Some("sl")));
+        assert!(!streamline_fg_active_with(false, false, Some(" STREAMLINE ")));
+        assert!(streamline_fg_active_with(false, true, Some("streamline")));
+        assert!(streamline_fg_active_with(false, true, Some("sl")));
+        assert!(streamline_fg_active_with(false, true, Some(" STREAMLINE ")));
+        assert!(!streamline_fg_active_with(false, true, Some("ngx")));
+        assert!(!streamline_fg_active_with(false, true, Some("fsr")));
     }
 }
