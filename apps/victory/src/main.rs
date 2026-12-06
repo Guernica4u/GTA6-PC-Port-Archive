@@ -9,6 +9,8 @@ mod discord;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
+#[cfg(windows)]
+mod mods;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod rpf_scan;

@@ -179,6 +179,13 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Mods, before the title is mapped and before any title code runs: what a
+    // mod hooks is in place for the whole run. After `reserve_low_window`,
+    // since a mod's `DllMain` may otherwise allocate where the title's 32-bit
+    // graphics heap goes.
+    if execute {
+        crate::mods::load_mods(exe);
+    }
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::fidelityfx::configure_streamline_dir(cfg.streamline_dir.as_deref());
     let mut fsr = fsr_4k::FsrPreset::requested()?;
@@ -682,6 +689,10 @@ pub fn run(
     // Optional: tell the Discord app on this PC what is being played
     // (`VICTORY_DISCORD_APP_ID`; never fails the run).
     crate::discord::start();
+    // The title is mapped and bound: mods that hook it through the VIctory host
+    // ABI (`victory_on_title_mapped`) are told where it is now, before its code
+    // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
+    crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

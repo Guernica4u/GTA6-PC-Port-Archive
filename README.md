@@ -14,6 +14,7 @@
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
+- [Native `mods\` loader](#native-mods-loader)
 - [PlayStation controllers](#playstation-controllers)
 - [The in-game overlay](#the-in-game-overlay)
 - [Upscaling and frame generation (AMD FSR & NVIDIA DLSS)](#upscaling-and-frame-generation-amd-fsr--nvidia-dlss)
@@ -225,6 +226,36 @@ Useful `-More` overrides:
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
+
+---
+
+## Native `mods\` loader
+
+ReVIctory loads `.dll` and `.asi` mods at start from `mods\` beside the title's
+executable, then from `%LOCALAPPDATA%\revictory\mods`; a file of the same name in both
+is loaded once, from the game folder. The loader is **on by default**, and those files
+are arbitrary code: whatever is in them runs in the game's process, with the game's
+privileges. Switch it off with `VICTORY_NO_MODS=1`:
+
+```powershell
+$env:VICTORY_NO_MODS = '1'
+```
+
+The launcher's **Launch Overrides** field (`VICTORY_NO_MODS=1`) and `play.ps1`'s
+`-More @{ VICTORY_NO_MODS = '1' }` pass it through too. Each loaded mod is named in the
+log and on the console; a mod that fails to load is named with its Windows error, and
+the game starts without it.
+
+Once the title is mapped and before its code runs, every loaded mod - and every DLL
+named in `VICTORY_LOAD_DLLS` (`;`-separated full paths) - that exports
+`victory_on_title_mapped` is told where the title was mapped (image base, image size
+and the title executable's path: the VIctory host ABI, version 1). That is how
+[ScriptHook VI](https://github.com/modpapi/scripthook-vi)'s `shvi_core.dll` finds the
+game; a mod that does not export it is simply left alone.
+
+```powershell
+$env:VICTORY_LOAD_DLLS = 'C:\mods\shvi_core.dll'
+```
 
 ---
 
