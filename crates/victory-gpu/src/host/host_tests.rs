@@ -525,28 +525,38 @@ mod refresh_tests {
                 crate::watch::ask_once_end();
                 copied
             };
-            // The pages its ends lie in go in whole (`page_take_union`), the
-            // 500 bytes below the range and the page above it too: 6 pages.
-            assert_eq!(look(false, "never taken"), 6 * PAGE);
+            // With `VICTORY_PAGE_TAKE_UNION=1` the pages its ends lie in go in
+            // whole — the 500 bytes below the range and the page above it too,
+            // 6 pages; off (the default) each end page is copied in part and
+            // stays stale.
+            let union = Shadow::page_take_union();
+            let end_page = if view { PAGE } else { 4096 };
+            assert_eq!(look(false, "never taken"), if union { 6 * PAGE } else { len });
             assert_eq!(look(true, "taken"), 0);
             assert_eq!(look(true, "taken"), 0);
             // SAFETY: the test's own memory.
             unsafe { ((region + 600) as *mut u8).write_volatile(1) };
-            // (The kernel names the 4 KiB, the guards only the block; the
-            // page goes in whole from its start, which the range's own end
-            // widening made it hold.)
-            assert_eq!(look(false, "written at its end"), if view { PAGE } else { 4096 });
+            // (The kernel names the 4 KiB, the guards only the block; with the
+            // union the page goes in whole from its start, which the range's
+            // own end widening made it hold.)
+            assert_eq!(look(false, "written at its end"), end_page - if union { 0 } else { 500 });
             assert_eq!(look(true, "taken again"), 0);
-            // Outside the range, on its last page: the page was taken whole
-            // with the range, so its write is taken too, whole again.
+            // Outside the range, on its last page: with the union the page was
+            // taken whole with the range, so its write is taken too, whole
+            // again; off, only the tail the range holds.
             // SAFETY: as above.
             unsafe { ((region + 5 * PAGE + 600) as *mut u8).write_volatile(1) };
-            assert_eq!(look(false, "written on its last page"), if view { PAGE } else { 4096 });
-            // The pages the range's ends lie in were taken whole: a longer
-            // range is known too (asked for here, as a submission asks).
-            crate::watch::ask_once(&[(region, region + 6 * PAGE)]);
-            assert!(copy.nothing_new(region, 6 * PAGE));
-            crate::watch::ask_once_end();
+            assert_eq!(look(false, "written on its last page"), if union { end_page } else { 500 });
+            if union {
+                // The pages the range's ends lie in were taken whole: a longer
+                // range is known too (asked for here, as a submission asks).
+                crate::watch::ask_once(&[(region, region + 6 * PAGE)]);
+                assert!(copy.nothing_new(region, 6 * PAGE));
+                crate::watch::ask_once_end();
+            } else {
+                // A longer range was never taken whole.
+                assert!(!copy.nothing_new(region, 6 * PAGE));
+            }
         }
     }
 

@@ -734,12 +734,18 @@ pub(crate) fn log_five_seconds(frames: f64) {
     );
 }
 
+/// Serializes the tests that change the process-wide classification state
+/// ([`MODE`], [`ALLOCS`]): this module's, and `shadow`'s widening test, which
+/// registers a GPU-only allocation.
+#[cfg(test)]
+pub(crate) mod test_lock {
+    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
 #[cfg(test)]
 #[allow(clippy::unusual_byte_groupings)]
 mod tests {
     use super::*;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset(mode: u8) {
         ALLOCS.write().unwrap().clear();
@@ -760,7 +766,7 @@ mod tests {
 
     #[test]
     fn mode1_skips_gpu_only_page_isolated_and_dedicated_but_keeps_cpu_readback() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset(1);
 
         // 1. Page-isolated GPU-only buffer (cpu_access=0, 4 KiB aligned).
@@ -801,7 +807,7 @@ mod tests {
 
     #[test]
     fn wide_mixed_uav_subtracts_only_gpu_only_and_preserves_cpu_readback() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset(1);
 
         // Layout inside [0xd5000_0000 .. 0xd5004_0000):
@@ -824,7 +830,7 @@ mod tests {
 
     #[test]
     fn stale_overlap_on_realloc_self_heals_and_mode2_skips_write_only() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset(2);
 
         on_alloc(0xd6000_0000, 0x4000, 0, 1);
@@ -841,7 +847,7 @@ mod tests {
 
     #[test]
     fn subrange_gpu_only_sync_tracks_and_invalidates_on_write() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset(1);
 
         // Two page-isolated GPU-only sub-allocations and one CPU-writable one
