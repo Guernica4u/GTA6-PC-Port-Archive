@@ -175,7 +175,9 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, std::syn
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    /// The painter's picture, and whether it comes already squeezed to the output's shape
+    /// ([`squeezed`], on the painter's own thread) rather than here, at the present.
+    Painted(Painter, bool),
 }
 
 static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
@@ -219,7 +221,7 @@ pub fn show(panel: Panel) {
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    put_content(Place::Middle, Content::Painted(painter, false));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -229,7 +231,7 @@ pub fn hide() {
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
+    put_content(Place::Corner, Content::Painted(painter, true));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -650,13 +652,13 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint, ready) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
             let picture = Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, if ready { picture } else { squeeze(picture, squeeze_by.0, squeeze_by.1) }, 0))
         }
     }
 }
@@ -720,6 +722,15 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
     let rgba = picture.rgba.as_deref().map(|p| std::sync::Arc::new(resample(p, (w, h), (nw, nh))));
     let pixels = if rgba.is_some() { Vec::new() } else { resample(&picture.pixels, (w, h), (nw, nh)) };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+}
+
+/// Straight-alpha `pixels`, `width` x `height`, squeezed as the present would for an output
+/// `output` ([`squeeze_of`]): by a painter on its own thread, so that the present does not
+/// (some 10 ms for a bar as wide as the screen).
+pub(crate) fn squeezed(width: u32, height: u32, pixels: std::sync::Arc<Vec<[u8; 4]>>, output: (u32, u32)) -> (u32, u32, std::sync::Arc<Vec<[u8; 4]>>) {
+    let sq = squeeze_of(output.0, output.1);
+    let picture = squeeze(Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+    (picture.width, picture.height, picture.rgba.unwrap_or_default())
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
