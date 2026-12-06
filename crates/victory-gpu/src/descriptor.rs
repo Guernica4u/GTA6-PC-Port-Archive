@@ -12,7 +12,6 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
-pub(crate) mod stream_policy;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(

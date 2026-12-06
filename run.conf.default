@@ -181,10 +181,6 @@ VICTORY_AMBIENT_ALPHA=1
 # label: Pixel noise guard
 VICTORY_QUAD_GUARD=
 
-# Experimental: share a per-frame budget for background texture streaming.
-# label: Frame-budgeted texture streaming
-VICTORY_TEXTURE_STREAM_FRAME=
-
 # House window glass: stop the stripes that blink every other frame.
 # label: Fix window glass stripes
 VICTORY_GLASS_DITHER_OFF=

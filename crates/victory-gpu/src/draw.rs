@@ -161,116 +161,6 @@ thread_local! {
 /// when its bytes are.
 const EARLY_BUDGETS: (u64, u64) = (12, 1500);
 
-use crate::descriptor::stream_policy::{
-    StreamQueueStats, background_texture_pass, texture_stream_micros, texture_stream_spent,
-};
-
-static STREAM_PRESENT_US: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn adaptive_texture_stream() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_STREAM_FRAME"))
-}
-
-pub(crate) fn texture_stream_present(interval: std::time::Duration) {
-    let us = interval.as_micros().clamp(1, 250_000) as u64;
-    let _ = STREAM_PRESENT_US.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-        Some(if old == 0 { us } else { (old * 7 + us) / 8 })
-    });
-}
-
-/// One optional queue pass at a time. Never wait here. Material requests
-/// and bake passes don't acquire this budget or wait for its owner.
-struct TextureStreamPass {
-    budget: std::sync::MutexGuard<'static, (u64, u64)>,
-    started: crate::clock::Instant,
-    limit: u64,
-    total_slots: usize,
-    due_sample: usize,
-    remaining: usize,
-    scanned: usize,
-    selected: usize,
-    overdue: u64,
-}
-
-impl TextureStreamPass {
-    fn start(frame: u64, stats: StreamQueueStats, room: bool) -> Option<Self> {
-        static BUDGET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-        let mut budget = BUDGET.try_lock().ok()?;
-        let limit = texture_stream_micros(
-            STREAM_PRESENT_US.load(Ordering::Relaxed),
-            stats.due_sample,
-            room,
-        );
-        let spent = texture_stream_spent(frame, *budget, limit)?;
-        *budget = (frame, spent);
-        Some(Self {
-            budget,
-            started: crate::clock::Instant::now(),
-            limit,
-            total_slots: stats.total_slots,
-            due_sample: stats.due_sample,
-            remaining: stats.scan_cap,
-            scanned: 0,
-            selected: 0,
-            overdue: 0,
-        })
-    }
-
-    fn expired(&self) -> bool {
-        self.budget.1.saturating_add(self.started.elapsed().as_micros() as u64) >= self.limit
-    }
-
-    fn next(
-        &mut self,
-        host: &crate::descriptor::host::HostHeap,
-        frame: u64,
-        wanted: &[(u32, u64)],
-    ) -> Option<(u32, u64)> {
-        while self.remaining != 0 && !self.expired() {
-            let (candidate, visited) = host.texture_stream_next(frame, self.remaining)?;
-            if visited == 0 {
-                self.remaining = 0;
-                break;
-            }
-            self.scanned = self.scanned.saturating_add(visited);
-            self.remaining = self.remaining.saturating_sub(visited);
-            if let Some((slot, write, age)) = candidate
-                && !wanted.iter().any(|&(i, stamp)| i == slot && write <= stamp)
-            {
-                // This work is indivisible: check before scanning the next
-                // candidate instead of repeatedly deferring a ready slot.
-                self.selected += 1;
-                self.overdue = self.overdue.max(age);
-                return Some((slot, write));
-            }
-        }
-        None
-    }
-}
-
-impl Drop for TextureStreamPass {
-    fn drop(&mut self) {
-        let elapsed_us = self.started.elapsed().as_micros() as u64;
-        self.budget.1 = self.budget.1.saturating_add(elapsed_us);
-        if self.budget.0.is_multiple_of(60) {
-            tracing::debug!(
-                frame = self.budget.0,
-                elapsed_us,
-                spent_us = self.budget.1,
-                limit_us = self.limit,
-                queued = self.total_slots,
-                due_sample = self.due_sample,
-                scanned = self.scanned,
-                unvisited = self.remaining,
-                selected = self.selected,
-                oldest_selected_due_frames = self.overdue,
-                "background texture streaming"
-            );
-        }
-    }
-}
-
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then: those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
@@ -3767,15 +3657,8 @@ impl State {
         if !baking {
             host.wake_texture_stream(frame, room, &wanted);
         }
-        let adaptive = background_texture_pass(PASS_BUDGET.get().is_some(), baking, adaptive_texture_stream());
-        let (mut due, census, stream_stats) = phase(&mut measure, 0, || {
-            if adaptive {
-                let (priority, stats) = host.texture_stream_priority(frame, &wanted);
-                (priority, None, Some(stats))
-            } else {
-                let (due, census) = host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted);
-                (due, Some(census), None)
-            }
+        let (mut due, census) = phase(&mut measure, 0, || {
+            host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted)
         });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -3795,22 +3678,10 @@ impl State {
                     .filter(|(index, _)| !known.contains(index)),
             );
         }
-        if let Some(census) = census {
-            HEAP_TEXTURES_OVERDUE_PEAK.fetch_max(census[6], Ordering::Relaxed);
-            HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-            for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-                count.store(now, Ordering::Relaxed);
-            }
-        } else if let Some(stats) = stream_stats {
-            HEAP_TEXTURES_OVERDUE_PEAK.fetch_max(stats.oldest_overdue, Ordering::Relaxed);
-            HEAP_TEXTURES_WAITING.store(stats.total_slots as u64, Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[0].store(stats.total_slots as u64, Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[1].store(stats.due_sample as u64, Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[2].store(stats.kinds[3], Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[3].store(stats.kinds[1], Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[4].store(stats.sampled_oldest_write, Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[5].store(stats.kinds[2], Ordering::Relaxed);
-            HEAP_TEXTURES_QUEUE[6].store(stats.oldest_overdue, Ordering::Relaxed);
+        HEAP_TEXTURES_OVERDUE_PEAK.fetch_max(census[6], Ordering::Relaxed);
+        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+            count.store(now, Ordering::Relaxed);
         }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
@@ -3850,8 +3721,7 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains.
-        let backlog = stream_stats.map_or(on_time >= 1024, |s| s.backlog);
-        let (per_frame, span) = if backlog {
+        let (per_frame, span) = if on_time >= 1024 {
             (per_frame * 3, span * 3)
         } else {
             (per_frame, span)
@@ -3879,31 +3749,7 @@ impl State {
         let began = crate::clock::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        let mut due = due.into_iter();
-        let mut stream = None;
-        loop {
-            let next = if let Some(next) = due.next() {
-                Some(next)
-            } else if let Some(stats) = stream_stats.filter(|s| s.due_sample != 0)
-                && SPENT.load(Ordering::Relaxed) < bytes_at_most
-                && began.elapsed() <= span
-            {
-                if stream.is_none() {
-                    stream = TextureStreamPass::start(frame, stats, room);
-                    if stream.is_none() && frame.is_multiple_of(60) {
-                        tracing::debug!(
-                            frame,
-                            queued = stats.total_slots,
-                            due_sample = stats.due_sample,
-                            "background texture pass deferred before scanning"
-                        );
-                    }
-                }
-                stream.as_mut().and_then(|pass| pass.next(host, frame, &wanted))
-            } else {
-                None
-            };
-            let Some((index, write)) = next else { break };
+        for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -4466,7 +4312,6 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
-        drop(stream);
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

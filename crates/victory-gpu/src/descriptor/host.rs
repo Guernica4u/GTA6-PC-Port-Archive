@@ -896,7 +896,8 @@ struct Waiting {
     /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
-    checked: (u64, u64, u64, u8, u64, Option<u64>),
+    checked: (u64, u64, u64, u64, Option<u64>),
+    checked_looks: u8,
     /// When the slot first waited for this (`crate::host::now_ms`), for
     /// `crate::texlate`: kept over writes until it is brought up to date;
     /// and whether it waited for its memory meanwhile.
@@ -907,6 +908,11 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn checked_record(&self) -> (u64, u64, u64, u8, u64, Option<u64>) {
+        let (address, bytes, print, uploaded, watch) = self.checked;
+        (address, bytes, print, self.checked_looks, uploaded, watch)
+    }
+
     /// For the census: 1 uploaded in part, 2 waiting for a look again
     /// after a whole upload, 3 its memory was away at the last look, 0 none.
     fn kind(&self) -> usize {
@@ -922,25 +928,83 @@ impl Waiting {
     }
 }
 
+// Compact covering record. Only (due, slot) identifies a queued entry.
+// Full-width write generations and due frames are never truncated.
+// Large written frames escape to the authoritative slot record.
+#[derive(Clone, Copy, Debug)]
+struct DueEntry {
+    due: u64,
+    write: u64,
+    slot: u32,
+    written_and_fresh: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DueEntry>() == 24);
+
+impl DueEntry {
+    const FRESH: u32 = 1 << 31;
+    const WIDE: u32 = Self::FRESH - 1;
+
+    fn new(slot: u32, w: &Waiting) -> Self {
+        let written = w.written.min(u64::from(Self::WIDE)) as u32;
+        let fresh = if w.looks == 0 && w.mapped == 0 { Self::FRESH } else { 0 };
+        Self { due: w.due, write: w.write, slot, written_and_fresh: written | fresh }
+    }
+
+    fn key(due: u64, slot: u32) -> Self {
+        Self { due, slot, write: 0, written_and_fresh: 0 }
+    }
+
+    #[inline]
+    fn fresh(&self) -> bool {
+        self.written_and_fresh & Self::FRESH != 0
+    }
+
+    #[inline]
+    fn written(&self, slots: &std::collections::BTreeMap<u32, Waiting>) -> u64 {
+        let written = self.written_and_fresh & Self::WIDE;
+        if written == Self::WIDE {
+            slots.get(&self.slot).expect("indexed slot").written
+        } else {
+            u64::from(written)
+        }
+    }
+}
+
+impl PartialEq for DueEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.due,self.slot) == (other.due,other.slot)
+    }
+}
+impl Eq for DueEntry {}
+impl PartialOrd for DueEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DueEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.due,self.slot).cmp(&(other.due,other.slot))
+    }
+}
+
+type DueIndex = std::collections::BTreeSet<DueEntry>;
+
 /// Puts `w` of slot `index` into a [`TextureQueue`]'s `by_due` and `kinds`
 /// (`add`), or takes it out.
 fn index_waiting(
-    by_due: &mut std::collections::BTreeSet<(u64, u32)>,
-    stream_ready: &mut crate::descriptor::stream_policy::ReadyIndex,
+    by_due: &mut DueIndex,
     kinds: &mut [u64; 4],
     index: u32,
     w: &Waiting,
     add: bool,
 ) {
     if add {
-        by_due.insert((w.due, index));
+        by_due.insert(DueEntry::new(index,w));
         kinds[w.kind()] += 1;
     } else {
-        by_due.remove(&(w.due, index));
+        by_due.remove(&DueEntry::key(w.due,index));
         kinds[w.kind()] -= 1;
-    }
-    if crate::draw::adaptive_texture_stream() {
-        stream_ready.update(index, w.due, w.written, add);
     }
 }
 
@@ -959,9 +1023,6 @@ pub(crate) struct TextureQueue {
     active: std::collections::HashSet<u32>,
     release_frame: Option<u64>,
     last_woken: (u64, u32),
-    /// Incremental cursor over `by_due` for the optional frame-budgeted streamer.
-    stream_cursor: crate::descriptor::stream_policy::DueCursor,
-    stream_ready: crate::descriptor::stream_policy::ReadyIndex,
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
@@ -969,7 +1030,7 @@ pub(crate) struct TextureQueue {
     /// the due ones from the front ([`TextureQueue::scan`]). Walking all of
     /// `slots` for them took 1.9 ms a frame on the pass's thread with the
     /// queue locked (27,000 slots waiting, some 150 of them due).
-    by_due: std::collections::BTreeSet<(u64, u32)>,
+    by_due: DueIndex,
     /// Slots of `slots` of each [`Waiting::kind`], for the census.
     kinds: [u64; 4],
 }
@@ -1011,8 +1072,8 @@ impl Queued {
 }
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// others: the slot and its write's number. Written frames are only used by the census.
+type Due = [Vec<(u32, u64)>; 2];
 
 pub(crate) struct TextureLease<'a>(&'a HostHeap, u32);
 impl Drop for TextureLease<'_> {
@@ -1027,70 +1088,9 @@ impl Drop for TextureLease<'_> {
 }
 
 impl TextureQueue {
-    fn stream_next(&mut self, frame: u64, remaining: usize) -> (Option<(u32, u64, u64)>, usize) {
-        use crate::descriptor::stream_policy::STREAM_STEP_MAX;
-        if remaining == 0 {
-            return (None, 0);
-        }
-        let active = &self.active;
-        let held = &self.held;
-        let slots = &self.slots;
-        let eligible = |slot| {
-            if active.contains(&slot) || held.contains_key(&slot) {
-                return None;
-            }
-            slots.get(&slot).filter(|w| w.due <= frame)
-        };
-        let selected = |slot, w: &Waiting| {
-            let age = frame.saturating_sub(w.due.max(w.written));
-            (slot, w.write, age)
-        };
-        let mut recent_visits = 0;
-        if let Some(floor) = self.stream_cursor.want_recent(frame) {
-            let (item, visits) = self.stream_ready.next_recent(
-                frame,
-                floor,
-                &mut self.stream_cursor,
-                STREAM_STEP_MAX - 1,
-                |_, slot| {
-                    eligible(slot)
-                        .filter(|w| w.looks == 0 && w.mapped == 0)
-                        .map(|w| selected(slot, w))
-                },
-            );
-            recent_visits = visits;
-            if item.is_some() {
-                return (item, 1);
-            }
-        }
-        let (item, visits) = self.stream_cursor.next_due(
-            &self.by_due,
-            frame,
-            remaining,
-            STREAM_STEP_MAX - recent_visits,
-            |_, slot| eligible(slot).map(|w| selected(slot, w)),
-        );
-        (item, visits)
-    }
-
     fn forget_hold(&mut self, index: u32) {
         if let Some(write) = self.held.remove(&index) {
             self.sleepers.remove(&(write, index));
-        }
-    }
-
-    fn insert(&mut self, index: u32, waiting: Waiting) {
-        self.forget_hold(index);
-        if let Some(old) = self.slots.get(&index) {
-            index_waiting(
-                &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, old, false,
-            );
-        }
-        index_waiting(
-            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, &waiting, true,
-        );
-        if self.slots.insert(index, waiting).is_none() {
-            self.queued.set(index, true);
         }
     }
 
@@ -1099,9 +1099,7 @@ impl TextureQueue {
         let old = self.slots.remove(&index);
         let was = old.is_some();
         if let Some(old) = old {
-            index_waiting(
-                &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, &old, false,
-            );
+            index_waiting(&mut self.by_due, &mut self.kinds, index, &old, false);
             self.queued.set(index, false);
         }
         was
@@ -1112,34 +1110,55 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
-        if seen && self.slots.contains_key(&index) {
-            return;
+        self.rewrite(index, frame, due, seen, false);
+    }
+
+    fn rewrite(&mut self, index: u32, frame: u64, due: u64, seen: bool, keep_due: bool) {
+        use std::collections::btree_map::Entry;
+        let entry = self.slots.entry(index);
+        if seen && matches!(&entry, Entry::Occupied(_)) { return; }
+        if let Some(write) = self.held.remove(&index) {
+            self.sleepers.remove(&(write, index));
         }
         self.writes += 1;
         let write = self.writes;
-        let (since, waited, away) = self.kept(index);
-        self.insert(
-            index,
-            Waiting {
-                due,
-                written: frame,
-                write,
-                looks: 0,
-                mapped: 0,
-                checked: (0, 0, 0, 0, 0, None),
-                since,
-                waited,
-                away,
-            },
-        );
-    }
-
-    /// What a slot written again keeps of its wait.
-    fn kept(&self, index: u32) -> (u64, bool, u64) {
-        self.slots.get(&index).map_or_else(
-            || (crate::host::now_ms(), false, 0),
-            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away),
-        )
+        let make = |old: Option<&Waiting>| Waiting {
+            due: if keep_due { old.map_or(due, |w| w.due.min(due)) } else { due },
+            written: frame,
+            write,
+            looks: 0,
+            mapped: 0,
+            checked: (0, 0, 0, 0, None),
+            checked_looks: 0,
+            since: old.map_or_else(crate::host::now_ms, |w| w.since),
+            waited: old.is_some_and(|w| w.waited || w.looks > 0 || w.mapped > 0),
+            away: old.map_or(0, |w| w.away),
+        };
+        match entry {
+            Entry::Occupied(mut entry) => {
+                let old = entry.get();
+                let new = make(Some(old));
+                if old.due == new.due {
+                    self.by_due.replace(DueEntry::new(index,&new));
+                    let old_kind = old.kind();
+                    let new_kind = new.kind();
+                    if old_kind != new_kind {
+                        self.kinds[old_kind] -= 1;
+                        self.kinds[new_kind] += 1;
+                    }
+                } else {
+                    index_waiting(&mut self.by_due, &mut self.kinds, index, old, false);
+                    index_waiting(&mut self.by_due, &mut self.kinds, index, &new, true);
+                }
+                entry.insert(new);
+            }
+            Entry::Vacant(entry) => {
+                let new = make(None);
+                index_waiting(&mut self.by_due, &mut self.kinds, index, &new, true);
+                entry.insert(new);
+                self.queued.set(index, true);
+            }
+        }
     }
 
     /// When slot `index` began to wait, whether it waited for its memory, and
@@ -1162,15 +1181,19 @@ impl TextureQueue {
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
     fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
-        again.sort_unstable_by_key(|v| v.2);
-        fresh.sort_unstable_by_key(|v| v.2);
+        if max == 0 || (again.is_empty() && fresh.is_empty()) { return Vec::new(); }
+        if again.len() + fresh.len() == 1 {
+            return if again.is_empty() { fresh } else { again };
+        }
+        again.sort_unstable_by_key(|v| v.1);
+        fresh.sort_unstable_by_key(|v| v.1);
         let count = max.min(again.len() + fresh.len());
         let mut newest = again.is_empty() || frame & 2 == 0;
         let mut retry = frame & 1 == 0;
         let mut fresh = fresh.into_iter();
         let mut order = Vec::with_capacity(count);
         while order.len() < count {
-            let (_, index, write) = if !again.is_empty() && (retry || fresh.len() == 0) {
+            let item = if !again.is_empty() && (retry || fresh.len() == 0) {
                 again.pop().unwrap()
             } else {
                 let next = if newest {
@@ -1181,7 +1204,7 @@ impl TextureQueue {
                 newest = !newest;
                 next.unwrap()
             };
-            order.push((index, write));
+            order.push(item);
             retry = !retry;
         }
         order
@@ -1196,20 +1219,33 @@ impl TextureQueue {
         let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
             return false;
         };
-        index_waiting(
-            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, w, false,
-        );
+        let old_due = w.due;
+        let old_kind = w.kind();
         edit(w);
-        index_waiting(
-            &mut self.by_due, &mut self.stream_ready, &mut self.kinds, index, w, true,
-        );
+        let new_kind = w.kind();
+        if old_due != w.due {
+            self.by_due.remove(&DueEntry::key(old_due,index));
+            self.by_due.insert(DueEntry::new(index,w));
+        } else if (old_kind==0) != (new_kind==0) {
+            self.by_due.replace(DueEntry::new(index,w));
+        }
+        if old_kind != new_kind {
+            self.kinds[old_kind] -= 1;
+            self.kinds[new_kind] += 1;
+        }
         true
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        if self.same(index, write).is_some() {
-            self.take_out(index);
+        use std::collections::btree_map::Entry;
+        if let Entry::Occupied(entry) = self.slots.entry(index)
+            && entry.get().write == write
+        {
+            let old = entry.remove();
+            self.forget_hold(index);
+            index_waiting(&mut self.by_due, &mut self.kinds, index, &old, false);
+            self.queued.set(index, false);
         }
     }
 
@@ -1309,7 +1345,8 @@ impl TextureQueue {
     ) {
         self.edit_wait(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded, watch);
+            w.checked = (at.0, at.1, print, uploaded, watch);
+            w.checked_looks = looks;
         });
     }
 
@@ -1318,7 +1355,7 @@ impl TextureQueue {
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, Option<u64>)> {
         self.slots
             .get(&index)
-            .map(|w| w.checked)
+            .map(Waiting::checked_record)
             .filter(|c| c.2 != 0)
     }
 
@@ -1327,24 +1364,7 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
-        self.writes += 1;
-        let write = self.writes;
-        let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        let (since, waited, away) = self.kept(index);
-        self.insert(
-            index,
-            Waiting {
-                due,
-                written: frame,
-                write,
-                looks: 0,
-                mapped: 0,
-                checked: (0, 0, 0, 0, 0, None),
-                since,
-                waited,
-                away,
-            },
-        );
+        self.rewrite(index, frame, due, false, true);
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1358,28 +1378,29 @@ impl TextureQueue {
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        let mut due = Due::default();
-        let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
-            let Some(w) = self.slots.get(&index) else {
-                continue;
-            };
-            count += 1;
-            oldest = oldest.max(frame.saturating_sub(w.written));
-            // A write due immediately uses zero. Its wait only starts
-            // when the current view was written.
-            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
-            if collect {
-                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
-                due[fresh].push((w.written, index, w.write));
-            }
-        }
-        // In slot order, as a walk of `slots` gives them.
-        for d in &mut due {
-            d.sort_unstable_by_key(|v| v.1);
-        }
         let [_, partly, rechecks, away] = self.kinds;
         let slots = self.slots.len() as u64;
+        let mut entries = self.by_due.iter();
+        let Some(mut w) = entries.next().filter(|w| w.due <= frame) else {
+            return (Due::default(), [slots, 0, away, partly, 0, rechecks, 0]);
+        };
+        let mut due = Due::default();
+        let (mut count, mut oldest, mut overdue) = (0, 0, 0);
+        loop {
+            let written = w.written(&self.slots);
+            count += 1;
+            oldest = oldest.max(frame.saturating_sub(written));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(written)));
+            if collect {
+                due[usize::from(w.fresh())].push((w.slot, w.write));
+            }
+            let Some(next) = entries.next().filter(|w| w.due <= frame) else { break; };
+            w = next;
+        }
+        // In slot order, as a walk of slots gives them.
+        for d in &mut due {
+            d.sort_unstable_by_key(|v| v.0);
+        }
         (due, [slots, count, away, partly, oldest, rechecks, overdue])
     }
 
@@ -1391,17 +1412,88 @@ impl TextureQueue {
 
 #[cfg(test)]
 #[test]
-fn background_cursor_skips_future_slots_via_due_index_and_wraps_to_overdue_slots() {
+fn stream_covering_index_mutations_match_slot_oracle() {
     let mut q = TextureQueue::default();
-    for slot in 1..=96 {
-        q.written(slot, 1, if slot == 4 || slot == 89 { 1 } else { 100 }, false);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for frame in 1..=256u64 {
+        for _ in 0..128 {
+            let index = next(8192) as u32;
+            let write = q.slots.get(&index).map_or(0, |w| w.write);
+            match next(12) {
+                0 | 1 | 2 => q.written(index, frame, frame + next(8), next(4)==0),
+                3 => q.changed(index, frame, frame+next(8)),
+                4 => q.later(index,write,frame,8),
+                5 => q.partly(index,write,frame+next(8),4096),
+                6 => q.recheck(index,write,frame+next(8),(4096,4096),17,1,frame,None),
+                7 => q.hold(index,write),
+                8 => q.done(index,write),
+                9 => { q.changed(index,frame,frame); q.done(index,write); }
+                10 => q.wake(frame,next(2)==0,&[(index,write)]),
+                _ => { if next(16)==0 { q.room(frame); } else { q.remove(index); } }
+            }
+        }
+        assert_eq!(q.by_due.len(),q.slots.len());
+        let mut kinds = [0;4];
+        let mut expected = Due::default();
+        let (mut count,mut oldest,mut overdue)=(0,0,0);
+        for (&slot,w) in &q.slots {
+            let actual=q.by_due.get(&DueEntry::key(w.due,slot)).expect("indexed slot");
+            assert_eq!((actual.written(&q.slots),actual.write,actual.fresh()),(w.written,w.write,w.looks==0&&w.mapped==0));
+            kinds[w.kind()]+=1;
+            if w.due<=frame {
+                count+=1;
+                oldest=oldest.max(frame.saturating_sub(w.written));
+                overdue=overdue.max(frame.saturating_sub(w.due.max(w.written)));
+                expected[usize::from(w.looks==0&&w.mapped==0)].push((slot,w.write));
+            }
+        }
+        assert_eq!(q.kinds,kinds);
+        let [_,partly,rechecks,away]=kinds;
+        let census=[q.slots.len() as u64,count,away,partly,oldest,rechecks,overdue];
+        assert_eq!(q.scan(frame,true),(expected,census));
+        assert_eq!(q.scan(frame,false),(Due::default(),census));
     }
-    q.active.insert(4);
-    assert_eq!(q.stream_next(50, 96), (Some((89, 89, 49)), 2));
-    q.active.remove(&4);
-    assert_eq!(q.stream_next(50, 96), (Some((4, 4, 49)), 1));
-    assert_eq!(q.stream_next(40, 96), (Some((4, 4, 39)), 1));
-    assert_eq!(q.stream_next(50, 0), (None, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn stream_covering_index_full_width_frames_and_generations() {
+    let mut q = TextureQueue::default();
+    q.writes = u64::MAX - 128;
+    let frames = [0, 1, (1<<31)-2, (1<<31)-1, 1<<31, 1<<32, u64::MAX-1, u64::MAX];
+    for (i,&written) in frames.iter().enumerate() {
+        let slot = (i as u32).wrapping_mul(123456789);
+        q.written(slot, written, written, false);
+        if i%2==0 { q.partly(slot,q.writes,written,4096); }
+    }
+    q.written(u32::MAX, u64::MAX, 0, false);
+    q.written(17, 0, u64::MAX, false);
+    q.hold(17,q.writes);
+    let stale = q.writes;
+    q.changed(17, (1<<31)+17, 1<<31);
+    q.done(17,stale);
+    for frame in frames {
+        let mut expected = Due::default();
+        let (mut count,mut oldest,mut overdue)=(0,0,0);
+        for (&slot,w) in &q.slots {
+            if w.due<=frame {
+                count+=1;
+                oldest=oldest.max(frame.saturating_sub(w.written));
+                overdue=overdue.max(frame.saturating_sub(w.due.max(w.written)));
+                expected[usize::from(w.looks==0&&w.mapped==0)].push((slot,w.write));
+            }
+        }
+        let [_,partly,rechecks,away]=q.kinds;
+        let census=[q.slots.len() as u64,count,away,partly,oldest,rechecks,overdue];
+        assert_eq!(q.scan(frame,true),(expected,census));
+        assert_eq!(q.scan(frame,false),(Due::default(),census));
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2209,6 +2301,10 @@ impl HostHeap {
     ) -> (Vec<(u32, u64)>, [u64; 7]) {
         let (due, census, mut priority) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, census) = textures.scan(frame, max != 0);
+            if max == 0 || census[1] == 0 {
+                return (Vec::new(), census);
+            }
             let priority: Vec<_> = wanted
                 .iter()
                 .filter_map(|&(slot, stamp)| {
@@ -2217,7 +2313,6 @@ impl HostHeap {
                         .then_some((slot, w.write))
                 })
                 .collect();
-            let (due, census) = textures.scan(frame, max != 0);
             (due, census, priority)
         };
         let mut order = TextureQueue::in_order(due, max, frame);
@@ -2250,47 +2345,6 @@ impl HostHeap {
             }
         }
         (order, census)
-    }
-
-    /// Mandatory material lookups plus indexed due-queue census without scanning future slots.
-    pub(crate) fn texture_stream_priority(
-        &self,
-        frame: u64,
-        wanted: &[(u32, u64)],
-    ) -> (Vec<(u32, u64)>, crate::descriptor::stream_policy::StreamQueueStats) {
-        let q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let ready = wanted
-            .iter()
-            .filter_map(|&(slot, stamp)| {
-                let w = q.slots.get(&slot)?;
-                (w.due <= frame && w.write <= stamp && !q.held.contains_key(&slot))
-                    .then_some((slot, w.write))
-            })
-            .collect();
-        let total_slots = q.slots.len();
-        let (due_sample, backlog, scan_cap) =
-            crate::descriptor::stream_policy::sample_due(&q.by_due, total_slots, frame);
-        let (sampled_oldest_write, oldest_overdue) = q.stream_ready.ages(frame);
-        (
-            ready,
-            crate::descriptor::stream_policy::StreamQueueStats {
-                total_slots,
-                due_sample,
-                backlog,
-                scan_cap,
-                kinds: q.kinds,
-                sampled_oldest_write,
-                oldest_overdue,
-            },
-        )
-    }
-
-    pub(crate) fn texture_stream_next(
-        &self,
-        frame: u64,
-        remaining: usize,
-    ) -> Option<(Option<(u32, u64, u64)>, usize)> {
-        Some(self.textures.try_lock().ok()?.stream_next(frame, remaining))
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -5987,7 +6041,7 @@ mod tests {
                 oldest = oldest.max(frame.saturating_sub(w.written));
                 overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
                 let fresh = usize::from(w.looks == 0 && w.mapped == 0);
-                due[fresh].push((w.written, index, w.write));
+                due[fresh].push((index, w.write));
             }
         }
         let slots = q.slots.len() as u64;
@@ -6043,7 +6097,7 @@ mod tests {
         q.done(5, 5);
         let (due, counts) = q.scan(400, true);
         assert_eq!(counts, [4, 2, 1, 1, 399, 1, 1]);
-        assert_eq!(due[0], [(1, 1, 1), (1, 2, 2)]);
+        assert_eq!(due[0], [(1, 1), (2, 2)]);
         assert!(due[1].is_empty());
         assert_eq!(q.scan(400, false), (Due::default(), counts));
 
@@ -6051,7 +6105,7 @@ mod tests {
         q.later(1, 1, 400, 8);
         assert_eq!(q.census(400), [4, 1, 2, 1, 399, 0, 1]);
         q.changed(1, 401, 401);
-        assert_eq!(q.scan(401, true).0[1], [(401, 1, 6)]);
+        assert_eq!(q.scan(401, true).0[1], [(1, 6)]);
     }
 
     #[test]

@@ -7971,7 +7971,6 @@ impl Meter {
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
-                    oldest_write_age_may_be_sampled = crate::draw::adaptive_texture_stream(),
                     max_overdue_frames = overdue,
                     peak_overdue_frames =
                         crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),
@@ -8779,13 +8778,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let timing = crate::framegen::PresentTiming::enabled();
             let adaptive = crate::um::residency::adaptive();
-            let streaming = crate::draw::adaptive_texture_stream();
-            let started = crate::descriptor::stream_policy::present_clock_needed(
-                timing,
-                adaptive,
-                streaming,
-            )
-            .then(std::time::Instant::now);
+            let started = (timing || adaptive).then(std::time::Instant::now);
             // The proxy paces generated frames against the display.
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
             let kind = if generated { "proxy" } else { "real" };
@@ -9161,17 +9154,9 @@ impl Host {
         showing: &mut crate::timeline::Span,
     ) -> bool {
         if let Some(started) = started {
-            let residency = crate::um::residency::adaptive();
-            let streaming = crate::draw::adaptive_texture_stream();
-            if (residency || streaming) && status == windows::Win32::Foundation::S_OK {
+            if crate::um::residency::adaptive() && status == windows::Win32::Foundation::S_OK {
                 if let Some(last) = p.last_present.replace(started) {
-                    let interval = started.duration_since(last);
-                    if residency {
-                        crate::um::residency::present_interval(interval);
-                    }
-                    if streaming {
-                        crate::draw::texture_stream_present(interval);
-                    }
+                    crate::um::residency::present_interval(started.duration_since(last));
                 }
             } else {
                 p.last_present = None;
