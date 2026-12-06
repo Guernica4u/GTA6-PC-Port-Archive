@@ -553,21 +553,30 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-fn parse_multi_drop(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+/// `LARP_PIPELINE_WAIT_MULTI_DROP` parse: explicit `1`/`true`/`on` → on,
+/// explicit `0`/`false`/`off` → off, unset/empty → `default_on`.
+fn parse_multi_drop(raw: Option<&str>, default_on: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        None => default_on,
+        Some(v) => matches!(v.as_str(), "1" | "true" | "on"),
+    }
 }
 
-/// Opt-in (`LARP_PIPELINE_WAIT_MULTI_DROP=1`): when `LARP_PIPELINE_WAIT_MS` is
-/// set, keep using the per-frame wait budget for non-lasting pipelines across
-/// subsequent frames instead of falling back to a full blocking wait after the
-/// first drop (`dropped_once`). `Pending::lasting` pipelines still wait in full.
+/// When `LARP_PIPELINE_WAIT_MS` is set, keep using the per-frame wait budget for
+/// non-lasting pipelines across subsequent frames instead of falling back to a
+/// full blocking wait after the first drop (`dropped_once`). Defaults **on**
+/// whenever a wait budget is active; set `LARP_PIPELINE_WAIT_MULTI_DROP=0` to
+/// restore the one-drop-then-block behaviour. `Pending::lasting` still waits in full.
 fn pipeline_wait_multi_drop() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref());
+        // Read WAIT_MS directly (do not call `pipeline_wait_budget` — OnceLock cycle).
+        let wait_on = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref()).is_some();
+        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref(), wait_on);
         if on {
             tracing::info!(
-                "pipelines: non-lasting graphics pipelines keep per-frame wait budget across frames (LARP_PIPELINE_WAIT_MULTI_DROP=1)"
+                "pipelines: non-lasting graphics pipelines keep per-frame wait budget across frames \
+                 (LARP_PIPELINE_WAIT_MULTI_DROP default-on with WAIT_MS, or explicitly enabled)"
             );
         }
         on
@@ -1874,14 +1883,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_multi_drop_handles_opt_in_values() {
-        assert!(!parse_multi_drop(None));
-        assert!(!parse_multi_drop(Some("")));
-        assert!(!parse_multi_drop(Some("0")));
-        assert!(!parse_multi_drop(Some("false")));
-        assert!(parse_multi_drop(Some("1")));
-        assert!(parse_multi_drop(Some(" true ")));
-        assert!(parse_multi_drop(Some("ON")));
+    fn parse_multi_drop_handles_opt_in_and_default() {
+        assert!(!parse_multi_drop(None, false));
+        assert!(parse_multi_drop(None, true));
+        assert!(parse_multi_drop(Some(""), true));
+        assert!(!parse_multi_drop(Some("0"), true));
+        assert!(!parse_multi_drop(Some("false"), true));
+        assert!(!parse_multi_drop(Some("off"), true));
+        assert!(parse_multi_drop(Some("1"), false));
+        assert!(parse_multi_drop(Some(" true "), false));
+        assert!(parse_multi_drop(Some("ON"), false));
     }
 
     #[test]
