@@ -2425,6 +2425,7 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
+    native_raw_first: Option<(Vec<crate::records::NativeRawKey>, u32)>,
     native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, Vec<u32>>,
     native_raw_entries: std::collections::HashMap<crate::records::NativeRawKey,u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
@@ -6484,6 +6485,81 @@ impl HostList {
     }
 
     pub(crate) fn prepare_native_raw_keys(&self, key: Vec<crate::records::NativeRawKey>, cache: bool,
+        publish: impl FnOnce(&[usize], &[crate::records::NativeRawKey]) -> Option<crate::records::NativeRawLease>)
+        -> Option<Vec<u32>>
+    {
+        if key.is_empty() || key.len() > 8 { return None; }
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let mut deferred = self.deferred();
+        // A recording that sees only one group needs no hash tables.
+        if cache {
+            if let Some((first_key, first)) = deferred.native_raw_first.as_ref() {
+                if first_key == &key {
+                    return Some((*first..=*first + (key.len() - 1) as u32).collect());
+                }
+            }
+            // Promote only when a distinct group actually needs entry reuse.
+            if let Some((first_key, first)) = deferred.native_raw_first.take() {
+                let first_indices: Vec<u32> =
+                    (first..=first + (first_key.len() - 1) as u32).collect();
+                for (k, &index) in first_key.iter().zip(&first_indices) {
+                    deferred.native_raw_entries.entry(k.clone()).or_insert(index);
+                }
+                deferred.native_raw_cache.insert(first_key, first_indices);
+            }
+        }
+        let hit = if cache { deferred.native_raw_cache.get(&key).cloned() } else { None };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,
+            if cache { "cache_lookup" } else { "cache_bypassed" },key.len(),hit.is_some());
+        if let Some(indices) = hit { return Some(indices); }
+        // On the first publication (or cache-disabled path), every entry
+        // is missing. Avoid the per-entry lookup and Option-index staging.
+        if !cache || deferred.native_raw_entries.is_empty() {
+            const MISSING: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let lease = publish(&MISSING[..key.len()], &key)?;
+            let first = lease.index();
+            let last = first.checked_add((key.len() - 1) as u32)?;
+            let indices = (first..=last).collect();
+            deferred.native_raw.push(lease);
+            if cache {
+                deferred.native_raw_first = Some((key, first));
+            }
+            return Some(indices);
+        }
+        // Each key was validated against the current guest words, view and
+        // mirror identity above. Only missing entries need publication.
+        let mut indices:Vec<Option<u32>>=key.iter().map(|k|
+            if cache {deferred.native_raw_entries.get(k).copied()} else {None}).collect();
+        let missing:Vec<usize>=indices.iter().enumerate()
+            .filter_map(|(i,v)|v.is_none().then_some(i)).collect();
+        if !missing.is_empty(){
+            let lease = publish(&missing, &key)?;
+            let first=lease.index();
+            for (n,&i) in missing.iter().enumerate(){
+                indices[i]=Some(first.checked_add(n as u32)?);
+            }
+            deferred.native_raw.push(lease);
+        }
+        let indices:Vec<u32>=indices.into_iter().collect::<Option<_>>()?;
+        // Same recording lifetime as the existing leases; never reuse an
+        // entry without the exact validated record key or across reset.
+        if cache {
+            for (k,&index) in key.iter().zip(&indices){
+                if deferred.native_raw_entries.len()<8192{
+                    deferred.native_raw_entries.entry(k.clone()).or_insert(index);
+                }
+            }
+            if deferred.native_raw_cache.len()<1024{
+                deferred.native_raw_cache.insert(key,indices.clone());
+            }
+        }
+        Some(indices)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prc_baseline_native_raw_keys(&self, key: Vec<crate::records::NativeRawKey>, cache: bool,
         publish: impl FnOnce(&[usize], &[crate::records::NativeRawKey]) -> Option<crate::records::NativeRawLease>)
         -> Option<Vec<u32>>
     {

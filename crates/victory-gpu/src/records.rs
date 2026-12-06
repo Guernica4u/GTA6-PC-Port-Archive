@@ -801,6 +801,36 @@ mod native_record_tests {
                 };
                 println!("PRC_IMMUTABLE_PROOF count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
             }
+            // Compare actual publication and identical recording lifetimes
+            // against the exact #705 cache-on publication implementation, not cache-off.
+            for operations in [1usize, 128] {
+                for pair in 0..8 {
+                    let mut times = [0u128; 2];
+                    for mode in [pair % 2, 1 - pair % 2] {
+                        for _ in 0..8 {
+                            let list = host.new_list().expect("paired raw recording");
+                            let mut first = None;
+                            let start = std::time::Instant::now();
+                            for _ in 0..operations {
+                                let key = native_raw_key(&prepared).expect("exact keys");
+                                let publish = |missing: &[usize], _: &[NativeRawKey]| {
+                                    let selected: Vec<_> = missing.iter().map(|&i| &prepared[i]).collect();
+                                    native_raw_publish_selected(&selected)
+                                };
+                                let indices = if mode == 0 {
+                                    list.prc_baseline_native_raw_keys(key, true, publish)
+                                } else {
+                                    list.prepare_native_raw_keys(key, true, publish)
+                                }.expect("paired publication");
+                                if let Some(previous) = &first { assert_eq!(previous, &indices); }
+                                else { first = Some(indices); }
+                            }
+                            times[mode] += start.elapsed().as_nanos();
+                        }
+                    }
+                    println!("PRC_RAW_FIRST_GROUP count={count} operations={operations} pair={pair} baseline_ns={} candidate_ns={}", times[0]/8, times[1]/8);
+                }
+            }
             // The old missing-entry path snapshots then reconstructs a key.
             // Both arms use the same explicit synthetic mirror and real D3D12 buffer.
             let proofs = prepared.iter().map(|p| make_key(p, true)).collect::<Vec<_>>();
