@@ -27,7 +27,7 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
 ## 2. Port: ReVictory's front end and tooling (independent of the GPU core)
 
 - [~] **Launcher** (`apps/larp/src/launcher*`): ported with the same window,
-      tabs and look, inside the one program, `revictory.exe` (larp's front end, renamed): started
+      tabs and look, inside the one program, `ReVictory-RDNA3.exe` (larp's front end, renamed): started
       without arguments it is the launcher, with them larp's commands. Play starts `run <game> --execute`
       with larp's switches, as larp's `launch.ps1` does (`LARP_DATA_DIR` = ReVictory's data folder, so
       saves carry over; `LARP_FSR_PATH`/`LARP_DLSS_PATH` = `fsr\`/`dlss\` beside it; trainer and
@@ -40,9 +40,9 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
 - [=] **Warm** and **Shaders**: not needed. larp makes pipelines from its own library as the game runs
       and has `translate --pipelines` for translating up front; the launcher's buttons are hidden.
 - [ ] **`rpf-scan`** (inflating the title's RPF9 archives, a research tool on `victory-game` `rpf9`):
-      later, as a command of `revictory.exe`, if it is still wanted. (`fsr-4k` was a switch value,
+      later, as a command of `ReVictory-RDNA3.exe`, if it is still wanted. (`fsr-4k` was a switch value,
       `VICTORY_FSR_4K`, now `LARP_UPSCALER` / `LARP_UPSCALER_SCALE`.)
-- [~] **Scripts** (`scripts\`): `play.ps1` rewritten (runs `revictory.exe` with larp's switches, as the
+- [~] **Scripts** (`scripts\`): `play.ps1` rewritten (runs `ReVictory-RDNA3.exe` with larp's switches, as the
       launcher does); `shader-replace.ps1` (`LARP_SHADER_REPLACE`, copies `.views` and `.interface`),
       `rx7000-settings.ps1` and `pr-check.ps1` ported. Not carried: `shader-diff.ps1` (tests ReVictory's
       translator) and `portable\` (`victory-*.cmd`; larp's own `.cmd` files and the launcher do it).
@@ -60,7 +60,7 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
 
 ### The launcher: what each control drives on larp
 
-The launcher comes over as its own app (`apps/revictory`, `revictory.exe`) with the same window,
+The launcher comes over as its own app (`apps/revictory`, `ReVictory-RDNA3.exe`) with the same window,
 tabs, layout and look; it starts `larp.exe run <game> --execute` instead of `victory.exe run`, and its
 settings drive larp's options instead of ReVictory's ~130 `VICTORY_*` switches. larp's options are the
 game's graphics settings it offers (`larp-game` `settings.rs`, stored in larp's `settings.ini` and each

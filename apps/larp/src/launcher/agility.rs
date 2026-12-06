@@ -76,7 +76,7 @@ pub(super) fn prompt_on_startup(owner: HWND) -> bool {
     let title = wide("D3D12 Agility SDK Required");
     let body = wide(&format!(
         "larp needs the Microsoft D3D12 Agility SDK ({SDK_VERSION}) in a D3D12 folder beside \
-         revictory.exe; without it no graphics device is made and the game does not start.\n\n\
+         ReVictory-RDNA3.exe; without it no graphics device is made and the game does not start.\n\n\
          Would you like ReVIctory to automatically download (~34 MB from Microsoft NuGet) \
          and install D3D12Core.dll into:\n{}\n\n\
          {}Click Yes to install automatically, or No to skip for now.",
@@ -101,7 +101,7 @@ pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
     let title = wide("D3D12 Agility SDK Missing");
     let body = wide(&format!(
         "larp makes no graphics device without the Microsoft D3D12 Agility SDK \
-         ({SDK_VERSION}) beside revictory.exe.\n\n\
+         ({SDK_VERSION}) beside ReVictory-RDNA3.exe.\n\n\
          Download and install D3D12Core.dll into:\n{}\n\n\
          {}Yes = Download & install automatically (~34 MB)\n\
          No = Continue anyway\n\
@@ -169,7 +169,7 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     let target = dll_dir();
     std::fs::create_dir_all(&target).map_err(|e| {
         format!(
-            "Could not create {} ({e}). Move revictory.exe to a writable folder or run as administrator.",
+            "Could not create {} ({e}). Move ReVictory-RDNA3.exe to a writable folder or run as administrator.",
             target.display()
         )
     })?;
@@ -178,7 +178,7 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     let probe = target.join(".write-test.tmp");
     std::fs::write(&probe, b"").map_err(|e| {
         format!(
-            "Folder {} is not writable ({e}). Move revictory.exe to a writable folder or run as administrator.",
+            "Folder {} is not writable ({e}). Move ReVictory-RDNA3.exe to a writable folder or run as administrator.",
             target.display()
         )
     })?;

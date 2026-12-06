@@ -18,7 +18,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(revictory|larp)$' }) {
+if (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(ReVictory-RDNA3|larp)$' }) {
     Write-Host 'Close the game and the ReVIctory launcher first, then run this again.' -ForegroundColor Yellow
     exit 1
 }

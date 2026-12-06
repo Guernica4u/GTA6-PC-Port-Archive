@@ -1,4 +1,4 @@
-//! The launcher: what `revictory.exe` shows when started without arguments
+//! The launcher: what `ReVictory-RDNA3.exe` shows when started without arguments
 //! (from Explorer). It chooses what a run gets ([`choices`]) and starts the game
 //! as this same program's `run <game> --execute`,
 //! with the choices as larp's settings (`LARP_*`), as larp's own
@@ -188,7 +188,7 @@ fn read(name: &str) -> String {
 
 /// This program: its `run` command plays the game.
 fn larp() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| here().join("revictory.exe"))
+    std::env::current_exe().unwrap_or_else(|_| here().join("ReVictory-RDNA3.exe"))
 }
 
 /// Where larp keeps the title's data (saves, its `settings.ini`): ReVictory's

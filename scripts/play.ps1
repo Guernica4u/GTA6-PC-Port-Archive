@@ -1,10 +1,10 @@
-# Starts the game with revictory.exe from the command line, as the launcher's Play does: larp's
+# Starts the game with ReVictory-RDNA3.exe from the command line, as the launcher's Play does: larp's
 # switches (LARP_*), ReVictory's data folder (saves carry over), the fsr\ and dlss\ folders beside the
-# program. For a build of this repository or a release's revictory.exe.
+# program. For a build of this repository or a release's ReVictory-RDNA3.exe.
 #
 #   scripts\play.ps1 -Exe <path of your own copy's game_scarlett_master.exe>
 #
-# -Program   revictory.exe to run (default: target\release\revictory.exe of this repository, else the
+# -Program   ReVictory-RDNA3.exe to run (default: target\release\ReVictory-RDNA3.exe of this repository, else the
 #            one in this folder's parent)
 # -SeriesS   the title sees an Xbox Series S
 # -SkipIntro skips the starting intro video (-skipToIIS)
@@ -21,11 +21,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Program) {
     $Program = @(
-        (Join-Path $root 'target\release\revictory.exe'),
-        (Join-Path $root 'revictory.exe')
+        (Join-Path $root 'target\release\ReVictory-RDNA3.exe'),
+        (Join-Path $root 'ReVictory-RDNA3.exe')
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-if (-not $Program -or -not (Test-Path $Program)) { throw 'no revictory.exe: build it (cargo build --release -p larp) or pass -Program' }
+if (-not $Program -or -not (Test-Path $Program)) { throw 'no ReVictory-RDNA3.exe: build it (cargo build --release -p larp) or pass -Program' }
 if (-not (Test-Path $Exe)) { throw "no game at $Exe" }
 $here = Split-Path -Parent (Resolve-Path $Program)
 $home_ = Join-Path $env:LOCALAPPDATA 'revictory'

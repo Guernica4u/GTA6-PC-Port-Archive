@@ -177,7 +177,7 @@ function Invoke-Logged([string]$Name, [string]$Dir, [string]$Command) {
 }
 
 function Wait-GameFree {
-    while (Get-Process revictory -ErrorAction SilentlyContinue) {
+    while (Get-Process ReVictory-RDNA3 -ErrorAction SilentlyContinue) {
         Write-Host 'A game is running; waiting for it to close...' -ForegroundColor Yellow
         Start-Sleep -Seconds 20
     }
@@ -199,7 +199,7 @@ Set-Location '$Dir'
 & .\scripts\bench.ps1 -Exe '$GameExe' -Config '$Spots' -Build release
 "@ | Set-Content $one
         $peak = 0
-        $job = Start-Job { param($o) $p = 0; while ($true) { $g = Get-Process revictory -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1; if ($g) { $p = [math]::Max($p, $g.PrivateMemorySize64) }; Set-Content $o $p; Start-Sleep 1 } } -ArgumentList "$out.mem"
+        $job = Start-Job { param($o) $p = 0; while ($true) { $g = Get-Process ReVictory-RDNA3 -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1; if ($g) { $p = [math]::Max($p, $g.PrivateMemorySize64) }; Set-Content $o $p; Start-Sleep 1 } } -ArgumentList "$out.mem"
         cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$one`" > `"$out`" 2>&1"
         Stop-Job $job; Remove-Job $job
         if (Test-Path "$out.mem") { $peak = [int64](Get-Content "$out.mem") }

@@ -48,10 +48,10 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 tempfile = "3.27.0"
 
-# One program, `revictory.exe`: the launcher when started without arguments,
+# One program, `ReVictory-RDNA3.exe`: the launcher when started without arguments,
 # larp's commands (`run`, `inspect`, ...) with them.
 [[bin]]
-name = "revictory"
+name = "ReVictory-RDNA3"
 path = "src/main.rs"
 
 [features]
