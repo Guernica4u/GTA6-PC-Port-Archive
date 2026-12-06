@@ -174,33 +174,17 @@ impl<'a> Lower<'a> {
             let part = self.split_part();
             let (at, mine) = self.split_vertex(flat, part);
             slot = Some(at);
-            let g = match guard {
+            let mut g = match guard {
                 Some(g) => self.s.m.bin(self.cur, Bin::And, g, mine),
                 None => mine,
             };
+            if let Some((console_nv, _)) = self.dyn_mesh_counts {
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, console_nv);
+                g = self.s.m.bin(self.cur, Bin::And, g, in_bounds);
+            }
             self.begin_guarded(Some(g))
         } else if mesh {
-            let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
-                }
-            } else {
-                guard
-            };
+            let mesh_guard = self.mesh_bounds_guard(guard, primitive);
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -271,6 +255,34 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Guards mesh exports against the active vertex/primitive count (dynamic
+    /// `GS_ALLOC_REQ` counts when lowered, else static limits smaller than
+    /// `threads`).
+    fn mesh_bounds_guard(&mut self, guard: Option<V>, primitive: bool) -> Option<V> {
+        let flat = self.mesh_thread();
+        let limit = if let Some((console_nv, host_np)) = self.dyn_mesh_counts {
+            Some(if primitive { host_np } else { console_nv })
+        } else if let Some(m) = self.s.mesh {
+            let static_lim = if primitive {
+                m.max_primitives
+            } else {
+                m.max_vertices
+            };
+            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+            (static_lim > 0 && threads > static_lim).then(|| self.s.m.i32(static_lim))
+        } else {
+            None
+        };
+        let Some(lim) = limit else {
+            return guard;
+        };
+        let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+        match guard {
+            Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+            None => Some(in_bounds),
+        }
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
     /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
     /// and 29), which only the console's edge-flag rasterisation reads and
@@ -280,36 +292,24 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
-                let p = self.s.m.i32(mesh.max_primitives);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
-                }
-            } else {
-                guard
-            }
-        } else {
-            guard
-        };
+        let guard = self.mesh_bounds_guard(guard, true);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
-        // A primitive that names a vertex past the declared count, or one
-        // no lane writes (lane n writes vertex n alone), is culled too: the
-        // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|_| self.console_vertices());
+        // A primitive that names a vertex past the active/declared count, or
+        // one no lane writes (lane n writes vertex n alone), is culled too:
+        // the host would read a vertex nothing set, at any position.
+        let written = self
+            .dyn_mesh_counts
+            .map(|(nv, _)| nv)
+            .or_else(|| self.s.mesh.map(|_| self.s.m.i32(self.console_vertices())));
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
-                let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }

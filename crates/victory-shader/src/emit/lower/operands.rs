@@ -1679,6 +1679,58 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
+    /// Decodes dynamic console `(nv, np)` from `GS_ALLOC_REQ`'s `m0`
+    /// (`nv` in bits `[11:0]`, `np` in `[23:12]`), clamps them to the host
+    /// maxima (adjusting `nv` across kept quarters when `mesh_split > 0`),
+    /// emits `setMeshOutputCounts`, and initializes `emitIndices` up to `np`.
+    pub(super) fn emit_dynamic_mesh_counts(&mut self, m0: Value) -> Result<(), Why> {
+        let Some(mesh) = self.s.mesh else {
+            return Ok(());
+        };
+        let raw = match self.vals.get(&m0).copied() {
+            Some(Val::I32(v)) => v,
+            Some(Val::Missing(why)) => return Err(why),
+            None => return Err("dynamic mesh allocation without m0"),
+            Some(_) => return Err("dynamic mesh allocation m0 is not an i32"),
+        };
+        let c = self.cur;
+        let umin = |m: &mut victory_dxil::bitcode::Module, c: usize, a: V, b: V| {
+            let lt = m.cmp(c, pred::IULT, a, b);
+            m.select(c, lt, a, b)
+        };
+        let (mask12, sh12) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
+        let raw_nv = self.s.m.bin(c, Bin::And, raw, mask12);
+        let shifted = self.s.m.bin(c, Bin::LShr, raw, sh12);
+        let raw_np = self.s.m.bin(c, Bin::And, shifted, mask12);
+        let max_console_v = self.s.m.i32(self.console_vertices());
+        let console_nv = umin(&mut self.s.m, c, raw_nv, max_console_v);
+        let host_nv = if self.mesh_split > 0 {
+            let part = self.split_part();
+            let c = self.cur;
+            let q_sz = self.s.m.i32(MESH_QUARTER);
+            let skip_lo = self.s.m.bin(c, Bin::Mul, part, q_sz);
+            let skip_hi = self.s.m.bin(c, Bin::Add, skip_lo, q_sz);
+            let before = umin(&mut self.s.m, c, console_nv, skip_lo);
+            let has_after = self.s.m.cmp(c, pred::IUGT, console_nv, skip_hi);
+            let diff = self.s.m.bin(c, Bin::Sub, console_nv, skip_hi);
+            let z = self.s.m.i32(0);
+            let after = self.s.m.select(c, has_after, diff, z);
+            let kept = self.s.m.bin(c, Bin::Add, before, after);
+            let max_host_v = self.s.m.i32(mesh.max_vertices);
+            umin(&mut self.s.m, c, kept, max_host_v)
+        } else {
+            console_nv
+        };
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let np_clamped = umin(&mut self.s.m, c, raw_np, max_p);
+        let z = self.s.m.i32(0);
+        let has_verts = self.s.m.cmp(c, pred::NE, host_nv, z);
+        let host_np = self.s.m.select(c, has_verts, np_clamped, z);
+        self.dyn_mesh_counts = Some((console_nv, host_np));
+        self.emit_mesh_counts(host_nv, host_np, true);
+        Ok(())
+    }
+
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     pub(super) fn mesh_thread(&mut self) -> V {

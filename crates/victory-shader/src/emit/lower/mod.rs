@@ -271,6 +271,175 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 const GS_ALLOC_REQ: u16 = 9;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
+
+/// Planned dynamic `SetMeshOutputCounts` lowering for a mesh shader whose
+/// `s_sendmsg(GS_ALLOC_REQ)` runs once in or right after uniform control flow
+/// and dominates all exports.
+struct MeshAlloc {
+    anchor: usize,
+    at_inst: Option<usize>,
+    alloc_block: usize,
+    slice: Vec<usize>,
+    m0: Value,
+}
+
+fn plan_mesh_alloc(
+    p: &crate::ir::Program,
+    st: &crate::structure::Structured,
+    io: &crate::io::Io,
+    index: &[usize],
+    idom: &[usize],
+) -> Option<MeshAlloc> {
+    let mut sites = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if index[b] == usize::MAX {
+            continue;
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                sites.push((b, i, inst.read(Reg::S(crate::ir::M0))));
+            }
+        }
+    }
+    if sites.len() != 1 {
+        return None;
+    }
+    let (alloc_block, alloc_inst, Some(m0)) = sites[0] else {
+        return None;
+    };
+    let all = all_lane_blocks(st)?;
+    let dominates = |a: usize, mut b: usize| -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
+    };
+    let in_cycle = |start: usize| -> bool {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = Vec::new();
+        let push_succs = |b: usize, stack: &mut Vec<usize>| match p.blocks[b].exit {
+            crate::ir::Exit::Jump(t) => stack.push(t),
+            crate::ir::Exit::Branch { taken, not_taken } => {
+                stack.push(taken);
+                stack.push(not_taken);
+            }
+            crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
+        };
+        push_succs(start, &mut stack);
+        while let Some(b) = stack.pop() {
+            if b == start {
+                return true;
+            }
+            if !seen[b] {
+                seen[b] = true;
+                push_succs(b, &mut stack);
+            }
+        }
+        false
+    };
+    let dom_exports = |anchor: usize, after_inst: Option<usize>| -> bool {
+        io.exports.iter().all(|e| {
+            let eb = e.site.0;
+            if index[eb] == usize::MAX {
+                true
+            } else if eb == anchor {
+                after_inst.is_some_and(|ai| e.site.1 > ai)
+            } else {
+                dominates(anchor, eb)
+            }
+        })
+    };
+
+    if all.get(alloc_block).copied().unwrap_or(false)
+        && !in_cycle(alloc_block)
+        && dom_exports(alloc_block, Some(alloc_inst))
+    {
+        return Some(MeshAlloc {
+            anchor: alloc_block,
+            at_inst: Some(alloc_inst),
+            alloc_block,
+            slice: Vec::new(),
+            m0,
+        });
+    }
+
+    if p.blocks[alloc_block].preds.len() != 1 {
+        return None;
+    }
+    let anchor = p.blocks[alloc_block].preds[0];
+    if anchor == alloc_block
+        || index[anchor] == usize::MAX
+        || !all.get(anchor).copied().unwrap_or(false)
+        || in_cycle(anchor)
+        || !dom_exports(anchor, None)
+    {
+        return None;
+    }
+
+    // Collect the pure scalar ALU slice in `alloc_block[..alloc_inst]` needed
+    // to materialize `m0` cleanly at the end of `anchor`.
+    let blk = &p.blocks[alloc_block];
+    let mut later_or_phi: HashSet<Value> = blk.phis.iter().map(|phi| phi.value).collect();
+    for inst in &blk.insts[alloc_inst..] {
+        for &(_, w) in &inst.writes {
+            later_or_phi.insert(w);
+        }
+    }
+    let mut def_in_alloc = HashMap::new();
+    for (k, inst) in blk.insts[..alloc_inst].iter().enumerate() {
+        for &(_, w) in &inst.writes {
+            def_in_alloc.insert(w, k);
+        }
+    }
+    let mut work = vec![m0];
+    let mut seen_vals = HashSet::new();
+    let mut slice_set = HashSet::new();
+    while let Some(v) = work.pop() {
+        if later_or_phi.contains(&v) {
+            return None;
+        }
+        if !seen_vals.insert(v) {
+            continue;
+        }
+        if let Some(&k) = def_in_alloc.get(&v) {
+            let inst = &blk.insts[k];
+            let name = inst.name();
+            if !matches!(inst.fields, Fields::Sop { .. })
+                || matches!(
+                    name,
+                    "s_getpc_b64" | "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
+                )
+                || name.starts_with("s_waitcnt")
+                || inst.write(Reg::S(EXEC)).is_some()
+            {
+                return None;
+            }
+            for &(r, rv) in &inst.reads {
+                if !matches!(r, Reg::S(c) if c < EXEC || c == crate::ir::M0) {
+                    return None;
+                }
+                work.push(rv);
+            }
+            slice_set.insert(k);
+        }
+    }
+    let mut slice: Vec<usize> = slice_set.into_iter().collect();
+    slice.sort_unstable();
+    Some(MeshAlloc {
+        anchor,
+        at_inst: None,
+        alloc_block,
+        slice,
+        m0,
+    })
+}
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
 /// before it waits for the waves it overlaps.
 const POPS_PACKER: u16 = 25;
@@ -580,6 +749,12 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: host groups per console group ([`MESH_SPLIT`]), 0 unsplit.
     mesh_split: u32,
+    /// Mesh: dynamic allocation site and scalar `m0` slice (`GS_ALLOC_REQ`).
+    mesh_alloc: Option<MeshAlloc>,
+    /// Mesh: IR sites pre-lowered in the uniform anchor before `alloc_block`.
+    pre_lowered: HashSet<Site>,
+    /// Mesh: clamped runtime `(console_vertices, host_primitives)` from `GS_ALLOC_REQ`.
+    dyn_mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1166,6 +1341,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_alloc = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1210,6 +1386,7 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+            mesh_alloc = plan_mesh_alloc(p, x.st, x.io, &index, &idom);
         }
         let mut gs = None;
         if let (StageIo::Gs(g), Some(geometry)) = (&x.native.io, &x.io.geometry) {
@@ -1332,6 +1509,9 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             mesh_split: 0,
+            mesh_alloc,
+            pre_lowered: HashSet::new(),
+            dyn_mesh_counts: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2093,7 +2273,9 @@ impl<'a> Lower<'a> {
         {
             self.pixel_mask(mask).map_err(|w| unsupported(0, w))?;
         }
-        if let Some(mesh) = self.s.mesh {
+        if let Some(mesh) = self.s.mesh
+            && self.mesh_alloc.is_none()
+        {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -2152,6 +2334,10 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if self.pre_lowered.contains(&(b, i)) {
+                    i += 1;
+                    continue;
+                }
                 if let Some(next) = self.try_global_load_cluster(b, i)? {
                     i = next;
                     continue;
@@ -2169,6 +2355,23 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if let Some((alloc_block, m0, slice)) = self
+                .mesh_alloc
+                .as_ref()
+                .filter(|a| a.anchor == b && a.at_inst.is_none())
+                .map(|a| (a.alloc_block, a.m0, a.slice.clone()))
+            {
+                let saved_ir = self.cur_ir;
+                self.cur_ir = alloc_block;
+                for k in slice {
+                    self.inst(alloc_block, k)?;
+                    self.pre_lowered.insert((alloc_block, k));
+                }
+                self.cur_ir = saved_ir;
+                let offset = p.blocks[b].insts.last().map_or(0, |ins| ins.machine.offset);
+                self.emit_dynamic_mesh_counts(m0)
+                    .map_err(|why| unsupported(offset, why))?;
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -2842,6 +3045,19 @@ impl<'a> Lower<'a> {
             // once (the message has no result to go missing).
             Fields::Sopp { imm } if name == "s_sendmsg" && self.gs.is_some() => {
                 return self.gs_message(*imm, b, i).map_err(|why| unsupported(offset, why));
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg"
+                    && (*imm & 0xF) == GS_ALLOC_REQ
+                    && self
+                        .mesh_alloc
+                        .as_ref()
+                        .is_some_and(|a| a.anchor == b && a.at_inst == Some(i)) =>
+            {
+                let m0 = self.mesh_alloc.as_ref().expect("checked").m0;
+                return self
+                    .emit_dynamic_mesh_counts(m0)
+                    .map_err(|why| unsupported(offset, why));
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),

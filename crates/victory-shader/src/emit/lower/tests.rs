@@ -962,7 +962,14 @@ fn first_thread_constant_lds_init_lowers_and_validates() {
     }
 }
 
-fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitives: u32) -> Lowered {
+fn lower_test_mesh(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    threads: u32,
+    max_vertices: u32,
+    max_primitives: u32,
+    extra_rows: u32,
+) -> Lowered {
     use super::super::container::SigElement;
     use super::super::validator::Validator;
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -972,7 +979,7 @@ fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitive
         stage: HwStage::Ms,
         wave64: true,
         vgprs: 16,
-        layout: vec![],
+        layout,
         used: vec![],
         io: StageIo::Ms(crate::native::MeshIo {
             threads,
@@ -987,7 +994,7 @@ fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitive
     };
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
-    let outputs = vec![SigElement {
+    let mut outputs = vec![SigElement {
         name: "SV_Position".into(),
         index: 0,
         kind: 3,
@@ -999,6 +1006,20 @@ fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitive
         usage: 0xF,
         half: false,
     }];
+    for r in 0..extra_rows {
+        outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: r,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(r + 1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+    }
     let mut s = lower(&Parts {
         native: &native,
         p: &p,
@@ -1020,17 +1041,126 @@ fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitive
 #[test]
 fn mesh_fit_clamps_max_outputs_to_threads_even_under_32kib() {
     let min_ms = [0xF800_0141, 0x0000_0000, 0xF800_08CF, 0x0000_0000, S_ENDPGM];
-    let s = lower_test_mesh(&min_ms, 64, 128, 128);
+    let s = lower_test_mesh(&min_ms, vec![], 64, 128, 128, 0);
     let c = crate::dxbc::Container::parse(&s.dxil).unwrap();
     let psv = c.part(crate::dxbc::FourCC::PSV0).unwrap().data;
     let max_v = u16::from_le_bytes(psv[16..18].try_into().unwrap());
     let max_p = u16::from_le_bytes(psv[18..20].try_into().unwrap());
     assert_eq!((max_v, max_p), (64, 64));
 
-    let s2 = lower_test_mesh(&min_ms, 128, 36, 50);
+    let s2 = lower_test_mesh(&min_ms, vec![], 128, 36, 50, 0);
     let c2 = crate::dxbc::Container::parse(&s2.dxil).unwrap();
     let psv2 = c2.part(crate::dxbc::FourCC::PSV0).unwrap().data;
     let max_v2 = u16::from_le_bytes(psv2[16..18].try_into().unwrap());
     let max_p2 = u16::from_le_bytes(psv2[18..20].try_into().unwrap());
     assert_eq!((max_v2, max_p2), (36, 50));
+}
+
+#[cfg(windows)]
+fn dump_test_dxil(container: &[u8]) -> Option<String> {
+    let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => super::super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
+    };
+    if !dxc.exists() {
+        return None;
+    }
+    let file = std::env::temp_dir().join(format!("victory-mesh-test-{}.dxil", std::process::id()));
+    std::fs::write(&file, container).ok()?;
+    let out = std::process::Command::new(dxc).arg("-dumpbin").arg(&file).output().ok()?;
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success(), "dxc -dumpbin failed: {}", String::from_utf8_lossy(&out.stderr));
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn mesh_dynamic_counts_from_lane0_gs_alloc_req_validate() {
+    // Console pattern:
+    //   b0 (uniform anchor): compute dynamic s6 (nv) and s7 (np) from user data,
+    //                        save exec, narrow to lane 0, branch to alloc_block or export.
+    //   b1 (lane-0 alloc):   s_lshl_b32 s7, s7, 12; s_or_b32 s6, s7, s6; s_mov_b32 m0, s6;
+    //                        s_sendmsg(GS_ALLOC_REQ)
+    //   b2 (exports):        restore exec, exp prim v0, exp pos0 v0..v0 done, s_endpgm
+    let words = [
+        0x8006_8508, // s_add_u32 s6, s8, 5 (user_data 0 -> s8)
+        0x8007_8309, // s_add_u32 s7, s9, 3 (user_data 1 -> s9)
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7D24_0080, // v_cmpx_eq_u32 0, v0
+        0xBF88_0004, // s_cbranch_execz +4 (b2)
+        0x8F07_8C07, // s_lshl_b32 s7, s7, 12
+        0x8806_0607, // s_or_b32 s6, s7, s6
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0xF800_0141, 0x0000_0000, // exp prim v0
+        0xF800_08CF, 0x0000_0000, // exp pos0 v0..v0 done
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Constants, 0, 0), root(RootType::Constants, 1, 1)];
+    let s = lower_test_mesh(&words, layout.clone(), 128, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&s.dxil) {
+        let count_line = ll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("setMeshOutputCounts in DXIL");
+        assert!(
+            !count_line.contains("i32 128, i32 128)"),
+            "expected dynamic counts, got static: {count_line}"
+        );
+        // Split-mesh with dynamic GS_ALLOC_REQ (>=20 rows -> 96 host vertices, 128 prims):
+        let split = lower_test_mesh(&words, layout.clone(), 128, 128, 128, 20);
+        let c = crate::dxbc::Container::parse(&split.dxil).unwrap();
+        let psv = c.part(crate::dxbc::FourCC::PSV0).unwrap().data;
+        assert_eq!(u16::from_le_bytes(psv[16..18].try_into().unwrap()), 96);
+        assert_eq!(u16::from_le_bytes(psv[18..20].try_into().unwrap()), 128);
+        if let Some(sll) = dump_test_dxil(&split.dxil) {
+            let line = sll
+                .lines()
+                .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+                .expect("split setMeshOutputCounts");
+            assert!(!line.contains("i32 96, i32 128)"), "expected dynamic split counts: {line}");
+        }
+    }
+
+    // Uniform GS_ALLOC_REQ in entry block directly:
+    let uniform_words = [
+        0x8006_8508, // s_add_u32 s6, s8, 5
+        0x8007_8309, // s_add_u32 s7, s9, 3
+        0x8F07_8C07, // s_lshl_b32 s7, s7, 12
+        0x8806_0607, // s_or_b32 s6, s7, s6
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000, // exp prim v0
+        0xF800_08CF, 0x0000_0000, // exp pos0 v0..v0 done
+        S_ENDPGM,
+    ];
+    let u = lower_test_mesh(&uniform_words, layout.clone(), 128, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ull) = dump_test_dxil(&u.dxil) {
+        let line = ull
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("uniform setMeshOutputCounts");
+        assert!(!line.contains("i32 128, i32 128)"), "expected dynamic uniform counts: {line}");
+    }
+
+    // Multiple GS_ALLOC_REQ sites -> conservative static fallback:
+    let multi_words = [
+        0xBEFC_0380, // s_mov_b32 m0, 0
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let f = lower_test_mesh(&multi_words, vec![], 64, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(fll) = dump_test_dxil(&f.dxil) {
+        let line = fll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("fallback setMeshOutputCounts");
+        assert!(line.contains("i32 64, i32 64)"), "expected clamped static fallback: {line}");
+    }
 }
