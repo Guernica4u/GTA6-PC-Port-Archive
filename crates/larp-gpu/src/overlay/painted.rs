@@ -288,7 +288,7 @@ impl Recorder {
         // The average is over the frames, not over the intervals: the draws and the frames of
         // every interval are added, and divided when shown (an interval with few frames counts
         // for few).
-        if now >= WARM_MS && draws > 0 {
+        if now >= WARM_MS && frames > 0 {
             self.draws_sum = add_draws(self.draws_sum, total, frames);
         }
         Rates {
@@ -306,6 +306,20 @@ impl Recorder {
         }
         let mid = v.len() / 2;
         *v.select_nth_unstable_by(mid, f32::total_cmp).1
+    }
+
+    /// The share of the session's time spent in frames of `ms` or less (each bin weighs its frames'
+    /// time, so a slow frame counts for its length, not as one frame).
+    fn session_time_under(&self, ms: f32) -> f32 {
+        let (mut fast, mut all) = (0.0f64, 0.0f64);
+        for (i, &n) in self.session.iter().enumerate() {
+            let t = f64::from(bin_ms(i)) * f64::from(n);
+            all += t;
+            if bin_ms(i) <= ms {
+                fast += t;
+            }
+        }
+        if all > 0.0 { (fast / all * 100.0) as f32 } else { 0.0 }
     }
 
     /// The frame time `share` of the session's frames are over.
@@ -443,13 +457,6 @@ impl Recorder {
         };
         let minute_ms: f32 = minute.iter().sum();
         let counted: Vec<f32> = self.frames.iter().filter(|f| f.3).map(|f| f.1).collect();
-        let share_under = |ms: f32| {
-            if counted.is_empty() {
-                0.0
-            } else {
-                counted.iter().filter(|&&t| t <= ms).count() as f32 / counted.len() as f32 * 100.0
-            }
-        };
         let mean = counted.iter().sum::<f32>() / counted.len().max(1) as f32;
         let pacing = (counted.iter().map(|t| (t - mean) * (t - mean)).sum::<f32>()
             / counted.len().max(1) as f32)
@@ -526,7 +533,9 @@ impl Recorder {
             p99_ms: p99,
             p999_ms: mean_over(0.001),
             p9999_ms: self.session_over(0.0001),
-            stalls: minute.iter().filter(|&&t| t > 100.0).count(),
+            // (The graph's own rule, the frames it marks: more than twice the usual time and over
+            // 25 ms, in the graph's last 30 s.)
+            stalls: self.frames.iter().filter(|f| f.2).count(),
             dlss: String::new(),
             upscaler,
             hw: sensors::Reading::default(),
@@ -537,8 +546,8 @@ impl Recorder {
             hist30_counted: self.frames.iter().map(|f| f.3).collect(),
             rate30,
             counted: minute.len() >= LOWS_LEAST,
-            on_target: share_under(33.4),
-            on_target60: share_under(16.7),
+            on_target: self.session_time_under(33.4),
+            on_target60: self.session_time_under(16.7),
             pacing_ms: pacing,
             worst_session: self.worst,
             session_s: (now / 1000.0) as u64,
@@ -1061,6 +1070,20 @@ pub(crate) mod tests {
     fn average_draws_is_over_the_frames() {
         let sum = add_draws(add_draws((0, 0), 3000, 30), 3000, 10);
         assert_eq!(sum.0 / sum.1.max(1), 150);
+    }
+
+    /// The time at 60 fps or better is a share of the time, not of the frames: 100 frames of
+    /// 10 ms and 100 of 40 ms spend 1 s of 5 s at 60 fps or better.
+    #[test]
+    fn time_on_target_weighs_the_frames_by_their_length() {
+        let mut r = recorder_with(0);
+        r.session[bin_of(10.0)] = 100;
+        r.session[bin_of(40.0)] = 100;
+        let under = r.session_time_under(16.7);
+        assert!((under - 20.0).abs() < 0.5, "{under}");
+        let under30 = r.session_time_under(33.4);
+        assert!((under30 - 20.0).abs() < 0.5, "{under30}");
+        assert_eq!(recorder_with(0).session_time_under(16.7), 0.0);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written
