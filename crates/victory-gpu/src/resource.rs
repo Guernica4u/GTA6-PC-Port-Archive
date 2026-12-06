@@ -4866,6 +4866,176 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn texture_readback_arena_production_exact() {
+        let (chain, repeat, land) = (false, true, true);
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            panic!("host required for readback gate");
+            return;
+        };
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const COPY_DEST: u32 = 0x400;
+        let (mut image, mut source, mut final_image) = (null, null, null);
+        let mut guest_back = null;
+        let rgba = texture(4, 4, 28, 1);
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &rgba,
+                COPY_DEST,
+                null.cast(),
+                iid,
+                &mut image
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &buffer(if repeat { 2048 } else { 1024 }),
+                0,
+                null.cast(),
+                iid,
+                &mut source
+            ),
+            S_OK
+        );
+        if land {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &buffer(2048),
+                0, null.cast(), iid, &mut guest_back), S_OK);
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            unsafe { std::ptr::write_bytes(at, 0xcd, 2048) };
+        }
+        if chain {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba,
+                COPY_DEST, null.cast(), iid, &mut final_image), S_OK);
+        }
+        let (data, _) = buffer_bytes(source).unwrap();
+        // SAFETY: the buffer holds 1024 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, if repeat { 2048 } else { 1024 }) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+
+        let queue_iid = guid(
+            0x0ec870a6,
+            0x5d7e,
+            0x4c22,
+            [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+        );
+        let allocator_iid = guid(
+            0x6102dee4,
+            0xaf59,
+            0x4b09,
+            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+        );
+        let list_iid = guid(
+            0x5b160d0f,
+            0xac1b,
+            0x4185,
+            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+        );
+        let (mut queue, mut allocator, mut list) = (null, null, null);
+        let queue_desc = [0u32; 4];
+        assert_eq!(
+            crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue),
+            S_OK
+        );
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator),
+            S_OK
+        );
+        assert_eq!(
+            crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
+            S_OK
+        );
+
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        let rows = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: 4,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+        };
+        let to = Location {
+            resource: image,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 0, ..rows },
+        };
+        let from = Location {
+            resource: source,
+            kind: 1,
+            footprint: rows,
+        };
+        type Copy =
+            extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        if land {
+            let out = Location { resource: guest_back, kind: 1, footprint: rows };
+            slot::<Copy>(list, 0x80)(list, &out, 0, 0, 0, &to, null.cast());
+        }
+        if repeat {
+            let from_again = Location { resource: source, kind: 1,
+                footprint: PlacedFootprint { offset: 1024, ..rows } };
+            slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_again, null.cast());
+            if land {
+                let out = Location { resource: guest_back, kind: 1,
+                    footprint: PlacedFootprint { offset: 1024, ..rows } };
+                slot::<Copy>(list, 0x80)(list, &out, 0, 0, 0, &to, null.cast());
+            }
+        }
+        if chain {
+            let target = Location { resource: final_image, kind: 0, footprint: to.footprint };
+            slot::<Copy>(list, 0x80)(list, &target, 0, 0, 0, &to, null.cast());
+        }
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        // Thin lists translate asynchronously, even after Close. Inspect
+        // the translated recording before queue submission can retire it.
+        let recordings = crate::list::thin::submitted(&[list]);
+        assert_eq!(recordings.len(), 1);
+        recordings[0].wait();
+        assert!(!recordings[0].back().is_null());
+        if land {
+            let recording = crate::list::host_list(recordings[0].back()).expect("translated host recording");
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            recording.assert_texture_readback_pair(at as usize);
+        }
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        if chain {
+            assert!(std::sync::Arc::strong_count(&host_copy(final_image).unwrap()) > 2);
+        }
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        // Observe the state after the queued guest submission, not before it.
+        crate::queue::before_sync();
+        if land {
+            // Draining queued submissions is not a GPU fence: the relay
+            // may still own the flight and has not landed its CPU copies.
+            crate::host::settle_for_fence();
+            let (at, _) = buffer_bytes(guest_back).unwrap();
+            let landed = unsafe { std::slice::from_raw_parts(at, 2048) };
+            for i in 0..8 {
+                let start = i * 256;
+                assert_eq!(&landed[start..start+16], &bytes[start..start+16], "landed row {i}");
+                assert!(landed[start+16..start+256].iter().all(|&b| b==0xcd), "pitch padding {i}");
+            }
+            println!("DR14_TEXTURE_READBACK_PRODUCTION_EXACT readbacks=2 rows=8");
+        }
+    }
+
     /// What the host GPU copied into a texture stays, level by level, when
     /// a list that asked for the texture's upload earlier is submitted
     /// after the copy's (`crate::texture::GpuWritten`). Two 8x8 textures of

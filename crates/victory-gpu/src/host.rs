@@ -2463,7 +2463,9 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, usize, [usize; 3])>,
+    // One active recording-owned READBACK buffer, with disjoint GPU destinations.
+    back_cursor: Option<(ID3D12Resource, u64, u64)>,
     after_gpu: Vec<Box<dyn Fn() + Send>>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
@@ -3333,7 +3335,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 .map(|&(at, _, bytes)| (at, at + bytes)),
         );
         written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            deferred.backs.iter().map(|&(_, _, at, [row, rows, pitch])| {
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
@@ -3865,14 +3867,18 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
-    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+    // Preserve landing order even when guest destinations overlap. Consecutive
+    // ranges in the same resource need only one Map/Unmap after completion.
+    for group in deferred.backs.chunk_by(|a,b| a.0.as_raw()==b.0.as_raw()) {
+        let buffer = &group[0].0;
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
+                for (_, offset, at, [row, rows, pitch]) in group {
+                let from = data.cast::<u8>().cast_const().add(*offset);
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(
                         from.add(line * row.next_multiple_of(256)),
@@ -3896,6 +3902,7 @@ fn read_backs(list: &HostList) {
                         values = ?&values[..*row / 4],
                         "walls trace: a read-back lands in title memory"
                     );
+                }
                 }
                 buffer.Unmap(0, None);
             }
@@ -6099,19 +6106,55 @@ impl HostList {
         }
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
+    /// Pack independent readbacks in the unused tail of the recording's
+    /// committed READBACK buffer. All ranges stay alive until list reset;
+    /// no region is reused and no GPU wait or state transition is removed.
+    pub(crate) fn texture_readback(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64)> {
+        const MAX: u64 = 4 << 20;
+        if size == 0 || size > MAX {
+            return host.read_back_buffer(size).map(|buffer| (buffer, 0));
+        }
+        let mut d = self.deferred();
+        if let Some((buffer, used, capacity)) = d.back_cursor.as_mut() {
+            if let Some(at) = texture_readback_offset(*used, *capacity, size) {
+                *used = at + size;
+                return Some((buffer.clone(), at));
+            }
+        }
+        let capacity = size.next_multiple_of(64 << 10);
+        drop(d);
+        let Some(buffer) = host.read_back_buffer(capacity) else {
+            return host.read_back_buffer(size).map(|buffer| (buffer, 0));
+        };
+        self.deferred().back_cursor = Some((buffer.clone(), size, capacity));
+        Some((buffer, 0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_texture_readback_pair(&self, dst: usize) {
+        let d = self.deferred();
+        assert_eq!(d.backs.len(), 2, "both guest readbacks must record");
+        let (a, x, at, shape) = &d.backs[0];
+        let (b, y, bt, second) = &d.backs[1];
+        assert_eq!(a.as_raw(), b.as_raw(), "actual shared destination resource");
+        assert_eq!((*x,*y), (0,1024));
+        assert_eq!((*at,*bt), (dst,dst+1024));
+        assert_eq!((*shape,*second), ([16,4,256],[16,4,256]));
+        println!("DR14_TEXTURE_READBACK_RECORDING_EXACT shared=1 offsets=0,1024");
+    }
+
+    /// A read back: once the list has run, copy the exact pitched rows
+    /// from the recording-owned buffer region into title memory.
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,
+        offset: usize,
         dst: *mut u8,
         [row, rows, pitch]: [usize; 3],
     ) {
         self.deferred()
             .backs
-            .push((buffer, dst as usize, [row, rows, pitch]));
+            .push((buffer, offset, dst as usize, [row, rows, pitch]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -10484,3 +10527,60 @@ fn long_frame() {
         }
     }
 }
+
+fn texture_readback_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
+    let at = used.checked_add(511)? & !511;
+    (size != 0 && at.checked_add(size)? <= capacity).then_some(at)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn texture_readback_arena_exact_offsets() {
+    let host = host().expect("host required");
+    let list = host.new_list().unwrap();
+    let (a, x) = list.texture_readback(host, 256).unwrap();
+    let (b, y) = list.texture_readback(host, 1024).unwrap();
+    let (c, z) = list.texture_readback(host, 65536).unwrap();
+    assert_eq!((x,y,z),(0,512,0));
+    assert_eq!(a.as_raw(),b.as_raw());
+    assert_ne!(a.as_raw(),c.as_raw());
+    println!("DR14_TEXTURE_READBACK_ARENA_EXACT allocations=2 requests=3 second_offset=512");
+    for requests in [1usize, 4, 32] {
+        for pair in 0..8 {
+            let mut alloc_ns = [0u128; 2];
+            let mut map_ns = [0u128; 2];
+            for mode in [pair % 2, 1 - pair % 2] {
+                let recording = host.new_list().expect("paired recording");
+                let started = std::time::Instant::now();
+                let mut slices = Vec::new();
+                for i in 0..requests {
+                    let size = if i % 2 == 0 { 256 } else { 1024 };
+                    let (buffer, offset) = if mode == 0 {
+                        host.read_back_buffer(size).map(|b| (b, 0))
+                    } else { recording.texture_readback(host, size) }.expect("readback");
+                    assert_eq!(offset % 512, 0);
+                    assert!(offset + size <= unsafe { buffer.GetDesc().Width });
+                    slices.push((buffer, offset));
+                }
+                alloc_ns[mode] = started.elapsed().as_nanos();
+                let started = std::time::Instant::now();
+                let mut maps = 0;
+                for group in slices.chunk_by(|a,b| a.0.as_raw()==b.0.as_raw()) {
+                    let mut data = std::ptr::null_mut();
+                    unsafe {
+                        group[0].0.Map(0, None, Some(&mut data)).expect("map");
+                        assert!(!data.is_null());
+                        std::hint::black_box(data);
+                        group[0].0.Unmap(0, None);
+                    }
+                    maps += 1;
+                }
+                map_ns[mode] = started.elapsed().as_nanos();
+                assert_eq!(maps, if mode == 0 { requests } else { 1 });
+            }
+            println!("PRC_READBACK_ARENA requests={requests} pair={pair} baseline_alloc_ns={} candidate_alloc_ns={} baseline_map_ns={} candidate_map_ns={}",alloc_ns[0],alloc_ns[1],map_ns[0],map_ns[1]);
+        }
+    }
+}
+

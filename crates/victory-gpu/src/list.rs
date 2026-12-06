@@ -1355,7 +1355,7 @@ fn read_back(
     let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
     let texture = &texture.texture;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let (buffer, offset) = list.texture_readback(host, size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1369,6 +1369,7 @@ fn read_back(
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
+    to.footprint.offset = offset;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
@@ -1390,7 +1391,7 @@ fn read_back(
             host_box,
         )
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, offset as usize, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
 
