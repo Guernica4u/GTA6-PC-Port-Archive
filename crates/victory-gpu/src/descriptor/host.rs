@@ -2570,7 +2570,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                kin => kin.kept(KEEP_SHOWN),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3196,7 +3196,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
+            || !(kin == Kin::Same || kin.kept(KEEP_SHOWN))
         {
             return false;
         }
@@ -3515,7 +3515,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = kin.kept(KEEP_SHOWN);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3548,7 +3548,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                    kin => kin.kept(KEEP_SHOWN),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
