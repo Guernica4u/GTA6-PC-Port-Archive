@@ -256,7 +256,7 @@ pub(crate) fn hide_top() {
 pub(crate) fn show_on_edges(top: Option<Painter>, bottom: Option<Painter>) {
     for (place, painter) in [(Place::ScreenTop, top), (Place::ScreenBottom, bottom)] {
         match painter {
-            Some(p) => put_content(place, Content::Painted(p)),
+            Some(p) => put_content(place, Content::Painted(p, true)),
             None => take_away(place),
         }
     }
