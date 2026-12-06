@@ -922,21 +922,46 @@ impl Waiting {
     }
 }
 
-// The existing index covers the fields required by the scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Compact covering record. Only (due, slot) identifies a queued entry;
+// payload is replaced under the same queue lock using BTreeSet::replace.
+#[derive(Clone, Copy, Debug)]
 struct DueEntry {
+    due: u64,
     written: u64,
     write: u64,
+    slot: u32,
     fresh: bool,
 }
 
-impl From<&Waiting> for DueEntry {
-    fn from(w: &Waiting) -> Self {
-        Self { written: w.written, write: w.write, fresh: w.looks == 0 && w.mapped == 0 }
+impl DueEntry {
+    fn new(slot: u32, w: &Waiting) -> Self {
+        Self { due: w.due, written: w.written, write: w.write, slot,
+            fresh: w.looks == 0 && w.mapped == 0 }
+    }
+
+    fn key(due: u64, slot: u32) -> Self {
+        Self { due, slot, written: 0, write: 0, fresh: false }
     }
 }
 
-type DueIndex = std::collections::BTreeMap<(u64, u32), DueEntry>;
+impl PartialEq for DueEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.due,self.slot) == (other.due,other.slot)
+    }
+}
+impl Eq for DueEntry {}
+impl PartialOrd for DueEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DueEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.due,self.slot).cmp(&(other.due,other.slot))
+    }
+}
+
+type DueIndex = std::collections::BTreeSet<DueEntry>;
 
 /// Puts `w` of slot `index` into a [`TextureQueue`]'s `by_due` and `kinds`
 /// (`add`), or takes it out.
@@ -948,10 +973,10 @@ fn index_waiting(
     add: bool,
 ) {
     if add {
-        by_due.insert((w.due, index), DueEntry::from(w));
+        by_due.insert(DueEntry::new(index,w));
         kinds[w.kind()] += 1;
     } else {
-        by_due.remove(&(w.due, index));
+        by_due.remove(&DueEntry::key(w.due,index));
         kinds[w.kind()] -= 1;
     }
 }
@@ -1086,7 +1111,7 @@ impl TextureQueue {
                 let old = entry.get();
                 let new = make(Some(old));
                 if old.due == new.due {
-                    self.by_due.insert((new.due, index), DueEntry::from(&new));
+                    self.by_due.replace(DueEntry::new(index,&new));
                     let old_kind = old.kind();
                     let new_kind = new.kind();
                     if old_kind != new_kind {
@@ -1164,16 +1189,14 @@ impl TextureQueue {
         };
         let old_due = w.due;
         let old_kind = w.kind();
-        let old_record = DueEntry::from(&*w);
         edit(w);
-        let new_record = DueEntry::from(&*w);
-        if old_due != w.due {
-            self.by_due.remove(&(old_due, index));
-            self.by_due.insert((w.due, index), new_record);
-        } else if old_record != new_record {
-            self.by_due.insert((w.due, index), new_record);
-        }
         let new_kind = w.kind();
+        if old_due != w.due {
+            self.by_due.remove(&DueEntry::key(old_due,index));
+            self.by_due.insert(DueEntry::new(index,w));
+        } else if (old_kind==0) != (new_kind==0) {
+            self.by_due.replace(DueEntry::new(index,w));
+        }
         if old_kind != new_kind {
             self.kinds[old_kind] -= 1;
             self.kinds[new_kind] += 1;
@@ -1324,15 +1347,15 @@ impl TextureQueue {
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        for (&(due_frame, index), w) in self.by_due.range(..=(frame, u32::MAX)) {
+        for w in self.by_due.range(..=DueEntry::key(frame,u32::MAX)) {
             count += 1;
             oldest = oldest.max(frame.saturating_sub(w.written));
             // A write due immediately uses zero. Its wait only starts
             // when the current view was written.
-            overdue = overdue.max(frame.saturating_sub(due_frame.max(w.written)));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
             if collect {
                 let fresh = usize::from(w.fresh);
-                due[fresh].push((w.written, index, w.write));
+                due[fresh].push((w.written, w.slot, w.write));
             }
         }
         // In slot order, as a walk of `slots` gives them.
@@ -1383,7 +1406,8 @@ fn stream_covering_index_mutations_match_slot_oracle() {
         let mut expected = Due::default();
         let (mut count,mut oldest,mut overdue)=(0,0,0);
         for (&slot,w) in &q.slots {
-            assert_eq!(q.by_due.get(&(w.due,slot)),Some(&DueEntry::from(w)));
+            let actual=q.by_due.get(&DueEntry::key(w.due,slot)).expect("indexed slot");
+            assert_eq!((actual.written,actual.write,actual.fresh),(w.written,w.write,w.looks==0&&w.mapped==0));
             kinds[w.kind()]+=1;
             if w.due<=frame {
                 count+=1;
