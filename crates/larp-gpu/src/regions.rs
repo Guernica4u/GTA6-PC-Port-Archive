@@ -304,8 +304,11 @@ impl OwnedFast {
             taken_min: self.taken_min.load(Relaxed),
             taken_max: self.taken_max.load(Relaxed),
         };
+        // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
+        // after the odd `seq` store so relaxed payload loads cannot sink past the
+        // re-check; `Acquire` on the final `seq` load strengthens the check cleanly.
         fence(Acquire);
-        if self.seq.load(Relaxed) != s1 {
+        if self.seq.load(Acquire) != s1 {
             return None;
         }
         Some(snap)
@@ -718,8 +721,11 @@ impl<const INLINE: usize> RangeSnapshot<INLINE> {
                 break;
             }
         }
+        // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
+        // after the odd `seq` store so relaxed payload loads cannot sink past the
+        // re-check; `Acquire` on the final `seq` load strengthens the check cleanly.
         fence(Acquire);
-        if self.seq.load(Relaxed) != s1 {
+        if self.seq.load(Acquire) != s1 {
             return None;
         }
         Some(hit)
@@ -740,8 +746,11 @@ impl<const INLINE: usize> RangeSnapshot<INLINE> {
         for (i, dst) in out.iter_mut().take(count).enumerate() {
             *dst = (self.slots[i].0.load(Relaxed) as u64, self.slots[i].1.load(Relaxed) as u64);
         }
+        // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
+        // after the odd `seq` store so relaxed payload loads cannot sink past the
+        // re-check; `Acquire` on the final `seq` load strengthens the check cleanly.
         fence(Acquire);
-        if self.seq.load(Relaxed) != s1 {
+        if self.seq.load(Acquire) != s1 {
             return None;
         }
         Some(out[..count].to_vec())
@@ -1222,7 +1231,6 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if changed {
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
-        ANY_TAKEN.store(owned.taken_count > 0, Release);
     }
 }
 
@@ -2407,58 +2415,71 @@ mod tests {
         }
 
         // Typical mix: graphics heap / coherent heap misses + alias pool hits.
-        let probes = [
+        let fast_probes = [
             (0x1_2340_0000usize, 0x1000usize),
             (0x3_4560_0000usize, 0x1000usize),
             (0x5_1234_0000usize, 0x4000usize),
             (0x4_0000_1000usize, 0x2000usize),
         ];
+        // Worst-case fallback mix: inside the multi-taken [taken_min, taken_max)
+        // bounding box (hits, gaps, and offset reads all fall back to `OWNED.read()`).
+        let in_span_probes = [
+            (0x2_0000_0000usize, 0x1000usize),
+            (0x2_0010_4000usize, 0x1000usize),
+            (0x2_0020_8000usize, 0x2000usize),
+            (0x2_1000_0000usize, 0x4000usize),
+        ];
         let threads = 8usize;
         let iters = 1_000_000usize;
 
-        let t0 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut hits = 0usize;
-                    for i in 0..iters {
-                        let (at, len) = probes[i & 3];
-                        let end = at.saturating_add(len.max(1));
-                        let ok = old_owned
-                            .read()
-                            .unwrap()
-                            .range(..=at)
-                            .next_back()
-                            .is_some_and(|(_, v)| end <= v.0);
-                        hits += usize::from(ok);
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let old_dt = t0.elapsed();
+        for (label, probes) in [
+            ("early-out (1 pool + outside taken span)", fast_probes),
+            ("in-span fallback (inside 256-taken span)", in_span_probes),
+        ] {
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut hits = 0usize;
+                        for i in 0..iters {
+                            let (at, len) = probes[i & 3];
+                            let end = at.saturating_add(len.max(1));
+                            let ok = old_owned
+                                .read()
+                                .unwrap()
+                                .range(..=at)
+                                .next_back()
+                                .is_some_and(|(_, v)| end <= v.0);
+                            hits += usize::from(ok);
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            let old_dt = t0.elapsed();
 
-        let t1 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut hits = 0usize;
-                    for i in 0..iters {
-                        let (at, len) = probes[i & 3];
-                        hits += usize::from(idx.owned(at, len));
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let new_dt = t1.elapsed();
+            let t1 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        let mut hits = 0usize;
+                        for i in 0..iters {
+                            let (at, len) = probes[i & 3];
+                            hits += usize::from(idx.owned(at, len));
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            let new_dt = t1.elapsed();
 
-        eprintln!(
-            "8T x {iters} owned() queries (1 pool + 256 taken): old(RwLock+BTreeMap)={:.2} ms -> new(OwnedIndex seqlock)={:.2} ms, speedup={:.2}x",
-            old_dt.as_secs_f64() * 1e3,
-            new_dt.as_secs_f64() * 1e3,
-            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
-        );
+            eprintln!(
+                "8T x {iters} owned() [{label}]: old(RwLock+BTreeMap)={:.2} ms -> new(OwnedIndex seqlock)={:.2} ms, speedup={:.2}x",
+                old_dt.as_secs_f64() * 1e3,
+                new_dt.as_secs_f64() * 1e3,
+                old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+            );
+        }
     }
 
     #[test]
