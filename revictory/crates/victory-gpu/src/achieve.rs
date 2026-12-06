@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 pub(crate) const XBOX_WAV: &[u8] = include_bytes!("../assets/achieve-xbox.wav");
 /// Embedded PS5-style trophy unlock chime (44.1 kHz 16-bit stereo PCM WAV).
 pub(crate) const PS5_WAV: &[u8] = include_bytes!("../assets/achieve-ps5.wav");
+/// Embedded Steam-style achievement unlock chime (44.1 kHz 16-bit stereo PCM WAV).
+pub(crate) const STEAM_WAV: &[u8] = include_bytes!("../assets/achieve-steam.wav");
 
 /// User-selectable notification popup & sound style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,16 +48,24 @@ pub(crate) enum ToastStyle {
     Xbox = 1,
     /// Top-right animated PS5 dark trophy card with PS5 sound.
     Ps5 = 2,
+    /// Bottom-right animated Steam dark slate toast with Steam sound.
+    Steam = 3,
 }
 
 impl ToastStyle {
-    pub(crate) const ALL: [ToastStyle; 3] = [ToastStyle::Auto, ToastStyle::Xbox, ToastStyle::Ps5];
+    pub(crate) const ALL: [ToastStyle; 4] = [
+        ToastStyle::Auto,
+        ToastStyle::Xbox,
+        ToastStyle::Ps5,
+        ToastStyle::Steam,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             ToastStyle::Auto => "Auto",
             ToastStyle::Xbox => "Xbox",
             ToastStyle::Ps5 => "PS5",
+            ToastStyle::Steam => "Steam",
         }
     }
 
@@ -64,6 +74,7 @@ impl ToastStyle {
             ToastStyle::Auto => "auto",
             ToastStyle::Xbox => "xbox",
             ToastStyle::Ps5 => "ps5",
+            ToastStyle::Steam => "steam",
         }
     }
 
@@ -72,6 +83,7 @@ impl ToastStyle {
             "auto" | "default" => Some(ToastStyle::Auto),
             "xbox" | "xb" | "xboxone" | "series" => Some(ToastStyle::Xbox),
             "ps5" | "ps" | "ps4" | "playstation" | "dualsense" => Some(ToastStyle::Ps5),
+            "steam" | "valve" | "pc" => Some(ToastStyle::Steam),
             _ => None,
         }
     }
@@ -80,6 +92,7 @@ impl ToastStyle {
         match v {
             1 => ToastStyle::Xbox,
             2 => ToastStyle::Ps5,
+            3 => ToastStyle::Steam,
             _ => ToastStyle::Auto,
         }
     }
@@ -90,6 +103,7 @@ impl ToastStyle {
 pub(crate) enum ResolvedStyle {
     Xbox,
     Ps5,
+    Steam,
 }
 
 static TOAST_STYLE: AtomicU8 = AtomicU8::new(ToastStyle::Auto as u8);
@@ -126,6 +140,7 @@ pub(crate) fn resolve_style(style: ToastStyle, prompts_env: Option<&str>) -> Res
     match style {
         ToastStyle::Xbox => ResolvedStyle::Xbox,
         ToastStyle::Ps5 => ResolvedStyle::Ps5,
+        ToastStyle::Steam => ResolvedStyle::Steam,
         ToastStyle::Auto => {
             let is_ps = prompts_env.is_some_and(|v| {
                 matches!(
@@ -874,6 +889,8 @@ impl State {
             (ResolvedStyle::Xbox, true) => Duration::from_millis(9_000),
             (ResolvedStyle::Ps5, false) => Duration::from_millis(6_000),
             (ResolvedStyle::Ps5, true) => Duration::from_millis(8_500),
+            (ResolvedStyle::Steam, false) => Duration::from_millis(5_500),
+            (ResolvedStyle::Steam, true) => Duration::from_millis(8_000),
         }
     }
 
@@ -937,6 +954,13 @@ impl State {
                     points: 15,
                     name: "1 down, lots more to go!".to_owned(),
                     about: "Sample PS5 trophy notification preview.".to_owned(),
+                    platinum: false,
+                },
+                ResolvedStyle::Steam => Entry {
+                    id: 0,
+                    points: 20,
+                    name: "Someone Set Up Us The Bomb".to_owned(),
+                    about: "Sample Steam achievement notification preview.".to_owned(),
                     platinum: false,
                 },
             });
@@ -1129,6 +1153,7 @@ fn chime(style: ResolvedStyle) {
     let wav: &'static [u8] = match style {
         ResolvedStyle::Xbox => XBOX_WAV,
         ResolvedStyle::Ps5 => PS5_WAV,
+        ResolvedStyle::Steam => STEAM_WAV,
     };
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -1572,7 +1597,7 @@ mod tests {
 
     #[test]
     fn embedded_console_sounds_are_valid_pcm_wavs() {
-        for (name, wav) in [("xbox", XBOX_WAV), ("ps5", PS5_WAV)] {
+        for (name, wav) in [("xbox", XBOX_WAV), ("ps5", PS5_WAV), ("steam", STEAM_WAV)] {
             assert!(wav.len() > 44, "{name}: too short");
             assert_eq!(&wav[0..4], b"RIFF", "{name}: missing RIFF");
             assert_eq!(&wav[8..16], b"WAVEfmt ", "{name}: missing WAVEfmt");
@@ -1591,6 +1616,7 @@ mod tests {
         assert_eq!(ToastStyle::parse("XBOX"), Some(ToastStyle::Xbox));
         assert_eq!(ToastStyle::parse("ps5"), Some(ToastStyle::Ps5));
         assert_eq!(ToastStyle::parse("playstation"), Some(ToastStyle::Ps5));
+        assert_eq!(ToastStyle::parse("steam"), Some(ToastStyle::Steam));
         assert_eq!(ToastStyle::parse("unknown"), None);
 
         assert_eq!(resolve_style(ToastStyle::Auto, None), ResolvedStyle::Xbox);
@@ -1598,6 +1624,7 @@ mod tests {
         assert_eq!(resolve_style(ToastStyle::Auto, Some("playstation")), ResolvedStyle::Ps5);
         assert_eq!(resolve_style(ToastStyle::Xbox, Some("playstation")), ResolvedStyle::Xbox);
         assert_eq!(resolve_style(ToastStyle::Ps5, Some("xbox")), ResolvedStyle::Ps5);
+        assert_eq!(resolve_style(ToastStyle::Steam, Some("playstation")), ResolvedStyle::Steam);
     }
 
     #[test]

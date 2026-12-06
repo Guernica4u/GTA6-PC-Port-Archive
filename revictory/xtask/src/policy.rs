@@ -111,6 +111,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "crates/victory-gpu/assets/achieve-ps5.wav",
         "Achievement notification chime (PS5 style), not from the game (owner's decision, 2026-12-06)",
     ),
+    (
+        "crates/victory-gpu/assets/achieve-steam.wav",
+        "Achievement notification chime (Steam style), not from the game (owner's decision, 2026-12-06)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

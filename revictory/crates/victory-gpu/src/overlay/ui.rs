@@ -2384,8 +2384,95 @@ fn draw_ps5_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed: f
     tp.galley(pos2(text_x, sub_y - sub_galley.size().y * 0.5), sub_galley, Color32::TRANSPARENT);
 }
 
-/// An achievement just reached (`crate::achieve`): animated Xbox (bottom-center)
-/// or PS5 (top-right) popup with its matching chime already playing.
+/// Animated Steam style achievement popup (bottom-right dark slate slide-up card).
+fn draw_steam_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed: f32, duration: f32) {
+    let screen = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("victory achievement")));
+    let t = elapsed.clamp(0.0, duration);
+
+    let enter = ease_out_cubic((t / 0.34).clamp(0.0, 1.0));
+    let exit = ease_in_cubic(((t - (duration - 0.36)) / 0.36).clamp(0.0, 1.0));
+    let alpha = (ease_out_cubic((t / 0.22).clamp(0.0, 1.0)) * (1.0 - exit)).clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+
+    let heading = if entry.platinum { "All Achievements Unlocked!" } else { "Achievement Unlocked!" };
+    let head_font = FontId::proportional(14.5);
+    let name_font = FontId::proportional(13.5);
+
+    let head_w = p.layout_no_wrap(heading.to_owned(), head_font.clone(), Color32::WHITE).size().x;
+    let width = (12.0 + 64.0 + 14.0 + head_w.max(192.0) + 18.0).clamp(304.0, (screen.width() - 32.0).clamp(304.0, 380.0));
+    let height = 88.0f32;
+    let slide_y = (1.0 - enter) * (height + 6.0) + exit * (height + 6.0);
+
+    let card = Rect::from_min_size(
+        pos2(screen.right() - width, screen.bottom() - height + slide_y),
+        vec2(width, height),
+    );
+
+    // Subtle soft shadow behind the docked Steam notification panel.
+    p.rect_filled(card.translate(vec2(-2.0, -2.0)).expand(2.0), 2.0, rgba_f(0, 0, 0, 0.36 * alpha));
+
+    // Classic Steam dark slate panel (#1F242D) with subtle upper tone lift.
+    p.rect_filled(card, 0.0, rgba_f(31, 36, 45, 0.97 * alpha));
+    let top_band = Rect::from_min_max(card.min, pos2(card.right(), card.top() + card.height() * 0.48));
+    p.rect_filled(top_band, 0.0, rgba_f(255, 255, 255, 0.025 * alpha));
+
+    // Subtle diagonal sheen sweep shortly after sliding up.
+    if (0.28..0.96).contains(&t) {
+        let sp = (t - 0.28) / 0.68;
+        let sa = (sp * std::f32::consts::PI).sin() * 0.07 * alpha;
+        paint_sheen(&p, card, sp, sa);
+    }
+
+    // Crisp 1px Steam top & left framing hairlines.
+    let border_col = if entry.platinum {
+        rgba_f(232, 195, 90, 0.55 * alpha)
+    } else {
+        rgba_f(68, 80, 98, 0.85 * alpha)
+    };
+    p.line_segment([card.left_top(), card.right_top()], Stroke::new(1.0_f32, border_col));
+    p.line_segment([card.left_top(), card.left_bottom()], Stroke::new(1.0_f32, border_col));
+
+    // Left 64x64 square achievement icon tile.
+    let icon_rect = Rect::from_min_size(pos2(card.left() + 12.0, card.center().y - 32.0), vec2(64.0, 64.0));
+    p.rect_filled(icon_rect, 1.0, rgba_f(18, 22, 29, 0.98 * alpha));
+    if let Some(tex) = achievement_icon_texture(ctx, entry.id) {
+        let uv = center_square_uv(tex.size());
+        p.image(tex.id(), icon_rect.shrink(1.0), uv, Color32::from_white_alpha((alpha * 255.0).round() as u8));
+    } else {
+        let cup_col = if entry.platinum {
+            rgba_f(238, 202, 102, 0.95 * alpha)
+        } else {
+            rgba_f(182, 198, 222, 0.92 * alpha)
+        };
+        paint_trophy_cup(&p, icon_rect.center(), 34.0, cup_col);
+    }
+    let icon_border = if entry.platinum {
+        rgba_f(236, 198, 92, 0.88 * alpha)
+    } else {
+        rgba_f(88, 102, 122, 0.85 * alpha)
+    };
+    p.rect_stroke(icon_rect, 1.0, Stroke::new(1.0_f32, icon_border), StrokeKind::Inside);
+
+    // Right text block: "Achievement Unlocked!" + wrapped achievement name.
+    let text_x = icon_rect.right() + 14.0;
+    let wrap_w = (card.right() - text_x - 12.0).max(120.0);
+    let tp = p.with_clip_rect(Rect::from_min_max(pos2(text_x - 1.0, card.top() + 4.0), pos2(card.right() - 8.0, card.bottom() - 4.0)));
+
+    let head_galley = tp.layout_no_wrap(heading.to_owned(), head_font, rgba_f(226, 232, 240, alpha));
+    let name_galley = tp.layout(entry.name.clone(), name_font, rgba_f(158, 168, 182, alpha), wrap_w);
+    let gap = 7.0f32;
+    let total_h = head_galley.size().y + gap + name_galley.size().y;
+    let start_y = (card.center().y - total_h * 0.5).max(card.top() + 10.0);
+
+    tp.galley(pos2(text_x, start_y), head_galley.clone(), Color32::TRANSPARENT);
+    tp.galley(pos2(text_x, start_y + head_galley.size().y + gap), name_galley, Color32::TRANSPARENT);
+}
+
+/// An achievement just reached (`crate::achieve`): animated Xbox (bottom-center),
+/// PS5 (top-right), or Steam (bottom-right) popup with its matching chime.
 pub(crate) fn achievement_toast(ctx: &egui::Context) {
     let Some(active) = crate::achieve::toast_frame() else { return };
     match active.toast.style {
@@ -2394,6 +2481,9 @@ pub(crate) fn achievement_toast(ctx: &egui::Context) {
         }
         crate::achieve::ResolvedStyle::Ps5 => {
             draw_ps5_toast(ctx, &active.toast.entry, active.elapsed, active.duration);
+        }
+        crate::achieve::ResolvedStyle::Steam => {
+            draw_steam_toast(ctx, &active.toast.entry, active.elapsed, active.duration);
         }
     }
 }
@@ -3114,11 +3204,11 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if ui.selectable_label(!speedo_metric, RichText::new("MPH").size(11.0).strong()).clicked() {
-                    super::set_speedo_metric(false);
-                }
-                if ui.selectable_label(speedo_metric, RichText::new("KM/H").size(11.0).strong()).clicked() {
+                if chip_button(ui, "KM/H", speedo_metric, true).clicked() {
                     super::set_speedo_metric(true);
+                }
+                if chip_button(ui, "MPH", !speedo_metric, true).clicked() {
+                    super::set_speedo_metric(false);
                 }
             });
         },
@@ -3261,17 +3351,15 @@ fn achievements_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut In
         state,
         "achievements.popup_style",
         "Popup style",
-        Some(("Xbox (bottom-center) · PS5 (top-right) · Auto follows controller prompts", DIM)),
+        Some(("Xbox (bottom-center) · PS5 (top-right) · Steam (bottom-right)", DIM)),
         Some(("LIVE", TEAL_SOFT, TEAL)),
         cur_style != crate::achieve::ToastStyle::Auto,
         |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for option in crate::achieve::ToastStyle::ALL {
-                    if ui
-                        .selectable_label(cur_style == option, RichText::new(option.label()).size(11.0).strong())
-                        .clicked()
-                    {
+                // Row control column uses right-to-left layout, so reverse to display Auto · Xbox · PS5 · Steam left-to-right.
+                for option in crate::achieve::ToastStyle::ALL.into_iter().rev() {
+                    if chip_button(ui, option.label(), cur_style == option, true).clicked() {
                         crate::achieve::set_toast_style(option);
                     }
                 }
@@ -3281,35 +3369,7 @@ fn achievements_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut In
     if style_active {
         *inspector = InspectorInfo {
             title: "Achievement Popup Style".to_owned(),
-            body: "Choose between the bottom-center animated Xbox Series X|S pill, the top-right animated PS5 trophy card, or Auto (follows VICTORY_PROMPTS). Saved in overlay.txt; VICTORY_ACHIEVEMENT_STYLE overrides at launch.".to_owned(),
-            reset_entry: None,
-        };
-    }
-
-    let preview_active = glass_row(
-        ui,
-        state,
-        "achievements.popup_preview",
-        "Test notification",
-        Some(("Preview the animation and chime live without unlocking anything", DIM)),
-        None,
-        false,
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if chip_button(ui, "Test Xbox", false, true).clicked() {
-                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Xbox));
-                }
-                if chip_button(ui, "Test PS5", false, true).clicked() {
-                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Ps5));
-                }
-            });
-        },
-    );
-    if preview_active {
-        *inspector = InspectorInfo {
-            title: "Test Achievement Popup".to_owned(),
-            body: "Plays a sample Xbox (bottom-center) or PS5 (top-right) animated popup with its unlock sound immediately. Does not modify achievements.txt.".to_owned(),
+            body: "Choose between the bottom-center animated Xbox Series X|S pill, top-right animated PS5 trophy card, bottom-right animated Steam toast, or Auto (follows VICTORY_PROMPTS). Saved in overlay.txt; VICTORY_ACHIEVEMENT_STYLE overrides at launch.".to_owned(),
             reset_entry: None,
         };
     }
@@ -6478,6 +6538,10 @@ fn dev_tab(
                     crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Ps5));
                     state.note = Some(("PS5 trophy popup preview triggered.".to_owned(), stats.now));
                 }
+                if chip_button(ui, "Test Steam Popup", false, true).clicked() {
+                    crate::achieve::trigger_preview(Some(crate::achieve::ToastStyle::Steam));
+                    state.note = Some(("Steam achievement popup preview triggered.".to_owned(), stats.now));
+                }
             });
             if let Some((text, at)) = &state.note
                 && stats.now - at < 4.5
@@ -7790,11 +7854,17 @@ pub(crate) mod tests {
                 let xbox_tris = ctx.tessellate(xbox_out.shapes, xbox_out.pixels_per_point);
                 assert!(!xbox_tris.is_empty(), "xbox toast produced no geometry at t={t}");
 
-                let ps5_out = ctx.run(input, |ctx| {
+                let ps5_out = ctx.run(input.clone(), |ctx| {
                     draw_ps5_toast(ctx, entry, t.min(5.9), 6.0);
                 });
                 let ps5_tris = ctx.tessellate(ps5_out.shapes, ps5_out.pixels_per_point);
                 assert!(!ps5_tris.is_empty(), "ps5 toast produced no geometry at t={t}");
+
+                let steam_out = ctx.run(input, |ctx| {
+                    draw_steam_toast(ctx, entry, t.min(5.4), 5.5);
+                });
+                let steam_tris = ctx.tessellate(steam_out.shapes, steam_out.pixels_per_point);
+                assert!(!steam_tris.is_empty(), "steam toast produced no geometry at t={t}");
             }
         }
     }
