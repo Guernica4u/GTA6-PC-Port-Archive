@@ -669,11 +669,14 @@ fn paint_loop(from: Receiver<Ask>) {
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
         let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
         LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // The painter made (and its picture squeezed) before the record's lock: each of the title's
+        // frames takes that lock, and would wait for the squeeze.
+        let painter = shows(strip);
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() && super::perf::size() == size {
-            super::show_painted_in_corner(shows(strip));
+            super::show_painted_in_corner(painter);
         }
     }
 }
