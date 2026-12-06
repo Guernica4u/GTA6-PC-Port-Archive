@@ -181,6 +181,28 @@ All measured on the same route; none helped on this card:
    to 30 minutes on a cold cache: leave the window open and let it finish. Later starts use
    the cache and reach the menu in a minute or two.
 
+### FSR 3, FSR 4 or FSR 4 Lite?
+
+Measured on the RX 7900 XTX with ReVictory v2 (FSR Balanced with frame generation, the same spot):
+
+| Upscaler | Frames rendered | Frame time |
+|---|---|---|
+| **FSR 3.1** (lighter) | **31.7 fps** | 31.5 ms |
+| **FSR 4 Lite** (a third-party beta, not included) | **31.3 fps** | 31.9 ms |
+| **FSR 4** (AMD's 4.1.2) | 28.3 fps | 35.3 ms |
+
+- **FSR 4** looks better but costs about 11% of your frames on RX 7000, which have no FP8 units.
+- **FSR 4 Lite** looks close to FSR 4 at about FSR 3's cost.
+  - It's a beta by someone else ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides), file `fsr4.1.2-lossy-beta1`), unsigned.
+  - Its picture is not exactly AMD's: thin lines can look dimmer while the camera turns, and fast cars can leave ghosts.
+- **To use FSR 4 Lite:**
+  1. Make a folder named **`fidelityfx`** in your game's folder (beside `game_scarlett_master.exe`).
+  2. Copy into it the files of the **`fsr\`** folder beside `ReVictory-RDNA3.exe`.
+  3. Replace `amd_fidelityfx_upscaler_dx12.dll` with the beta's file.
+  4. In the launcher, choose **Upscaler engine: FSR 4**. The summary then says "FSR 4 (own build)".
+
+  Delete the folder to go back to the bundled FSR.
+
 ### The first hour
 
 - In the first session, a place you enter for the first time can hitch once while its

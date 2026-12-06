@@ -213,6 +213,13 @@ fn default_data_dir() -> Result<PathBuf> {
     Ok(home()?.join("data"))
 }
 
+/// The user's own FidelityFX build (FSR 4 Lite, ...): `<game folder>\fidelityfx`
+/// when FidelityFX's loader is in it.
+pub(super) fn own_fidelityfx(game_dir: &Path) -> Option<PathBuf> {
+    let dir = game_dir.join("fidelityfx");
+    dir.join("amd_fidelityfx_loader_dx12.dll").is_file().then_some(dir)
+}
+
 /// Environment for a run: the parent's, less every `LARP_*` but the folders,
 /// then larp's folders beside us and the chosen settings.
 fn job_env(
@@ -246,7 +253,21 @@ fn job_env(
     put("LARP_GAME_DIR", dir.to_string_lossy().into_owned());
     let data = data_dir()?;
     put("LARP_DATA_DIR", data.to_string_lossy().into_owned());
+    // FSR 4 Lite and other FidelityFX builds of the user's own (none is
+    // shipped): a `fidelityfx` folder in the game's folder with FidelityFX's
+    // loader in it is used in place of the bundled `fsr\`, as ReVictory v2
+    // did. Copy the bundled files there, replace amd_fidelityfx_upscaler_dx12.dll
+    // with the build's, choose FSR 4; delete the folder to go back.
+    let own_fsr = own_fidelityfx(dir);
+    if std::env::var_os("LARP_FSR_PATH").is_none()
+        && let Some(own) = &own_fsr
+    {
+        put("LARP_FSR_PATH", own.to_string_lossy().into_owned());
+    }
     for (var, sub) in [("LARP_FSR_PATH", "fsr"), ("LARP_DLSS_PATH", "dlss")] {
+        if var == "LARP_FSR_PATH" && own_fsr.is_some() {
+            continue;
+        }
         if std::env::var_os(var).is_none() && here.join(sub).is_dir() {
             put(var, here.join(sub).to_string_lossy().into_owned());
         }

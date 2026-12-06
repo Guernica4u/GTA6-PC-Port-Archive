@@ -654,7 +654,7 @@ const WIDGETS: [Widget; 68] = [
         Kind::Dropdown,
         "Upscaler engine",
         212,
-        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 (sharper, heavier on RX 7000), or AMD FSR 3.1 (lighter).",
+        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 (sharper, heavier on RX 7000), or AMD FSR 3.1 (lighter). FSR 4 Lite: put its FidelityFX files in a folder named fidelityfx in the game's folder and choose FSR 4.",
     ),
     upsc_row(
         What::Framegen,
@@ -2354,7 +2354,9 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             let eng = if s.choices.nvidia && s.choices.dlss {
                 "DLSS"
             } else if s.choices.fsr4 {
-                "FSR 4"
+                // A FidelityFX build of the user's own (FSR 4 Lite) in the game's folder.
+                let own = Path::new(&s.choices.exe).parent().and_then(super::own_fidelityfx).is_some();
+                if own { "FSR 4 (own build)" } else { "FSR 4" }
             } else {
                 "FSR 3.1"
             };
