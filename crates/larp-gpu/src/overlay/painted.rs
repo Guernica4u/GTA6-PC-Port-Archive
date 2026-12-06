@@ -84,6 +84,18 @@ static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The draws and dispatches a frame dropped in the second just counted, as f32 bits.
 static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// A counted frame's time added to the session's (all, at 30 fps or better, at 60 or better): its
+/// real length, however long (the histogram keeps a long pause as one of its last bin).
+fn add_time(t: [f64; 3], ms: f32) -> [f64; 3] {
+    let ms = f64::from(ms);
+    [t[0] + ms, t[1] + if ms <= 33.4 { ms } else { 0.0 }, t[2] + if ms <= 16.7 { ms } else { 0.0 }]
+}
+
+/// `part` of `all`, in percent (0 before there is any).
+fn share_of(part: f64, all: f64) -> f32 {
+    if all > 0.0 { (part / all * 100.0) as f32 } else { 0.0 }
+}
+
 /// The draws and the frames of an interval added to the run's (the average is over frames).
 fn add_draws(sum: (u64, u64), draws: u64, frames: u32) -> (u64, u64) {
     (sum.0 + draws, sum.1 + u64::from(frames))
@@ -156,6 +168,8 @@ struct Recorder {
     worst: f32,
     /// The session's stutters (the frames the graph marks).
     stalls: usize,
+    /// The session's time in frames, ms: all of it, at 30 fps or better and at 60 or better.
+    time_ms: [f64; 3],
     /// The draws' and the presents' counts at the last paint, and when.
     counts: (u64, u64, f64, u32),
     /// The presents' count at the last frame.
@@ -189,6 +203,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             stalls: 0,
+            time_ms: [0.0; 3],
             counts: (crate::draw::drawn(), presents, 0.0, 0),
             last_presents: presents,
             draws_sum: (0, 0),
@@ -230,6 +245,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             r.session[bin_of(ms)] += 1;
             r.worst = r.worst.max(ms);
             r.stalls += usize::from(red);
+            r.time_ms = add_time(r.time_ms, ms);
         }
     }
     // (Not at the first frames: a rate over a few milliseconds is not one.)
@@ -267,6 +283,7 @@ impl Recorder {
             session: self.session.clone(),
             worst: self.worst,
             stalls: self.stalls,
+            time_ms: self.time_ms,
             counts: self.counts,
             last_presents: self.last_presents,
             draws_sum: self.draws_sum,
@@ -305,20 +322,6 @@ impl Recorder {
         }
         let mid = v.len() / 2;
         *v.select_nth_unstable_by(mid, f32::total_cmp).1
-    }
-
-    /// The share of the session's time spent in frames of `ms` or less (each bin weighs its frames'
-    /// time, so a slow frame counts for its length, not as one frame).
-    fn session_time_under(&self, ms: f32) -> f32 {
-        let (mut fast, mut all) = (0.0f64, 0.0f64);
-        for (i, &n) in self.session.iter().enumerate() {
-            let t = f64::from(bin_ms(i)) * f64::from(n);
-            all += t;
-            if bin_ms(i) <= ms {
-                fast += t;
-            }
-        }
-        if all > 0.0 { (fast / all * 100.0) as f32 } else { 0.0 }
     }
 
     /// The frame time `share` of the session's frames are over.
@@ -463,9 +466,8 @@ impl Recorder {
         };
         let usual = self.usual();
         USUAL.store(usual.to_bits(), Ordering::Relaxed);
-        // The stutters, marked against the usual time now (a frame noted before there was one, as
-        // while the small panel showed, is marked too).
-        let is_red = |ms: f32, counted: bool| counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
+        // (The stutters are marked as each frame is noted, against the usual time then: the graph
+        // and the counter show the same ones.)
         // (Read by the frames from now on; each one keeps the number it was noted with.)
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
@@ -474,7 +476,7 @@ impl Recorder {
             usual,
             self.frames
                 .iter()
-                .map(|&(at, ms, _, c, sh)| (at, ms, is_red(ms, c), c, sh)),
+                .copied(),
         );
         let (w, h) = output();
         let host = crate::host::host();
@@ -533,14 +535,14 @@ impl Recorder {
             upscaler,
             hw: sensors::Reading::default(),
             hist30: self.frames.iter().map(|f| f.1).collect(),
-            hist30_red: self.frames.iter().map(|f| is_red(f.1, f.3)).collect(),
+            hist30_red: self.frames.iter().map(|f| f.2).collect(),
             hist30_at: self.frames.iter().map(|f| f.0).collect(),
             graph_ms: now,
             hist30_counted: self.frames.iter().map(|f| f.3).collect(),
             rate30,
             counted: minute.len() >= LOWS_LEAST,
-            on_target: self.session_time_under(33.4),
-            on_target60: self.session_time_under(16.7),
+            on_target: share_of(self.time_ms[1], self.time_ms[0]),
+            on_target60: share_of(self.time_ms[2], self.time_ms[0]),
             pacing_ms: pacing,
             worst_session: self.worst,
             session_s: (now / 1000.0) as u64,
@@ -755,6 +757,7 @@ pub(crate) mod tests {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             stalls: 0,
+            time_ms: [0.0; 3],
             counts: (0, 0, 0.0, 0),
             last_presents: 0,
             draws_sum: (0, 0),
@@ -866,6 +869,7 @@ pub(crate) mod tests {
             session: vec![0; SESS_BINS],
             worst: 0.0,
             stalls: 0,
+            time_ms: [0.0; 3],
             counts: (0, 0, 0.0, 0),
             last_presents: 0,
             draws_sum: (0, 0),
@@ -927,18 +931,25 @@ pub(crate) mod tests {
         assert_eq!(sum.0 / sum.1.max(1), 150);
     }
 
-    /// The time at 60 fps or better is a share of the time, not of the frames: 100 frames of
-    /// 10 ms and 100 of 40 ms spend 1 s of 5 s at 60 fps or better.
+    /// The time at 60 fps or better is a share of the time, not of the frames, and a long pause
+    /// counts for all its length: 100 frames of 10 ms and 100 of 40 ms spend 1 s of 5 s at 60 fps
+    /// or better; 1000 of 10 ms and one of 10 s, 10 s of 20 s.
     #[test]
     fn time_on_target_weighs_the_frames_by_their_length() {
-        let mut r = recorder_with(0);
-        r.session[bin_of(10.0)] = 100;
-        r.session[bin_of(40.0)] = 100;
-        let under = r.session_time_under(16.7);
-        assert!((under - 20.0).abs() < 0.5, "{under}");
-        let under30 = r.session_time_under(33.4);
-        assert!((under30 - 20.0).abs() < 0.5, "{under30}");
-        assert_eq!(recorder_with(0).session_time_under(16.7), 0.0);
+        let mut t = [0.0; 3];
+        for _ in 0..100 {
+            t = add_time(t, 10.0);
+            t = add_time(t, 40.0);
+        }
+        assert!((share_of(t[2], t[0]) - 20.0).abs() < 0.01);
+        assert!((share_of(t[1], t[0]) - 20.0).abs() < 0.01);
+        let mut t = [0.0; 3];
+        for _ in 0..1000 {
+            t = add_time(t, 10.0);
+        }
+        t = add_time(t, 10_000.0);
+        assert!((share_of(t[2], t[0]) - 50.0).abs() < 0.01);
+        assert_eq!(share_of(0.0, 0.0), 0.0);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written
