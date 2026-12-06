@@ -6455,11 +6455,11 @@ impl HostList {
             {
                 return self.prepare_native_raw_keys(keys, true, |missing, keys| {
                     let prepared = missing.iter().map(|&i| {
-                        let (at, kind) = requests[i];
-                        let p = records::native_raw_snapshot(at, kind)?;
-                        // A mutation/remap between proof and publication is
-                        // not the cached identity. Reject instead of mixing.
-                        (records::native_raw_key(std::slice::from_ref(&p))?.first()? == &keys[i]).then_some(p)
+                        let (_, kind) = requests[i];
+                        // Materialize the exact proof already selected. One
+                        // final reread/view check replaces snapshot + key
+                        // reconstruction and their temporary key Vec.
+                        records::native_raw_materialize(&keys[i], kind)
                     }).collect::<Option<Vec<_>>>()?;
                     records::native_raw_publish(&prepared)
                 });

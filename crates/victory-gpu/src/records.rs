@@ -658,6 +658,29 @@ fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
     Some(NativeRawKey { handle, words, buffer, offset, len })
 }
 
+/// Materialize only a missing entry from the exact proof that selected it.
+/// The final record/view check is authoritative; the proof itself cannot
+/// publish without resolving the live view and owning mirror resource.
+pub(crate) fn native_raw_materialize(proof: &NativeRawKey, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+    native_raw_materialize_with(proof, kind, crate::um::mirror_at)
+}
+
+fn native_raw_materialize_with(proof: &NativeRawKey, kind: victory_shader::ResourceType,
+    mirror: impl FnOnce(u64, u64) -> Option<(ID3D12Resource, u64)>) -> Option<NativeRawPrepared>
+{
+    let words = proof.words;
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    let (start, len) = native_raw_range(words, &view, kind)?;
+    if len != proof.len { return None; }
+    let (buffer, offset) = mirror(start, u64::from(len))?;
+    if buffer.as_raw() as usize != proof.buffer || offset != proof.offset
+        || offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
+        || read_native_record(proof.handle)? != words
+        || crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&view)
+    { return None; }
+    Some(NativeRawPrepared { handle: proof.handle, words, view, buffer, offset, len })
+}
+
 pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
@@ -778,6 +801,51 @@ mod native_record_tests {
                 };
                 println!("PRC_IMMUTABLE_PROOF count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
             }
+            // The old missing-entry path snapshots then reconstructs a key.
+            // Both arms use the same explicit synthetic mirror and real D3D12 buffer.
+            let proofs = prepared.iter().map(|p| make_key(p, true)).collect::<Vec<_>>();
+            let materialize = |p: &NativeRawPrepared, key: &NativeRawKey, direct: bool| {
+                let kind = victory_shader::ResourceType::Srv;
+                let mirror = |_, len| (len == u64::from(p.len)).then(|| (p.buffer.clone(), p.offset));
+                if direct {
+                    native_raw_materialize_with(key, kind, mirror)
+                } else {
+                    if !victory_shader::emit::records_carry_ranges() { return None; }
+                    let words = read_native_record(p.handle)?;
+                    let view = crate::descriptor::view_of(words[1], words[2])?;
+                    let (start, len) = native_raw_range(words, &view, kind)?;
+                    let (buffer, offset) = mirror(start, u64::from(len))?;
+                    if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
+                        || read_native_record(p.handle)? != words { return None; }
+                    let snapshot = NativeRawPrepared { handle: p.handle, words, view, buffer, offset, len };
+                    (native_raw_key(std::slice::from_ref(&snapshot))?.first()? == key).then_some(snapshot)
+                }
+            };
+            for (p, key) in prepared.iter().zip(&proofs) {
+                for direct in [false, true] {
+                    let actual = materialize(p, key, direct).expect("exact materialization");
+                    assert!(native_raw_key(std::slice::from_ref(&actual)).unwrap().first().unwrap() == key);
+                }
+            }
+            let measure_cold = |direct: bool| {
+                let begin = std::time::Instant::now();
+                for _ in 0..2048 {
+                    for (p, key) in prepared.iter().zip(&proofs) {
+                        std::hint::black_box(materialize(std::hint::black_box(p), key, direct).expect("materialize"));
+                    }
+                }
+                begin.elapsed().as_nanos() as f64 / (2048 * count) as f64
+            };
+            let _ = (measure_cold(false), measure_cold(true));
+            for pair in 0..8 {
+                let (baseline, candidate) = if pair % 2 == 0 {
+                    (measure_cold(false), measure_cold(true))
+                } else {
+                    let candidate = measure_cold(true);
+                    (measure_cold(false), candidate)
+                };
+                println!("PRC_COLD_MATERIALIZE count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+            }
             if count>=4 {
                 let list=host.new_list().expect("incremental recording");
                 let first=list.prepare_native_raw(&prepared[..3]).expect("first group");
@@ -805,9 +873,26 @@ mod native_record_tests {
                 let original = prepared[..3].iter().map(proof).collect::<Vec<_>>();
                 assert_eq!(list.prepare_native_raw_keys(original, true, |_, _| panic!("warm group resolved again")).unwrap(), first);
                 let keys = prepared[1..4].iter().map(proof).collect::<Vec<_>>();
-                let second=list.prepare_native_raw_keys(keys, true, |missing, _| {
+                let second=list.prepare_native_raw_keys(keys, true, |missing, keys| {
                     assert_eq!(missing, &[2]);
-                    native_raw_publish(&prepared[3..4])
+                    let p = &prepared[3];
+                    let key = &keys[2];
+                    let kind = victory_shader::ResourceType::Srv;
+                    // Reconstruct from the actual selected proof, not a
+                    // second independently prepared descriptor.
+                    let materialized = native_raw_materialize_with(key, kind,
+                        |_, len| (len == u64::from(p.len)).then(|| (p.buffer.clone(), p.offset)))
+                        .expect("exact cold materialization");
+                    assert!(native_raw_materialize_with(key, kind,
+                        |_, _| Some((p.buffer.clone(), p.offset + 16))).is_none());
+                    let mut changed = p.words;
+                    changed[7] ^= 1;
+                    assert!(native_raw_materialize_with(key, kind, |_, _| {
+                        crate::descriptor::put_record_range(p.handle, changed[4..].try_into().unwrap());
+                        Some((p.buffer.clone(), p.offset))
+                    }).is_none());
+                    crate::descriptor::put_record_range(p.handle, p.words[4..].try_into().unwrap());
+                    native_raw_publish(std::slice::from_ref(&materialized))
                 }).expect("shifted group");
                 assert_eq!(&second[..2],&first[1..3]);
                 assert!(!first.contains(&second[2]));
