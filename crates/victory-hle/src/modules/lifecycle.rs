@@ -349,6 +349,13 @@ extern "system" fn window_proc(
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
     }
+    // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
+    // counts for the mouse-look poll. No-op until the sink registered, and
+    // the message still goes to the title's procedure below.
+    #[cfg(windows)]
+    if message == wm::WM_INPUT {
+        super::gameinput::raw_mouse_input(lparam);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
