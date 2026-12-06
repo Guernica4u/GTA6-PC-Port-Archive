@@ -892,18 +892,27 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
+    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
+}
+
+/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+/// and a number is taken as it is if NGX has it (0, its default, to 15);
+/// anything else is M.
+fn parse_preset(value: Option<&str>) -> u32 {
+    let Some(v) = value else { return PRESET_M };
+    let v = v.trim();
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => n,
+        Ok(n) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET={n} is no preset NGX has (0 to 15, or A to O): preset M is asked"
+            );
+            PRESET_M
         }
-        Err(_) => PRESET_M,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => PRESET_M,
+        },
     }
 }
 
@@ -1788,7 +1797,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{History, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1845,6 +1854,19 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_m() {
+        assert_eq!(parse_preset(None), 13);
+        assert_eq!(parse_preset(Some("L")), 12);
+        assert_eq!(parse_preset(Some(" k ")), 11);
+        assert_eq!(parse_preset(Some("13")), 13);
+        assert_eq!(parse_preset(Some("0")), 0);
+        assert_eq!(parse_preset(Some("15")), 15);
+        assert_eq!(parse_preset(Some("Z")), 13);
+        assert_eq!(parse_preset(Some("16")), 13);
+        assert_eq!(parse_preset(Some("99")), 13);
     }
 }
 
