@@ -11,7 +11,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Larp\cache`**, and relaunch. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort: larp (or the title) stopped on purpose. The last `ERROR` line before the exit names the cause; for example `copies back: ... (WaterTarget): no host copy of the texture; stopping` (section 2C lists them) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -48,6 +48,12 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
+- **Which cause:** this exit is the process ending itself after an error, so look at the last `ERROR` line in `play.log` before it:
+  - `copies back: <what>: <why>; stopping`: a texture or readback item the title reads could not be given (`WaterTarget` with `no host copy of the texture` is the one the fixes below are for).
+  - `mips: the title's branch at 0x... was reached (...), which is not transcribed; stopping`: larp's mip loading reached a branch of the title's code it does not implement. Report it with the line.
+  - `unimplemented import: called` with a `dll` and `symbol` (also `larp: unimplemented import <dll>!<symbol> called` in `crashes.log`): the title called a system function larp does not provide. Report it with the line.
+  - `title: aborts` or `title: calls terminate`: the game itself gave up through its C runtime's `abort`; the lines before it say what it was doing.
+  - None of these, and a `panicked at` line near the end (`larp: panic on thread ...` in `crashes.log`): a larp error inside a hook, which cannot unwind and ends the process. Report it with the panic message.
 - Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
