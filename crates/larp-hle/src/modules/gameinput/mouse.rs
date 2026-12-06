@@ -208,21 +208,37 @@ fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32)
     (left, pair(dpad(UP), dpad(DOWN)))
 }
 
+/// The (left, right) levels after a poll at `now` whose keys move them
+/// `dirs` ([`analog_trigger_dirs`]).
+fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, swing_ms: f32) -> (f32, f32) {
+    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
+    let dt = s.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
 /// This poll's (left, right) trigger levels of the analog trigger keys.
 fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
-    let (left, right) = analog_trigger_dirs(cfg, keys, mb);
+    let dirs = analog_trigger_dirs(cfg, keys, mb);
     let swing_ms = match ANALOG_TRIGGER_MS_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_ANALOG_TRIGGER_MS,
         bits => f32::from_bits(bits),
     };
     let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
-    let dt = s.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
-    s.last = Some(now);
-    s.left = move_trigger_level(s.left, left, dt, swing_ms);
-    s.right = move_trigger_level(s.right, right, dt, swing_ms);
-    (s.left, s.right)
+    step_trigger_levels(&mut s, dirs, Instant::now(), swing_ms)
+}
+
+/// `analog_trigger_ms` from `controls.ini` (`ini`), else
+/// `LARP_ANALOG_TRIGGER_MS` (`env`, a finite number), else 800; held to
+/// 50..=10000 ms.
+fn analog_trigger_swing_ms(ini: Option<&str>, env: Option<f32>) -> f32 {
+    ini.and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .or(env)
+        .unwrap_or(DEFAULT_ANALOG_TRIGGER_MS)
+        .clamp(50.0, 10_000.0)
 }
 
 /// `F11`: the analog trigger keys on or off; both levels start again from zero.
@@ -1261,13 +1277,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
-        let analog_trigger_ms = custom
-            .get("analog_trigger_ms")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| env_f32("LARP_ANALOG_TRIGGER_MS"))
-            .unwrap_or(DEFAULT_ANALOG_TRIGGER_MS)
-            .clamp(50.0, 10_000.0);
+        let analog_trigger_ms = analog_trigger_swing_ms(
+            custom.get("analog_trigger_ms").map(String::as_str),
+            env_f32("LARP_ANALOG_TRIGGER_MS"),
+        );
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
@@ -3862,12 +3875,81 @@ mod tests {
         // Both keys of a pair cancel out; other keys move nothing.
         assert_eq!(dirs(&cfg, &[b'A', b'D']), (0, 0));
         assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        // No key: nothing moves (and none is reported while the window lacks
+        // the focus: `keys()` is empty then).
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        // The two pairs at once, each its own way; one pair cancelled while
+        // the other moves.
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
         // Rebound keys move the levels instead.
         let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
         let cfg = build_bindings(&parse_ini_text(rebound));
         assert_eq!(dirs(&cfg, &[b'L', b'I']), (1, 1));
         assert_eq!(dirs(&cfg, &[b'J', b'K']), (-1, -1));
         assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+        // A D-pad direction bound to a mouse button: that button moves the
+        // right level.
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        // The first poll only starts the clock.
+        assert_eq!(step_trigger_levels(&mut s, (1, 1), at(0), 800.0), (0.0, 0.0));
+        // Both pairs held: each level rises at the swing rate (an 800 ms
+        // swing, 100 ms polls: an eighth a poll).
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        // Both keys of the left pair held: it stays, the right one goes on.
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        // Opposite ways at once.
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // No key (as while the window lacks the focus): both stay where they
+        // were left, however long that lasts.
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // A key held again after such a gap moves its level 0.1 s worth at
+        // most.
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        // Released and fully pressed are the ends.
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
+    }
+
+    #[test]
+    fn analog_trigger_ms_comes_from_controls_ini_then_the_environment() {
+        assert_eq!(analog_trigger_swing_ms(None, None), 800.0);
+        assert_eq!(analog_trigger_swing_ms(Some("400"), Some(1200.0)), 400.0);
+        assert_eq!(analog_trigger_swing_ms(None, Some(1200.0)), 1200.0);
+        // Not a finite number in controls.ini: the environment's, else 800.
+        assert_eq!(analog_trigger_swing_ms(Some("fast"), Some(1200.0)), 1200.0);
+        assert_eq!(analog_trigger_swing_ms(Some("inf"), None), 800.0);
+        // Held to 50..=10000 ms.
+        assert_eq!(analog_trigger_swing_ms(Some("5"), None), 50.0);
+        assert_eq!(analog_trigger_swing_ms(Some("-300"), None), 50.0);
+        assert_eq!(analog_trigger_swing_ms(None, Some(60_000.0)), 10_000.0);
     }
 
     #[test]
