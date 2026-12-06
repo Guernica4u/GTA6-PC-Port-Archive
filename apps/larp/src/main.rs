@@ -183,17 +183,90 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
-/// Loads `.env` from the current directory into the environment. A variable
-/// that is already set keeps its value. Called first in `main`: what follows
-/// reads `LARP_*`, and the environment may change only while there is one
-/// thread.
+/// What a `.env` gave.
+#[derive(Default)]
+struct Dotenv {
+    /// The variables to set from it, in the file's order.
+    taken: Vec<(String, String)>,
+    /// How many of its variables were left out.
+    left_out: usize,
+    /// What stopped the reading: the file could not be opened or read, or
+    /// a line did not parse. The lines before it count.
+    error: Option<dotenvy::Error>,
+}
+
+impl Dotenv {
+    /// Reads `entries` up to the first that fails. Taken: each name starting
+    /// `LARP_`, with a value that is not empty, that `is_set` does not
+    /// report and that no earlier line gave.
+    fn read(
+        entries: impl Iterator<Item = dotenvy::Result<(String, String)>>,
+        is_set: impl Fn(&str) -> bool,
+    ) -> Self {
+        let mut dotenv = Dotenv::default();
+        for entry in entries {
+            let (name, value) = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    dotenv.error = Some(e);
+                    break;
+                }
+            };
+            let again = dotenv.taken.iter().any(|(taken, _)| *taken == name);
+            if name.starts_with("LARP_") && !value.is_empty() && !again && !is_set(&name) {
+                dotenv.taken.push((name, value));
+            } else {
+                dotenv.left_out += 1;
+            }
+        }
+        dotenv
+    }
+
+    /// What to print about it: the names taken, and what stopped the reading.
+    /// Nothing for a file that is absent or has no variables.
+    fn report(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.taken.is_empty() || self.left_out != 0 {
+            let names: Vec<&str> = self.taken.iter().map(|(name, _)| name.as_str()).collect();
+            let set = if names.is_empty() {
+                "nothing".to_owned()
+            } else {
+                names.join(", ")
+            };
+            let left_out = self.left_out;
+            lines.push(format!(
+                ".env: set {set}; left out {left_out} (not LARP_*, empty, or already set)"
+            ));
+        }
+        if let Some(e) = &self.error {
+            lines.push(format!(
+                ".env: {e}; the lines after it were not read. A path with backslashes needs single quotes: NAME='D:\\dir'"
+            ));
+        }
+        lines
+    }
+}
+
+/// Sets the `LARP_*` variables of `.env` in the current directory that are
+/// not set yet (see [`Dotenv::read`]) and says so on stderr: not through the
+/// log, whose filter (`LARP_LOG`) the file itself can set. Called first in
+/// `main`: what follows reads `LARP_*`, and the environment may change only
+/// while there is one thread.
 fn load_dotenv() {
-    match dotenvy::from_path(".env") {
-        Ok(()) => {}
-        Err(e) if e.not_found() => {}
-        Err(e) => eprintln!(
-            ".env: {e}. Lines after it were not read. A path with backslashes needs single quotes: NAME='D:\\dir'."
-        ),
+    let dotenv = match dotenvy::from_path_iter(".env") {
+        Ok(entries) => Dotenv::read(entries, |name| std::env::var_os(name).is_some()),
+        Err(e) if e.not_found() => Dotenv::default(),
+        Err(e) => Dotenv {
+            error: Some(e),
+            ..Dotenv::default()
+        },
+    };
+    for (name, value) in &dotenv.taken {
+        // SAFETY: no other thread exists yet to read or write the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
+    for line in dotenv.report() {
+        eprintln!("{line}");
     }
 }
 
@@ -358,6 +431,71 @@ fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
 
 #[cfg(test)]
 mod dotenv_tests {
+    use super::Dotenv;
+
+    fn read(file: &str, set: &[&str]) -> Dotenv {
+        let entries = dotenvy::from_read_iter(file.as_bytes());
+        Dotenv::read(entries, |name| set.contains(&name))
+    }
+
+    fn names(dotenv: &Dotenv) -> Vec<&str> {
+        dotenv.taken.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn only_unset_larp_names_with_a_value_are_taken() {
+        let file = "PATH=C:/x\nLARP_A=1\nLARP_EMPTY=\nLARP_SET=file\nlarp_lower=1\nLARP_B='x y'\n";
+        let dotenv = read(file, &["LARP_SET"]);
+        assert_eq!(names(&dotenv), ["LARP_A", "LARP_B"]);
+        assert_eq!(dotenv.taken[1].1, "x y");
+        assert_eq!(dotenv.left_out, 4);
+        assert!(dotenv.error.is_none());
+        let report = dotenv.report();
+        assert_eq!(report.len(), 1);
+        assert!(
+            report[0].starts_with(".env: set LARP_A, LARP_B; left out 4 "),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn the_report_is_empty_without_variables_and_says_when_none_was_taken() {
+        assert!(read("# only a comment\n", &[]).report().is_empty());
+        let report = read("PATH=C:/x\n", &[]).report();
+        assert!(
+            report[0].starts_with(".env: set nothing; left out 1 "),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_of_two_lines_for_a_name_is_taken() {
+        let dotenv = read("LARP_A=first\nLARP_A=second\n", &[]);
+        assert_eq!(dotenv.taken, [("LARP_A".to_owned(), "first".to_owned())]);
+        assert_eq!(dotenv.left_out, 1);
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_stops_the_reading_and_keeps_what_came_before() {
+        let dotenv = read("LARP_A=1\nLARP_B=D:\\dumps\nLARP_C=1\n", &[]);
+        assert_eq!(names(&dotenv), ["LARP_A"]);
+        assert!(dotenv.error.is_some());
+    }
+
+    /// `$NAME` (letters and digits) and `${NAME}` are replaced except in
+    /// single quotes; a name that is not set gives nothing.
+    #[test]
+    fn a_dollar_sign_needs_single_quotes() {
+        let quoted = value("LARP_GAME_DIR='D:/Games/$LarpTestNotSet'");
+        assert_eq!(quoted.as_deref(), Some("D:/Games/$LarpTestNotSet"));
+        let bare = value("LARP_GAME_DIR=D:/Games/$LarpTestNotSet/x");
+        assert_eq!(bare.as_deref(), Some("D:/Games//x"));
+        let braces = value("LARP_GAME_DIR=D:/Games/${LARP_TEST_NOT_SET}/x");
+        assert_eq!(braces.as_deref(), Some("D:/Games//x"));
+        let double = value("LARP_GAME_DIR=\"D:/Games/$LarpTestNotSet/x\"");
+        assert_eq!(double.as_deref(), Some("D:/Games//x"));
+    }
+
     fn value(line: &str) -> Option<String> {
         let (_, value) = dotenvy::from_read_iter(line.as_bytes()).next()?.ok()?;
         Some(value)
