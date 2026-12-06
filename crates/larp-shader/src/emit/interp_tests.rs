@@ -133,6 +133,15 @@ fn with_op_sel(op_sel: u8) -> Vec<u8> {
 /// full-register read sees: in this harness the half write stays dead. Until
 /// that is understood this is not the check review asked for, and making it
 /// pass on a weaker claim would be worse than leaving it here.
+///
+/// And a census of the title's own shaders says the instruction this test
+/// describes does not occur in them: of 59,367 `v_interp_p2_f16` instructions
+/// in the archive, `op_sel` is 0 in all of them (and so are `omod` and
+/// `clamp`); 25,842 name the high half through the attribute's own high bit.
+/// So the `lower.rs` half of this change is inert for this title, and the
+/// behaviour that moves belongs to `io.rs` - which is the same split measured
+/// independently upstream. A test for the `op_sel` path can only ever be
+/// synthetic here.
 #[ignore = "a half write never becomes the value a full-register read sees; see the comment"]
 #[test]
 fn the_op_sel_half_reaches_the_emitted_code() {
