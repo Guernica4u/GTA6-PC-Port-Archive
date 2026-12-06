@@ -8365,6 +8365,61 @@ mod present_status_tests {
     }
 
     #[test]
+    #[ignore = "opens visible swap-chain windows"]
+    fn a_destroyed_window_releases_the_swap_chain_for_its_replacement() {
+        use super::*;
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: this test thread created the window.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let host = host().expect("a D3D12 device for the swap-chain test");
+        let (width, height) = (128, 128);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let first = Window(make_window(width, height).unwrap());
+        let initial = host.presenter(width, height, format).unwrap();
+        assert_eq!(initial.hwnd, first.0);
+        *host.presenter.lock().unwrap() = Some(initial);
+        let old = first.0;
+        drop(first);
+
+        // SAFETY: IsWindow accepts the handle of a destroyed window.
+        assert!(!unsafe { IsWindow(Some(old)) }.as_bool());
+        let second = Window(make_window(width, height).unwrap());
+        assert_ne!(second.0, old);
+
+        let shape = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let mut texture = None;
+        // SAFETY: the texture and heap descriptions and output pointer are live.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &shape, state, None, &mut texture)
+                .unwrap();
+        }
+        let shown = host.present(&texture.unwrap(), state.0 as u32, 1);
+        assert_eq!(host.presenter.lock().unwrap().as_ref().unwrap().hwnd, second.0);
+        assert!(shown.is_some());
+    }
+
+    #[test]
     fn a_covered_windows_frames_count_when_asked() {
         let mut meter = Meter::new();
         meter.occluded = true;
@@ -8419,11 +8474,27 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::framegen::proxy_failed()
-            && presenter.as_ref().is_some_and(|p| p.framegen.is_some())
-        {
-            settle_now(WHY_SYNC);
-            *presenter = None;
+        if let Some(p) = presenter.as_mut() {
+            // SAFETY: IsWindow accepts the handle even after its window is destroyed.
+            let window_gone = !unsafe { IsWindow(Some(p.hwnd)) }.as_bool();
+            if window_gone {
+                tracing::info!(
+                    frame,
+                    hwnd = format_args!("{:p}", p.hwnd.0),
+                    "presenting window closed; recreating its swap chain"
+                );
+                if let Some(fg) = p.framegen.as_mut().or(p.direct.as_mut()) {
+                    fg.disable(&p.swap_chain);
+                }
+                if p.deferred.is_some() {
+                    crate::framegen::deferred_presented(crate::framegen::Trigger::Flush);
+                }
+            }
+            if window_gone || (crate::framegen::proxy_failed() && p.framegen.is_some()) {
+                // In-flight presents may still hold the old back buffers.
+                settle_now(WHY_SYNC);
+                *presenter = None;
+            }
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
