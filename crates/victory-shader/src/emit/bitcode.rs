@@ -473,12 +473,7 @@ impl Module {
             match v {
                 V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
                 V::Inst(i) => match &m.insts[i as usize].op {
-                    Op::Bin(
-                        Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor
-                        | Bin::Shl | Bin::LShr | Bin::AShr,
-                        a,
-                        b,
-                    )
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
                     | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
                     Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
                         uniform(m, *v, user, left)
@@ -1560,15 +1555,11 @@ mod tests {
         let untrusted = m.call(b, load, vec![opcode, other, user]);
         let untrusted = m.extract(b, untrusted, 0);
         let sum = m.bin(b, Bin::Add, known, opcode);
-        let shifted_l = m.bin(b, Bin::Shl, known, opcode);
-        let shifted_r = m.bin(b, Bin::LShr, known, opcode);
-        let shifted_a = m.bin(b, Bin::AShr, known, opcode);
         let mixed = m.bin(b, Bin::Add, known, untrusted);
-        let bad_shift = m.bin(b, Bin::Shl, known, untrusted);
-        for value in [known, sum, shifted_l, shifted_r, shifted_a, opcode] {
+        for value in [known, sum, opcode] {
             assert!(m.uniform_user_address(value, Some(user)));
         }
-        for value in [untrusted, mixed, bad_shift, undef] {
+        for value in [untrusted, mixed, undef] {
             assert!(!m.uniform_user_address(value, Some(user)));
         }
         assert!(!m.uniform_user_address(known, None));

@@ -131,10 +131,10 @@ fn build() -> [u8; 32] {
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::uniform_guest_loads() {
-            bytes.extend_from_slice(b"uniform guest scalar load handles v2");
+            bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v3 smem-wide");
+            bytes.extend_from_slice(b"bounded guest global load clusters v3 smem-wide-only");
         }
         if victory_shader::emit::reuse_guest_pages() {
             bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
