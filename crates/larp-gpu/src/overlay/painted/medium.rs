@@ -110,10 +110,11 @@ pub(super) fn full_extra(e: &Extra) -> Extra {
     if f.generator.is_empty() {
         f.generator = "FG".into();
     }
+    // (Two samples each: the graphs' rows are there, and drawing them for the measure costs
+    // nothing.)
     for h in [&mut f.fps_history, &mut f.vram_history, &mut f.cpu_history, &mut f.ram_history] {
-        if h.len() < 2 {
-            h.resize(2, 0.0);
-        }
+        h.clear();
+        h.resize(2, 0.0);
     }
     while f.pools.len() < POOL_ROOM {
         f.pools.push((String::new(), 1, [0, 0, 0]));
