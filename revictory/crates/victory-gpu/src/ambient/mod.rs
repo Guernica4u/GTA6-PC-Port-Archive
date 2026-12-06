@@ -101,6 +101,9 @@ pub enum Role {
     Laser,
     /// Depth-buffer collision stand-in for GPU particles (`CS_CollisionRaytraced`).
     Particle,
+    /// Full-res alpha reflection upscale (`CS_UpscaleAlpha`; hooked only when
+    /// `VICTORY_GLASS_DEBUG=3` is active).
+    UpscaleAlpha,
 }
 
 impl Role {
@@ -118,7 +121,7 @@ impl Role {
             Self::RayMiss => Some(VIEW_RAYMISS),
             Self::Secondary => Some(VIEW_SECONDARY),
             Self::Lights => Some(VIEW_LIGHTS),
-            Self::Radiance | Self::Air | Self::Alpha | Self::Laser | Self::Particle => None,
+            Self::Radiance | Self::Air | Self::Alpha | Self::Laser | Self::Particle | Self::UpscaleAlpha => None,
         }
     }
 }
@@ -168,6 +171,8 @@ pub fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_1, depth: WATER_DEPTH }))
     } else if has(b"CS_TemporalResolveWater") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED_WATER_PLAIN, depth: WATER_DEPTH }))
+    } else if has(b"CS_UpscaleAlpha") {
+        Some(Role::UpscaleAlpha)
     } else {
         None
     }
@@ -207,6 +212,8 @@ pub const REFLECT_DEPTH: (u8, u32) = (0, 752);
 /// Alpha/glass depth SRV (`t58`, reversed-Z glass depth in channel `.y`) in
 /// `CS_TemporalResolve1_Alpha` and `CS_TemporalResolveAlpha`.
 pub(crate) const ALPHA_DEPTH: (u8, u32) = (0, 936);
+/// Full-res reflection color UAV output of `CS_UpscaleAlpha` (`s[24:31]` at `0xe0`).
+pub(crate) const UPSCALE_ALPHA_OUT: (u8, u32) = (1, 56);
 pub(crate) const WATER_DEPTH: (u8, u32) = (1, 32);
 /// Sky probe cube SRV (`R9G9B9E5`, 6 slices) in `CS_RayMiss`.
 pub const SKY_PROBE: (u8, u32) = (0, 832);
@@ -420,6 +427,10 @@ fn laser_depth_on() -> bool {
 
 fn particle_depth_on() -> bool {
     crate::live::PARTICLE_DEPTH.get()
+}
+
+pub(crate) fn glass_debug() -> u32 {
+    crate::live::GLASS_DEBUG.get().round().clamp(0.0, 3.0) as u32
 }
 
 const ALPHA_DEFAULT: f32 = 2.0;
@@ -668,6 +679,8 @@ struct Pass {
     cache_depth: ID3D12PipelineState,
     laser: ID3D12PipelineState,
     particle: ID3D12PipelineState,
+    glass_debug_u32: ID3D12PipelineState,
+    glass_debug_f4: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -849,6 +862,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             cache_depth,
             laser,
             particle,
+            glass_debug_u32,
+            glass_debug_f4,
         ],
     ) = pipelines_from(device, SOURCE_EXT, [
         ("PLACE_EXT", s!("place_ext")),
@@ -868,6 +883,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         ("CACHE_DEPTH", s!("cache_depth")),
         ("LASER", s!("march_laser")),
         ("PARTICLE", s!("collide_particles")),
+        ("GLASS_DEBUG_U32", s!("glass_debug_u32")),
+        ("GLASS_DEBUG_F4", s!("glass_debug_f4")),
     ])?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -900,6 +917,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         cache_depth,
         laser,
         particle,
+        glass_debug_u32,
+        glass_debug_f4,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -1004,6 +1023,57 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    let gd = glass_debug();
+    if gd > 0 {
+        let is_glass_reflect = matches!(role, Role::Reflect(ReflectKind { target: ReflectTarget::Glass, .. }));
+        if ((gd == 1 || gd == 2) && is_glass_reflect) || (gd == 3 && role == Role::UpscaleAlpha) {
+            if views.size[0] > 0 && views.size[1] > 0 {
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.swap(gd, Ordering::Relaxed) != gd {
+                    tracing::info!(
+                        mode = gd,
+                        ?role,
+                        size = ?views.size,
+                        format = views.format,
+                        "glass stripe debug active (VICTORY_GLASS_DEBUG)"
+                    );
+                }
+                list.keep(&pass.cells);
+                list.keep(&pass.points);
+                list.keep(&pass.stats);
+                list.keep(&pass.skies);
+                list.keep(&pass.extra);
+                let mut words = [0u32; 16];
+                words[6] = views.size[0];
+                words[7] = views.size[1];
+                words[15] = gd;
+                let l = &list.list;
+                unsafe {
+                    uav_barrier(l);
+                    let s = l.quiet();
+                    s.SetComputeRootSignature(&pass.ext_root);
+                    s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+                    s.SetComputeRootDescriptorTable(1, views.depth);
+                    s.SetComputeRootDescriptorTable(2, views.depth);
+                    s.SetComputeRootDescriptorTable(3, views.depth);
+                    s.SetComputeRootDescriptorTable(4, views.image);
+                    s.SetComputeRootDescriptorTable(5, views.image);
+                    s.SetComputeRootUnorderedAccessView(6, pass.cells.GetGPUVirtualAddress());
+                    s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
+                    s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
+                    s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
+                    s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
+                    s.SetPipelineState(if gd == 3 { &pass.glass_debug_f4 } else { &pass.glass_debug_u32 });
+                    l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    uav_barrier(l);
+                }
+                return true;
+            }
+        }
+    }
+    if role == Role::UpscaleAlpha {
+        return false;
+    }
     let (level, constant) = match set() {
         Set::Off => return false,
         Set::Estimate(_) => (live::level(), 0.0f32),
@@ -1056,6 +1126,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Lights => lights > 0.0 && views.aux0.is_some() && views.aux1.is_some(),
         Role::Laser => laser_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
         Role::Particle => particle_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
+        Role::UpscaleAlpha => false,
     };
     if !wanted {
         return false;
@@ -1325,7 +1396,13 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let [w, h] = [views.size[0].div_ceil(8), views.size[1].div_ceil(8)];
         let [px, py, pz] = POINTS_GROUPS;
         match role {
-            Role::ProbeRayMiss | Role::RayMiss | Role::Secondary | Role::Lights | Role::Laser | Role::Particle => {
+            Role::ProbeRayMiss
+            | Role::RayMiss
+            | Role::Secondary
+            | Role::Lights
+            | Role::Laser
+            | Role::Particle
+            | Role::UpscaleAlpha => {
                 unreachable!()
             }
             Role::Radiance => {

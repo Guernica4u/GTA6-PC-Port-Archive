@@ -573,8 +573,10 @@ struct Scheduler {
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
-/// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
+/// Staging buffer cap for compressed/buffered requests in flight.
+/// Raised from the console's 32 MiB to 128 MiB so 24 workers decompressing
+/// large BC7/zlib textures in parallel do not stall on staging space.
+const STAGING: u64 = 128 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -1174,18 +1176,34 @@ impl Lanes {
             })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            self.starved_since.get_or_insert_with(std::time::Instant::now);
-            return None;
-        }
+        let batch_end = lane.statuses.front().map_or(u64::MAX, |s| s.0);
+        let front_staging = staging_bytes(&lane.reads.front()?.1.request);
+        let pick = if self.staged > 0 && self.staged + front_staging > self.staging {
+            // Avoid head-of-line blocking smaller mip/raw reads in the same
+            // batch behind a large compressed read that does not fit right now.
+            match lane
+                .reads
+                .iter()
+                .take(16)
+                .take_while(|(s, _)| *s < batch_end)
+                .position(|(_, r)| self.staged + staging_bytes(&r.request) <= self.staging)
+            {
+                Some(pos) => pos,
+                None => {
+                    self.starved = true;
+                    self.refused += 1;
+                    self.starved_since.get_or_insert_with(std::time::Instant::now);
+                    return None;
+                }
+            }
+        } else {
+            0
+        };
         if let Some(since) = self.starved_since.take() {
             self.starved_us += since.elapsed().as_micros() as u64;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note }) = lane.reads.remove(pick)?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -2121,9 +2139,11 @@ fn into_destination(
             }
         }
         // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
+        // GPU side's guard on title buffers; open them first, and mark the
+        // range as incoming so texture detiling cannot read half-decompressed
+        // BC blocks while `fill` is still writing.
         super::xmem::before_kernel_write(request.destination as usize, len);
+        let _coming = super::xmem::coming_for_address(request.destination as usize, len);
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
@@ -2139,6 +2159,7 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        drop(_coming);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;

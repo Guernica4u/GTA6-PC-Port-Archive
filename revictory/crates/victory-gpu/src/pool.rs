@@ -223,7 +223,9 @@ fn tight(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, len: u64) -> u64 {
 /// Milliseconds until a piece given back is used again. (It was three
 /// frames, a tenth of a second while the title shows a loading screen at 30
 /// a second, with up to 18 submissions in the air.)
-const REST: u64 = 2500;
+/// Cooldown (ms) before a freed placed-texture piece is handed back to the pool
+/// after its COM object drops (which already waited `VICTORY_BURY_LAG` submissions).
+const REST: u64 = 1000;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -740,6 +742,18 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Set whenever a pooled texture is retired back to the free list so the next
+/// Direct-queue prelude emits a single global `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`
+/// flush (flushing stale AMD L2/DCC compression metadata before `REST` expires
+/// and a Copy-queue `ahead` upload writes a new texture into the same heap range).
+static ALIAS_FLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` once if any pooled texture slice was retired since the last
+/// Direct-queue aliasing flush.
+pub(crate) fn take_alias_flush() -> bool {
+    ALIAS_FLUSH.swap(false, Ordering::AcqRel)
+}
+
 /// Bytes of the pieces textures hold now (large pool, and dedicated 4 KiB small pool).
 static HELD: AtomicU64 = AtomicU64::new(0);
 static SMALL_HELD: AtomicU64 = AtomicU64::new(0);
@@ -943,6 +957,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 lock(&TEXTURES).give(gone.piece, now());
             }
+            ALIAS_FLUSH.store(true, Ordering::Release);
         }
         left
     }

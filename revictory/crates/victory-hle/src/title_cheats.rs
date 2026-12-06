@@ -334,6 +334,15 @@ const FOG_SYNC_CHECK: usize = 0x096_3960;
 
 // Live Camera FOV, Free-Cam hook & Streaming/LOD Focus (`CFocusEntityMgr`)
 const CAMERA_VIEWPORT_UPDATE: usize = 0x4a2_47e0;
+/// `g_mActiveCameraTransform` (`0x14a02cf40`): global 4x4 `Right/Forward/Up/SectorPos`
+/// camera matrix (`+0x00..+0x40`) and vertical FOV (`+0x50`) written by `FUN_140f51cb0`
+/// (`caseD_14`/`15`) and read in PreRender (`DAT_1498f6a00`) by `FUN_1410a4a10` (water
+/// submersion / `DAT_1476af25e`), `FUN_140a81780`, `FUN_140a813f0`, audio, and particles.
+const ACTIVE_CAMERA_TRANSFORM: usize = 0xa02_cf40;
+/// `_DAT_1498c1460`: per-frame camera world displacement `Vec4` computed by `FUN_140f51cb0`.
+const ACTIVE_CAMERA_VEL_DELTA: usize = 0x98c_1460;
+/// `_DAT_149e58200`: per-frame camera world velocity `Vec4` (`m/s`) computed by `FUN_140f51cb0`.
+const ACTIVE_CAMERA_VELOCITY: usize = 0x9e5_8200;
 /// `FUN_14275ff60(pos: *const AlignedVec4, vel: *const AlignedVec4)`:
 /// sets `CFocusEntityMgr` position-override mode (`DAT_14ab56f20 = 2`, `_DAT_14ab56f30`, `_DAT_14ab56f40`).
 const FOCUS_SET_POS_AND_VEL: usize = 0x275_ff60;
@@ -4696,6 +4705,78 @@ fn clear_freecam_streaming_focus(base: usize) {
     }
 }
 
+/// Synchronizes global `g_mActiveCameraTransform` (`0x14a02cf40`) and its per-frame
+/// displacement/velocity vectors with the active Free-Cam transform.
+///
+/// `CAM_SyncActiveCameraViewport` (`caseD_16`) copies `g_mActiveCameraTransform` into a
+/// stack `camFrame` before calling `CAM_UpdateCameraViewportState` (`camera_point`), while
+/// PreRender (`DAT_1498f6a00`) systems such as `FUN_1410a4a10` (ocean submersion check ->
+/// `DAT_1476af25e`) read `g_mActiveCameraTransform + 0x30` directly. Keeping the global
+/// matrix in sync prevents underwater fog (`PS_WaterClipOcean`) and the ocean underside
+/// from being skipped while `CS_WaterTransmittanceOpticalDepthProcessing` still culls
+/// distant seabed tiles (which otherwise leaves exposed black 16x16 tiles).
+fn sync_freecam_active_camera(base: usize, basis: [[f32; 4]; 4], delta: [f32; 3], vel: [f32; 3], fov_override: f32) {
+    if base == 0 {
+        return;
+    }
+    let mat_addr = base + ACTIVE_CAMERA_TRANSFORM;
+    if peek(mat_addr, 8).is_some() && peek(mat_addr + 0x38, 8).is_some() {
+        // SAFETY: `g_mActiveCameraTransform[0x00..0x40]` is the verified 16-byte aligned 4x4
+        // `Right/Forward/Up/SectorPos` camera matrix in the mapped title image.
+        unsafe {
+            let dst = mat_addr as *mut [f32; 4];
+            std::ptr::write_volatile(dst.add(0), basis[0]);
+            std::ptr::write_volatile(dst.add(1), basis[1]);
+            std::ptr::write_volatile(dst.add(2), basis[2]);
+            std::ptr::write_volatile(dst.add(3), basis[3]);
+        }
+        if fov_override > 0.0 && peek(mat_addr + 0x50, 4).is_some() {
+            // SAFETY: `g_mActiveCameraTransform + 0x50` is the verified vertical FOV float.
+            unsafe { std::ptr::write_volatile((mat_addr + 0x50) as *mut f32, fov_override) };
+        }
+    }
+    let delta4 = [
+        if delta[0].is_finite() { delta[0] } else { 0.0 },
+        if delta[1].is_finite() { delta[1] } else { 0.0 },
+        if delta[2].is_finite() { delta[2] } else { 0.0 },
+        0.0,
+    ];
+    let vel4 = [
+        if vel[0].is_finite() { vel[0].clamp(-250.0, 250.0) } else { 0.0 },
+        if vel[1].is_finite() { vel[1].clamp(-250.0, 250.0) } else { 0.0 },
+        if vel[2].is_finite() { vel[2].clamp(-250.0, 250.0) } else { 0.0 },
+        0.0,
+    ];
+    let delta_addr = base + ACTIVE_CAMERA_VEL_DELTA;
+    if peek(delta_addr, 8).is_some() && peek(delta_addr + 8, 8).is_some() {
+        // SAFETY: `_DAT_1498c1460` is the verified 16-byte camera displacement Vec4.
+        unsafe { std::ptr::write_volatile(delta_addr as *mut [f32; 4], delta4) };
+    }
+    let vel_addr = base + ACTIVE_CAMERA_VELOCITY;
+    if peek(vel_addr, 8).is_some() && peek(vel_addr + 8, 8).is_some() {
+        // SAFETY: `_DAT_149e58200` is the verified 16-byte camera velocity Vec4.
+        unsafe { std::ptr::write_volatile(vel_addr as *mut [f32; 4], vel4) };
+    }
+}
+
+/// Zeroes the 1-frame `(player_pos - last_freecam_pos)` displacement/velocity spike
+/// computed by `FUN_140f51cb0` on the frame Free-Cam hands control back to the game.
+fn clear_freecam_active_camera_velocity(base: usize) {
+    if base == 0 {
+        return;
+    }
+    let delta_addr = base + ACTIVE_CAMERA_VEL_DELTA;
+    if peek(delta_addr, 8).is_some() && peek(delta_addr + 8, 8).is_some() {
+        // SAFETY: `_DAT_1498c1460` is the verified 16-byte camera displacement Vec4.
+        unsafe { std::ptr::write_volatile(delta_addr as *mut [f32; 4], [0.0; 4]) };
+    }
+    let vel_addr = base + ACTIVE_CAMERA_VELOCITY;
+    if peek(vel_addr, 8).is_some() && peek(vel_addr + 8, 8).is_some() {
+        // SAFETY: `_DAT_149e58200` is the verified 16-byte camera velocity Vec4.
+        unsafe { std::ptr::write_volatile(vel_addr as *mut [f32; 4], [0.0; 4]) };
+    }
+}
+
 fn unfreeze_player_if_needed(base: usize) {
     if !FREECAM_FROZE_PLAYER.swap(false, Relaxed) {
         return;
@@ -4850,10 +4931,12 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
 
         // 2. Live Free-Cam transform override.
         if !feed::freecam_enabled() {
+            let mut exited_freecam = false;
             if let Ok(mut st) = FREECAM_STATE.try_lock()
                 && st.active
             {
                 st.active = false;
+                exited_freecam = true;
                 st.last_frame = None;
                 st.mouse_anchor = None;
                 if st.cursor_hidden {
@@ -4872,6 +4955,9 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             }
             let game_base = BASE.load(Relaxed);
             if game_base != 0 {
+                if exited_freecam {
+                    clear_freecam_active_camera_velocity(game_base);
+                }
                 clear_freecam_streaming_focus(game_base);
             }
             return;
@@ -5050,13 +5136,11 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             std::ptr::write_volatile(dst.add(2), up);
             std::ptr::write_volatile(dst.add(3), pos);
         }
-        let vel = [
-            (st.pos[0] - prev_pos[0]) / dt,
-            (st.pos[1] - prev_pos[1]) / dt,
-            (st.pos[2] - prev_pos[2]) / dt,
-        ];
+        let delta = [st.pos[0] - prev_pos[0], st.pos[1] - prev_pos[1], st.pos[2] - prev_pos[2]];
+        let vel = [delta[0] / dt, delta[1] / dt, delta[2] / dt];
         let game_base = BASE.load(Relaxed);
         if game_base != 0 {
+            sync_freecam_active_camera(game_base, [right, fwd, up, pos], delta, vel, fov_override);
             set_freecam_streaming_focus(game_base, st.pos, vel);
         }
         feed::set_freecam_pos(st.pos);
@@ -8898,5 +8982,38 @@ mod tests {
         assert_eq!(known_ped_species_label(joaat("SPECIES_panther")), Some("Panther"));
         assert_eq!(known_ped_species_label(joaat("SPECIES_flamingo")), Some("Flamingo"));
         assert_eq!(known_ped_species_label(joaat("SPECIES_shark")), Some("Shark"));
+    }
+
+    #[test]
+    fn freecam_syncs_active_camera_transform_and_clears_velocity_on_exit() {
+        let fake = Fake::new();
+        fake.write(ACTIVE_CAMERA_TRANSFORM, &[0u8; 0x60]);
+        fake.write(ACTIVE_CAMERA_VEL_DELTA, &[0u8; 16]);
+        fake.write(ACTIVE_CAMERA_VELOCITY, &[0u8; 16]);
+
+        let basis = [
+            [1.0_f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [12.5, -7.25, -18.0, f32::from_bits(0x0002_0001)],
+        ];
+        sync_freecam_active_camera(fake.base, basis, [0.5, -0.25, -1.0], [500.0, -300.0, -15.0], 78.0);
+
+        let read_vec4 = |rva: usize| -> [f32; 4] {
+            // SAFETY: committed inside `fake`.
+            unsafe { std::ptr::read_volatile((fake.base + rva) as *const [f32; 4]) }
+        };
+        assert_eq!(read_vec4(ACTIVE_CAMERA_TRANSFORM), basis[0]);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_TRANSFORM + 0x10), basis[1]);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_TRANSFORM + 0x20), basis[2]);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_TRANSFORM + 0x30).map(f32::to_bits), basis[3].map(f32::to_bits));
+        let fov = unsafe { std::ptr::read_volatile((fake.base + ACTIVE_CAMERA_TRANSFORM + 0x50) as *const f32) };
+        assert_eq!(fov, 78.0);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_VEL_DELTA), [0.5, -0.25, -1.0, 0.0]);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_VELOCITY), [250.0, -250.0, -15.0, 0.0]);
+
+        clear_freecam_active_camera_velocity(fake.base);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_VEL_DELTA), [0.0; 4]);
+        assert_eq!(read_vec4(ACTIVE_CAMERA_VELOCITY), [0.0; 4]);
     }
 }

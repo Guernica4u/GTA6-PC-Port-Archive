@@ -3635,7 +3635,7 @@ impl State {
         let (mut due, on_time) = if let Some(slots) = picked {
             (host.texture_slots_due_of(&slots, frame + BAKE_AHEAD[0]), 0)
         } else if let How::Handed { .. } = how {
-            handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(256);
+            handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(512);
             // (Served since by another pass, or written again: what the
             // queue holds now is the pass's.)
             let (now, gone): (Vec<_>, Vec<_>) =
@@ -3819,6 +3819,7 @@ impl State {
                 again_in = 1;
             }
             if handed_slot.is_none()
+                && !host.shows_none(index)
                 && let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index)
             {
                 let key = (std::ptr::from_ref(host) as usize, index);
@@ -3889,6 +3890,7 @@ impl State {
             let mut partly = None;
             let mut there = None;
             let mut placed_clamp: Option<(u64, u32)> = None;
+            let mut unclamp_after: Option<(u64, u32)> = None;
             let slot_handle = heap.handle(index);
             let slot_view = slot_handle.and_then(crate::descriptor::view);
             if let Some(View::Placed(false, resource, desc)) = &slot_view {
@@ -3915,10 +3917,20 @@ impl State {
                     }
                 }
                 if mapped < len {
-                    // Not shown before all its levels are there
-                    // ([`whole_levels_ms`]).
+                    // Not shown before all its levels are there ([`whole_levels_ms`]).
+                    // When coarse levels are already completely mapped and `partly_clamp`
+                    // can clamp the view to them, show the coarse mips immediately if
+                    // the slot is currently empty/grey instead of holding a grey stand-in
+                    // for 500 ms.
+                    let clamp_ready =
+                        crate::resource::partly_clamp() && crate::resource::has_whole_level(resource, first, mapped);
+                    let wait_cap = if clamp_ready {
+                        if host.shows_none(index) { 0 } else { whole_levels_ms().min(50) }
+                    } else {
+                        whole_levels_ms()
+                    };
                     let since = host.texture_slot_since(index).map_or(0, |(since, ..)| since);
-                    if !baking && waits_whole(mapped, len, since, crate::host::now_ms(), whole_levels_ms()) {
+                    if !baking && waits_whole(mapped, len, since, crate::host::now_ms(), wait_cap) {
                         WHOLE_WAITS.fetch_add(1, Ordering::Relaxed);
                         // (Soon again, whatever the looks before.)
                         host.texture_slot_later(index, write, frame, 4);
@@ -3935,23 +3947,30 @@ impl State {
                     partly = Some(mapped);
                     if crate::resource::partly_clamp() {
                         // Show the first level whose memory is all there: the
-                        // rest reads as black until it arrives.
+                        // rest reads as black until it arrives. Tightening the
+                        // clamp (or clamping a brand-new texture) happens before
+                        // showing; relaxing an existing clamp waits until the
+                        // newly arrived levels have been uploaded.
                         let whole = crate::resource::first_whole_level(resource, first, mapped);
-                        placed_clamp = Some((address, whole));
-                        if let Some(texture) = crate::resource::placed_known(address, resource)
-                            && crate::resource::show_whole_from(texture, whole)
-                        {
-                            crate::descriptor::host::levels_changed(address);
+                        match crate::resource::placed_known(address, resource) {
+                            Some(texture) if crate::resource::partly_shown(texture) > whole => {
+                                unclamp_after = Some((address, whole));
+                            }
+                            known => {
+                                placed_clamp = Some((address, whole));
+                                if let Some(texture) = known
+                                    && crate::resource::show_whole_from(texture, whole)
+                                {
+                                    crate::descriptor::host::levels_changed(address);
+                                }
+                            }
                         }
                     }
                 } else {
-                    placed_clamp = Some((address, 0));
-                    if let Some(texture) = crate::resource::placed_known(address, resource)
-                        && crate::resource::show_whole_from(texture, 0)
-                    {
-                        // Whole again: remake slots so views show all levels.
-                        crate::descriptor::host::levels_changed(address);
-                    }
+                    // Defer unclamping (`show_whole_from(..., 0)`) until after
+                    // the newly arrived top levels finish uploading on the GPU,
+                    // preventing 1-frame black/corrupt flashes of unuploaded mip 0.
+                    unclamp_after = Some((address, 0));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4094,19 +4113,43 @@ impl State {
             if same {
                 // Its bytes are in, or on the way there in a list before:
                 // shown after a list of ours, which the pass beside the lists
-                // has not.
-                let after_list =
-                    late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource);
+                // has not. Also defer if the copy's upload has not landed on
+                // the GPU yet (prevents mirroring in-flight/recycled VRAM).
+                let landed = crate::resource::copy_landed(resource);
+                let after_list = !landed
+                    || (late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource));
                 if after_list && list.is_none() {
                     hand_back(true, again_in == 1);
                     continue;
                 }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                if placed.is_some()
+                    && let Some((address, whole)) = unclamp_after
+                    && crate::resource::partly_shown(resource) > whole
+                {
+                    if after_list {
+                        if let Some(list) = list {
+                            let raw = resource as usize;
+                            list.defer_host(move || {
+                                crate::descriptor::host::levels_unclamp_after(raw, address, whole);
+                            });
+                        }
+                    } else if crate::resource::show_whole_from(resource, whole) {
+                        crate::descriptor::host::levels_changed(address);
+                    }
+                }
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    if after_list {
+                        if let Some(list) = list {
+                            host.texture_slot_flip(list, index, handle);
+                        }
+                    } else {
+                        let _ = host.mirror(index, handle, true);
+                    }
                 }
                 if after_list {
-                    if let Some(handle) = heap.handle(index)
+                    if !shows_other
+                        && let Some(handle) = heap.handle(index)
                         && let Some(list) = list
                     {
                         host.texture_slot_show_after(list, index, handle);
@@ -4154,6 +4197,17 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
+                if placed.is_some()
+                    && let Some((address, whole)) = unclamp_after
+                    && crate::resource::partly_shown(resource) > whole
+                {
+                    let raw = resource as usize;
+                    job.then(move || {
+                        if crate::resource::show_whole_from(raw as This, whole) {
+                            crate::descriptor::host::levels_changed(address);
+                        }
+                    });
+                }
                 if let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
                     AHEAD_SLOTS.fetch_add(1, Ordering::Relaxed);
@@ -4203,6 +4257,17 @@ impl State {
             }
             // (Without a list here only an upload ahead, which shows the slot
             // itself: neither of these.)
+            if placed.is_some()
+                && ahead.is_none()
+                && let Some((address, whole)) = unclamp_after
+                && crate::resource::partly_shown(resource) > whole
+                && let Some(list) = list
+            {
+                let raw = resource as usize;
+                list.defer_host(move || {
+                    crate::descriptor::host::levels_unclamp_after(raw, address, whole);
+                });
+            }
             if shows_other
                 && let Some(handle) = heap.handle(index)
                 && let Some(list) = list
@@ -4447,7 +4512,15 @@ impl State {
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && (crate::ambient::on()
+                || (crate::ambient::glass_debug() > 0
+                    && matches!(
+                        role,
+                        crate::ambient::Role::Reflect(crate::ambient::ReflectKind {
+                            target: crate::ambient::ReflectTarget::Glass,
+                            ..
+                        }) | crate::ambient::Role::UpscaleAlpha
+                    )))
             && self.ambient(list, p, role, [x, y, z])
         {
             self.host_pipeline = 0;
@@ -4491,7 +4564,8 @@ impl State {
             LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,
             PROBE_RAY_RAD, PROBE_RAYDIRS, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH, RAYMISS_META,
             RAYMISS_OUT, ROUGH_SPEC, ROUGH_SPEC_CB, ReflectKind, ReflectTarget, Role, SECONDARY_F32, SECONDARY_U32,
-            SKY_PROBE, STENCIL, VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE, VIEW_SECONDARY, Views,
+            SKY_PROBE, STENCIL, UPSCALE_ALPHA_OUT, VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE,
+            VIEW_SECONDARY, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -4739,6 +4813,32 @@ impl State {
                     flags: 0,
                 });
             }
+            Role::UpscaleAlpha => {
+                if crate::ambient::glass_debug() != 3 {
+                    return false;
+                }
+                let Some((out_d, out_h)) = entry(ResourceType::Uav, UPSCALE_ALPHA_OUT)
+                    .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width > 0 && d.Height > 0)
+                else {
+                    once!("no output UAV after CS_UpscaleAlpha");
+                    return false;
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: out_h,
+                    depth: out_h,
+                    aux0: None,
+                    aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
+                    format: out_d.Format.0 as u32,
+                    size: [out_d.Width as u32, out_d.Height],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                    flags: 0,
+                });
+            }
             _ => {}
         }
         let image = match role {
@@ -4755,7 +4855,8 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle => unreachable!(),
+            | Role::Particle
+            | Role::UpscaleAlpha => unreachable!(),
         };
         let depth = match role {
             Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
@@ -4766,7 +4867,8 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle => unreachable!(),
+            | Role::Particle
+            | Role::UpscaleAlpha => unreachable!(),
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4847,7 +4949,7 @@ impl State {
             stencil,
             normal,
             aux_uav: rough_spec,
-            format: of.Format.0 as u32,
+            format: if is_glass { seen.Format.0 as u32 } else { of.Format.0 as u32 },
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             probe: None,
@@ -7008,7 +7110,15 @@ impl State {
             self.buffers_written();
             // The reflections' resolve runs indirectly (`crate::ambient`).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && crate::ambient::on()
+                && (crate::ambient::on()
+                    || (crate::ambient::glass_debug() > 0
+                        && matches!(
+                            role,
+                            crate::ambient::Role::Reflect(crate::ambient::ReflectKind {
+                                target: crate::ambient::ReflectTarget::Glass,
+                                ..
+                            }) | crate::ambient::Role::UpscaleAlpha
+                        )))
                 && self.ambient(list, p, role, [0, 0, 0])
             {
                 self.host_pipeline = 0;

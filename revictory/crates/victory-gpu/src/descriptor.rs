@@ -982,7 +982,7 @@ pub(crate) fn view_text(handle: u64) -> String {
 
 /// The address of that heap.
 #[cfg(windows)]
-fn view_heap_at() -> Option<usize> {
+pub(crate) fn view_heap_at() -> Option<usize> {
     let heaps = SHADER_HEAPS.try_read().ok()?;
     heaps
         .iter()

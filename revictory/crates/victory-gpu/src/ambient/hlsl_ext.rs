@@ -2078,4 +2078,37 @@ void collide_particles(uint3 at : SV_DispatchThreadID) {
     particle_state.Store(off + 76u, flags);
 }
 #endif
+
+#ifdef GLASS_DEBUG_U32
+Texture2D<uint4> t58_tex : register(t0);
+RWTexture2D<uint> out_u32 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void glass_debug_u32(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    if (extra_u == 1u) {
+        out_u32[at.xy] = pack(float3(3.0, 0.0, 3.0));
+        return;
+    }
+    uint dw, dh;
+    t58_tex.GetDimensions(dw, dh);
+    int2 dsize = int2(max(dw, 1u), max(dh, 1u));
+    int2 dp = clamp(int2((float2(at.xy) + 0.5) * float2(dsize) / float2(width, height)), int2(0, 0), dsize - 1);
+    uint2 g = t58_tex.Load(int3(dp, 0)).xy;
+    bool hit = (g.x != 0u || g.y != 0u);
+    out_u32[at.xy] = pack(hit ? float3(0.0, 3.0, 0.0) : float3(3.0, 0.0, 0.0));
+}
+#endif
+
+#ifdef GLASS_DEBUG_F4
+RWTexture2D<float4> out_f4 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void glass_debug_f4(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    out_f4[at.xy] = float4(0.0, 3.0, 3.0, 1.0);
+}
+#endif
 "#;

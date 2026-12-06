@@ -898,6 +898,26 @@ fn a_slot_shows_on_what_can_stand_for_its_new_texture() {
     for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
         assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
     }
+    // `DXGI_FORMAT_UNKNOWN` (0) inherits the resource's format (`resource[8]`):
+    // a BC5 normal map (83) and a BC7 albedo (98) must NOT match as `Kin::Sized`
+    // or share the same `view_shape`.
+    let mut bc5 = twice;
+    bc5[8] = 83;
+    let bc7_inherit = view(texture, 0, 4, 0x1000_0000);
+    let bc5_inherit = view(bc5, 0, 4, 0x2000_0000);
+    assert_eq!(kin(&bc7_inherit, &bc5_inherit), Kin::Other);
+    assert_ne!(view_shape(&bc7_inherit), view_shape(&bc5_inherit));
+    assert!(!keeps_shown(Kin::Sized));
+}
+
+#[test]
+fn texture_queue_reserves_fresh_slots_under_again_backlog() {
+    let again: Vec<(u64, u32, u64)> = (0..100).map(|i| (0, i, i as u64)).collect();
+    let fresh: Vec<(u64, u32, u64)> = (100..120).map(|i| (0, i, i as u64)).collect();
+    let picked = TextureQueue::in_order([again, fresh], 16);
+    assert_eq!(picked.len(), 16);
+    let fresh_count = picked.iter().filter(|&&(idx, _)| idx >= 100).count();
+    assert_eq!(fresh_count, 8, "fresh textures must get at least half of max under an again backlog");
 }
 
 /// A constant buffer view larger than the host takes is cut to what it

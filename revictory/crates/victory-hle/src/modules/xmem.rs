@@ -1278,6 +1278,9 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
+        for p in slice.index..slice.index + n {
+            slice.section.committed[p / 64].fetch_or(1 << (p % 64), std::sync::atomic::Ordering::AcqRel);
+        }
         Some(view)
     }
 
@@ -1541,8 +1544,13 @@ pub(crate) fn streamed(at: usize, len: usize) -> bool {
 }
 
 /// [`soft::coming_into`], for DirectStorage's page lists.
-pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
+pub(crate) fn coming_into(pages: &[usize], offset: usize, len: usize) -> soft::ComingGuard {
     soft::coming_into(pages, offset, len)
+}
+
+/// [`soft::coming_for_address`], for DirectStorage's address destinations.
+pub(crate) fn coming_for_address(at: usize, len: usize) -> soft::ComingGuard {
+    soft::coming_for_address(at, len)
 }
 
 /// [`soft::behind`], for a destination of DirectStorage's.
@@ -1653,13 +1661,18 @@ const fn lean() -> bool {
 /// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
 /// left as the title set it).
 pub(crate) fn lift_thread() {
+    static LIFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*LIFT.get_or_init(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_IDLE,
     };
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -2..0) {
+        let prio = GetThreadPriority(thread);
+        if prio == THREAD_PRIORITY_IDLE || matches!(prio, -2..0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
@@ -1774,6 +1787,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    lift_thread();
     // The table of streamed pages off: the maps of 11:55 (docs/streaming-paths.md).
     if legacy::on() {
         return legacy::map_physical_pages(address, n, pages);

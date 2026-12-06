@@ -6315,6 +6315,7 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
+            crate::descriptor::host::flip_now();
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -6817,6 +6818,7 @@ impl Host {
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
+                crate::descriptor::host::flip_now();
             }
             line().landed.extend(landed);
         }
@@ -7767,6 +7769,7 @@ impl Host {
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
+        crate::descriptor::host::flip_now();
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -8839,6 +8842,18 @@ impl HostList {
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
+        if crate::pool::take_alias_flush() {
+            aliasing.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            });
+        }
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut copying: ByCopy<u32> = ByCopy::default();
@@ -8949,7 +8964,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && planned_uploads.is_empty() {
+        if aliasing.is_empty() && barriers.is_empty() && syncs.is_empty() && planned_uploads.is_empty() {
             return None;
         }
         Some(PreludePlan {

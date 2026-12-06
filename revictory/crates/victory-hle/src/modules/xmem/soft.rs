@@ -906,6 +906,7 @@ fn hooks() {
 /// the table, in order, in the call; `None` if a range is not on whole
 /// pages (done as before then).
 pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
+    super::lift_thread();
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
         .flat_map(|&(to, from, len)| {
@@ -1421,29 +1422,135 @@ impl Behind {
     }
 }
 
-/// The addresses `slices` show at (from `within` on, `len` bytes) marked as
-/// memory bytes come into ([`victory_gpu::title_memory_coming`]), for as long
-/// as what is returned lives; nothing without [`victory_gpu::soft_told`].
-fn coming(slices: &[Option<Slice>], within: usize, len: usize) -> Option<victory_gpu::Coming> {
-    if !victory_gpu::soft_told() {
-        return None;
+/// Active physical slices currently being written by DirectStorage (`(section_handle, slice_index)`).
+/// Tracked by physical slice identity so even if the title maps a physical page into
+/// a texture's virtual address *while* `dstorage::into_pages` is mid-decompression,
+/// soft-table reads immediately detect the in-flight write and abort instead of
+/// detiling half-written BC7/BC4/BC5 blocks.
+static COMING_SLICES_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COMING_SLICES_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMING_SLICES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), u32>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct ComingGuard {
+    _gpu: Option<victory_gpu::Coming>,
+    slices: Vec<(usize, usize)>,
+}
+
+impl Drop for ComingGuard {
+    fn drop(&mut self) {
+        if self.slices.is_empty() {
+            return;
+        }
+        let mut active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.slices {
+            if let Some(n) = active.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    active.remove(key);
+                    COMING_SLICES_ACTIVE.fetch_sub(1, Ordering::Release);
+                }
+            }
+        }
     }
-    let began = std::time::Instant::now();
-    let coming = victory_gpu::title_memory_coming(&super::shown_of(slices, within, len));
-    count(30, began.elapsed().as_nanos() as u64);
-    Some(coming)
+}
+
+fn guard_slices(slices: &[Option<Slice>]) -> Vec<(usize, usize)> {
+    let keys: Vec<(usize, usize)> = slices
+        .iter()
+        .flatten()
+        .map(|s| (s.section.handle as usize, s.index))
+        .collect();
+    if !keys.is_empty() {
+        let mut active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+        for &key in &keys {
+            let entry = active.entry(key).or_insert(0);
+            if *entry == 0 {
+                COMING_SLICES_ACTIVE.fetch_add(1, Ordering::Release);
+            }
+            *entry += 1;
+        }
+        COMING_SLICES_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+    keys
+}
+
+#[inline]
+fn slice_coming(section_handle: usize, index: usize) -> bool {
+    if COMING_SLICES_ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    COMING_SLICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(section_handle, index))
+}
+
+/// The addresses `slices` show at (from `within` on, `len` bytes) marked as
+/// memory bytes come into ([`victory_gpu::title_memory_coming`]), plus physical
+/// slice tracking so late virtual mappings cannot read half-written data.
+fn coming(slices: &[Option<Slice>], within: usize, len: usize) -> ComingGuard {
+    let keys = guard_slices(slices);
+    let gpu = if victory_gpu::soft_told() {
+        let began = std::time::Instant::now();
+        let c = victory_gpu::title_memory_coming(&super::shown_of(slices, within, len));
+        count(30, began.elapsed().as_nanos() as u64);
+        Some(c)
+    } else {
+        None
+    };
+    ComingGuard { _gpu: gpu, slices: keys }
 }
 
 /// [`coming`], of a page list's bytes.
-/// Nothing with the table off: the streaming path of 11:55 told nothing so.
-pub(super) fn coming_into(pages: &[usize], offset: usize, len: usize) -> Option<victory_gpu::Coming> {
-    if level() == 0 || !victory_gpu::soft_told() {
-        return None;
+/// Tracks physical slices even before virtual mappings exist in `SHOWN`.
+pub(super) fn coming_into(pages: &[usize], offset: usize, len: usize) -> ComingGuard {
+    let slices: Vec<Option<Slice>> = offset
+        .checked_add(len)
+        .and_then(|end| pages.get(offset / PAGE..end.div_ceil(PAGE)))
+        .map(|touched| {
+            let table = super::page_table();
+            touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+        })
+        .unwrap_or_default();
+    let keys = guard_slices(&slices);
+    let gpu = if level() != 0 && victory_gpu::soft_told() {
+        let began = std::time::Instant::now();
+        let c = victory_gpu::title_memory_coming(&super::shown_of(&slices, offset % PAGE, len));
+        count(30, began.elapsed().as_nanos() as u64);
+        Some(c)
+    } else {
+        None
+    };
+    ComingGuard { _gpu: gpu, slices: keys }
+}
+
+/// Marks `[at, at + len)` and any soft-table aliases sharing its physical slices
+/// as incoming so concurrent texture detiling cannot read half-written blocks.
+pub(super) fn coming_for_address(at: usize, len: usize) -> ComingGuard {
+    if len == 0 {
+        return ComingGuard { _gpu: None, slices: Vec::new() };
     }
-    let began = std::time::Instant::now();
-    let coming = victory_gpu::title_memory_coming(&super::shown_at(pages, offset, len));
-    count(30, began.elapsed().as_nanos() as u64);
-    Some(coming)
+    let mut ranges = vec![(at, len)];
+    let mut slices = Vec::new();
+    if ANY.load(Ordering::Acquire)
+        && let Some(end) = at.checked_add(len)
+    {
+        let first = at - at % PAGE;
+        let table = table();
+        for page in (first..end).step_by(PAGE) {
+            if let Some(entry) = table.get(&page) {
+                slices.push(Some(entry.slice.clone()));
+            }
+        }
+        drop(table);
+        if !slices.is_empty() {
+            ranges.extend(super::shown_of(&slices, at - first, len));
+        }
+    }
+    let keys = guard_slices(&slices);
+    let gpu = Some(victory_gpu::title_memory_coming(&ranges));
+    ComingGuard { _gpu: gpu, slices: keys }
 }
 
 /// All of `[at, at + n * PAGE)` has been told ([`victory_gpu::soft_told`]).
@@ -1761,10 +1868,14 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             }
         });
     }
-    if let Some((_section, _index, window_at)) = &cached
+    if let Some((section, index, window_at)) = &cached
         && *window_at != 0
     {
-        // SAFETY: `_section` keeps the permanent section window alive and
+        if !write && slice_coming(section.handle as usize, *index) {
+            victory_gpu::title_memory_coming_raced(title, len);
+            return false;
+        }
+        // SAFETY: `section` keeps the permanent section window alive and
         // `window_at` came from `Section::window(index, 1)` (committed,
         // `within + len <= PAGE`).
         unsafe {
@@ -1774,6 +1885,12 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             } else {
                 std::ptr::copy_nonoverlapping(at, host, len);
             }
+        }
+        if !write
+            && (TABLE_EPOCH.load(Ordering::Acquire) != epoch || slice_coming(section.handle as usize, *index))
+        {
+            victory_gpu::title_memory_coming_raced(title, len);
+            return false;
         }
         return true;
     }
@@ -1790,6 +1907,10 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             (slice, (e & 1 == 0).then_some(e))
         }
     };
+    if !write && slice_coming(slice.section.handle as usize, slice.index) {
+        victory_gpu::title_memory_coming_raced(title, len);
+        return false;
+    }
     let committed = super::on_wine()
         || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64)
             & 1
@@ -1804,6 +1925,12 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         count(12, 1);
         // SAFETY: the caller's `len` writable bytes.
         unsafe { host.write_bytes(0, len) };
+        if let Some(e) = cache_epoch
+            && TABLE_EPOCH.load(Ordering::Acquire) != e
+        {
+            victory_gpu::title_memory_coming_raced(title, len);
+            return false;
+        }
         return true;
     }
     let copy = |at: *mut u8| {
@@ -1828,6 +1955,13 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             Some(mut view) => copy(view.bytes().as_mut_ptr()),
             None => return false,
         },
+    }
+    if !write
+        && (cache_epoch.is_some_and(|e| TABLE_EPOCH.load(Ordering::Acquire) != e)
+            || slice_coming(slice.section.handle as usize, slice.index))
+    {
+        victory_gpu::title_memory_coming_raced(title, len);
+        return false;
     }
     true
 }
@@ -1865,106 +1999,155 @@ fn read_write_run_with(
     let first_page = title - title % PAGE;
     let last_page = (end - 1) - (end - 1) % PAGE;
     let on_wine = super::on_wine();
-    let mut zero_pages = 0u64;
-    let mut handled = 0usize;
+    for _attempt in 0..3 {
+        sections.clear();
+        ops.clear();
+        let mut zero_pages = 0u64;
+        let mut handled = 0usize;
+        let mut coming_hit = false;
+        let mut read_keys: Vec<(usize, usize)> = Vec::new();
+        let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
+        let epoch;
 
-    {
-        let table = table();
-        let mut expected_page = first_page;
-        for (&page, entry) in table.range(first_page..=last_page) {
-            if page != expected_page {
-                break;
-            }
-            let cur_addr = title + handled;
-            let within = cur_addr - page;
-            let bytes = (page + PAGE).min(end) - cur_addr;
-            let slice = &entry.slice;
-            let committed = on_wine
-                || slice.section.committed[slice.index / 64].load(Ordering::Acquire)
-                    >> (slice.index % 64)
-                    & 1
-                    != 0;
-            if !write && !committed {
-                zero_pages += 1;
-                match ops.last_mut() {
-                    Some(RunOp::Zero { dst_off, bytes: prev }) if *dst_off + *prev == handled => {
-                        *prev += bytes;
-                    }
-                    _ => ops.push(RunOp::Zero { dst_off: handled, bytes }),
-                }
-            } else if let Some(at) = slice.section.window(slice.index, 1) {
-                if !sections
-                    .last()
-                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &slice.section))
-                {
-                    sections.push(slice.section.clone());
-                }
-                let src = at + within;
-                match ops.last_mut() {
-                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
-                        if *psrc + *prev == src && *dst_off + *prev == handled =>
-                    {
-                        *prev += bytes;
-                    }
-                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
-                }
-            } else {
-                ops.push(RunOp::MapFallback {
-                    slice: slice.clone(),
-                    within,
-                    dst_off: handled,
-                    bytes,
-                });
-            }
-            handled += bytes;
-            expected_page = match expected_page.checked_add(PAGE) {
-                Some(p) => p,
-                None => break,
-            };
-        }
-    }
-
-    if zero_pages > 0 {
-        count(12, zero_pages);
-    }
-
-    let mut result = handled;
-    for op in ops.drain(..) {
-        match op {
-            RunOp::Zero { dst_off, bytes } => {
-                // SAFETY: `dst_off + bytes <= len`; caller guarantees `host` is writable.
-                unsafe { host.add(dst_off).write_bytes(0, bytes) };
-            }
-            RunOp::Copy { src, dst_off, bytes } => {
-                // SAFETY: `sections` keeps each section's permanent window alive for the copy.
-                unsafe {
-                    if write {
-                        std::ptr::copy_nonoverlapping(host.add(dst_off), src as *mut u8, bytes);
-                    } else {
-                        std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
-                    }
-                }
-            }
-            RunOp::MapFallback { slice, within, dst_off, bytes } => {
-                let Some(mut view) = super::View::map(&slice, 1) else {
-                    result = dst_off;
+        {
+            let table = table();
+            epoch = TABLE_EPOCH.load(Ordering::Acquire);
+            let check_coming = !write && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
+            let coming_guard = check_coming.then(|| COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut expected_page = first_page;
+            for (&page, entry) in table.range(first_page..=last_page) {
+                if page != expected_page {
                     break;
+                }
+                let cur_addr = title + handled;
+                let within = cur_addr - page;
+                let bytes = (page + PAGE).min(end) - cur_addr;
+                let slice = &entry.slice;
+                let slice_key = (slice.section.handle as usize, slice.index);
+                if let Some(active) = &coming_guard
+                    && active.contains_key(&slice_key)
+                {
+                    coming_hit = true;
+                    break;
+                }
+                if !write {
+                    read_keys.push(slice_key);
+                }
+                let committed = on_wine
+                    || slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                        >> (slice.index % 64)
+                        & 1
+                        != 0;
+                if !write && !committed {
+                    zero_pages += 1;
+                    match ops.last_mut() {
+                        Some(RunOp::Zero { dst_off, bytes: prev }) if *dst_off + *prev == handled => {
+                            *prev += bytes;
+                        }
+                        _ => ops.push(RunOp::Zero { dst_off: handled, bytes }),
+                    }
+                } else if let Some(at) = slice.section.window(slice.index, 1) {
+                    if !sections
+                        .last()
+                        .is_some_and(|s| std::sync::Arc::ptr_eq(s, &slice.section))
+                    {
+                        sections.push(slice.section.clone());
+                    }
+                    let src = at + within;
+                    match ops.last_mut() {
+                        Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
+                            if *psrc + *prev == src && *dst_off + *prev == handled =>
+                        {
+                            *prev += bytes;
+                        }
+                        _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                    }
+                } else {
+                    ops.push(RunOp::MapFallback {
+                        slice: slice.clone(),
+                        within,
+                        dst_off: handled,
+                        bytes,
+                    });
+                }
+                handled += bytes;
+                expected_page = match expected_page.checked_add(PAGE) {
+                    Some(p) => p,
+                    None => break,
                 };
-                // SAFETY: `view` is a live single-page mapping; `within + bytes <= PAGE`.
-                unsafe {
-                    let at = view.bytes().as_mut_ptr().add(within);
-                    if write {
-                        std::ptr::copy_nonoverlapping(host.add(dst_off), at, bytes);
-                    } else {
-                        std::ptr::copy_nonoverlapping(at, host.add(dst_off), bytes);
+            }
+        }
+
+        if coming_hit {
+            ops.clear();
+            sections.clear();
+            victory_gpu::title_memory_coming_raced(title, len);
+            return 0;
+        }
+
+        if zero_pages > 0 {
+            count(12, zero_pages);
+        }
+
+        let mut result = handled;
+        for op in ops.drain(..) {
+            match op {
+                RunOp::Zero { dst_off, bytes } => {
+                    // SAFETY: `dst_off + bytes <= len`; caller guarantees `host` is writable.
+                    unsafe { host.add(dst_off).write_bytes(0, bytes) };
+                }
+                RunOp::Copy { src, dst_off, bytes } => {
+                    // SAFETY: `sections` keeps each section's permanent window alive for the copy.
+                    unsafe {
+                        if write {
+                            std::ptr::copy_nonoverlapping(host.add(dst_off), src as *mut u8, bytes);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
+                        }
+                    }
+                }
+                RunOp::MapFallback { slice, within, dst_off, bytes } => {
+                    let Some(mut view) = super::View::map(&slice, 1) else {
+                        result = dst_off;
+                        break;
+                    };
+                    // SAFETY: `view` is a live single-page mapping; `within + bytes <= PAGE`.
+                    unsafe {
+                        let at = view.bytes().as_mut_ptr().add(within);
+                        if write {
+                            std::ptr::copy_nonoverlapping(host.add(dst_off), at, bytes);
+                        } else {
+                            std::ptr::copy_nonoverlapping(at, host.add(dst_off), bytes);
+                        }
                     }
                 }
             }
         }
+        ops.clear();
+        sections.clear();
+        if write || result == 0 {
+            return result;
+        }
+        // Re-validate TABLE_EPOCH and COMING_SLICES after copying: if
+        // CopyPageMappingsBatchX, scatter_aside, or a DirectStorage write
+        // raced mid-copy, retry/abort so we never stitch 64 KiB macro-tiles
+        // from two different textures or half-written BC blocks.
+        let raced_coming = COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
+            && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
+            && {
+                let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+                read_keys.iter().any(|k| active.contains_key(k))
+            };
+        if raced_coming {
+            victory_gpu::title_memory_coming_raced(title, len);
+            return 0;
+        }
+        if TABLE_EPOCH.load(Ordering::Acquire) == epoch {
+            return result;
+        }
     }
-    ops.clear();
-    sections.clear();
-    result
+    victory_gpu::title_memory_coming_raced(title, len);
+    0
 }
 
 fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize {

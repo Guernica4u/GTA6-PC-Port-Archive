@@ -33,19 +33,19 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most (tightened from 16 MiB / 64 so
-/// newly streamed textures submit and flip out of the neutral grey stand-in
-/// promptly instead of waiting behind long single-threaded detiling batches).
-const BATCH: (u64, usize) = (4 << 20, 32);
+/// Bytes and textures of one submission at most: small batches keep copy-queue
+/// fence latency minimal (~0.2 ms) so newly streamed textures flip out of the
+/// neutral grey stand-in before the frame submits.
+const BATCH: (u64, usize) = (2 << 20, 16);
 
-/// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
+/// Whether it is on (`VICTORY_UPLOAD_AHEAD`; on by default, `0` turns it off).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_none_or(|v| v != "0"))
 }
 
 /// An upload on its way.
@@ -130,7 +130,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand
-            && s.first == s.level0
+            && s.first >= s.level0
             && !s.uploaded.load(Relaxed)
             && s.once.load(Relaxed)
             && matches!(*s.card.lock().unwrap_or_else(|e| e.into_inner()), super::Card::None)
@@ -182,11 +182,12 @@ pub(crate) fn wait_room(until: std::time::Instant) -> bool {
 }
 
 /// How long the submissions of a frame wait in all for uploads on their way,
-/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 2,000; 0: not at all, as
-/// before): [`land`].
+/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 6,000; 0: not at all): [`land`].
+/// Only blocks while copy-queue uploads are actively in flight; 2 ms timed out
+/// on ~30% of submissions during streaming bursts, leaving slots on grey.
 pub(crate) fn land_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
-    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000))
+    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6_000))
 }
 
 /// Since the start: submissions that waited ([`land`]), the microseconds, and
@@ -329,7 +330,13 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            let count = if crate::residency::limited_host_ram() { 2 } else { 4 };
+            let count = if crate::residency::limited_host_ram() {
+                2
+            } else if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
+                6
+            } else {
+                4
+            };
             for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;

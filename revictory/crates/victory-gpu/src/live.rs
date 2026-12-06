@@ -179,6 +179,12 @@ pub(crate) static REFLECT_LEVEL: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
 pub(crate) static REFLECT_GLASS: LiveF32 = LiveF32::new("VICTORY_REFLECT_GLASS", glass_reflect_at_start);
+/// Live diagnostic overlay for glass reflections (`VICTORY_GLASS_DEBUG`, 0=off,
+/// 1=solid magenta after TemporalResolveAlpha, 2=t58 mask green/red, 3=solid
+/// cyan after UpscaleAlpha).
+pub(crate) static GLASS_DEBUG: LiveF32 = LiveF32::new("VICTORY_GLASS_DEBUG", || {
+    env_f32("VICTORY_GLASS_DEBUG").filter(|v| (0.0..=3.0).contains(v)).unwrap_or(0.0)
+});
 /// The water reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_WATER`,
 /// on by default at 1; `0` or `off`: off; shares limit/floor/sky-lit test with
 /// opaque).
@@ -950,6 +956,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Glass reflections",
             description: "Bounds reflections in glass indoors (windows, windscreens, bottles) using the same estimate and sky-lit test as opaque reflections. 0 keeps the title's.",
             kind: number(&REFLECT_GLASS, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Glass stripe debug",
+            description: "Diagnostic overlay for glass stripes (0=off, 1=solid magenta after TemporalResolveAlpha, 2=t58 prepass mask green/red, 3=solid cyan after UpscaleAlpha). Works with RT on or off.",
+            kind: number(&GLASS_DEBUG, 0.0, 3.0, 0, ""),
             apply: None,
         },
         Entry {

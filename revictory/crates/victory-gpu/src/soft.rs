@@ -698,9 +698,14 @@ static COMING_BITS: Bits = Bits::new();
 /// texture readers can detect a DirectStorage write that started and finished
 /// during a read without taking a lock on the common path.
 static COMING_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Capacity of [`COMING_RECENT`] (power of two). Under heavy DirectStorage
+/// bursts (>3,000 requests/s) a 64-entry ring overflowed within ~20 ms and
+/// caused spurious `coming_since()` aborts on unrelated textures.
+const COMING_RECENT_LEN: usize = 1024;
+const COMING_RECENT_MASK: usize = COMING_RECENT_LEN - 1;
 /// Recent `(first_page, last_page, seq)` spans started by [`title_memory_coming`].
-static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); 64], usize)> =
-    std::sync::Mutex::new(([(0, 0, 0); 64], 0));
+static COMING_RECENT: std::sync::Mutex<([(usize, usize, u64); COMING_RECENT_LEN], usize)> =
+    std::sync::Mutex::new(([(0, 0, 0); COMING_RECENT_LEN], 0));
 
 /// Bytes are being written into title memory until this goes
 /// ([`title_memory_coming`]).
@@ -731,7 +736,7 @@ pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
         for &(first, last) in &ranges {
             let slot = recent.1;
             recent.0[slot] = (first, last, seq);
-            recent.1 = (slot + 1) & 63;
+            recent.1 = (slot + 1) & COMING_RECENT_MASK;
         }
     }
     Coming(ranges)
@@ -764,6 +769,22 @@ pub(crate) fn coming_seq() -> u64 {
     COMING_SEQ.load(Ordering::Acquire)
 }
 
+/// Records that a concurrent DirectStorage write or soft-table remap raced with
+/// a read of `[at, at + len)`, bumping [`COMING_SEQ`] so any in-progress
+/// `coming_since()` check aborts instead of detiling torn or half-written bytes.
+pub fn title_memory_coming_raced(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    let seq = COMING_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = recent.1;
+    recent.0[slot] = (first, last, seq);
+    recent.1 = (slot + 1) & COMING_RECENT_MASK;
+}
+
 /// Whether bytes are currently coming into `[start, end)` or began coming into
 /// any page of `[start, end)` after `before` ([`coming_seq`]).
 pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
@@ -775,7 +796,7 @@ pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
     if now == before {
         return false;
     }
-    if now.saturating_sub(before) > 64 {
+    if now.saturating_sub(before) > COMING_RECENT_LEN as u64 {
         return true;
     }
     let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1493,6 +1514,20 @@ mod preguarded_tests {
         assert!(!is_preguarded(base + 4 * PAGE, base + 8 * PAGE));
         drop(guard);
         assert!(!is_preguarded(base, base + PAGE));
+    }
+
+    #[test]
+    fn coming_ring_handles_high_concurrency_without_overflow() {
+        let mark = coming_seq();
+        let base = 0x20_0000_0000usize;
+        let unrelated = 0x30_0000_0000usize;
+        let mut guards = Vec::new();
+        for i in 0..200 {
+            guards.push(title_memory_coming(&[(base + i * PAGE, PAGE)]));
+        }
+        assert!(coming_since(base, base + PAGE, mark));
+        assert!(!coming_since(unrelated, unrelated + PAGE, mark));
+        drop(guards);
     }
 }
 

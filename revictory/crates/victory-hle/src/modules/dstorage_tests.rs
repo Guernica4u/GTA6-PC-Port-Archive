@@ -612,20 +612,60 @@ fn staging_bounds_compressed_bytes_in_flight() {
     l.lanes.insert(0, Lane::new(0, 64));
     read(&mut l, 0, ZLIB, 60);
     read(&mut l, 0, ZLIB, 60);
-    read(&mut l, 0, 0, 1000); // raw: straight to its destination
+    read(&mut l, 0, 0, 1000); // raw: straight to its destination (0 staging)
     l.submit(0, false);
     let first = l.start().unwrap();
+    // Raw read (0 staging) bypasses the blocked 60-byte compressed read in the same batch.
+    let raw = l.start().unwrap();
+    assert_eq!((first.staging, raw.staging), (60, 0));
+    // Now only the second 60-byte compressed read remains: 60 + 60 > 100.
     assert!(l.start().is_none(), "60 + 60 > 100");
     l.finish(&first, Ok(()));
+    l.finish(&raw, Ok(()));
     let second = l.start().unwrap();
-    let raw = l.start().unwrap();
-    assert_eq!((second.staging, raw.staging), (60, 0));
+    assert_eq!(second.staging, 60);
     // Alone, a request larger than the buffer still runs.
     read(&mut l, 0, ZLIB, 500);
     l.submit(0, false);
     assert!(l.start().is_none());
     l.finish(&second, Ok(()));
     assert!(l.start().is_some());
+}
+
+#[test]
+fn staging_bypass_stays_within_the_same_batch() {
+    let mut l = lanes(100);
+    l.lanes.insert(0, Lane::new(0, 64));
+    let array = status_array(2).cast::<Instance<StatusArray>>();
+    // Batch 0: two 60-byte ZLIB reads and a 30-byte ZLIB read.
+    read(&mut l, 0, ZLIB, 60);
+    read(&mut l, 0, ZLIB, 60);
+    read(&mut l, 0, ZLIB, 30);
+    status_in(&mut l, 0, array, 0);
+    // Batch 1: a tiny 10-byte ZLIB read behind status 0.
+    read(&mut l, 0, ZLIB, 10);
+    status_in(&mut l, 0, array, 1);
+    l.submit(0, false);
+
+    let first = l.start().unwrap();
+    assert_eq!(first.staging, 60);
+    // The 30-byte read in batch 0 fits (60 + 30 <= 100) and runs ahead of the blocked 60-byte read.
+    let small = l.start().unwrap();
+    assert_eq!(small.staging, 30);
+    // The 10-byte read in batch 1 would fit (90 + 10 <= 100) but MUST NOT cross status 0.
+    assert!(l.start().is_none());
+
+    l.finish(&first, Ok(()));
+    l.finish(&small, Ok(()));
+    assert_eq!(result(array.cast(), 0), E_PENDING);
+    let second = l.start().unwrap();
+    assert_eq!(second.staging, 60);
+    l.finish(&second, Ok(()));
+    assert_eq!(result(array.cast(), 0), S_OK);
+    let batch1 = l.start().unwrap();
+    assert_eq!(batch1.staging, 10);
+    l.finish(&batch1, Ok(()));
+    assert_eq!(result(array.cast(), 1), S_OK);
 }
 
 #[test]
