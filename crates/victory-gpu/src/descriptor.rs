@@ -534,7 +534,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -569,6 +569,42 @@ impl View {
     }
 }
 
+#[derive(Default)]
+struct ViewHasher(u64);
+
+impl ViewHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+}
+
+impl std::hash::Hasher for ViewHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.mix(u64::from_ne_bytes(c.try_into().unwrap()));
+        }
+        for &b in chunks.remainder() {
+            self.mix(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type ViewMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<ViewHasher>>;
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the
@@ -593,13 +629,13 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: ViewMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: ViewMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -608,11 +644,11 @@ struct Views {
 /// or shape) and a released resource take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    by_resource: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -641,6 +677,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
+#[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -727,6 +764,13 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Whether canonical record `key` is an inline `PLACED` view at `address`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_placed_key_at(key: u64, address: u64) -> bool {
+    let kind = ((key >> 32) as u32) >> KIND_SHIFT;
+    kind == PLACED && (key & ((1u64 << PLACED_ADDRESS_BITS) - 1)) == address
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -800,7 +844,6 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     match &view {
         View::Constant(address, size) => {
             #[cfg(windows)]
@@ -812,7 +855,8 @@ fn words_for(view: View) -> [u32; 2] {
             #[cfg(windows)]
             crate::um::cpu_pointer(*address, u64::from(*size), "inline constant descriptor");
             if let Some(words) = constant_words(*address, *size) {
-                NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
         }
@@ -832,15 +876,20 @@ fn words_for(view: View) -> [u32; 2] {
             }
             if address >> PLACED_ADDRESS_BITS == 0 {
                 // Nearly every placed view has a shape seen before.
-                let known =
-                    shape_seen(&shape).or_else(|| views_read().shape_index.get(&shape).copied());
-                let number = known.or_else(|| views_write().shape(shape));
-                if let Some(number) = number {
-                    shape_see(&shape, number);
-                }
-                let shape = number;
+                let shape = match shape_seen(&shape) {
+                    Some(number) => Some(number),
+                    None => {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            shape_see(&shape, number);
+                        }
+                        number
+                    }
+                };
                 if let Some(shape) = shape {
-                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return placed_words(shape, address);
                 }
             }
@@ -901,7 +950,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes likewise); then the entries that are constant
+/// a hash table bucket; the shapes likewise); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -986,6 +1035,64 @@ pub(crate) fn texture_made(resource: usize) {
         .push(resource);
 }
 
+/// Pending descriptor refreshes/invalidations drained in [`make_waiting`]
+/// before submission when no `HostHeap` slot lock is held.
+#[cfg(any(windows, test))]
+static REPLACED_TEXTURES: std::sync::Mutex<Vec<(usize, u64, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Queues a descriptor rebuild (`remake == true`) or invalidation
+/// (`remake == false`) to run in [`make_waiting`] before submission when no
+/// descriptor slot lock is held.
+#[cfg(any(windows, test))]
+pub(crate) fn queue_texture_replaced(resource: usize, start: u64, remake: bool) {
+    let mut pending = REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = pending.iter_mut().find(|entry| entry.0 == resource) {
+        existing.1 = start;
+        existing.2 = remake;
+    } else {
+        pending.push((resource, start, remake));
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn take_replaced_textures() -> Vec<(usize, u64, bool)> {
+    std::mem::take(&mut *REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+pub(crate) static REPLACED_TEXTURES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Refreshes (`remake == true`) or invalidates (`remake == false`) every
+/// already-mirrored host descriptor slot for `resource` (canonical object
+/// views and placed views at `start`) after its host allocation changed.
+///
+/// Callers must NOT hold `resource`'s `made` lock or any `HostHeap` slot lock.
+#[cfg(windows)]
+fn texture_replaced(resource: usize, start: u64, remake: bool) {
+    let entries: Vec<(u32, u32)> = {
+        let views = views_read();
+        views
+            .by_resource
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| {
+                let (view, generation) = &views.list[i as usize];
+                (views.index.get(view) == Some(&i) && view.resources().contains(&resource))
+                    .then_some((i, *generation))
+            })
+            .collect()
+    };
+    crate::records::refresh_texture(&entries, start, remake);
+    if start != 0 {
+        crate::descriptor::host::moved(vec![start]);
+    }
+    if remake {
+        texture_made(resource);
+    }
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 #[cfg(windows)]
@@ -1016,6 +1123,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    for (resource, start, remake) in take_replaced_textures() {
+        texture_replaced(resource, start, remake);
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -1188,10 +1298,16 @@ pub(crate) fn view_of(i: u32, generation: u32) -> Option<View> {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+        REPLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| entry.0 != resource);
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1813,16 +1929,20 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = 0x7777_0000usize as This;
+        // A real resource: on Windows a record reads its description (a
+        // made-up address faults there).
+        let resource = crate::resource::test_buffer(64);
+        let at = resource as usize;
         create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
-        forget(0x7777_0000);
+        assert_eq!(view(a), Some(View::Shader(at, None)));
+        forget(at);
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
-        assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(b), Some(View::Shader(at, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource), 0);
     }
 
     /// The title places its shader-visible heap in its own memory
@@ -1854,5 +1974,34 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn placed_key_matches_only_inline_placed_records_at_address() {
+        let addr = 0x12_3456_7800u64;
+        let [lo, hi] = placed_words(7, addr);
+        let placed_key = u64::from(hi) << 32 | u64::from(lo);
+        assert!(is_placed_key_at(placed_key, addr));
+        assert!(!is_placed_key_at(placed_key, addr + 0x100));
+
+        let [clo, chi] = constant_words(addr, 256).unwrap();
+        let const_key = u64::from(chi) << 32 | u64::from(clo);
+        assert!(!is_placed_key_at(const_key, addr));
+        let table_key = u64::from(1u32) << 32 | u64::from(lo);
+        assert!(!is_placed_key_at(table_key, addr));
+    }
+
+    #[test]
+    fn queued_texture_replacements_coalesce_and_drain() {
+        let _guard = REPLACED_TEXTURES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = take_replaced_textures();
+        queue_texture_replaced(0x1000, 0xA000, false);
+        queue_texture_replaced(0x2000, 0xB000, true);
+        queue_texture_replaced(0x1000, 0xA000, true);
+        let drained = take_replaced_textures();
+        assert_eq!(drained, vec![(0x1000, 0xA000, true), (0x2000, 0xB000, true)]);
+        assert!(take_replaced_textures().is_empty());
     }
 }
