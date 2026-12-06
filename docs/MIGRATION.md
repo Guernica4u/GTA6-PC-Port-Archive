@@ -26,11 +26,15 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
 
 ## 2. Port: ReVictory's front end and tooling (independent of the GPU core)
 
-- [ ] **Launcher** (`apps/victory/src/launcher*`, Win32 GUI): tabs, save profiles, presets, GPU
-      detection, Agility SDK check, page-file helper, single instance, clear caches, button prompts,
-      progress jobs, log rotation. Its settings must map to larp's environment (`LARP_*`) and
-      `options.ini` instead of `VICTORY_*`. larp has its own `.cmd` launchers and `configure.cmd`; the GUI
-      replaces neither, it sits beside them.
+- [~] **Launcher** (`apps/revictory`, `revictory.exe`, beside `larp.exe`): ported with the same window,
+      tabs and look; builds, clippy-clean, its tests pass. Play starts `larp.exe run <game> --execute`
+      with larp's switches, as larp's `launch.ps1` does (`LARP_DATA_DIR` = ReVictory's data folder, so
+      saves carry over; `LARP_FSR_PATH`/`LARP_DLSS_PATH` = `fsr\`/`dlss\` beside it; trainer and
+      DualSense triggers on). Save profiles work through `LARP_SAVES_DIR` (a one-line addition to
+      larp-hle `runtime.rs`). Agility check: SDK 1.620.2 beside `larp.exe`, needed on every Windows.
+      Still to do: the controls with nothing on larp (below) are shown but drive nothing; the
+      Translate/Warm buttons do nothing (larp needs neither); custom and ultrawide output sizes are not
+      passed on (`LARP_RESOLUTION` takes the title's five sizes only); "Uncapped" leaves larp's own cap.
 - [ ] **Warm** (pipeline warming, `warm.rs`) and **Shaders** (translate everything up front): check what
       larp's pipeline library and `translate` already cover; port only the gap.
 - [ ] **`rpf-scan`**, **`fsr-4k`** helpers, if larp lacks equivalents.
