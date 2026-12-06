@@ -46,10 +46,6 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "apps/larp/assets/background.jpg",
         "Launcher UI background artwork, not from the game (owner's decision, 2026-12-04)",
     ),
-    (
-        "apps/larp/assets/logo.png",
-        "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
-    ),
 ];
 
 /// Signatures of formats that must never be committed.

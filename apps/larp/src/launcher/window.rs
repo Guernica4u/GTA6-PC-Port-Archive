@@ -84,7 +84,6 @@ const DOCK_H: i32 = HEIGHT - DOCK_Y;
 const RADIUS: i32 = 10;
 const RADIUS_BIG: i32 = 14;
 const BACKGROUND_BYTES: &[u8] = include_bytes!("../../assets/background.jpg");
-const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
 // Tactical Slate palette (matched to the in-game F1 & F3 overlays).
 // 0xRRGGBB for GDI text; 0xAARRGGBB for GDI+ fills & hairlines.
@@ -779,9 +778,6 @@ const WIDGETS: [Widget; 57] = [
 /// Decoded GDI+ bitmaps kept for the process's life.
 struct Assets {
     background: usize,
-    logo: usize,
-    logo_w: u32,
-    logo_h: u32,
 }
 
 static ASSETS: OnceLock<Assets> = OnceLock::new();
@@ -813,12 +809,8 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
-        let (logo, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
         Assets {
             background,
-            logo,
-            logo_w,
-            logo_h,
         }
     })
 }
@@ -1537,7 +1529,7 @@ impl Canvas {
                 text.as_ptr(),
                 -1,
                 family,
-                FontStyleBold as i32,
+                FontStyleBold,
                 em * scale,
                 &rect,
                 format,
@@ -5459,8 +5451,6 @@ mod tests {
         }
         let a = assets();
         assert_ne!(a.background, 0, "embedded background JPEG did not decode");
-        assert_ne!(a.logo, 0, "embedded ReVIctory logo PNG did not decode");
-        assert!(a.logo_w > 200 && a.logo_h > 100);
 
         let dump_dir = std::env::var_os("VICTORY_LAUNCHER_SHOTS").map(std::path::PathBuf::from);
         let sample = Choices {
