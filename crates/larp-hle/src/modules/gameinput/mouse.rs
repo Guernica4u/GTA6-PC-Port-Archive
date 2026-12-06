@@ -1865,6 +1865,13 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
         (C::LeftStickRight, one(cfg.move_right)),
+        // The right stick also has an always-available keyboard fallback.
+        // Mouse input can steer it too, but hiding I/J/K/L here leaves minigame
+        // prompts showing only the gamepad stick even for keyboard players.
+        (C::RightStickLeft, vec![b'J']),
+        (C::RightStickRight, vec![b'L']),
+        (C::RightStickUp, vec![b'I']),
+        (C::RightStickDown, vec![b'K']),
     ]
 }
 
@@ -3131,8 +3138,11 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        // Mouse steering is optional; the keyboard fallback remains available.
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]

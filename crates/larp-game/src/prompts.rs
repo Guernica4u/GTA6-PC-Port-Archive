@@ -1056,14 +1056,14 @@ mod tests {
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::RightStickLeft, vec![b'J']),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickLeft]), Some(vec!["J"]));
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }
