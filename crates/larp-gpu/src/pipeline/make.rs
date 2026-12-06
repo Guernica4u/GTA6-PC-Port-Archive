@@ -651,31 +651,88 @@ fn made_so_far() -> u64 {
 /// "host pipelines: all made" line).
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Since the last [`since_report`]: waits in [`wait_for`] ended, their
-/// microseconds, and the longest one's (each title thread's wait counts).
-static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A title thread's waits for a pipeline a draw or dispatch needs
+/// ([`ready`]), for the stats line ([`since_report`]): in full
+/// ([`wait_for`], the default) or within a frame's budget ([`wait`],
+/// [`wait_budgeted`], [`wait_lasting`]). Those under way, of them those
+/// making the pipeline themselves ([`make_here`] runs only in these waits),
+/// and those ended since the last report with their microseconds and the
+/// longest one's. Each title thread's wait is one: several threads waiting
+/// for the same pipeline are several waits and their times add up (each
+/// thread stood still that long). All of it moves under one lock
+/// ([`WAITS`]), so a report takes each wait whole: under way, or ended with
+/// its time, never its count in one line and its time in the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Waits {
+    under_way: u64,
+    making: u64,
+    ended: u64,
+    us: u64,
+    longest_us: u64,
+}
+
+impl Waits {
+    fn begin(&mut self) {
+        self.under_way += 1;
+    }
+
+    /// One under way makes its pipeline itself ([`make_here`]) or is done.
+    fn making(&mut self, begins: bool) {
+        self.making = if begins { self.making + 1 } else { self.making.saturating_sub(1) };
+    }
+
+    /// One under way ended after `us` microseconds.
+    fn end(&mut self, us: u64) {
+        self.under_way = self.under_way.saturating_sub(1);
+        self.ended += 1;
+        self.us = self.us.saturating_add(us);
+        self.longest_us = self.longest_us.max(us);
+    }
+
+    /// The ended ones since the last take (none are left) and those under
+    /// way.
+    fn take(&mut self) -> Waits {
+        let (under_way, making) = (self.under_way, self.making);
+        std::mem::replace(self, Waits { under_way, making, ..Waits::default() })
+    }
+}
+
+static WAITS: Mutex<Waits> =
+    Mutex::new(Waits { under_way: 0, making: 0, ended: 0, us: 0, longest_us: 0 });
+
+fn waits() -> std::sync::MutexGuard<'static, Waits> {
+    WAITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Library loads and compiles at the last [`since_report`].
 static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
 
 /// What [`since_report`] returns, for the stats line every 5 s. The
-/// pipelines made (loaded or compiled) and the waits in [`wait_for`] that
-/// ended since the last call, with their microseconds and the longest; then,
-/// as they are at this call, what is under way. A wait or a make counts
+/// pipelines made (loaded or compiled) and the title threads' waits for them
+/// ([`Waits`]) that ended since the last call, with their microseconds and
+/// the longest; then, as they are at this call, what is under way. A wait or a make counts
 /// when it ends: one that spans the call is not among the ended ones yet
 /// (a compile can take many seconds), so the ones under way are said beside
-/// them. The counts say whether pipelines were made or waited for in the
-/// stretch, not which frame a wait made long: the "waited for its pipeline
-/// in play" records ([`long_in_play`]) say that.
+/// them, and once it ends its whole time is counted in that later stretch,
+/// none in the earlier one. Waits are per title thread ([`Waits`]): two
+/// threads waiting for the same pipeline are two waits, not one stall.
+/// The counts say whether pipelines were made or waited for in the stretch,
+/// not which frame a wait made long: the "waited for its pipeline in play"
+/// records ([`long_in_play`]) say that.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SinceReport {
     pub(crate) made: u64,
     pub(crate) waits: u64,
     pub(crate) waited_us: u64,
     pub(crate) longest_us: u64,
-    /// Title threads waiting in [`wait_for`] now ([`IN_WAIT`]).
+    /// Title threads waiting for a pipeline now, taken with the ended waits
+    /// ([`Waits`]).
     pub(crate) waiting_now: u64,
-    /// Title threads making a pipeline themselves now ([`HERE_NOW`]).
+    /// Of those, the ones making it themselves now ([`make_here`]).
     pub(crate) making_now: u64,
+    /// Workers making one now ([`BUSY`]), read at the call: compiling that
+    /// goes on whether or not a title thread waits for it.
+    pub(crate) workers_making: u64,
     /// Pipelines queued and not made yet ([`waiting`]).
     pub(crate) queued: u64,
 }
@@ -685,13 +742,15 @@ pub(crate) struct SinceReport {
 pub(crate) fn since_report() -> SinceReport {
     let made = made_so_far();
     let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
+    let taken = waits().take();
     SinceReport {
         made: made.saturating_sub(before),
-        waits: WAITED[0].swap(0, Ordering::Relaxed),
-        waited_us: WAITED[1].swap(0, Ordering::Relaxed),
-        longest_us: WAITED[2].swap(0, Ordering::Relaxed),
-        waiting_now: IN_WAIT.load(Ordering::Relaxed),
-        making_now: HERE_NOW.load(Ordering::Relaxed),
+        waits: taken.ended,
+        waited_us: taken.us,
+        longest_us: taken.longest_us,
+        waiting_now: taken.under_way,
+        making_now: taken.making,
+        workers_making: BUSY.load(Ordering::Relaxed),
         queued: WAITING.load(Ordering::Relaxed),
     }
 }
@@ -712,6 +771,7 @@ pub(crate) fn since_report() -> SinceReport {
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
+    waits().begin();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
@@ -754,10 +814,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    let us = waited.as_micros() as u64;
-    WAITED[0].fetch_add(1, Ordering::Relaxed);
-    WAITED[1].fetch_add(us, Ordering::Relaxed);
-    WAITED[2].fetch_max(us, Ordering::Relaxed);
+    waits().end(waited.as_micros() as u64);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -974,7 +1031,9 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    waits().making(true);
     p.make();
+    waits().making(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1037,12 +1096,14 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
+    waits().begin();
     if !p.computes() && claim(p) {
         make_here(p);
     } else {
         bump(p);
         until_made(p, left);
     }
+    waits().end(started.elapsed().as_micros() as u64);
     let waited = started.elapsed().min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1383,7 +1444,9 @@ fn run_with_frame_budget(
         return;
     }
     let started = Instant::now();
+    waits().begin();
     f(left);
+    waits().end(started.elapsed().as_micros() as u64);
     let waited = started.elapsed().min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1832,6 +1895,62 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+/// For tests of [`since_report`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the counts are process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A title thread's wait in [`wait_for`] beginning, as `wait_for` counts
+    /// it, with no pipeline behind it.
+    pub(crate) fn wait_begins() {
+        waits().begin();
+    }
+
+    /// One begun with [`wait_begins`] ending after `us` microseconds.
+    pub(crate) fn wait_ends(us: u64) {
+        waits().end(us);
+    }
+
+    /// `threads` title threads wait in [`wait_for`] for one pipeline that is
+    /// not made until all of them wait; `meanwhile` runs then, and what it
+    /// returns is returned once their waits have ended.
+    pub(crate) fn threads_wait_for_one_pipeline<T>(
+        threads: u64,
+        meanwhile: impl FnOnce() -> T,
+    ) -> T {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let waiting: Vec<_> = (0..threads)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || wait_for(&p, 0))
+            })
+            .collect();
+        let began = Instant::now();
+        while waits().under_way < threads {
+            assert!(began.elapsed() < Duration::from_secs(30), "the threads never all waited");
+            std::thread::yield_now();
+        }
+        let seen = meanwhile();
+        let (lock, done) = &DONE;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(p.made.set(None).is_ok(), "nothing else makes it");
+        drop(held);
+        done.notify_all();
+        for t in waiting {
+            t.join().expect("a waiting thread panicked");
+        }
+        seen
+    }
+
+    /// A draw's wait within a frame's budget of `budget` ([`wait_budgeted`],
+    /// `LARP_PIPELINE_WAIT_MS`) for a pipeline nothing makes: it ends when
+    /// the budget is spent.
+    pub(crate) fn budgeted_wait_for_one_never_made(budget: Duration) {
+        wait_budgeted(&Pending::new(Vec::new(), None), u64::MAX - 1, budget);
+    }
 }
 
 #[cfg(test)]

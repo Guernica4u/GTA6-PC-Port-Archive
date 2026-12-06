@@ -959,6 +959,8 @@ mod created;
 pub(crate) mod host;
 mod make;
 pub(crate) use make::SinceReport;
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
