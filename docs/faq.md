@@ -71,6 +71,7 @@ Two possibilities:
 ### 8. Copying saves crashed Larp or started a new game from scratch!
 - **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Larp\data\7952987A\` (so you have `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`), with no extra nested folder.
 - **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Larp\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **"Save slot(s) hold more than one version" at the top of the picture:** a slot's folder holds a version besides the one the game gets — usually a version of another slot copied into the wrong folder, or a newer version that is unreadable. Nothing is lost: the game gets the newest complete version that belongs to the slot, and the others are left as they are. Press **F10**, go to the **Saves** page, and pick per slot **keep vN** (the version in use) or **use vN** (make the other version this slot's save). If the game has not read or written that slot since it started (say you are still at the title screen, or play another slot), the choice is applied at once and the game's Load menu gets the chosen version; otherwise it is applied at the next start, before the game reads its saves; versions not kept are moved to `Larp\data\7952987A\saves\set-aside\`, never deleted. If the game saves that slot again before the next start, the choice is skipped and the slot is offered again.
 
 ---
 
