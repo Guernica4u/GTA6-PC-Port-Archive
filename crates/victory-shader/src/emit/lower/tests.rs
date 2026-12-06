@@ -1058,6 +1058,7 @@ fn mesh_fit_clamps_max_outputs_to_threads_even_under_32kib() {
 
 #[cfg(windows)]
 fn dump_test_dxil(container: &[u8]) -> Option<String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dxc = match std::env::var_os("VICTORY_PC_DXC") {
         Some(p) => std::path::PathBuf::from(p),
         None => super::super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -1065,7 +1066,11 @@ fn dump_test_dxil(container: &[u8]) -> Option<String> {
     if !dxc.exists() {
         return None;
     }
-    let file = std::env::temp_dir().join(format!("victory-mesh-test-{}.dxil", std::process::id()));
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!(
+        "victory-mesh-test-{}-{seq}.dxil",
+        std::process::id()
+    ));
     std::fs::write(&file, container).ok()?;
     let out = std::process::Command::new(dxc).arg("-dumpbin").arg(&file).output().ok()?;
     let _ = std::fs::remove_file(&file);
@@ -1162,5 +1167,118 @@ fn mesh_dynamic_counts_from_lane0_gs_alloc_req_validate() {
             .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
             .expect("fallback setMeshOutputCounts");
         assert!(line.contains("i32 64, i32 64)"), "expected clamped static fallback: {line}");
+    }
+}
+
+#[test]
+fn mesh_dynamic_counts_mask_strict_bits_and_missing_m0_fallback() {
+    // M0[9:0] = vertex count (0x3FF), M0[22:12] = primitive count (0x7FF) per RDNA2 ISA 12.5.1.
+    let mask_words = [
+        0xBEFC_0308, // s_mov_b32 m0, s8 (user_data 0)
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Constants, 0, 0), root(RootType::Constants, 1, 1)];
+    let masked = lower_test_mesh(&mask_words, layout.clone(), 128, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&masked.dxil) {
+        assert!(
+            ll.lines().any(|l| l.contains("and i32") && l.contains(", 1023")),
+            "expected 10-bit M0[9:0] vertex mask 0x3FF:\n{ll}"
+        );
+        assert!(
+            ll.lines().any(|l| l.contains("and i32") && l.contains(", 2047")),
+            "expected 11-bit M0[22:12] primitive mask 0x7FF:\n{ll}"
+        );
+        assert!(!ll.contains(", 4095"), "unexpected 12-bit 0xFFF mask in DXIL:\n{ll}");
+    }
+
+    // Uniform SOP returning Val::Missing (`s_bcnt0_i32_b32`) -> emit_dynamic_mesh_counts
+    // falls back cleanly to static mesh_prologue without failing lowering.
+    let missing_words = [
+        0xBE86_0D08, // s_bcnt0_i32_b32 s6, s8 (unsupported SOP1 -> Val::Missing)
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let miss = lower_test_mesh(&missing_words, layout, 128, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(mll) = dump_test_dxil(&miss.dxil) {
+        let line = mll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("missing m0 static fallback setMeshOutputCounts");
+        assert!(line.contains("i32 128, i32 128)"), "expected static fallback on Val::Missing m0: {line}");
+    }
+}
+
+#[test]
+fn mesh_dynamic_counts_rejects_divergent_and_cross_wave_m0() {
+    let layout = vec![root(RootType::Constants, 0, 0)];
+
+    // 1. Anchor does NOT post-dominate entry (early-out skips GS_ALLOC_REQ) -> static fallback.
+    let non_postdom_words = [
+        0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        0xBF85_0006, // s_cbranch_scc1 +6 -> S_ENDPGM
+        0xBEFC_0308, // s_mov_b32 m0, s8
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let npd = lower_test_mesh(&non_postdom_words, layout.clone(), 64, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&npd.dxil) {
+        let line = ll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("non-postdom fallback");
+        assert!(line.contains("i32 64, i32 64)"), "expected static fallback for non-postdom anchor: {line}");
+    }
+
+    // 2. MergedWaveInfo (s3) feeds m0 -> wave-varying count rejected -> static fallback.
+    let wave_info_words = [
+        0x9006_9803, // s_lshr_b32 s6, s3, 24
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let wi = lower_test_mesh(&wave_info_words, layout.clone(), 64, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&wi.dxil) {
+        let line = ll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("MergedWaveInfo fallback");
+        assert!(line.contains("i32 64, i32 64)"), "expected static fallback for MergedWaveInfo m0: {line}");
+    }
+
+    // 3. Phi selecting constants via MergedWaveInfo-driven s_cbranch_scc1 -> rejected -> static fallback.
+    let phi_branch_words = [
+        0xBF07_8003, // s_cmp_lg_u32 s3, 0
+        0xBF85_0002, // s_cbranch_scc1 +2
+        0xBE86_038A, // s_mov_b32 s6, 10
+        0xBF82_0001, // s_branch +1
+        0xBE86_0394, // s_mov_b32 s6, 20
+        0xBEFC_0306, // s_mov_b32 m0, s6
+        0xBF90_0009, // s_sendmsg(GS_ALLOC_REQ)
+        0xF800_0141, 0x0000_0000,
+        0xF800_08CF, 0x0000_0000,
+        S_ENDPGM,
+    ];
+    let pb = lower_test_mesh(&phi_branch_words, layout, 64, 128, 128, 0);
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&pb.dxil) {
+        let line = ll
+            .lines()
+            .find(|l| l.contains("@dx.op.setMeshOutputCounts("))
+            .expect("wave-dependent phi branch fallback");
+        assert!(line.contains("i32 64, i32 64)"), "expected static fallback for wave-dependent phi branch: {line}");
     }
 }

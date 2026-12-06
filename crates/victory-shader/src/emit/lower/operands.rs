@@ -1644,14 +1644,13 @@ impl<'a> Lower<'a> {
         (self.s.m.bin(c, Bin::Sub, v, less), mine)
     }
 
-    pub(super) fn mesh_prologue(&mut self, mesh: super::super::shader::Mesh) -> Result<(), Why> {
+    pub(super) fn mesh_prologue(&mut self, mesh: super::super::shader::Mesh) {
         let threads = self.s.threads.expect("mesh")[0];
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
         self.emit_mesh_counts(v, p, threads > mesh.max_primitives);
-        Ok(())
     }
 
     /// Emits `setMeshOutputCounts(nv, np)` and initializes primitive indices up
@@ -1680,28 +1679,32 @@ impl<'a> Lower<'a> {
     }
 
     /// Decodes dynamic console `(nv, np)` from `GS_ALLOC_REQ`'s `m0`
-    /// (`nv` in bits `[11:0]`, `np` in `[23:12]`), clamps them to the host
-    /// maxima (adjusting `nv` across kept quarters when `mesh_split > 0`),
-    /// emits `setMeshOutputCounts`, and initializes `emitIndices` up to `np`.
-    pub(super) fn emit_dynamic_mesh_counts(&mut self, m0: Value) -> Result<(), Why> {
+    /// (`nv` in bits `[9:0]`, `np` in `[22:12]` per RDNA2 ISA 12.5.1), clamps
+    /// them to the host maxima (adjusting `nv` across kept quarters when
+    /// `mesh_split > 0`), emits `setMeshOutputCounts`, and initializes
+    /// `emitIndices` up to `np`. Falls back to the static `mesh_prologue` if
+    /// `m0` has no runtime `i32` value.
+    pub(super) fn emit_dynamic_mesh_counts(&mut self, m0: Value) {
         let Some(mesh) = self.s.mesh else {
-            return Ok(());
+            return;
         };
-        let raw = match self.vals.get(&m0).copied() {
-            Some(Val::I32(v)) => v,
-            Some(Val::Missing(why)) => return Err(why),
-            None => return Err("dynamic mesh allocation without m0"),
-            Some(_) => return Err("dynamic mesh allocation m0 is not an i32"),
+        let Some(Val::I32(raw)) = self.vals.get(&m0).copied() else {
+            self.mesh_prologue(mesh);
+            return;
         };
         let c = self.cur;
         let umin = |m: &mut victory_dxil::bitcode::Module, c: usize, a: V, b: V| {
             let lt = m.cmp(c, pred::IULT, a, b);
             m.select(c, lt, a, b)
         };
-        let (mask12, sh12) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
-        let raw_nv = self.s.m.bin(c, Bin::And, raw, mask12);
+        let (mask_nv, sh12, mask_np) = (
+            self.s.m.i32(0x3FF),
+            self.s.m.i32(12),
+            self.s.m.i32(0x7FF),
+        );
+        let raw_nv = self.s.m.bin(c, Bin::And, raw, mask_nv);
         let shifted = self.s.m.bin(c, Bin::LShr, raw, sh12);
-        let raw_np = self.s.m.bin(c, Bin::And, shifted, mask12);
+        let raw_np = self.s.m.bin(c, Bin::And, shifted, mask_np);
         let max_console_v = self.s.m.i32(self.console_vertices());
         let console_nv = umin(&mut self.s.m, c, raw_nv, max_console_v);
         let host_nv = if self.mesh_split > 0 {
@@ -1728,7 +1731,6 @@ impl<'a> Lower<'a> {
         let host_np = self.s.m.select(c, has_verts, np_clamped, z);
         self.dyn_mesh_counts = Some((console_nv, host_np));
         self.emit_mesh_counts(host_nv, host_np, true);
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
