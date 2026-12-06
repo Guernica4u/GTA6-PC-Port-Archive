@@ -4950,12 +4950,6 @@ impl<'a> Lower<'a> {
     /// guards not already available in this block use ordinary lowering.
     fn try_guest_load_cluster(&mut self, b: usize, i: usize) -> usize {
         const MOST: usize = 8;
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ClusterBase {
-            V64([Value; 2]),
-            Saddr { saddr: [Value; 2], voff: Value },
-        }
-
         if self.s.pixel || self.sick || self.loop_probe || self.fault_tag.is_some()
             || crate::spill::is_spilled(self.x.native) || self.idx.sections.contains_key(&b)
         {
@@ -4977,7 +4971,7 @@ impl<'a> Lower<'a> {
             let Fields::Flat {
                 dst: Some(Operand::Vector { reg: dst, .. }),
                 addr: Some(Operand::Vector { reg: src, .. }),
-                saddr,
+                saddr: None | Some(Operand::Scalar { code: NULL, .. }),
                 offset,
                 cache,
                 lds: false,
@@ -4988,55 +4982,16 @@ impl<'a> Lower<'a> {
             if cache != Default::default() || dst.checked_add(n - 1).is_none() {
                 return None;
             }
-            let base = match saddr {
-                None | Some(Operand::Scalar { code: NULL, .. }) => ClusterBase::V64([
-                    inst.read(Reg::V(src))?,
-                    inst.read(Reg::V(src.checked_add(1)?))?,
-                ]),
-                Some(Operand::Scalar { code, .. }) => ClusterBase::Saddr {
-                    saddr: [
-                        inst.read(Reg::S(code))?,
-                        inst.read(Reg::S(code.checked_add(1)?))?,
-                    ],
-                    voff: inst.read(Reg::V(src))?,
-                },
-                _ => return None,
-            };
-            Some((base, i32::from(offset), dst, n))
+            Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?],
+                  i32::from(offset), dst, n))
         };
         let Some((base, offset, ..)) = info(i) else {
             return 0;
         };
-        let (addr_lo, addr_hi, saddr_pair, (bits, residue)) = match base {
-            ClusterBase::V64([v0, v1]) => {
-                let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
-                    (self.vals.get(&v0), self.vals.get(&v1))
-                else {
-                    return 0;
-                };
-                let (bits, residue) = self.s.m.low_bits_of(lo, 8);
-                (lo, hi, None, (bits, residue))
-            }
-            ClusterBase::Saddr {
-                saddr: [s0, s1],
-                voff,
-            } => {
-                let (Some(&Val::I32(blo)), Some(&Val::I32(bhi)), Some(&Val::I32(voff_v))) =
-                    (self.vals.get(&s0), self.vals.get(&s1), self.vals.get(&voff))
-                else {
-                    return 0;
-                };
-                let (b_bits, b_res) = self.s.m.low_bits_of(blo, 8);
-                let (v_bits, v_res) = self.s.m.low_bits_of(voff_v, 8);
-                let bits = b_bits.min(v_bits);
-                let low_mask = if bits == 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
-                };
-                let residue = b_res.wrapping_add(v_res) & low_mask;
-                (blo, bhi, Some(voff_v), (bits, residue))
-            }
+        let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
+            (self.vals.get(&base[0]), self.vals.get(&base[1]))
+        else {
+            return 0;
         };
         let mask = self.x.st.guards[b][i];
         if mask.is_some_and(|mask| {
@@ -5044,6 +4999,7 @@ impl<'a> Lower<'a> {
         }) {
             return 0;
         }
+        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
         let mut loads = [(0, 0, 0); MOST];
         let mut count = 0;
         let mut end = offset;
@@ -5075,30 +5031,13 @@ impl<'a> Lower<'a> {
         // lowered values and a cached or constant guard are used below.
         self.local_ok = false;
         self.mask_ok = self.mask_data == MaskData::Console;
-        let base_vals = match base {
-            ClusterBase::V64([v0, v1]) => [Some(v0), Some(v1), None],
-            ClusterBase::Saddr {
-                saddr: [s0, s1],
-                voff,
-            } => [Some(s0), Some(s1), Some(voff)],
-        };
-        for value in base_vals.into_iter().flatten() {
+        for value in base {
             if self.phi_at.contains_key(&value) {
                 self.read_phis.insert(value);
             }
         }
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
-        let (lo, hi) = if let Some(voff_v) = saddr_pair {
-            let c = self.cur;
-            let sum = self.s.m.bin(c, Bin::Add, addr_lo, voff_v);
-            let carry = self.s.m.cmp(c, pred::IULT, sum, addr_lo);
-            let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
-            let hi = self.s.m.bin(c, Bin::Add, addr_hi, carry);
-            (sum, hi)
-        } else {
-            (addr_lo, addr_hi)
-        };
         let address = self.guest_address(lo, hi, offset);
         let (handle, start) = self.memory_view(address, guard, false, true, count);
         let c = self.cur;
@@ -19480,7 +19419,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_load_clusters_accept_shifted_multiplied_and_saddr_addresses() {
+    fn guest_load_clusters_accept_shifted_multiplied_and_reject_saddr_addresses() {
         use crate::emit::TEST_CLUSTER_GUEST_LOADS;
         use crate::resource::{Address, MEMORY, Resources};
 
@@ -19579,8 +19518,8 @@ mod tests {
         }
         saddr_words.push(S_ENDPGM);
         let [old, grouped] = run_words(saddr_words, 4);
-        assert_eq!((old.0, grouped.0), (4, 1));
-        assert!(grouped.1.len() < old.1.len());
+        assert_eq!(old.0, 4);
+        assert_eq!(old, grouped, "scalar-base clustering must remain disabled");
 
         // 4. Rejections for saddr: stride-crossing base (60 with v0 << 4), page-crossing (65532),
         //    mismatched saddr registers, overlapping dst, out-of-order offset
