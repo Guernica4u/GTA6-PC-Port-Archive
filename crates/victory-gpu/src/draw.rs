@@ -23,6 +23,7 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::root_binds::{HostArg, RootBinds, RootKind};
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -484,10 +485,11 @@ pub(crate) struct State {
     /// The same for a watched program (`crate::watchdraw`).
     #[cfg(feature = "diagnostics")]
     watch_tables: Vec<(u8, u32)>,
-    /// What the host list has: pipeline, root signature, heaps.
+    /// What the host list has: pipeline, heaps.
     host_pipeline: usize,
-    /// Graphics, compute.
-    host_roots: [usize; 2],
+    /// What the host list has of our root signatures and of their root
+    /// arguments, graphics and compute ([`RootBinds`]).
+    root_binds: [RootBinds; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
@@ -530,9 +532,6 @@ pub(crate) struct State {
     /// address, whether a shader resource view, when, the host address and
     /// the bytes.
     root_views: Vec<(u64, bool, MemoStamp, u64, u64)>,
-    /// What the host list holds in each root parameter of our root
-    /// signatures, graphics and compute ([`HostArgs`]).
-    host_args: [HostArgs; 2],
     /// The resources its fresh tables show (`crate::descriptor::host::Held`).
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
@@ -1804,7 +1803,14 @@ impl State {
         // grew again draw by draw, each growth rehashing it (2 % of the
         // translating threads' time in a profile while driving).
         let mut entries = std::mem::take(&mut self.entries_ready);
+        // The root-argument cache keeps its room too: a reset list holds no
+        // root signature and no root argument ([`RootBinds::reset`]).
+        let mut binds = std::mem::take(&mut self.root_binds);
         *self = State::default();
+        for cache in &mut binds {
+            cache.reset();
+        }
+        self.root_binds = binds;
         // (The map holds as much as it did until this reset anyway.)
         if crate::toggled!("VICTORY_MEMO_ROOM") && entries.0.capacity() <= EntriesReady::ROOM {
             entries.clear();
@@ -1845,12 +1851,9 @@ impl State {
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.root_binds = Default::default();
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
-        // (Forgotten with the root signatures anyway, when `bind` sets ours
-        // again: said here too, for whoever reads this first.)
-        self.host_args = Default::default();
     }
 
     /// Masked copies keep the original shaders and PSOs reusable. ReVIctory's
@@ -2132,15 +2135,15 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.part = self.part.wrapping_add(1);
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        // A new host list has no root signature and no root argument.
+        self.root_binds = Default::default();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        // A new host list has no buffers and no root arguments, and nothing
-        // brought up to date in it (its epoch is another anyway).
+        // A new host list has no buffers, and nothing brought up to date in
+        // it (its epoch is another anyway).
         self.host_vertex = None;
         self.host_index = None;
         self.targets_ready = None;
-        self.host_args = Default::default();
         self.entries_ready.clear();
         self.root_views.clear();
         self.host_topology = None;
@@ -2683,7 +2686,9 @@ impl State {
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
-            self.host_roots = [0; 2];
+            // A signature with directly indexed heaps is set after them, and
+            // a signature set leaves no root argument set.
+            self.root_binds = Default::default();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2694,7 +2699,9 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        // (Another signature forgets every root argument; the same one again
+        // leaves them as they are.)
+        if self.root_binds[usize::from(compute)].set_signature(root) {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2703,9 +2710,6 @@ impl State {
                     l.quiet().SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
-            // A root signature set leaves no root argument set.
-            self.host_args[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2807,7 +2811,13 @@ impl State {
                     self.user.extend_from_slice(values);
                 }
                 // (Unless the host list holds these values there already.)
-                if !self.host_args[usize::from(compute)].holds(param, HostArg::Constants(values)) {
+                let held = self.root_binds[usize::from(compute)].holds(
+                    param,
+                    HostArg::Constants(values),
+                    memo_on() && root_bind_cache(),
+                );
+                memo_count(Memo::RootArg, held);
+                if !held {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
                         if compute {
@@ -4494,7 +4504,7 @@ impl State {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.quiet().SetComputeRoot32BitConstant(param, threads[0], word) };
                 // The parameter no longer holds what `bind` gave it.
-                self.host_args[1].forget(param);
+                self.root_binds[1].forget(param);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4524,7 +4534,7 @@ impl State {
             && self.ambient(list, p, role, [x, y, z])
         {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.root_binds[1].forget_signature();
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -5094,7 +5104,7 @@ impl State {
         };
         if done {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.root_binds[1].forget_signature();
         }
     }
 
@@ -6110,9 +6120,15 @@ impl State {
     }
 
     /// Sets root parameter `param` to the view or one-view table at `gpu`
-    /// on the host list, unless it holds that already ([`HostArgs`]).
+    /// on the host list, unless it holds that already ([`RootBinds`]).
     fn set_root_view(&mut self, list: &HostList, compute: bool, param: u32, kind: RootKind, gpu: u64) {
-        if self.host_args[usize::from(compute)].holds(param, HostArg::View(kind, gpu)) {
+        let held = self.root_binds[usize::from(compute)].holds(
+            param,
+            HostArg::View(kind, gpu),
+            memo_on() && root_bind_cache(),
+        );
+        memo_count(Memo::RootArg, held);
+        if held {
             return;
         }
         let l = list.list.quiet();
@@ -6826,7 +6842,7 @@ impl State {
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.root_binds[1].forget_signature();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
@@ -7044,7 +7060,7 @@ impl State {
                     return false;
                 };
                 self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.root_binds[1].forget_signature();
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -7122,7 +7138,7 @@ impl State {
                 && self.ambient(list, p, role, [0, 0, 0])
             {
                 self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.root_binds[1].forget_signature();
             }
         } else {
             self.drew(list, Some(p));
@@ -7383,7 +7399,7 @@ fn ready_once() -> bool {
 ///   noted, and the host list given them ([`State::prepare_for`]);
 /// - root views: their copies found and their ranges noted
 ///   ([`State::root_view_ready`]);
-/// - root arguments set on the host list ([`HostArgs`]).
+/// - root arguments set on the host list ([`RootBinds`], [`root_bind_cache`]).
 ///
 /// What a memo keeps is what the host list was given, or what the work
 /// found, with what it went by; it is used only while all of that is the
@@ -7529,99 +7545,6 @@ impl Drop for EntriesReady {
     }
 }
 
-/// What a root parameter is set to with a GPU address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RootKind {
-    Cbv,
-    Srv,
-    Uav,
-    /// A descriptor table (a one-view one: `root_uav`, `root_srv_table`).
-    Table,
-}
-
-/// A root argument to be set on the host list.
-#[derive(Clone, Copy, Debug)]
-enum HostArg<'a> {
-    Constants(&'a [u32]),
-    View(RootKind, u64),
-}
-
-/// What the host list holds in a root parameter, as far as it is known.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Held {
-    #[default]
-    Unknown,
-    Inline([u32; 16], u8),
-    Constants(Vec<u32>),
-    View(RootKind, u64),
-}
-
-/// What the host list holds in each root parameter of one of our root
-/// signatures (graphics or compute), as [`State::bind`] set them: a draw
-/// sets them all, and the next draw mostly the same values again (in
-/// D3D12 a root argument stays set until the list sets that parameter or
-/// another root signature). Forgotten whenever `bind` sets the root
-/// signature: every other user of the list that sets one of its own, or
-/// heaps, says so by forgetting the root signature the list has
-/// (`host_roots`), and `bind` sets ours again; and by a parameter set
-/// beside `bind` ([`State::dispatch`]'s count of threads), a new host list
-/// ([`State::replay`]) and the title's reset of its list (a new `State`).
-#[derive(Default)]
-struct HostArgs(Vec<Held>);
-
-impl HostArgs {
-    /// Whether `param` holds `arg` already and the memos are on: then it
-    /// need not be set. Else it is taken to hold `arg` from here on (the
-    /// caller sets it).
-    fn holds(&mut self, param: u32, arg: HostArg) -> bool {
-        let at = param as usize;
-        if self.0.len() <= at {
-            self.0.resize_with(at + 1, Held::default);
-        }
-        let held = &mut self.0[at];
-        let same = match (&*held, arg) {
-            (Held::Inline(buf, n), HostArg::Constants(v)) => &buf[..usize::from(*n)] == v,
-            (Held::Constants(c), HostArg::Constants(v)) => c[..] == *v,
-            (Held::View(kind, gpu), HostArg::View(k, g)) => (*kind, *gpu) == (k, g),
-            _ => false,
-        };
-        if same && memo_on() {
-            memo_count(Memo::RootArg, true);
-            return true;
-        }
-        match (held, arg) {
-            (Held::Inline(buf, n), HostArg::Constants(v)) if v.len() <= 16 => {
-                buf[..v.len()].copy_from_slice(v);
-                *n = v.len() as u8;
-            }
-            (held, HostArg::Constants(v)) if v.len() <= 16 => {
-                let mut buf = [0u32; 16];
-                buf[..v.len()].copy_from_slice(v);
-                *held = Held::Inline(buf, v.len() as u8);
-            }
-            (Held::Constants(c), HostArg::Constants(v)) => {
-                c.clear();
-                c.extend_from_slice(v);
-            }
-            (held, HostArg::Constants(v)) => *held = Held::Constants(v.to_vec()),
-            (held, HostArg::View(kind, gpu)) => *held = Held::View(kind, gpu),
-        }
-        memo_count(Memo::RootArg, false);
-        false
-    }
-
-    /// `param` was set beside [`HostArgs::holds`].
-    fn forget(&mut self, param: u32) {
-        if let Some(held) = self.0.get_mut(param as usize) {
-            *held = Held::Unknown;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
-    }
-}
-
 /// The memos of [`memo_on`], for their counts.
 #[derive(Clone, Copy)]
 enum Memo {
@@ -7677,7 +7600,11 @@ pub(crate) fn memo_line(frames: f64) -> String {
     format!(
         "{}{}; tables made afresh {:.0}, found made in their list {:.0}, title slots copied from the mirror cache {:.0} (VICTORY_MIRROR_CACHE), with constant buffers kept direct at the title's slots {:.0} ({}) (list views full {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
-        if memo_on() { "" } else { " (off: all done again)" },
+        match (memo_on(), root_bind_cache()) {
+            (false, _) => " (off: all done again)",
+            (true, false) => " (root binds set every time: VICTORY_ROOT_BIND_CACHE=0)",
+            (true, true) => "",
+        },
         tables[0] as f64 / frames,
         tables[1] as f64 / frames,
         crate::descriptor::host::mirror_hits() as f64 / frames,
@@ -8073,6 +8000,32 @@ const fn bind_cache() -> bool {
     true
 }
 
+/// Whether a root argument the host list already holds (a descriptor table, a
+/// root CBV/SRV/UAV or root constants) is not set again when the same value
+/// is bound to the same root slot ([`RootBinds`]); `VICTORY_ROOT_BIND_CACHE=0`
+/// sets every one, as before the cache. On unless `0`, and read as each bind
+/// is made so that a `VICTORY_AB` run can turn it on and off while the title
+/// runs (`crate::toggled!`); each state is logged once when first used.
+fn root_bind_cache() -> bool {
+    let on = crate::toggled!("VICTORY_ROOT_BIND_CACHE");
+    static SAID_ON: std::sync::Once = std::sync::Once::new();
+    static SAID_OFF: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID_ON.call_once(|| {
+            tracing::info!(
+                "redundant root binds are skipped: a descriptor table, root view or root constants the host list holds is not set again (VICTORY_ROOT_BIND_CACHE=0: every one is set)"
+            )
+        });
+    } else {
+        SAID_OFF.call_once(|| {
+            tracing::info!(
+                "the root bind cache is off (VICTORY_ROOT_BIND_CACHE=0): every root argument is set"
+            )
+        });
+    }
+    on
+}
+
 fn same_viewport(a: &D3D12_VIEWPORT, b: &D3D12_VIEWPORT) -> bool {
     a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
         && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
@@ -8325,36 +8278,8 @@ mod record_hash_tests {
 
 #[cfg(test)]
 mod memo_tests {
-    use super::{EntriesReady, HostArg, HostArgs, MEMO_COUNTS, Memo, MemoStamp, RootKind, memo_count, memo_on};
+    use super::{EntriesReady, MEMO_COUNTS, Memo, MemoStamp, memo_count};
     use victory_shader::ResourceType;
-
-    /// A root argument is set again only when it is another, or once what
-    /// the host list holds there is no longer known.
-    #[test]
-    fn a_root_argument_is_set_again_only_when_it_changed() {
-        // (`VICTORY_DRAW_MEMO=0` sets every one.)
-        let on = memo_on();
-        let mut args = HostArgs::default();
-        assert!(!args.holds(3, HostArg::Constants(&[1, 2, 3])), "nothing known at first");
-        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2, 3])), on);
-        assert!(!args.holds(3, HostArg::Constants(&[1, 2, 4])), "another value");
-        assert!(!args.holds(3, HostArg::Constants(&[1, 2])), "fewer values");
-        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2])), on);
-        // Parameters apart, and views by kind and address.
-        assert!(!args.holds(0, HostArg::View(RootKind::Srv, 0x1000)));
-        assert_eq!(args.holds(0, HostArg::View(RootKind::Srv, 0x1000)), on);
-        assert!(!args.holds(0, HostArg::View(RootKind::Cbv, 0x1000)), "another kind");
-        assert!(!args.holds(0, HostArg::View(RootKind::Cbv, 0x1100)), "another address");
-        assert!(!args.holds(0, HostArg::Constants(&[0x1100])), "constants where a view was");
-        assert_eq!(args.holds(3, HostArg::Constants(&[1, 2])), on, "left as it was");
-        // Set beside it; a root signature set.
-        args.forget(3);
-        assert!(!args.holds(3, HostArg::Constants(&[1, 2])));
-        args.forget(40);
-        args.clear();
-        assert!(!args.holds(0, HostArg::Constants(&[0x1100])));
-        assert!(!args.holds(3, HostArg::Constants(&[1, 2])));
-    }
 
     /// Table entries are told apart by every word of their record, the kind
     /// they are read as, whether the shader stores and the tested depth

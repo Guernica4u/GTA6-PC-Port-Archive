@@ -107,6 +107,8 @@ mod residency;
 mod commit;
 pub mod resource;
 pub mod root;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod root_binds;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
