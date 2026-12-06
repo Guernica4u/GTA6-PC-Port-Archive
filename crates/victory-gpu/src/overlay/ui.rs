@@ -287,6 +287,9 @@ pub(crate) struct Stats {
     /// Copies and texture refreshes per frame (ms).
     pub(crate) copies_ms: f64,
     pub(crate) textures_ms: f64,
+    /// What binds the frame, as one line: `limit: copies (26.1 ms of 33.0
+    /// ms)` (`crate::host::panel`).
+    pub(crate) limit: Option<String>,
     /// Recording the title's lists into ours per frame, all threads
     /// (diagnostics builds: `crate::copystat`).
     pub(crate) record_ms: Option<f64>,
@@ -1102,6 +1105,19 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
         if stats.pipelines_making > 0 {
             meter(ui, AMBER, "PSO", format!("{} compiling", stats.pipelines_making), AMBER, String::new(), DIM);
         }
+
+        // What binds the frame: one dim line under the meters.
+        if let Some(limit) = &stats.limit {
+            let (r, _) = ui.allocate_exact_size(vec2(246.0, 14.0), Sense::hover());
+            shadow_text(
+                ui.painter(),
+                pos2(r.left() + 10.0, r.center().y),
+                limit,
+                FontId::monospace(10.0),
+                DIM,
+                shadow_a,
+            );
+        }
     });
 }
 
@@ -1175,6 +1191,10 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
                 if stats.pipelines_making > 0 {
                     sep(ui);
                     ui.label(RichText::new(format!("PSO {}", stats.pipelines_making)).size(10.0).strong().monospace().color(AMBER));
+                }
+                if let Some(limit) = &stats.limit {
+                    sep(ui);
+                    ui.label(RichText::new(limit.clone()).size(10.0).monospace().color(DIM));
                 }
             });
         })
@@ -1314,6 +1334,10 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
             if stats.pipelines_making > 0 {
                 kv(ui, "Pipelines", format!("{} compiling", stats.pipelines_making), AMBER);
             }
+            if let Some(limit) = &stats.limit {
+                hairline(ui);
+                ui.label(RichText::new(limit.clone()).size(10.0).monospace().color(DIM));
+            }
         })
         .response;
     ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
@@ -1343,6 +1367,9 @@ fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool) {
                 if let Some((used, budget)) = stats.vram_local {
                     let pct = used as f64 * 100.0 / budget.max(1) as f64;
                     pill_badge(ui, &format!("VRAM {pct:.0}%"), ROSE_SOFT, ROSE_TEXT);
+                }
+                if let Some(limit) = &stats.limit {
+                    ui.label(RichText::new(limit.clone()).size(9.5).monospace().color(DIM));
                 }
             });
         })

@@ -243,6 +243,255 @@ impl Counters {
     }
 }
 
+/// What limits the frame, the answer [`limit_verdict`] gives and the F3 HUD
+/// shows as one line (also written to the log every five seconds with
+/// `VICTORY_LIMIT_LOG=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// The title's own work (or its pacing): our measured pieces leave the
+    /// frame unexplained.
+    Title,
+    /// The submitting thread's work less the copies and the refreshes
+    /// counted below.
+    Prep,
+    /// Copies of title memory (`windows outside buffers`).
+    Copies,
+    /// Texture refreshes.
+    Refreshes,
+    /// Translating the title's lists into ours (`crate::list::thin`).
+    Thin,
+    /// The card: busy at nearly all of the frame, and nothing of ours over
+    /// half of it.
+    Card,
+    /// Not enough frames to say.
+    Unknown,
+}
+
+impl Limit {
+    /// The word the readout and the log use.
+    fn name(self) -> &'static str {
+        match self {
+            Limit::Title => "title",
+            Limit::Prep => "prep",
+            Limit::Copies => "copies",
+            Limit::Refreshes => "refreshes",
+            Limit::Thin => "thin",
+            Limit::Card => "card",
+            Limit::Unknown => "unknown",
+        }
+    }
+}
+
+/// How many frames the verdict looks at unless `VICTORY_LIMIT_FRAMES` says
+/// otherwise.
+const LIMIT_FRAMES: usize = 120;
+/// Fewer frames than this leave the answer unknown: the averages would be
+/// one hitch or one loading frame.
+const LIMIT_MIN_FRAMES: usize = 8;
+/// A piece of our work that is this share of the frame binds it.
+const LIMIT_BINDS: f64 = 0.5;
+/// The share of the frame that nothing we measure explains, which makes it
+/// the title's own work.
+const LIMIT_UNEXPLAINED: f64 = 0.5;
+/// The card's busy share (percent) that binds the frame when none of our
+/// pieces does.
+const LIMIT_CARD_BUSY: f64 = 95.0;
+/// How often the verdict is logged (`VICTORY_LIMIT_LOG=1`).
+const LIMIT_LOG_EVERY: Duration = Duration::from_secs(5);
+
+/// One frame's numbers for [`limit_verdict`], in milliseconds (the card's
+/// busy share in percent).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LimitSample {
+    frame_ms: f64,
+    /// The submitting thread's work in the frame (the frame line's "submit
+    /// thread"): preparation, the copies and the refreshes among it, and the
+    /// copy-back.
+    submit_ms: f64,
+    /// Copies of title memory ("windows outside buffers").
+    copies_ms: f64,
+    /// Texture refreshes.
+    refreshes_ms: f64,
+    /// Translating the title's lists into ours.
+    thin_ms: f64,
+    /// The card's busy share of the frame (percent).
+    card_pct: f64,
+}
+
+/// [`limit_verdict`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LimitVerdict {
+    limit: Limit,
+    /// Of the frame: the piece's time, the card's busy time, or the part
+    /// nothing measured explains (ms).
+    ms: f64,
+    frame_ms: f64,
+    card_pct: f64,
+}
+
+impl LimitVerdict {
+    fn unknown() -> LimitVerdict {
+        LimitVerdict { limit: Limit::Unknown, ms: 0.0, frame_ms: 0.0, card_pct: 0.0 }
+    }
+
+    /// The line the HUD shows and the log writes.
+    fn text(&self) -> String {
+        match self.limit {
+            Limit::Unknown => "limit: unknown (still measuring)".to_owned(),
+            Limit::Card => format!(
+                "limit: card (GPU {:.0}% busy, {:.1} ms of {:.1} ms)",
+                self.card_pct, self.ms, self.frame_ms
+            ),
+            limit => format!("limit: {} ({:.1} ms of {:.1} ms)", limit.name(), self.ms, self.frame_ms),
+        }
+    }
+}
+
+/// What binds the frame over the last `window` samples, or that there are
+/// too few to say. Pure: the samples are the frame line's numbers.
+///
+/// The copies and the refreshes are part of the submitting thread's work, so
+/// `prep` is what remains of it. A piece at least [`LIMIT_BINDS`] of the
+/// frame binds it; with none that big the card does when it is nearly all
+/// busy, and the title does when most of the frame is unexplained by what we
+/// measured. When our work covers the frame with no single piece half of it,
+/// the biggest piece is named.
+fn limit_verdict(samples: &[LimitSample], window: usize) -> LimitVerdict {
+    let tail = &samples[samples.len().saturating_sub(window.max(1))..];
+    if tail.len() < LIMIT_MIN_FRAMES {
+        return LimitVerdict::unknown();
+    }
+    let n = tail.len() as f64;
+    let mut means = LimitSample::default();
+    for s in tail {
+        means.frame_ms += s.frame_ms;
+        means.submit_ms += s.submit_ms;
+        means.copies_ms += s.copies_ms;
+        means.refreshes_ms += s.refreshes_ms;
+        means.thin_ms += s.thin_ms;
+        means.card_pct += s.card_pct;
+    }
+    means.frame_ms /= n;
+    means.submit_ms /= n;
+    means.copies_ms /= n;
+    means.refreshes_ms /= n;
+    means.thin_ms /= n;
+    means.card_pct /= n;
+    let frame = means.frame_ms;
+    if !frame.is_finite() || frame <= 0.0 {
+        return LimitVerdict::unknown();
+    }
+    let prep = (means.submit_ms - means.copies_ms - means.refreshes_ms).max(0.0);
+    let pieces = [
+        (Limit::Prep, prep),
+        (Limit::Copies, means.copies_ms),
+        (Limit::Refreshes, means.refreshes_ms),
+        (Limit::Thin, means.thin_ms),
+    ];
+    let (mut pick, mut most) = pieces[0];
+    for &(limit, ms) in &pieces[1..] {
+        if ms > most {
+            (pick, most) = (limit, ms);
+        }
+    }
+    let verdict = |limit, ms| LimitVerdict { limit, ms, frame_ms: frame, card_pct: means.card_pct };
+    let explained = prep + means.copies_ms + means.refreshes_ms + means.thin_ms;
+    let unexplained = (frame - explained).max(0.0);
+    if most >= frame * LIMIT_BINDS {
+        verdict(pick, most)
+    } else if means.card_pct >= LIMIT_CARD_BUSY {
+        verdict(Limit::Card, frame * means.card_pct / 100.0)
+    } else if unexplained >= frame * LIMIT_UNEXPLAINED {
+        verdict(Limit::Title, unexplained)
+    } else if most > 0.0 {
+        verdict(pick, most)
+    } else {
+        verdict(Limit::Title, frame)
+    }
+}
+
+/// The frames the limit verdict is taken over, and its log.
+struct LimitMeter {
+    /// How many frames the verdict looks at (`VICTORY_LIMIT_FRAMES`, 120).
+    window: usize,
+    samples: VecDeque<LimitSample>,
+    /// The previous frame fed: when, and the counters then.
+    before: Option<(Instant, Counters)>,
+    /// `VICTORY_LIMIT_LOG=1`: a line every [`LIMIT_LOG_EVERY`] (off by
+    /// default).
+    log: bool,
+    next_log: Instant,
+}
+
+impl LimitMeter {
+    fn new(now: Instant) -> LimitMeter {
+        let window = std::env::var("VICTORY_LIMIT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(LIMIT_FRAMES)
+            .clamp(LIMIT_MIN_FRAMES, 10_000);
+        LimitMeter {
+            window,
+            samples: VecDeque::with_capacity(window.min(4096)),
+            before: None,
+            log: crate::switch::on("VICTORY_LIMIT_LOG"),
+            next_log: now + LIMIT_LOG_EVERY,
+        }
+    }
+
+    /// One presented frame: the counters now, and the thin translation time
+    /// a frame as the last line had it.
+    fn frame(&mut self, now: Instant, counters: Counters, thin_ms: f64) {
+        let Some((was_at, before)) = self.before.replace((now, counters)) else {
+            return;
+        };
+        let frame_ms = now.saturating_duration_since(was_at).as_secs_f64() * 1e3;
+        // A clock step or a stall (a loading screen, a debugger) is no frame
+        // to average.
+        if !(0.5..=5_000.0).contains(&frame_ms) {
+            return;
+        }
+        let d = counters.since(before, 1.0);
+        let idle_ms = (d[1] / 1e3).min(frame_ms);
+        let sample = LimitSample {
+            frame_ms,
+            submit_ms: d[0] / 1e3,
+            copies_ms: d[2] / 1e3,
+            refreshes_ms: d[3] / 1e3,
+            thin_ms,
+            card_pct: ((frame_ms - idle_ms) / frame_ms * 100.0).clamp(0.0, 100.0),
+        };
+        if self.samples.len() == self.window {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    /// The verdict over the window now.
+    fn verdict(&mut self) -> LimitVerdict {
+        limit_verdict(self.samples.make_contiguous(), self.window)
+    }
+
+    /// Nothing fed it this frame (neither the HUD nor the log): the next
+    /// frame starts the baseline again and the old frames are let go, so a
+    /// gap is no frame to average and the scene before it is not mixed in.
+    fn pause(&mut self) {
+        self.before = None;
+        self.samples.clear();
+    }
+
+    /// Writes the verdict to the log every [`LIMIT_LOG_EVERY`] when
+    /// `VICTORY_LIMIT_LOG=1`.
+    fn log(&mut self, now: Instant) {
+        if !self.log || now < self.next_log {
+            return;
+        }
+        self.next_log = now + LIMIT_LOG_EVERY;
+        let text = self.verdict().text();
+        tracing::info!(target: "victory_gpu::perf", "{text}");
+    }
+}
+
 /// The share of frame times at or under which `q` of them are (0..1).
 fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
     let mut times: Vec<f32> = history.iter().filter(|(t, _)| *t >= since).map(|h| h.1).collect();
@@ -386,6 +635,8 @@ pub(super) struct Panel {
     compile_banner: CompileBannerState,
     /// The runtime's file reads at the last sample.
     file_reads: Option<crate::overlay::feed::FileReads>,
+    /// What binds the frame, over the last frames (`LimitMeter`).
+    limit: LimitMeter,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -455,6 +706,7 @@ impl Panel {
             mark: None,
             compile_banner: CompileBannerState::new(now),
             file_reads: None,
+            limit: LimitMeter::new(now),
         }
     }
 
@@ -474,12 +726,7 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && rec_mark().is_none() {
-            self.frames = 0;
-            return;
-        }
         let now = Instant::now();
-        let t = self.seconds(now);
         if line && let Some((stats, late)) = crate::list::thin::peek() {
             let frames = f64::from(line_frames.max(1));
             let per = |v: u64| v as f64 / frames;
@@ -493,6 +740,21 @@ impl Panel {
                 latest_ms: late[2] as f64 / 1e3,
             });
         }
+        // The limit readout is fed while the HUD shows it, and for its log
+        // with neither the HUD nor the menu up.
+        let hud = overlay::hud_shown();
+        if hud || self.limit.log {
+            let thin = self.stats.translators.map_or(0.0, |t| t.ms);
+            self.limit.frame(now, Counters::now(), thin);
+            self.limit.log(now);
+        } else {
+            self.limit.pause();
+        }
+        if !hud && !overlay::menu_open() && rec_mark().is_none() {
+            self.frames = 0;
+            return;
+        }
+        let t = self.seconds(now);
         if self.frames == 0 && now - self.last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
             self.cpu.sample();
@@ -576,8 +838,10 @@ impl Panel {
             }
         });
 
+        let limit = self.limit.verdict().text();
         let s = &mut self.stats;
         s.file_io = file_io;
+        s.limit = Some(limit);
         s.fps = 1e3 / ms.max(0.001);
         s.frame_ms = ms;
         s.p90_ms = p90;
@@ -965,5 +1229,101 @@ mod tests {
         assert_eq!(busy_pct((10, 156_250), (10, 0)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 900)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
+    }
+
+    /// A sample of `frame` ms with the pieces of ours and the card's share.
+    fn sample(frame: f64, submit: f64, copies: f64, refreshes: f64, thin: f64, card: f64) -> LimitSample {
+        LimitSample {
+            frame_ms: frame,
+            submit_ms: submit,
+            copies_ms: copies,
+            refreshes_ms: refreshes,
+            thin_ms: thin,
+            card_pct: card,
+        }
+    }
+
+    /// The same sample enough times to be worth a verdict.
+    fn many(sample: LimitSample) -> Vec<LimitSample> {
+        vec![sample; LIMIT_MIN_FRAMES]
+    }
+
+    /// Each piece of ours over half of the frame is named, and with its
+    /// time in the line.
+    #[test]
+    fn each_piece_of_ours_that_binds_the_frame_is_named() {
+        // 33 ms frames. The copies and the refreshes are part of the
+        // submitting thread's work, so prep is what remains of it.
+        let cases = [
+            (Limit::Prep, sample(33.0, 26.0, 2.0, 1.0, 0.5, 40.0), 23.0),
+            (Limit::Copies, sample(33.0, 24.0, 20.0, 2.0, 0.5, 40.0), 20.0),
+            (Limit::Refreshes, sample(33.0, 22.0, 2.0, 18.0, 0.5, 40.0), 18.0),
+            (Limit::Thin, sample(33.0, 3.0, 1.0, 1.0, 20.0, 40.0), 20.0),
+        ];
+        for (limit, one, ms) in cases {
+            let verdict = limit_verdict(&many(one), LIMIT_FRAMES);
+            assert_eq!(verdict.limit, limit);
+            assert_eq!(verdict.ms, ms);
+            assert_eq!(verdict.frame_ms, 33.0);
+            assert_eq!(verdict.text(), format!("limit: {} ({ms:.1} ms of 33.0 ms)", limit.name()));
+        }
+    }
+
+    /// The card can be busy all frame and still not be the answer when one
+    /// of our pieces is over half of it.
+    #[test]
+    fn a_card_busy_all_frame_binds_only_when_none_of_ours_does() {
+        let verdict = limit_verdict(&many(sample(33.0, 6.0, 4.0, 2.0, 1.0, 97.0)), LIMIT_FRAMES);
+        assert_eq!(verdict.limit, Limit::Card);
+        assert_eq!(verdict.card_pct, 97.0);
+        assert_eq!(verdict.ms, 32.01);
+        assert_eq!(verdict.text(), "limit: card (GPU 97% busy, 32.0 ms of 33.0 ms)");
+
+        let verdict = limit_verdict(&many(sample(33.0, 24.0, 20.0, 1.0, 0.5, 99.0)), LIMIT_FRAMES);
+        assert_eq!(verdict.limit, Limit::Copies);
+    }
+
+    /// Nothing of ours over half, the card not busy: the title's own work
+    /// (or its pacing) is what the frame is not spent on.
+    #[test]
+    fn the_title_binds_what_nothing_measured_explains() {
+        let verdict = limit_verdict(&many(sample(33.0, 2.0, 1.0, 0.5, 0.5, 40.0)), LIMIT_FRAMES);
+        assert_eq!(verdict.limit, Limit::Title);
+        assert_eq!(verdict.ms, 30.5);
+        assert_eq!(verdict.text(), "limit: title (30.5 ms of 33.0 ms)");
+    }
+
+    /// Too few frames say nothing: one loading frame or one hitch would be
+    /// the whole average.
+    #[test]
+    fn too_few_frames_are_unknown() {
+        let one = sample(33.0, 30.0, 0.0, 0.0, 0.0, 100.0);
+        assert_eq!(limit_verdict(&[], LIMIT_FRAMES).limit, Limit::Unknown);
+        assert_eq!(limit_verdict(&vec![one; LIMIT_MIN_FRAMES - 1], LIMIT_FRAMES).limit, Limit::Unknown);
+        assert_ne!(limit_verdict(&vec![one; LIMIT_MIN_FRAMES], LIMIT_FRAMES).limit, Limit::Unknown);
+        assert_eq!(LimitVerdict::unknown().text(), "limit: unknown (still measuring)");
+    }
+
+    /// The verdict is over the newest frames only, `window` of them.
+    #[test]
+    fn the_verdict_looks_at_the_newest_frames_only() {
+        let copies = sample(33.0, 24.0, 20.0, 1.0, 0.5, 40.0);
+        let prep = sample(33.0, 30.0, 1.0, 1.0, 0.5, 40.0);
+        let mut samples = vec![copies; LIMIT_FRAMES];
+        samples.extend(vec![prep; LIMIT_FRAMES]);
+        assert_eq!(limit_verdict(&samples, LIMIT_FRAMES).limit, Limit::Prep);
+        assert_eq!(limit_verdict(&samples, LIMIT_MIN_FRAMES).limit, Limit::Prep);
+        // The other way round, the oldest frames are not looked at.
+        let mut samples = vec![prep; LIMIT_FRAMES];
+        samples.extend(vec![copies; LIMIT_FRAMES]);
+        assert_eq!(limit_verdict(&samples, LIMIT_FRAMES).limit, Limit::Copies);
+    }
+
+    /// The line is one line, one decimal, and the unit on both numbers.
+    #[test]
+    fn the_limit_line_is_formatted_for_the_hud() {
+        let verdict = LimitVerdict { limit: Limit::Copies, ms: 26.06, frame_ms: 33.04, card_pct: 40.0 };
+        assert_eq!(verdict.text(), "limit: copies (26.1 ms of 33.0 ms)");
+        assert_eq!(verdict.text().lines().count(), 1);
     }
 }
