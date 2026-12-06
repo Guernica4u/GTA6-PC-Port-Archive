@@ -192,11 +192,23 @@ fn bundle() {
         for folder in FOLDERS {
             let dir = root.join(folder);
             println!("cargo:rerun-if-changed={}", dir.display());
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+            // Every file under it, subfolders too (larp's wide-heap
+            // replacements are in `shader-replace/heap-2097152/`).
+            let mut names: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![dir.clone()];
+            while let Some(at) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&at) else { continue };
+                for path in entries.flatten().map(|e| e.path()) {
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file() {
+                        names.push(path);
+                    }
+                }
+            }
             names.sort();
             for path in names {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let name = path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
                 let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
                 let hash = *blake3::hash(&raw).as_bytes();
                 let stored = format!("bundle-{}.zlib", blake3::Hash::from_bytes(hash).to_hex());
