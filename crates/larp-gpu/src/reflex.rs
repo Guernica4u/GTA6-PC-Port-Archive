@@ -421,8 +421,10 @@ pub fn tick_begin() {
 fn slept(us: u64) {
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
-    // (The panel's own count, taken by its own reading.)
-    PANEL_SLEPT_US.fetch_add(us, Relaxed);
+    // (The panel's own count, taken by its own reading, while one shows.)
+    if crate::overlay::perf::on() {
+        PANEL_SLEPT_US.fetch_add(us, Relaxed);
+    }
     LONGEST_US.fetch_max(us, Relaxed);
 }
 

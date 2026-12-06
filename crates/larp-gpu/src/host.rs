@@ -1614,6 +1614,9 @@ static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// A `Present` of the swap chain made elsewhere (frame generation's own) took `call`: it is counted
 /// in the panel's present time, as those of the host's own are.
 pub(crate) fn present_took(call: std::time::Duration) {
+    if !crate::overlay::perf::on() {
+        return;
+    }
     PRESENT_US.fetch_add(call.as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -1627,7 +1630,9 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
-    PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    if crate::overlay::perf::on() {
+        PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    }
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
