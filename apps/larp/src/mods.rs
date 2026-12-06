@@ -226,7 +226,7 @@ pub fn load_mfg() {
             "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
-        warn_ampere_external_unlocker_dlss();
+        warn_ampere_external_unlocker_dlss(streamline_fg_active(choice.streamline));
         return;
     }
     let Some(dll) = dll else { return };
@@ -251,7 +251,7 @@ pub fn load_mfg() {
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
-            warn_ampere_external_unlocker_dlss();
+            warn_ampere_external_unlocker_dlss(streamline_fg_active(choice.streamline));
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -260,19 +260,38 @@ pub fn load_mfg() {
     }
 }
 
-/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
-/// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
-/// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
-fn warn_ampere_external_unlocker_dlss() {
+/// Whether Streamline FG is (or will be) the active backend: auto-pick via
+/// [`fg_choice`], or an explicit `LARP_FG_BACKEND=streamline|sl`.
+fn streamline_fg_active(auto_picked: bool) -> bool {
+    auto_picked
+        || std::env::var("LARP_FG_BACKEND").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl")
+        })
+}
+
+/// External MFG Unlocker detours NGX; on Ampere/Turing that historically broke
+/// larp's direct DLSS SuperSampling (`0xBAD00004`). With Streamline preferred and
+/// the DLSS model folder on `paths_to_plugins` (#1250 / #1080), SuperSampling can
+/// work alongside the unlocker — still warn softer when Streamline is on, and
+/// warn hard when FG stays on the NGX path. Ada/Blackwell skip this (built-in).
+fn warn_ampere_external_unlocker_dlss(streamline_on: bool) {
     if !matches!(larp_hle::mfg::arch(), larp_hle::mfg::Arch::AmpereTuring) {
         return;
     }
-    tracing::warn!(
-        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS \
-         upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
-         SuperSampling without that error, unset LARP_MFG_UNLOCKER or remove the unlocker DLL \
-         (see #818 / #1080)."
-    );
+    if streamline_on {
+        tracing::info!(
+            "MFG Unlocker (external, RTX 20/30): Streamline FG is active and DLSS model paths are \
+             forwarded into NGX (#1250) — SuperSampling should work with the unlocker. If you still \
+             see 0xBAD00004, unset LARP_MFG_UNLOCKER or remove the unlocker DLL (#818 / #1080)."
+        );
+    } else {
+        tracing::warn!(
+            "MFG Unlocker (external): on RTX 20/30 without Streamline, the unlocker's NGX detours \
+             often make larp's DLSS upscaler fail with 0xBAD00004. Put Streamline next to the DLSS \
+             models (or set LARP_STREAMLINE_DIR / LARP_FG_BACKEND=streamline), or unset \
+             LARP_MFG_UNLOCKER (#818 / #1080)."
+        );
+    }
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
