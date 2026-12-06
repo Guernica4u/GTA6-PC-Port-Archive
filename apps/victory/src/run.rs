@@ -449,6 +449,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
+        // Opt-in RAGE 9 native 0x6F8 graphics settings hook (+0x1D7_0C40; VICTORY_RAGE_SETTINGS).
+        // SAFETY: as above.
+        unsafe { victory_loader::rage_settings::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
