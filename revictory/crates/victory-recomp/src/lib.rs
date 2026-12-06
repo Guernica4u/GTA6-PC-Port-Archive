@@ -40,6 +40,10 @@
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod core_rt;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod jobs;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
@@ -49,6 +53,8 @@ pub mod render;
 pub mod ring;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
 pub mod tables;
@@ -91,6 +97,12 @@ pub struct Config {
     pub lod: bool,
     /// Replace SIMD spatial culling kernels (`spatial` module).
     pub spatial: bool,
+    /// Replace core RAGE runtime helpers (`core_rt` module: 5-plane bitsets, task tree, anim clips, weak-ref pool).
+    pub core_rt: bool,
+    /// Replace hot job dependency ring & lock-free enqueue (`jobs` module).
+    pub jobs: bool,
+    /// Replace streaming slot cache & script GC handle release/flush (`stream_gc` module).
+    pub stream_gc: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
@@ -109,6 +121,9 @@ impl Config {
             || self.alloc
             || self.lod
             || self.spatial
+            || self.core_rt
+            || self.jobs
+            || self.stream_gc
     }
 
     /// Parse configuration from environment-style values.
@@ -124,6 +139,9 @@ impl Config {
         alloc_env: Option<&str>,
         lod_env: Option<&str>,
         spatial_env: Option<&str>,
+        core_env: Option<&str>,
+        jobs_env: Option<&str>,
+        stream_env: Option<&str>,
         skip_same_env: Option<&str>,
     ) -> Self {
         let mut cfg = Self::default();
@@ -140,6 +158,9 @@ impl Config {
                         cfg.alloc = true;
                         cfg.lod = true;
                         cfg.spatial = true;
+                        cfg.core_rt = true;
+                        cfg.jobs = true;
+                        cfg.stream_gc = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -151,6 +172,9 @@ impl Config {
                         cfg.alloc = true;
                         cfg.lod = true;
                         cfg.spatial = true;
+                        cfg.core_rt = true;
+                        cfg.jobs = true;
+                        cfg.stream_gc = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -162,6 +186,9 @@ impl Config {
                         cfg.alloc = false;
                         cfg.lod = false;
                         cfg.spatial = false;
+                        cfg.core_rt = false;
+                        cfg.jobs = false;
+                        cfg.stream_gc = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -172,6 +199,9 @@ impl Config {
                     "alloc" | "lcm" => cfg.alloc = true,
                     "lod" => cfg.lod = true,
                     "spatial" | "cull" => cfg.spatial = true,
+                    "core" | "core_rt" => cfg.core_rt = true,
+                    "jobs" => cfg.jobs = true,
+                    "stream" | "stream_gc" => cfg.stream_gc = true,
                     _ => {}
                 }
             }
@@ -203,6 +233,15 @@ impl Config {
         if let Some(v) = spatial_env.and_then(parse_bool) {
             cfg.spatial = v;
         }
+        if let Some(v) = core_env.and_then(parse_bool) {
+            cfg.core_rt = v;
+        }
+        if let Some(v) = jobs_env.and_then(parse_bool) {
+            cfg.jobs = v;
+        }
+        if let Some(v) = stream_env.and_then(parse_bool) {
+            cfg.stream_gc = v;
+        }
         if let Some(v) = skip_same_env.and_then(parse_bool) {
             cfg.skip_same = v;
         }
@@ -223,6 +262,9 @@ impl Config {
             get("VICTORY_RECOMP_ALLOC").as_deref(),
             get("VICTORY_RECOMP_LOD").as_deref(),
             get("VICTORY_RECOMP_SPATIAL").as_deref(),
+            get("VICTORY_RECOMP_CORE").as_deref(),
+            get("VICTORY_RECOMP_JOBS").as_deref(),
+            get("VICTORY_RECOMP_STREAM").as_deref(),
             get("VICTORY_RECOMP_SKIP_SAME").as_deref(),
         )
     }
@@ -273,8 +315,14 @@ pub struct Applied {
     pub alloc_replaced: usize,
     /// LOD scale & multiplier functions replaced (out of 2).
     pub lod_replaced: usize,
-    /// Spatial culling kernels replaced (out of 1).
+    /// Spatial culling kernels replaced (out of 2).
     pub spatial_replaced: usize,
+    /// Core RAGE runtime helpers replaced (out of 11).
+    pub core_rt_replaced: usize,
+    /// Job dependency ring / enqueue functions replaced (out of 2).
+    pub jobs_replaced: usize,
+    /// Streaming slot cache & script GC handle functions replaced (out of 3).
+    pub stream_gc_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -569,6 +617,10 @@ pub unsafe fn apply_with_config(
         tracing::warn!("surgical recomp: could not allocate executable stub pool near title image");
         return Applied::default();
     };
+    // Initialize shared cross-module globals (`sync` CS locks, `alloc` TLS heap
+    // scopes) unconditionally so partial env-var configs never see zero bases.
+    sync::init_base(base);
+    alloc::init_base(base);
     let mut applied = Applied::default();
     if cfg.tables {
         // SAFETY: delegated to caller.
@@ -624,7 +676,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 12 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
+            println!("surgical recomp [sync]: {replaced} of 13 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
     }
@@ -642,7 +694,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { lookup::apply(base, size, &mut pool) };
         applied.lookup_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [lookup]: {replaced} of 5 hot lookup functions replaced in Rust");
+            println!("surgical recomp [lookup]: {replaced} of 8 hot lookup functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [lookup]: active");
         }
     }
@@ -651,7 +703,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { alloc::apply(base, size, &mut pool) };
         applied.alloc_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [alloc]: {replaced} of 9 LCM-bump, cache/NT, and TLS-alloc functions replaced in Rust");
+            println!("surgical recomp [alloc]: {replaced} of 14 LCM-bump, cache/NT, and TLS-alloc functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [alloc]: active");
         }
     }
@@ -669,8 +721,35 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { spatial::apply(base, size, &mut pool) };
         applied.spatial_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [spatial]: {replaced} of 1 SIMD spatial culling kernel replaced in Rust");
+            println!("surgical recomp [spatial]: {replaced} of 2 SIMD spatial culling & grid-iterator functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [spatial]: active");
+        }
+    }
+    if cfg.core_rt {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { core_rt::apply(base, size, &mut pool) };
+        applied.core_rt_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [core_rt]: {replaced} of 11 core bitset/task/anim/weak-ref functions replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [core_rt]: active");
+        }
+    }
+    if cfg.jobs {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { jobs::apply(base, size, &mut pool) };
+        applied.jobs_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [jobs]: {replaced} of 2 job dependency ring & lock-free enqueue functions replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [jobs]: active");
+        }
+    }
+    if cfg.stream_gc {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { stream_gc::apply(base, size, &mut pool) };
+        applied.stream_gc_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [stream_gc]: {replaced} of 3 streaming slot & script-GC functions replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [stream_gc]: active");
         }
     }
     applied
@@ -683,7 +762,7 @@ mod tests {
     #[test]
     fn config_parsing() {
         assert_eq!(
-            Config::parse(None, None, None, None, None, None, None, None, None, None, None),
+            Config::parse(None, None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: false,
                 ring: false,
@@ -694,11 +773,14 @@ mod tests {
                 alloc: false,
                 lod: false,
                 spatial: false,
+                core_rt: false,
+                jobs: false,
+                stream_gc: false,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None),
+            Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: true,
                 ring: true,
@@ -709,11 +791,14 @@ mod tests {
                 alloc: true,
                 lod: true,
                 spatial: true,
+                core_rt: true,
+                jobs: true,
+                stream_gc: true,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("2"), None, None, None, None, None, None, None, None, None, None),
+            Config::parse(Some("2"), None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
                 tables: true,
                 ring: true,
@@ -724,11 +809,14 @@ mod tests {
                 alloc: true,
                 lod: true,
                 spatial: true,
+                core_rt: true,
+                jobs: true,
+                stream_gc: true,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("tables,sync,alloc,spatial"), None, None, None, None, None, None, None, None, None, Some("1")),
+            Config::parse(Some("tables,sync,alloc,spatial,core,jobs,stream"), None, None, None, None, None, None, None, None, None, None, None, None, Some("1")),
             Config {
                 tables: true,
                 ring: false,
@@ -739,11 +827,14 @@ mod tests {
                 alloc: true,
                 lod: false,
                 spatial: true,
+                core_rt: true,
+                jobs: true,
+                stream_gc: true,
                 skip_same: true,
             }
         );
         assert_eq!(
-            Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), Some("0"), None),
+            Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), Some("0"), Some("0"), None, Some("0"), None),
             Config {
                 tables: false,
                 ring: true,
@@ -754,11 +845,14 @@ mod tests {
                 alloc: true,
                 lod: false,
                 spatial: false,
+                core_rt: false,
+                jobs: true,
+                stream_gc: false,
                 skip_same: false,
             }
         );
         assert_eq!(
-            Config::parse(Some("0"), None, None, Some("1"), None, None, Some("1"), None, Some("1"), Some("1"), None),
+            Config::parse(Some("0"), None, None, Some("1"), None, None, Some("1"), None, Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), None),
             Config {
                 tables: false,
                 ring: false,
@@ -769,6 +863,9 @@ mod tests {
                 alloc: false,
                 lod: true,
                 spatial: true,
+                core_rt: true,
+                jobs: true,
+                stream_gc: true,
                 skip_same: false,
             }
         );
@@ -848,7 +945,7 @@ mod tests {
             panic!("RVA {rva:#x} not found in any PE section");
         };
 
-        // Verify all 52 surgical recomp target prologues match bit-for-bit at their RVAs.
+        // Verify all 78 surgical recomp target prologues match bit-for-bit at their RVAs.
         for (name, rva, expected) in [
             ("vic_FillGraphicsDescriptorTable", tables::GFX_TABLE_FILL_RVA, tables::GFX_PROLOGUE),
             ("vic_FillComputeDescriptorTable", tables::CMP_TABLE_FILL_RVA, tables::CMP_PROLOGUE),
@@ -876,6 +973,7 @@ mod tests {
             ("SYNC_AcquireRwLockWrite", sync::RWLOCK_ACQ_WRITE_RVA, sync::RWLOCK_ACQ_WRITE_PROLOGUE),
             ("SYNC_UnlockRwLockRead", sync::RWLOCK_REL_READ_RVA, sync::RWLOCK_REL_READ_PROLOGUE),
             ("SYNC_UnlockRwLockWrite", sync::RWLOCK_REL_WRITE_RVA, sync::RWLOCK_REL_WRITE_PROLOGUE),
+            ("SYNC_ReleaseSharedRwLockDirect", sync::RWLOCK_REL_SHARED_DIRECT_RVA, sync::RWLOCK_REL_SHARED_DIRECT_PROLOGUE),
             ("D3D12_WaitGfxFlushSyncSignal", sync::WAIT_GFX_FLUSH_RVA, sync::WAIT_GFX_FLUSH_PROLOGUE),
             ("vic_BindShaderMaterialParams", render::BIND_SHADER_PARAMS_RVA, render::BIND_SHADER_PARAMS_PROLOGUE),
             ("vic_ClearBoundDescriptorSlots", render::CLEAR_BOUND_SLOTS_RVA, render::CLEAR_BOUND_SLOTS_PROLOGUE),
@@ -889,7 +987,10 @@ mod tests {
             ("vic_OpenHashLookupU32", lookup::OPEN_HASH_LOOKUP_U32_RVA, lookup::OPEN_HASH_LOOKUP_U32_PROLOGUE),
             ("HASH_FindNextPrimeTableSize", lookup::FIND_NEXT_PRIME_RVA, lookup::FIND_NEXT_PRIME_PROLOGUE),
             ("HASH_LookupChainedMapU32", lookup::LOOKUP_CHAINED_MAP_U32_RVA, lookup::LOOKUP_CHAINED_MAP_U32_PROLOGUE),
+            ("HASH_LookupGlobalChainedMapU64", lookup::LOOKUP_GLOBAL_CHAINED_U64_RVA, lookup::LOOKUP_GLOBAL_CHAINED_U64_PROLOGUE),
+            ("HASH_FindKeyInChainedTables", lookup::FIND_KEY_IN_CHAINED_TABLES_RVA, lookup::FIND_KEY_IN_CHAINED_TABLES_PROLOGUE),
             ("HASH_Murmur3LookupU16", lookup::MURMUR3_LOOKUP_U16_RVA, lookup::MURMUR3_LOOKUP_U16_PROLOGUE),
+            ("HASH_Murmur3LockedLookupPtr", lookup::MURMUR3_LOCKED_LOOKUP_PTR_RVA, lookup::MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE),
             ("vic_AllocLcmBump", alloc::ALLOC_LCM_BUMP_RVA, alloc::ALLOC_LCM_BUMP_PROLOGUE),
             ("vic_AlignDownRel", alloc::ALIGN_DOWN_REL_RVA, alloc::ALIGN_DOWN_REL_PROLOGUE),
             ("vic_AlignUpRel", alloc::ALIGN_UP_REL_RVA, alloc::ALIGN_UP_REL_PROLOGUE),
@@ -899,9 +1000,31 @@ mod tests {
             ("AUDIO_ZeroBuffer1024NonTemporal", alloc::ZERO_BUFFER_1024_NT_RVA, alloc::ZERO_BUFFER_1024_NT_PROLOGUE),
             ("MEM_SetTlsAllocator", alloc::SET_TLS_ALLOCATOR_RVA, alloc::SET_TLS_ALLOCATOR_PROLOGUE),
             ("MEM_PushScopedTlsAllocator", alloc::PUSH_SCOPED_TLS_ALLOC_RVA, alloc::PUSH_SCOPED_TLS_ALLOC_PROLOGUE),
+            ("MEM_AllocEngineAligned", alloc::ALLOC_ENGINE_ALIGNED_RVA, alloc::ALLOC_ENGINE_ALIGNED_PROLOGUE),
+            ("MEM_FreeEngineBlockDirect", alloc::FREE_ENGINE_BLOCK_DIRECT_RVA, alloc::FREE_ENGINE_BLOCK_DIRECT_PROLOGUE),
+            ("MEM_PushScopedMemTypeHeap", alloc::PUSH_SCOPED_MEM_TYPE_HEAP_RVA, alloc::PUSH_SCOPED_MEM_TYPE_HEAP_PROLOGUE),
+            ("MEM_PushDefaultHeapTlsScope", alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::PUSH_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
+            ("MEM_PopDefaultHeapTlsScope", alloc::POP_DEFAULT_HEAP_TLS_SCOPE_RVA, alloc::POP_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE),
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
+            ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
+            ("RAGE_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
+            ("RAGE_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
+            ("RAGE_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),
+            ("RAGE_SetTlsSecondaryBitsetFlags", core_rt::SET_TLS_SECONDARY_BITSET_FLAGS_RVA, core_rt::SET_TLS_SECONDARY_BITSET_FLAGS_PROLOGUE),
+            ("RAGE_CopyCStringBounded", core_rt::COPY_CSTRING_BOUNDED_RVA, core_rt::COPY_CSTRING_BOUNDED_PROLOGUE),
+            ("PED_FindActiveTaskInTree", core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_RVA, core_rt::PED_FIND_ACTIVE_TASK_IN_TREE_PROLOGUE),
+            ("AI_SearchTaskTreeDfsByType", core_rt::AI_SEARCH_TASK_TREE_DFS_RVA, core_rt::AI_SEARCH_TASK_TREE_DFS_PROLOGUE),
+            ("ANIM_CheckClipStateActiveDispatch", core_rt::ANIM_CHECK_CLIP_ACTIVE_DISPATCH_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_DISPATCH_PROLOGUE),
+            ("ANIM_CheckClipStateActiveBase", core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_RVA, core_rt::ANIM_CHECK_CLIP_ACTIVE_BASE_PROLOGUE),
+            ("RAGE_UnlinkPoolListNode", core_rt::UNLINK_POOL_LIST_NODE_RVA, core_rt::UNLINK_POOL_LIST_NODE_PROLOGUE),
+            ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
+            ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
+            ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
+            ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),
+            ("SCR_ReleaseGcHandle", stream_gc::SCR_RELEASE_GC_HANDLE_RVA, stream_gc::SCR_RELEASE_GC_HANDLE_PROLOGUE),
+            ("SCR_FlushDeferredGcHandles", stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_RVA, stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

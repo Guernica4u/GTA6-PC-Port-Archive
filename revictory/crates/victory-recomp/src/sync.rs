@@ -36,6 +36,7 @@ pub const RWLOCK_ACQ_READ_RVA: usize = 0x007_16e0;
 pub const RWLOCK_ACQ_WRITE_RVA: usize = 0x00f_d6e0;
 pub const RWLOCK_REL_READ_RVA: usize = 0x02c_59f0;
 pub const RWLOCK_REL_WRITE_RVA: usize = 0x046_5670;
+pub const RWLOCK_REL_SHARED_DIRECT_RVA: usize = 0x032_3580;
 pub const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
 
 const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
@@ -113,6 +114,11 @@ pub(crate) const RWLOCK_REL_READ_PROLOGUE: &[u8] = &[
 pub(crate) const RWLOCK_REL_WRITE_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
     0x8b, 0x39, 0x48, 0x89, 0xce, 0x89, 0xf9, 0x89, 0xf8, 0x81, 0xe1, 0xff,
+];
+
+pub(crate) const RWLOCK_REL_SHARED_DIRECT_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+    0xbf, 0xff, 0xff, 0xff,
 ];
 
 pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
@@ -778,12 +784,70 @@ pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, f
 // ---------------------------------------------------------------------------
 // Installation & introspection.
 
+/// Replacement for `SYNC_ReleaseSharedRwLockDirect` (`+0x0323580`, 842 xrefs):
+/// direct shared-reader RWLock release with `spin_loop()` backoff on waiter
+/// wakeup CAS loops.
+pub extern "win64" fn recomp_rwlock_release_shared_direct(rw: *mut u8) {
+    // SAFETY: verified instruction-by-instruction against `+0x0323580`.
+    unsafe {
+        let state_atom = &*(rw as *const AtomicU32);
+        let mut cur = state_atom.fetch_sub(1, AcqRel).wrapping_sub(1);
+        if (cur & 0xff) != 0 {
+            return;
+        }
+        let base = IMAGE_BASE.load(Relaxed);
+        if (cur & 0x00ff_0000) != 0 {
+            while (cur & 0x00ff_0000) != 0 {
+                match state_atom.compare_exchange_weak(
+                    cur,
+                    cur.wrapping_sub(0x0001_0000),
+                    AcqRel,
+                    Relaxed,
+                ) {
+                    Ok(_) => {
+                        rwlock_sem_release(rw.add(0x10), 1, base);
+                        return;
+                    }
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            return;
+        }
+        if (cur & 0x0000_ff00) != 0 {
+            let mut s = state_atom.load(Relaxed);
+            loop {
+                match state_atom.compare_exchange_weak(s, s & 0xffff_00ff, AcqRel, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        s = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            let n_readers = (s >> 8) & 0xff;
+            if n_readers != 0 {
+                rwlock_sem_release(rw.add(0x08), n_readers, base);
+            }
+        }
+    }
+}
+
+/// Initializes image-base globals used by cross-module callers (e.g. `lookup`,
+/// `core_rt`, `stream_gc`) even when `VICTORY_RECOMP_SYNC=0`.
 #[cfg(windows)]
-pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+pub(crate) fn init_base(base: usize) {
     IMAGE_BASE.store(base, Relaxed);
     INIT_TLS_TID_ADDR.store(base + INIT_TLS_TID_RVA, Relaxed);
     CRIT_SECTION_WAIT_ADDR.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
     STREAMING_MGR_SLOT.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+    init_base(base);
 
     let targets = [
         FunctionTarget {
@@ -851,6 +915,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: RWLOCK_REL_WRITE_RVA,
             prologue: RWLOCK_REL_WRITE_PROLOGUE,
             replacement: recomp_rwlock_unlock_write as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_ReleaseSharedRwLockDirect",
+            offset: RWLOCK_REL_SHARED_DIRECT_RVA,
+            prologue: RWLOCK_REL_SHARED_DIRECT_PROLOGUE,
+            replacement: recomp_rwlock_release_shared_direct as *const () as usize,
         },
         FunctionTarget {
             name: "D3D12_WaitGfxFlushSyncSignal",

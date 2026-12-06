@@ -30,6 +30,11 @@ pub const FILL_BUFFER_NT_0XFF_RVA: usize = 0x4f1_81e0;
 pub const ZERO_BUFFER_1024_NT_RVA: usize = 0x4d9_f6c0;
 pub const SET_TLS_ALLOCATOR_RVA: usize = 0x4fd_9d80;
 pub const PUSH_SCOPED_TLS_ALLOC_RVA: usize = 0x4fd_9dd0;
+pub const ALLOC_ENGINE_ALIGNED_RVA: usize = 0x000_3a10;
+pub const FREE_ENGINE_BLOCK_DIRECT_RVA: usize = 0x000_3ab0;
+pub const PUSH_SCOPED_MEM_TYPE_HEAP_RVA: usize = 0x4fc_9930;
+pub const PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = 0x4ec_6720;
+pub const POP_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = 0x4ec_6670;
 
 const TYPE_ALIGN_TABLE_RVA: usize = 0x620_85c0;
 const POOL_SUB_BASE_RVA: usize = 0x77a_e1d0;
@@ -41,7 +46,18 @@ const OOM_GUARD_RVA: usize = 0x77a_e4c8;
 const INIT_GUARD_ENTER_RVA: usize = 0x55d_b8cc;
 const INIT_GUARD_LEAVE_RVA: usize = 0x55d_b934;
 const TLS_INIT_HELPER_RVA: usize = 0x55d_b994;
+const DEFAULT_HEAP_TABLE_RVA: usize = 0x0aad_45b0;
+const ENGINE_ALLOC_DISPATCH_RVA: usize = 0x4fa_c3c0;
+const ENGINE_FREE_DISPATCH_RVA: usize = 0x009_3420;
+const STATIC_POOL0_BASE_RVA: usize = 0x09e1_dac0;
+const STATIC_POOL_LEN_RVA: usize = 0x09e1_dac8;
+const STATIC_POOL1_BASE_RVA: usize = 0x09e1_dad0;
+const ALLOC_LIST_ITER_BEGIN_RVA: usize = 0x005_a140;
+const ALLOC_LIST_ITER_END_RVA: usize = 0x005_a120;
 const TLS_ALLOCATOR_OFFSET: usize = 0x13a8;
+const TLS_HEAP_SCOPE_STACK_OFFSET: usize = 0x480;
+const TLS_HEAP_SCOPE_DEPTH_OFFSET: usize = 0x500;
+const TLS_HEAP_SCOPE_COUNT_OFFSET: usize = 0x874;
 
 pub(crate) const ALLOC_LCM_BUMP_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
@@ -316,9 +332,181 @@ pub extern "win64" fn recomp_push_scoped_tls_allocator(out_prev: *mut usize, new
     }
 }
 
+pub(crate) const ALLOC_ENGINE_ALIGNED_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xd6,
+    0x8b, 0x05, 0x0a, 0x51,
+];
+
+pub(crate) const FREE_ENGINE_BLOCK_DIRECT_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x85, 0xc9, 0x0f, 0x84,
+    0x35, 0x01, 0x00, 0x00,
+];
+
+/// Stops at 13 bytes right before `mov r8, gs:[0x58]` so `tls::same_code`
+/// matches both before and after `victory_loader::tls::redirect`.
+pub(crate) const PUSH_SCOPED_MEM_TYPE_HEAP_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x05, 0xef, 0xf1, 0xe3,
+    0x01,
+];
+
+pub(crate) const PUSH_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0xe8, 0x13, 0x01, 0x00,
+    0x00, 0x8b, 0x05, 0xf9,
+];
+
+/// Includes the complete 9-byte `mov rax, gs:[0x58]` at bytes 5..14 so
+/// `tls::same_code` accepts it both before and after `tls::redirect`.
+pub(crate) const POP_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00,
+    0x00, 0x00, 0x48, 0x8b,
+];
+
+type EngineAllocDispatchFn = unsafe extern "win64" fn(usize, usize, usize) -> usize;
+type EngineFreeDispatchFn = unsafe extern "win64" fn(usize, usize);
+type AllocOwnsBlockFn = unsafe extern "win64" fn(usize, usize) -> u8;
+type AllocIterFn = unsafe extern "win64" fn(*mut [usize; 2]);
+
+/// Replacement for `MEM_AllocEngineAligned` (`+0x0003a10`, 1,895 xrefs).
+pub extern "win64" fn recomp_alloc_engine_aligned(size: usize, align: usize) -> usize {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x0003a10`.
+    unsafe {
+        let slot = title_tls_allocator_slot(base);
+        let mut alloc = slot.read();
+        if alloc == 0 {
+            alloc = ((base + DEFAULT_HEAP_TABLE_RVA) as *const usize).read();
+            slot.write(alloc);
+        }
+        let dispatch: EngineAllocDispatchFn = std::mem::transmute(base + ENGINE_ALLOC_DISPATCH_RVA);
+        dispatch(alloc, size, align)
+    }
+}
+
+/// Replacement for `MEM_FreeEngineBlockDirect` (`+0x0003ab0`, 1,813 xrefs).
+pub extern "win64" fn recomp_free_engine_block_direct(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x0003ab0`.
+    unsafe {
+        let slot = title_tls_allocator_slot(base);
+        let mut alloc = slot.read();
+        if alloc == 0 {
+            alloc = ((base + DEFAULT_HEAP_TABLE_RVA) as *const usize).read();
+            slot.write(alloc);
+        }
+        let vtable = (alloc as *const *const usize).read();
+        let owns: AllocOwnsBlockFn = std::mem::transmute(vtable.add(0xc8 / 8).read());
+        let free_fn: EngineFreeDispatchFn = std::mem::transmute(base + ENGINE_FREE_DISPATCH_RVA);
+        if owns(alloc, ptr) != 0 {
+            free_fn(alloc, ptr);
+            return;
+        }
+        let s0 = ((base + STATIC_POOL0_BASE_RVA) as *const usize).read();
+        let len = ((base + STATIC_POOL_LEN_RVA) as *const usize).read();
+        if ptr >= s0 && ptr < s0.wrapping_add(len) {
+            return;
+        }
+        let s1 = ((base + STATIC_POOL1_BASE_RVA) as *const usize).read();
+        if ptr >= s1 && ptr < s1.wrapping_add(len) {
+            return;
+        }
+        let iter_begin: AllocIterFn = std::mem::transmute(base + ALLOC_LIST_ITER_BEGIN_RVA);
+        let iter_end: AllocIterFn = std::mem::transmute(base + ALLOC_LIST_ITER_END_RVA);
+        let mut iter = [0usize; 2];
+        iter_begin(&mut iter);
+        while iter[0] != 0 {
+            let cur = iter[0];
+            let vt = (cur as *const *const usize).read();
+            let cur_owns: AllocOwnsBlockFn = std::mem::transmute(vt.add(0xc8 / 8).read());
+            if cur_owns(cur, ptr) != 0 {
+                iter_end(&mut iter);
+                free_fn(cur, ptr);
+                return;
+            }
+            if cur == iter[1] {
+                iter[0] = 0;
+                break;
+            }
+            iter[0] = ((cur + 8) as *const usize).read();
+        }
+        iter_end(&mut iter);
+        #[cfg(target_arch = "x86_64")]
+        std::arch::asm!("int3", options(nostack, nomem));
+    }
+}
+
+/// Replacement for `MEM_PushScopedMemTypeHeap` (`+0x4fc9930`, 1,204 xrefs).
+pub extern "win64" fn recomp_push_scoped_mem_type_heap(out_prev: *mut usize, mem_type: u32) -> *mut usize {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x4fc9930` + `+0x4fc99c0`.
+    unsafe {
+        let slot = title_tls_allocator_slot(base);
+        out_prev.write(slot.read());
+        let heap = ((base + DEFAULT_HEAP_TABLE_RVA + 8 + ((mem_type as u8) as usize) * 8) as *const usize).read();
+        slot.write(heap);
+        out_prev
+    }
+}
+
+/// Replacement for `MEM_PushDefaultHeapTlsScope` (`+0x4ec6720`, 814 xrefs).
+pub extern "win64" fn recomp_push_default_heap_tls_scope() {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x4ec6720` + `+0x4ec6840` + `+0x4fc99c0`.
+    unsafe {
+        let tls = super::sync::current_title_tls_block();
+        let cnt = tls.add(TLS_HEAP_SCOPE_COUNT_OFFSET) as *mut u32;
+        cnt.write(cnt.read().wrapping_add(1));
+        if tls.add(8).read() == 0 {
+            let init_fn: TlsInitHelperFn = std::mem::transmute(base + TLS_INIT_HELPER_RVA);
+            init_fn();
+        }
+        let slot = tls.add(TLS_ALLOCATOR_OFFSET) as *mut usize;
+        let mut prev = slot.read();
+        if prev == 0 {
+            prev = ((base + DEFAULT_HEAP_TABLE_RVA) as *const usize).read();
+            slot.write(prev);
+        }
+        let default_heap = ((base + DEFAULT_HEAP_TABLE_RVA + 8) as *const usize).read();
+        slot.write(default_heap);
+        let depth_ptr = tls.add(TLS_HEAP_SCOPE_DEPTH_OFFSET) as *mut u32;
+        let depth = depth_ptr.read();
+        (tls.add(TLS_HEAP_SCOPE_STACK_OFFSET) as *mut usize).add(depth as usize).write(prev);
+        depth_ptr.write(depth.wrapping_add(1));
+    }
+}
+
+/// Replacement for `MEM_PopDefaultHeapTlsScope` (`+0x4ec6670`, 809 xrefs).
+pub extern "win64" fn recomp_pop_default_heap_tls_scope() {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified instruction-by-instruction against `+0x4ec6670` + `+0x4ec66d0`.
+    unsafe {
+        let tls = super::sync::current_title_tls_block();
+        let depth_ptr = tls.add(TLS_HEAP_SCOPE_DEPTH_OFFSET) as *mut u32;
+        let depth = depth_ptr.read().wrapping_sub(1);
+        depth_ptr.write(depth);
+        let saved = (tls.add(TLS_HEAP_SCOPE_STACK_OFFSET) as *const usize).add(depth as usize).read();
+        if tls.add(8).read() == 0 {
+            let init_fn: TlsInitHelperFn = std::mem::transmute(base + TLS_INIT_HELPER_RVA);
+            init_fn();
+        }
+        (tls.add(TLS_ALLOCATOR_OFFSET) as *mut usize).write(saved);
+        let cnt = tls.add(TLS_HEAP_SCOPE_COUNT_OFFSET) as *mut u32;
+        cnt.write(cnt.read().wrapping_sub(1));
+    }
+}
+
+/// Initializes image-base global so cross-module callers (e.g. `stream_gc`)
+/// work even when `VICTORY_RECOMP_ALLOC=0`.
+#[cfg(windows)]
+pub(crate) fn init_base(base: usize) {
+    IMAGE_BASE.store(base, Relaxed);
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
-    IMAGE_BASE.store(base, Relaxed);
+    init_base(base);
 
     let targets = [
         FunctionTarget {
@@ -374,6 +562,36 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: PUSH_SCOPED_TLS_ALLOC_RVA,
             prologue: PUSH_SCOPED_TLS_ALLOC_PROLOGUE,
             replacement: recomp_push_scoped_tls_allocator as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_AllocEngineAligned",
+            offset: ALLOC_ENGINE_ALIGNED_RVA,
+            prologue: ALLOC_ENGINE_ALIGNED_PROLOGUE,
+            replacement: recomp_alloc_engine_aligned as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_FreeEngineBlockDirect",
+            offset: FREE_ENGINE_BLOCK_DIRECT_RVA,
+            prologue: FREE_ENGINE_BLOCK_DIRECT_PROLOGUE,
+            replacement: recomp_free_engine_block_direct as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_PushScopedMemTypeHeap",
+            offset: PUSH_SCOPED_MEM_TYPE_HEAP_RVA,
+            prologue: PUSH_SCOPED_MEM_TYPE_HEAP_PROLOGUE,
+            replacement: recomp_push_scoped_mem_type_heap as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_PushDefaultHeapTlsScope",
+            offset: PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA,
+            prologue: PUSH_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE,
+            replacement: recomp_push_default_heap_tls_scope as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_PopDefaultHeapTlsScope",
+            offset: POP_DEFAULT_HEAP_TLS_SCOPE_RVA,
+            prologue: POP_DEFAULT_HEAP_TLS_SCOPE_PROLOGUE,
+            replacement: recomp_pop_default_heap_tls_scope as *const () as usize,
         },
     ];
 
