@@ -232,8 +232,14 @@ first; restart starts it again from the launcher.
 | **Settings → Display** | Output resolution (the sizes larp supports, 4K to 720p, 3440×1440), frame cap (30 / 40 / 60), borderless, console (Series X or S), hide cursor |
 | **Settings → Upscaling** | Upscaler tier (Quality to Ultra Performance, Native), FSR 4 or FSR 3.1, frame generation (FSR 2x; on NVIDIA cards DLSS 2x to 4x) |
 | **Settings → Engine** | Defaults for your GPU, logs folder, page file setup |
-| **Settings → Game** | Game path, skip the intro, button prompts, clear caches |
-| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder |
+| **Settings → Game** | Game path, skip the intro, button prompts, clear caches, build pipelines |
+| **Settings → Keyboard & Mouse** | Controls (auto, mouse and keyboard, controller), mouse sensitivity, invert Y, invert wheel, vehicle camera auto-center, keyboard driving, and every key binding (click a key, press the new one) |
+| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder; **Saves folder** puts saves, profiles and settings in a folder of your choice (the current ones can be copied there) |
+| **中文 / EN** (top bar) | The launcher in Simplified Chinese or English |
+
+The frame cap, upscaler and frame generation chosen here start the game but stay changeable in game
+(F1 or F10); a change made there shows in the launcher next time. Key bindings and mouse settings are
+kept in `%LOCALAPPDATA%\revictory\controls.ini`, which the game's F10 Controls page edits too.
 
 The launcher turns your choices into larp's own switches for each run (`LARP_UPSCALER`,
 `LARP_FRAME_GENERATION`, `LARP_RESOLUTION`, ...); anything else can be typed in as

@@ -78,7 +78,21 @@ pub(super) struct Choices {
     pub save_profile: String,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
+    /// Index of [`CONTROLS_MODES`] (`LARP_CONTROLS`).
+    pub controls_mode: usize,
+    /// The folder saves, save profiles and larp's settings are kept in
+    /// (`LARP_DATA_DIR`); `""` is `%LOCALAPPDATA%\revictory\data`.
+    pub data_dir: String,
+    /// The launcher in Simplified Chinese.
+    pub chinese: bool,
+    /// Mouse & keyboard: kept in `controls.ini` (`super::controls`), not in the
+    /// launcher's own file.
+    pub mouse: super::controls::Controls,
 }
+
+/// `LARP_CONTROLS` values and their names.
+pub(super) const CONTROLS_MODES: [(&str, &str); 3] =
+    [("auto", "Auto (controller or mouse)"), ("mnk", "Mouse & keyboard"), ("pad", "Controller only")];
 
 pub(super) const PROFILES: [(&str, &str); 6] = [
     ("off", "Game's own upscaler"),
@@ -180,6 +194,10 @@ impl Default for Choices {
             prompts: 0,
             save_profile: String::new(),
             extra: String::new(),
+            controls_mode: 0,
+            data_dir: String::new(),
+            chinese: false,
+            mouse: super::controls::Controls::default(),
         }
     }
 }
@@ -294,6 +312,11 @@ impl Choices {
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
         c.exe = own.get("exe").cloned().unwrap_or_default();
         c.extra = own.get("extra").cloned().unwrap_or_default();
+        c.data_dir = own.get("data_dir").cloned().unwrap_or_default();
+        c.chinese = own.get("language").is_some_and(|v| v == "zh");
+        if let Some(pos) = own.get("controls").and_then(|v| CONTROLS_MODES.iter().position(|(k, _)| k == v)) {
+            c.controls_mode = pos;
+        }
         c.dlss = on("dlss", c.dlss);
         c.framegen_3 = on("framegen_3", c.framegen_3);
         if let Some(v) = own.get("dlss_fg").and_then(|v| v.parse::<u8>().ok()) {
@@ -449,6 +472,9 @@ impl Choices {
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
             ("save_profile", self.save_profile.as_str()),
+            ("data_dir", self.data_dir.as_str()),
+            ("language", if self.chinese { "zh" } else { "en" }),
+            ("controls", CONTROLS_MODES.get(self.controls_mode).map_or("auto", |(k, _)| *k)),
             ("extra", self.extra.as_str()),
         ];
         all.iter()
@@ -506,6 +532,11 @@ impl Choices {
             set("LARP_FRAME_GENERATOR", if dlss_fg { "dlss" } else { "fsr" });
         } else {
             set("LARP_FRAME_GENERATION", "0");
+        }
+        if self.controls_mode != 0
+            && let Some((mode, _)) = CONTROLS_MODES.get(self.controls_mode)
+        {
+            set("LARP_CONTROLS", mode);
         }
         if let Some(fps) = frame_rate(&self.cap) {
             set("LARP_FRAME_RATE", fps);
@@ -667,6 +698,10 @@ mod tests {
             prompts: 1,
             save_profile: "Testing".into(),
             extra: "LARP_A=1; LARP_B=2=3".into(),
+            controls_mode: 1,
+            data_dir: r"D:\Saves\ReVictory".into(),
+            chinese: true,
+            mouse: super::super::controls::Controls::default(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
         assert!(
