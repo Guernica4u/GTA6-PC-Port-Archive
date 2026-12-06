@@ -101,6 +101,11 @@ pub fn sync_camera_hook_state() {
     #[cfg(target_arch = "x86_64")]
     title_cheats::sync_camera_hook_state();
 }
+/// Native 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with
+/// `VICTORY_KBM_GTA=1`; off by default): the title's look function adds raw
+/// mouse motion to its camera deltas instead of the stand-in right stick.
+#[cfg(windows)]
+pub use modules::gameinput::mousehook;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
@@ -110,6 +115,11 @@ pub mod bvh_probe;
 pub mod modules;
 mod registry;
 pub mod runtime;
+/// Keyboard driving and the free vehicle camera
+/// (`VICTORY_KEYBOARD_DRIVING`, `VICTORY_VEHICLE_AUTO_CENTER`; both off by
+/// default). The hook install is Windows-only; the seat and pad decisions are
+/// portable and tested without the title.
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -178,6 +178,9 @@ struct Inst {
     op: Op,
     /// LLVM 3.7 `FastMathFlags` for float `Op::Bin` (0 = strict IEEE).
     flags: u8,
+    /// Emit `!dx.precise !{i32 1}` on this instruction (e.g. `SV_Position`
+    /// chain for cross-pass `DepthFunc = EQUAL` invariance).
+    precise: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -252,6 +255,9 @@ pub struct Module {
     pub fast_math: u8,
     /// Optional float32 denormal mode string for the entry function's attribute group.
     pub f32_denorm: Option<&'static str>,
+    /// Metadata node `!{i32 1}` attached as `!dx.precise` when any instruction
+    /// is marked precise ([`Module::mark_precise_output`]).
+    precise_md: Option<Md>,
     /// [`Module::nonfinite`], made once the joins are complete.
     nonfinite_cache: Option<Vec<bool>>,
 }
@@ -471,7 +477,12 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op, flags: 0 });
+        self.insts.push(Inst {
+            ty,
+            op,
+            flags: 0,
+            precise: false,
+        });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -530,6 +541,7 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
             flags: 0,
+            precise: false,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -597,6 +609,90 @@ impl Module {
     }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
+    }
+
+    /// Marks every floating-point arithmetic/intrinsic instruction in the
+    /// def-use chain feeding `dx.op.storeOutput.f32` / `dx.op.storeVertexOutput.f32`
+    /// for signature element `output_sig_id` (typically `SV_Position`) as
+    /// `!dx.precise` and clears fast-math flags on them so separate vertex/mesh
+    /// passes (e.g. `AlphaPrepass` + `AlphaTransmission` with `DepthFunc = EQUAL`)
+    /// compute bit-identical clip positions on host drivers.
+    pub fn mark_precise_output(&mut self, output_sig_id: u32) -> usize {
+        let mut work: Vec<V> = Vec::new();
+        for b in &self.blocks {
+            for &i in &b.body {
+                if let Op::Call(f, ref args) = self.insts[i as usize].op
+                    && args.len() >= 5
+                    && matches!(
+                        self.funcs[f as usize].name.as_str(),
+                        "dx.op.storeOutput.f32" | "dx.op.storeVertexOutput.f32"
+                    )
+                    && matches!(
+                        args[1],
+                        V::Const(c) if matches!(self.consts[c as usize].1, Const::Int(v) if v == i64::from(output_sig_id))
+                    )
+                {
+                    work.push(args[4]);
+                }
+            }
+        }
+        if work.is_empty() {
+            return 0;
+        }
+        let mut visited = vec![false; self.insts.len()];
+        let mut marked = 0usize;
+        while let Some(v) = work.pop() {
+            let V::Inst(idx) = v else { continue };
+            let u = idx as usize;
+            if visited[u] {
+                continue;
+            }
+            visited[u] = true;
+            let ty = self.insts[u].ty;
+            let is_fp = matches!(self.types[ty.0 as usize], TypeDef::Float | TypeDef::Half);
+            match self.insts[u].op.clone() {
+                Op::Bin(_, a, b) => {
+                    if is_fp {
+                        self.insts[u].flags = 0;
+                        self.insts[u].precise = true;
+                        marked += 1;
+                    }
+                    work.push(a);
+                    work.push(b);
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[f as usize].name.as_str();
+                    if is_fp
+                        && (name.starts_with("dx.op.tertiary.")
+                            || name.starts_with("dx.op.binary.")
+                            || name.starts_with("dx.op.unary.")
+                            || name.starts_with("dx.op.dot")
+                            || name.starts_with("dx.op.fdot"))
+                    {
+                        self.insts[u].precise = true;
+                        marked += 1;
+                        work.extend(args.into_iter().skip(1));
+                    }
+                }
+                Op::Cast(_, src) => work.push(src),
+                Op::Select(_, t, f) => {
+                    work.push(t);
+                    work.push(f);
+                }
+                Op::Phi(inc) => {
+                    for (val, _) in inc {
+                        work.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if marked > 0 && self.precise_md.is_none() {
+            let one = self.i32(1);
+            let md_one = self.md_value(one);
+            self.precise_md = Some(self.md_node(vec![Some(md_one)]));
+        }
+        marked
     }
 
     /// The module as bitcode.
@@ -913,6 +1009,13 @@ impl Module {
             r.extend(chars(kind));
             w.record(6, &r);
         }
+        if self.precise_md.is_some() {
+            for (id, kind) in [(14u64, "dx.temp"), (DX_PRECISE_KIND, "dx.precise")] {
+                let mut r = vec![id];
+                r.extend(chars(kind));
+                w.record(6, &r);
+            }
+        }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
@@ -927,11 +1030,16 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        let mut inst_no: u64 = 0;
+        let mut precise_insts: Vec<u64> = Vec::new();
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
+                if inst.precise {
+                    precise_insts.push(inst_no);
+                }
                 let rel = |v: V| {
                     let a = abs(v);
                     assert!(a < inst_id, "forward reference outside a phi");
@@ -987,6 +1095,7 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                inst_no += 1;
             }
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
@@ -997,6 +1106,16 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+            inst_no += 1;
+        }
+        if let Some(md) = self.precise_md
+            && !precise_insts.is_empty()
+        {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for n in precise_insts {
+                w.record(11, &[n, DX_PRECISE_KIND, u64::from(md.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1011,7 +1130,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
+const DX_PRECISE_KIND: u64 = 15;
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
@@ -1361,5 +1482,51 @@ mod tests {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
         }
+    }
+
+    #[test]
+    fn mark_precise_output_marks_position_chain_and_clears_fast_math() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store = m.function("dx.op.storeOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let fmad = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+
+        let b = m.new_block();
+        let a = m.f32(1.5f32.to_bits());
+        let c = m.f32(2.5f32.to_bits());
+        let d = m.f32(3.5f32.to_bits());
+        let pos_mul = m.bin_flags(b, Bin::Mul, a, c, 0x18);
+        let op46 = m.i32(46);
+        let pos_mad = m.call(b, fmad, vec![op46, pos_mul, d, a]);
+        let uv_mul = m.bin_flags(b, Bin::Mul, c, d, 0x18);
+        let op5 = m.i32(5);
+        let id0 = m.i32(0);
+        let id1 = m.i32(1);
+        let col0 = m.i8(0);
+        let _ = m.call(b, store, vec![op5, id0, id0, col0, pos_mad]);
+        let _ = m.call(b, store, vec![op5, id1, id0, col0, uv_mul]);
+        m.terminate(b, Term::Ret);
+
+        let before = m.write();
+        let marked = m.mark_precise_output(0);
+        assert_eq!(marked, 2);
+        let V::Inst(pm) = pos_mul else { unreachable!() };
+        let V::Inst(pd) = pos_mad else { unreachable!() };
+        let V::Inst(um) = uv_mul else { unreachable!() };
+        assert!(m.insts[pm as usize].precise);
+        assert_eq!(m.insts[pm as usize].flags, 0);
+        assert!(m.insts[pd as usize].precise);
+        assert!(!m.insts[um as usize].precise);
+        assert_eq!(m.insts[um as usize].flags, 0x18);
+        assert!(m.precise_md.is_some());
+        let after = m.write();
+        assert!(after.len() > before.len());
     }
 }

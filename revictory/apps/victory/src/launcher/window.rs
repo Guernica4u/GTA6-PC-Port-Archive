@@ -40,6 +40,7 @@ use super::choices::{
     CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
     thread_counts, threads_for,
 };
+use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
 use super::{
@@ -74,8 +75,36 @@ struct CacheClearReport {
     config_error: Option<String>,
 }
 const MOUSE_LEAVE: u32 = 0x2a3;
+const EM_SETSEL: u32 = 0x00B1;
 const EXE: i32 = 100;
-const EXTRA: i32 = 101;
+const OVERRIDE_VAL_EDIT: i32 = 101;
+const OVERRIDE_SEARCH_EDIT: i32 = 102;
+static SYNCING_EDIT: AtomicBool = AtomicBool::new(false);
+
+// Launch Overrides table & searchable Add Override modal geometry (96-DPI logical px).
+const OV_TABLE_X: i32 = 260;
+const OV_TABLE_Y: i32 = 108;
+const OV_TABLE_W: i32 = 856;
+const OV_HEADER_H: i32 = 30;
+const OV_ROW_H: i32 = 46;
+const OV_VISIBLE_ROWS: usize = 8;
+const OV_TABLE_H: i32 = OV_HEADER_H + OV_ROW_H * OV_VISIBLE_ROWS as i32 + 4;
+const OV_COL_VAR_X: i32 = OV_TABLE_X + 14;
+const OV_COL_VAL_X: i32 = OV_TABLE_X + 272;
+const OV_COL_VAL_W: i32 = 172;
+const OV_COL_DESC_X: i32 = OV_TABLE_X + 460;
+const OV_COL_DEL_X: i32 = OV_TABLE_X + OV_TABLE_W - 40;
+
+const MODAL_X: i32 = 236;
+const MODAL_Y: i32 = 96;
+const MODAL_W: i32 = 680;
+const MODAL_H: i32 = 456;
+const MODAL_CLOSE_RECT: [i32; 4] = [MODAL_X + MODAL_W - 40, MODAL_Y + 8, 30, 26];
+const MODAL_SEARCH_BOX: [i32; 4] = [MODAL_X + 14, MODAL_Y + 50, 460, 34];
+const MODAL_CAT_BOX: [i32; 4] = [MODAL_X + 482, MODAL_Y + 50, 184, 34];
+const MODAL_LIST_Y: i32 = MODAL_Y + 96;
+const MODAL_ROW_H: i32 = 45;
+const MODAL_VISIBLE_ROWS: usize = 7;
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -160,8 +189,9 @@ impl Tab {
 enum SettingsSub {
     Display,
     Upscaling,
-    Engine,
     Game,
+    Engine,
+    Overrides,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,11 +222,12 @@ enum What {
     // Shared Settings/Profiles bottom command bar
     DockStatusArea,
     DockPlay,
-    // Settings left sub-navigation
+    // Settings left sub-navigation (5 clean number-free tabs)
     SubDisplay,
     SubUpscaling,
-    SubEngine,
     SubGame,
+    SubEngine,
+    SubOverrides,
     // Settings -> Display & Output
     Resolution,
     Ultrawide,
@@ -210,31 +241,37 @@ enum What {
     FramegenVersion,
     RayTracing,
     PcQuality,
-    // Settings -> Engine & Memory
+    // Settings -> Gameplay & Startup
+    Browse,
+    SkipIntro,
+    Prompts,
+    Kbm,
+    PhoneYoutube,
+    Prepare,
+    Log,
+    ToolsLogs,
+    CheckUpdates,
+    // Settings -> Engine & Cache
     PresetFast,
     Safe,
     Defaults,
-    Threads,
-    Inplace,
     AdvancedToggle,
     Fast,
     Stream,
     Soft,
     GpuOpt,
-    Log,
-    ToolsLogs,
+    Threads,
+    Inplace,
     ToolsPagefile,
-    // Settings -> Game & Cache
-    Browse,
-    SkipIntro,
-    Prepare,
-    Prompts,
-    PhoneYoutube,
     Shaders,
     Warm,
     WarmAll,
     ClearCaches,
-    CheckUpdates,
+    // Settings -> Launch Overrides
+    OverrideAdd,
+    OverrideClearAll,
+    /// Category dropdown inside the `+ Add Override` modal picker.
+    OverrideCategory,
     // Profiles tab
     ProfileNew,
     ProfileDuplicate,
@@ -278,18 +315,26 @@ const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
     Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 52] }
 }
 
-const fn eng_left(what: What, kind: Kind, label: &'static str, y: i32, h: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Engine), kind, label, help, at: [260, y, 416, h] }
+const fn game_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, 48] }
+}
+
+const fn eng_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Settings(SettingsSub::Engine), kind, label, help, at: [260, y, 856, 54] }
+}
+
+const fn eng_flag(what: What, label: &'static str, x: i32, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label, help, at: [x, y, 404, 36] }
 }
 
 const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], help: &'static str) -> Widget {
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 57] = [
+const WIDGETS: [Widget; 61] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
-    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
+    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
     Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "PROFILES", help: "Manage isolated save-game profiles for separate playthroughs or testing.", at: [430, 0, 124, 46] },
     Widget { what: What::GpuSelect, scope: Scope::Global, kind: Kind::GpuPill, label: "GPU", help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.", at: [794, 0, 270, 46] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1064, 0, 44, 46] },
@@ -299,16 +344,17 @@ const WIDGETS: [Widget; 57] = [
     Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "Save profile", help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).", at: [22, 518, 292, 34] },
     Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
     Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
-    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Game & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
+    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
     button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
     // --- Shared bottom command bar (Settings & Profiles) ---
-    Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Cache or locate the game executable.", at: [24, 578, 850, 64] },
+    Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
     button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
-    // --- Settings left navigation rail (4 clean single-column categories) ---
+    // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
     Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
     Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
-    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Memory", help: "Fast/Safe presets, worker threads, in-place memory, logs, pagefile, and overrides.", at: [0, 166, 226, 40] },
-    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Game & Cache", help: "Game executable location, startup options, shader translation, and pipeline warming.", at: [0, 206, 226, 40] },
+    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
+    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
+    Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
     disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 164, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
@@ -322,32 +368,35 @@ const WIDGETS: [Widget; 57] = [
     upsc_row(What::FramegenVersion, Kind::Dropdown, "Generated by", 266, "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x/4x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1."),
     upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 320, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
     upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 374, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
-    // --- Settings -> Engine & Memory (Left column: Renderer & Engine) ---
-    button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [260, 112, 140, 34], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
-    button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [408, 112, 126, 34], "Turns newer optimizations off: the first preset to try if something goes wrong."),
-    button(What::Defaults, Scope::Settings(SettingsSub::Engine), "DEFAULTS", [542, 112, 134, 34], "Restores all settings recommended for your detected GPU while keeping your game path and save profile."),
-    eng_left(What::Threads, Kind::Dropdown, "Worker threads", 158, 48, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
-    eng_left(What::Inplace, Kind::Dropdown, "In-place memory", 210, 48, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
-    button(What::AdvancedToggle, Scope::Settings(SettingsSub::Engine), "Individual renderer flags", [260, 270, 416, 34], "Show or hide individual renderer switches (Fast renderer, Streaming limits, Soft page table, Extra GPU optimizations)."),
-    eng_left(What::Fast, Kind::Switch, "Fast renderer", 312, 42, "The renderer settings measured to save time. Recommended."),
-    eng_left(What::Stream, Kind::Switch, "Larger streaming limits", 356, 42, "The game's streaming limits raised from the console's. Recommended."),
-    eng_left(What::Soft, Kind::Switch, "Software page table", 400, 42, "Streams through a page table of ours: no freezes while driving. Recommended."),
-    eng_left(What::GpuOpt, Kind::Switch, "Extra GPU optimizations", 444, 42, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
-    // --- Settings -> Engine & Memory (Right column: Diagnostics & Overrides) ---
-    Widget { what: What::Log, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label: "Write run logs", help: "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs.", at: [700, 112, 416, 48] },
-    button(What::ToolsLogs, Scope::Settings(SettingsSub::Engine), "OPEN LOGS FOLDER", [700, 172, 202, 34], "Opens the folder where run logs and launcher output are kept."),
-    button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [914, 172, 202, 34], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
-    // --- Settings -> Game & Cache ---
-    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [1004, 116, 112, 38], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
-    Widget { what: What::SkipIntro, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Skip starting intro", help: "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.", at: [260, 166, 418, 44] },
-    Widget { what: What::Prepare, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Auto-warm before playing", help: "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date.", at: [698, 166, 418, 44] },
-    Widget { what: What::Prompts, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Dropdown, label: "Button prompts", help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).", at: [260, 218, 418, 46] },
-    Widget { what: What::PhoneYoutube, scope: Scope::Settings(SettingsSub::Game), kind: Kind::Switch, label: "Phone web apps", help: "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default.", at: [698, 218, 418, 46] },
-    button(What::Shaders, Scope::Settings(SettingsSub::Game), "TRANSLATE SHADERS", [260, 452, 274, 40], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
-    button(What::Warm, Scope::Settings(SettingsSub::Game), "WARM USED", [551, 452, 274, 40], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
-    button(What::WarmAll, Scope::Settings(SettingsSub::Game), "WARM ALL", [842, 452, 274, 40], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
-    button(What::ClearCaches, Scope::Settings(SettingsSub::Game), "CLEAR CACHES", [260, 500, 274, 40], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
-    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [551, 500, 274, 40], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
+    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
+    game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
+    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 222, "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS)."),
+    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 270, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
+    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 318, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
+    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 366, "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date."),
+    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 424, 114, 28], "Opens the folder where run logs and launcher output are kept."),
+    game_row(What::Log, Kind::Switch, "Write run logs", 414, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
+    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 496, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
+    button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
+    button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [836, 117, 94, 28], "Turns newer optimizations off: the first preset to try if something goes wrong."),
+    button(What::Defaults, Scope::Settings(SettingsSub::Engine), "DEFAULTS", [934, 117, 84, 28], "Restores all settings recommended for your detected GPU while keeping your game path and save profile."),
+    button(What::AdvancedToggle, Scope::Settings(SettingsSub::Engine), "FLAGS", [1022, 117, 94, 28], "Show or hide individual renderer switches (Fast renderer, Streaming limits, Soft page table, Extra GPU optimizations)."),
+    eng_flag(What::Fast, "Fast renderer", 274, 167, "The renderer settings measured to save time. Recommended."),
+    eng_flag(What::Stream, "Larger streaming limits", 696, 167, "The game's streaming limits raised from the console's. Recommended."),
+    eng_flag(What::Soft, "Software page table", 274, 205, "Streams through a page table of ours: no freezes while driving. Recommended."),
+    eng_flag(What::GpuOpt, "Extra GPU optimizations", 696, 205, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
+    eng_row(What::Threads, Kind::Dropdown, "Worker threads", 160, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
+    eng_row(What::Inplace, Kind::Dropdown, "In-place memory", 216, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
+    button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [976, 285, 140, 28], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
+    button(What::Shaders, Scope::Settings(SettingsSub::Engine), "TRANSLATE SHADERS", [276, 498, 164, 32], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
+    button(What::Warm, Scope::Settings(SettingsSub::Engine), "WARM USED", [448, 498, 122, 32], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
+    button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [578, 498, 114, 32], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
+    button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+    // --- Settings -> Launch Overrides ---
+    button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
+    button(What::OverrideAdd, Scope::Settings(SettingsSub::Overrides), "+ ADD OVERRIDE", [976, 58, 140, 28], "Search known VICTORY_* flags or add a custom launch override."),
     // --- Profiles tab ---
     button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
     button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
@@ -435,6 +484,62 @@ impl OpenDropdown {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverrideHit {
+    Row(usize),
+    Value(usize),
+    Preset(usize, usize),
+    Remove(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+struct OverrideModal {
+    query: String,
+    category: usize,
+    scroll: usize,
+    hot_row: Option<usize>,
+    hot_close: bool,
+    hot_cat: bool,
+}
+
+enum ModalRow {
+    Custom(String),
+    Catalog(&'static OverrideSpec),
+}
+
+impl OverrideModal {
+    fn rows(&self) -> Vec<ModalRow> {
+        let mut out = Vec::new();
+        if let Some(custom) = overrides::custom_candidate(&self.query) {
+            out.push(ModalRow::Custom(custom));
+        }
+        for spec in overrides::filter_catalog(&self.query, self.category) {
+            out.push(ModalRow::Catalog(spec));
+        }
+        out
+    }
+
+    fn max_scroll(&self, total: usize) -> usize {
+        total.saturating_sub(MODAL_VISIBLE_ROWS)
+    }
+
+    fn contains(x: i32, y: i32) -> bool {
+        (MODAL_X..MODAL_X + MODAL_W).contains(&x) && (MODAL_Y..MODAL_Y + MODAL_H).contains(&y)
+    }
+
+    fn row_at(&self, x: i32, y: i32, total: usize) -> Option<usize> {
+        if !(MODAL_X + 2..MODAL_X + MODAL_W - 2).contains(&x) {
+            return None;
+        }
+        let rel_y = y - MODAL_LIST_Y;
+        if rel_y < 0 || rel_y >= MODAL_ROW_H * MODAL_VISIBLE_ROWS as i32 {
+            return None;
+        }
+        let idx = self.scroll + (rel_y / MODAL_ROW_H) as usize;
+        (idx < total && idx < self.scroll + MODAL_VISIBLE_ROWS).then_some(idx)
+    }
+}
+
 struct State {
     choices: Choices,
     tab: Tab,
@@ -443,6 +548,11 @@ struct State {
     hot: Option<usize>,
     hot_profile_row: Option<usize>,
     profile_scroll: usize,
+    override_entries: Vec<(String, String)>,
+    override_scroll: usize,
+    override_editing: Option<usize>,
+    override_hot: Option<OverrideHit>,
+    override_modal: Option<OverrideModal>,
     open_dropdown: Option<OpenDropdown>,
     /// Last focused/hovered setting on the active settings sub-tab (drives the contextual help panel).
     selected: Option<usize>,
@@ -488,6 +598,20 @@ fn widget_visible(w: &Widget, s: &State) -> bool {
         Scope::Tab(t) => s.tab == t,
         Scope::Settings(sub) => s.tab == Tab::Settings && s.settings_sub == sub,
     }
+}
+
+/// Live logical rect for `w`, accounting for dynamic vertical expansion on Engine & Cache
+/// when `Individual renderer flags` is open.
+fn widget_rect(w: &Widget, s: &State) -> [i32; 4] {
+    if s.advanced_engine {
+        match w.what {
+            What::Threads => return [260, 254, 856, 48],
+            What::Inplace => return [260, 304, 856, 48],
+            What::ToolsPagefile => return [976, 364, 140, 28],
+            _ => {}
+        }
+    }
+    w.at
 }
 
 fn first_inspectable(sub: SettingsSub) -> Option<usize> {
@@ -756,6 +880,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
+        What::Kbm => &mut c.kbm,
         What::PhoneYoutube => &mut c.phone_youtube,
         _ => return None,
     })
@@ -781,6 +906,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
         What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
+        What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
     }
 }
@@ -841,6 +967,7 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
 
 /// Computes the dropdown popup box anchored neatly to a widget rect.
 fn build_dropdown(w: &Widget, s: &State) -> Option<OpenDropdown> {
+    let rect = widget_rect(w, s);
     let (items, selected) = values_for(w.what, &s.choices, &s.profiles);
     if items.is_empty() {
         return None;
@@ -848,20 +975,20 @@ fn build_dropdown(w: &Widget, s: &State) -> Option<OpenDropdown> {
     let vis = items.len().min(DROP_MAX_VISIBLE);
     let pop_h = vis as i32 * DROP_ITEM_H + DROP_PAD * 2;
     let (anchor_x, anchor_w) = match w.kind {
-        Kind::CompactDropdown => (w.at[0], w.at[2].max(240)),
+        Kind::CompactDropdown => (rect[0], rect[2].max(240)),
         Kind::Dropdown => {
-            let box_w = if w.at[2] >= 600 { 248 } else { 224 };
-            (w.at[0] + w.at[2] - box_w, box_w)
+            let box_w = if rect[2] >= 600 { 248 } else { 224 };
+            (rect[0] + rect[2] - box_w, box_w)
         }
-        _ => (w.at[0], w.at[2]),
+        _ => (rect[0], rect[2]),
     };
     let x = anchor_x.clamp(12, WIDTH - anchor_w - 12);
     // Prefer opening below; if it would overflow the window, open above.
-    let below_y = w.at[1] + w.at[3] + 2;
+    let below_y = rect[1] + rect[3] + 2;
     let y = if below_y + pop_h <= HEIGHT - 12 {
         below_y
     } else {
-        (w.at[1] - pop_h - 2).max(TOP_H + 6)
+        (rect[1] - pop_h - 2).max(TOP_H + 6)
     };
     let scroll = if selected >= vis {
         (selected + 1 - vis).min(items.len().saturating_sub(vis))
@@ -876,6 +1003,20 @@ fn build_dropdown(w: &Widget, s: &State) -> Option<OpenDropdown> {
         hot_item: Some(selected),
         scroll,
     })
+}
+
+fn build_modal_cat_dropdown(selected: usize) -> OpenDropdown {
+    let items: Vec<String> = overrides::CATEGORIES.iter().map(|c| (*c).to_owned()).collect();
+    let vis = items.len().min(DROP_MAX_VISIBLE);
+    let pop_h = vis as i32 * DROP_ITEM_H + DROP_PAD * 2;
+    OpenDropdown {
+        what: What::OverrideCategory,
+        popup_rect: [MODAL_CAT_BOX[0], MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3] + 2, MODAL_CAT_BOX[2], pop_h],
+        items,
+        selected: selected.min(overrides::CATEGORIES.len() - 1),
+        hot_item: Some(selected.min(overrides::CATEGORIES.len() - 1)),
+        scroll: 0,
+    }
 }
 
 /// The shapes and text of one painting pass.
@@ -1026,8 +1167,9 @@ fn sub_of(what: What) -> Option<SettingsSub> {
     match what {
         What::SubDisplay => Some(SettingsSub::Display),
         What::SubUpscaling => Some(SettingsSub::Upscaling),
-        What::SubEngine => Some(SettingsSub::Engine),
         What::SubGame => Some(SettingsSub::Game),
+        What::SubEngine => Some(SettingsSub::Engine),
+        What::SubOverrides => Some(SettingsSub::Overrides),
         _ => None,
     }
 }
@@ -1230,6 +1372,14 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         let chip = [area[0] + 226, area[1] + 11, pw, 20];
         c.slate_panel(chip, PANEL_BG_ARGB, BORDER_CRISP_ARGB);
         c.text(&tag_lbl, chip, 10, 700, SUBTEXT, LINE | DT_CENTER);
+        let ov_n = s.override_entries.len();
+        if ov_n > 0 {
+            let ov_lbl = format!("{ov_n} OVERRIDE{}", if ov_n == 1 { "" } else { "S" });
+            let ow = (ov_lbl.len() as i32 * 6 + 18).clamp(84, 130);
+            let ochip = [chip[0] + chip[2] + 8, area[1] + 11, ow, 20];
+            c.slate_panel(ochip, 0x2200_0000 | ACCENT, 0xff664b19);
+            c.text(&ov_lbl, ochip, 10, 700, ACCENT, LINE | DT_CENTER);
+        }
     }
 
     // Row 2: concise hover help, live message, or clean telemetry line.
@@ -1497,25 +1647,31 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::FramegenVersion => "Selects DLSS Frame Generation (2x/3x/4x + Reflex) or AMD FSR Frame Gen.",
         What::RayTracing => "Enables the title's ray-traced indirect illumination (~30% heavier GPU load).",
         What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
-        What::SkipIntro => "Skips only the 4K startup intro movie.",
-        What::Prepare => "Translates shaders & warms pipelines before launch.",
+        What::SkipIntro => "Skips the 4K startup splash movie while leaving all in-game cutscenes untouched.",
+        What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
+        What::Prompts => "In-game HUD button glyphs (Xbox default, PlayStation, or Keyboard).",
         What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
+        What::Prepare => "Automatically translates stale shaders and warms used pipelines on launch.",
+        What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
+        What::Threads => "Parallel command-list translation thread budget scaled to your CPU.",
+        What::Inplace => "Direct virtual memory window mapping for reduced CPU copy overhead.",
         _ => return None,
     })
 }
 
-fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
-    let [x, y, wide, h] = w.at;
+fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, hot: bool) {
+    let [x, y, wide, h] = rect;
     if hot && on {
         c.fill_rect_argb([x - 8, y, wide + 16, h], PANEL_BG_ARGB);
     }
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
-    let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
+    let right_reserve = if w.what == What::Log { 236 } else { 120 };
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 7, wide - 120, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 28, wide - 120, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(w.label, [x + 2, y + 6, wide - right_reserve, 20], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + 26, wide - right_reserve, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
@@ -1553,8 +1709,8 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     );
 }
 
-fn draw_row_dropdown(c: &Canvas, w: &Widget, value: &str, on: bool, hot: bool, open: bool) {
-    let [x, y, wide, h] = w.at;
+fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bool, hot: bool, open: bool) {
+    let [x, y, wide, h] = rect;
     if (hot || open) && on {
         c.fill_rect_argb([x - 8, y, wide + 16, h], PANEL_BG_ARGB);
     }
@@ -1563,10 +1719,10 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, value: &str, on: bool, hot: bool, o
     let box_w = if wide >= 600 { 248 } else { 224 };
     let box_h = 30;
     let fg = if !on { FAINT } else if hot || open { 0xffffff } else { INK };
-    let desc = (h >= 50).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 7, wide - box_w - 20, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 28, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(w.label, [x + 2, y + 6, wide - box_w - 20, 20], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + 26, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
     }
@@ -1601,9 +1757,9 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, value: &str, on: bool, hot: bool, o
     );
 }
 
-fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
-    let is_primary = w.what == What::ProfileNew;
-    let is_danger = w.what == What::ProfileDelete;
+fn draw_button(c: &Canvas, w: &Widget, rect: [i32; 4], s: &State, on: bool, hot: bool) {
+    let is_primary = matches!(w.what, What::ProfileNew | What::OverrideAdd);
+    let is_danger = matches!(w.what, What::ProfileDelete | What::ClearCaches | What::OverrideClearAll);
     let is_active_preset = (w.what == What::PresetFast && !s.choices.safe()) || (w.what == What::Safe && s.choices.safe());
     let needs_action = on
         && ((w.what == What::Shaders && s.cache.needs_shaders())
@@ -1611,22 +1767,18 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
             || (w.what == What::ToolsPagefile && s.pagefile.needs_attention()));
 
     if w.what == What::AdvancedToggle {
-        let bg = if hot { PANEL_HOVER_ARGB } else { PANEL_BG_ARGB };
+        let bg = if hot { PANEL_HOVER_ARGB } else if s.advanced_engine { 0xff191e2a } else { PANEL_BG_ARGB };
         let border = if s.advanced_engine { 0xff00_0000 | ACCENT } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
-        c.slate_panel(w.at, bg, border);
-        if s.advanced_engine {
-            c.fill_rect_argb([w.at[0], w.at[1], 2, w.at[3]], 0xff00_0000 | ACCENT);
-        }
-        let chevron = if s.advanced_engine { "\u{25be}" } else { "\u{25b8}" };
-        c.text("Individual renderer flags", [w.at[0] + 12, w.at[1], w.at[2] - 40, w.at[3]], 12, 600, if hot || s.advanced_engine { INK } else { SUBTEXT }, LINE);
-        c.text(chevron, [w.at[0] + w.at[2] - 28, w.at[1], 20, w.at[3]], 13, 700, if s.advanced_engine { ACCENT } else { DIM }, LINE | DT_CENTER);
+        c.slate_panel(rect, bg, border);
+        let label = if s.advanced_engine { "FLAGS \u{25b4}" } else { "FLAGS \u{25be}" };
+        c.text(label, rect, 10, 700, if s.advanced_engine { ACCENT } else if hot { INK } else { SUBTEXT }, LINE | DT_CENTER);
         return;
     }
 
     if is_primary && on {
         let fill = if hot { ACCENT_HOT } else { ACCENT };
-        c.round_argb(w.at, 2, 0xff00_0000 | fill);
-        c.text(w.label, w.at, 11, 700, INK_DARK, LINE | DT_CENTER);
+        c.round_argb(rect, 2, 0xff00_0000 | fill);
+        c.text(w.label, rect, 11, 700, INK_DARK, LINE | DT_CENTER);
         return;
     }
 
@@ -1652,21 +1804,48 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
     } else {
         (PANEL_BG_ARGB, BORDER_CRISP_ARGB, INK)
     };
-    c.slate_panel(w.at, fill, border);
-    c.text(w.label, w.at, 11, 700, fg, LINE | DT_CENTER);
+    c.slate_panel(rect, fill, border);
+    c.text(w.label, rect, 11, 700, fg, LINE | DT_CENTER);
 }
 
 fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
-    c.line_argb(20, 264, 206, 264, 1.0, HAIRLINE_ARGB);
+    c.line_argb(20, 298, 206, 298, 1.0, HAIRLINE_ARGB);
+    let x = 20;
+    let w = 186;
+    let y = 312;
+
+    // On the Launch Overrides tab, hovering or editing an override row shows its details in the rail.
+    if s.settings_sub == SettingsSub::Overrides {
+        let focus_row = s.override_editing.or_else(|| match s.override_hot {
+            Some(
+                OverrideHit::Row(i)
+                | OverrideHit::Value(i)
+                | OverrideHit::Preset(i, _)
+                | OverrideHit::Remove(i),
+            ) => Some(i),
+            None => None,
+        });
+        if let Some(row_i) = focus_row
+            && let Some((k, v)) = s.override_entries.get(row_i)
+        {
+            let spec = overrides::lookup(k);
+            let body = spec.map_or("Custom VICTORY_* environment override applied over all launcher settings.", |sp| sp.desc);
+            c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
+            c.text(k, [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
+            c.text(body, [x, y + 26, w, 160], 11, 400, SUBTEXT, DT_WORDBREAK);
+            c.line_argb(x, 512, x + w, 512, 1.0, HAIRLINE_SOFT_ARGB);
+            c.text("VALUE", [x, 520, w, 16], 10, 700, FAINT, LINE);
+            c.text(&format!("{k}={v}"), [x, 536, w, 18], 11, 600, ACCENT, LINE);
+            return;
+        }
+    }
+
     let Some(wgt) = active_idx.and_then(|i| WIDGETS.get(i)) else {
         return;
     };
-    let x = 20;
-    let w = 186;
-    let y = 278;
     c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
     c.text(&wgt.label.to_ascii_uppercase(), [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
-    c.text(wgt.help, [x, y + 26, w, 194], 11, 400, SUBTEXT, DT_WORDBREAK);
+    c.text(wgt.help, [x, y + 26, w, 168], 11, 400, SUBTEXT, DT_WORDBREAK);
 
     // Compact live metadata readout at the bottom of the left rail.
     let (k, v, col) = match wgt.what {
@@ -1698,11 +1877,365 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             format!("{} / 32 GB+ rec.", s.pagefile.live_gb_text()),
             if s.pagefile.needs_attention() { AMBER } else { GOOD },
         ),
+        What::OverrideAdd | What::OverrideClearAll => {
+            let n = s.override_entries.len();
+            ("OVERRIDES", format!("{n} active"), if n > 0 { ACCENT } else { DIM })
+        }
         _ => ("SHORTCUT", "Q/E tabs \u{00b7} Esc Home".into(), DIM),
     };
     c.line_argb(x, 512, x + w, 512, 1.0, HAIRLINE_SOFT_ARGB);
     c.text(k, [x, 520, w, 16], 10, 700, FAINT, LINE);
     c.text(&v, [x, 536, w, 18], 11, 600, col, LINE);
+}
+
+fn override_row_rect(vis_idx: usize) -> [i32; 4] {
+    [OV_TABLE_X + 1, OV_TABLE_Y + OV_HEADER_H + vis_idx as i32 * OV_ROW_H, OV_TABLE_W - 2, OV_ROW_H]
+}
+
+fn override_val_rect(vis_idx: usize) -> [i32; 4] {
+    let r = override_row_rect(vis_idx);
+    [OV_COL_VAL_X, r[1] + 8, OV_COL_VAL_W, 30]
+}
+
+fn override_del_rect(vis_idx: usize) -> [i32; 4] {
+    let r = override_row_rect(vis_idx);
+    [OV_COL_DEL_X, r[1] + 9, 28, 28]
+}
+
+/// Computes right-aligned quick-value preset chip rects for a visible override row.
+fn override_preset_rects(vis_idx: usize, hints: &[&str]) -> Vec<[i32; 4]> {
+    if hints.is_empty() {
+        return Vec::new();
+    }
+    let r = override_row_rect(vis_idx);
+    let mut widths: Vec<i32> = hints.iter().map(|h| (h.len() as i32 * 7 + 14).clamp(26, 76)).collect();
+    let total_w: i32 = widths.iter().sum::<i32>() + (widths.len().saturating_sub(1) as i32) * 4;
+    let mut x = OV_COL_DEL_X - 10 - total_w;
+    let mut out = Vec::with_capacity(hints.len());
+    for w in widths.drain(..) {
+        out.push([x, r[1] + 12, w, 22]);
+        x += w + 4;
+    }
+    out
+}
+
+fn override_hit_at(s: &State, x: i32, y: i32) -> Option<OverrideHit> {
+    if s.tab != Tab::Settings || s.settings_sub != SettingsSub::Overrides || s.override_modal.is_some() {
+        return None;
+    }
+    let vis = s.override_entries.len().saturating_sub(s.override_scroll).min(OV_VISIBLE_ROWS);
+    for vis_i in 0..vis {
+        let row_i = s.override_scroll + vis_i;
+        let r = override_row_rect(vis_i);
+        if !(r[0]..r[0] + r[2]).contains(&x) || !(r[1]..r[1] + r[3]).contains(&y) {
+            continue;
+        }
+        let vr = override_val_rect(vis_i);
+        if (vr[0]..vr[0] + vr[2]).contains(&x) && (vr[1]..vr[1] + vr[3]).contains(&y) {
+            return Some(OverrideHit::Value(row_i));
+        }
+        let dr = override_del_rect(vis_i);
+        if (dr[0]..dr[0] + dr[2]).contains(&x) && (dr[1]..dr[1] + dr[3]).contains(&y) {
+            return Some(OverrideHit::Remove(row_i));
+        }
+        if let Some(spec) = overrides::lookup(&s.override_entries[row_i].0) {
+            for (hi, pr) in override_preset_rects(vis_i, spec.hints).into_iter().enumerate() {
+                if (pr[0]..pr[0] + pr[2]).contains(&x) && (pr[1]..pr[1] + pr[3]).contains(&y) {
+                    return Some(OverrideHit::Preset(row_i, hi));
+                }
+            }
+        }
+        return Some(OverrideHit::Row(row_i));
+    }
+    None
+}
+
+fn draw_overrides_tab(c: &Canvas, s: &State) {
+    c.text("LAUNCH OVERRIDES", [260, 58, 300, 20], 12, 700, ACCENT, LINE);
+    c.text(
+        "Custom VICTORY_* environment variables applied over all launcher settings.",
+        [260, 78, 590, 16],
+        11,
+        400,
+        DIM,
+        LINE,
+    );
+    c.line_argb(260, 98, 1116, 98, 1.0, HAIRLINE_ARGB);
+
+    // Table container & header strip.
+    let table = [OV_TABLE_X, OV_TABLE_Y, OV_TABLE_W, OV_TABLE_H];
+    c.slate_panel(table, PANEL_BG_ARGB, HAIRLINE_ARGB);
+    c.fill_rect_argb([OV_TABLE_X + 1, OV_TABLE_Y + 1, OV_TABLE_W - 2, OV_HEADER_H - 1], SIDEBAR_BG_ARGB);
+    c.line_argb(OV_TABLE_X, OV_TABLE_Y + OV_HEADER_H, OV_TABLE_X + OV_TABLE_W, OV_TABLE_Y + OV_HEADER_H, 1.0, HAIRLINE_ARGB);
+    c.text("VARIABLE", [OV_COL_VAR_X, OV_TABLE_Y, 240, OV_HEADER_H], 10, 700, FAINT, LINE);
+    c.text("VALUE", [OV_COL_VAL_X, OV_TABLE_Y, OV_COL_VAL_W, OV_HEADER_H], 10, 700, FAINT, LINE);
+    c.text("DESCRIPTION & QUICK VALUES", [OV_COL_DESC_X, OV_TABLE_Y, 340, OV_HEADER_H], 10, 700, FAINT, LINE);
+
+    if s.override_entries.is_empty() {
+        c.text(
+            "No launch overrides added",
+            [OV_TABLE_X, OV_TABLE_Y + 160, OV_TABLE_W, 24],
+            14,
+            600,
+            SUBTEXT,
+            LINE | DT_CENTER,
+        );
+        c.text(
+            "Click + ADD OVERRIDE above to search known VICTORY_* flags or add a custom variable.",
+            [OV_TABLE_X, OV_TABLE_Y + 188, OV_TABLE_W, 20],
+            11,
+            400,
+            DIM,
+            LINE | DT_CENTER,
+        );
+    } else {
+        let vis = s.override_entries.len().saturating_sub(s.override_scroll).min(OV_VISIBLE_ROWS);
+        for vis_i in 0..vis {
+            let row_i = s.override_scroll + vis_i;
+            let (ref key, ref val) = s.override_entries[row_i];
+            let r = override_row_rect(vis_i);
+            let row_hovered = matches!(
+                s.override_hot,
+                Some(OverrideHit::Row(i) | OverrideHit::Value(i) | OverrideHit::Preset(i, _) | OverrideHit::Remove(i)) if i == row_i
+            );
+            let is_editing = s.override_editing == Some(row_i);
+            if row_hovered || is_editing {
+                c.fill_rect_argb(r, 0xff161b26);
+            }
+            c.line_argb(r[0], r[1] + r[3], r[0] + r[2], r[1] + r[3], 1.0, HAIRLINE_SOFT_ARGB);
+
+            let spec = overrides::lookup(key);
+            // Variable name + category tag
+            c.text(key, [OV_COL_VAR_X, r[1] + 7, 250, 18], 12, 700, INK, LINE);
+            let cat_lbl = spec.map_or("Custom Variable", |sp| sp.category);
+            c.text(cat_lbl, [OV_COL_VAR_X, r[1] + 25, 250, 15], 10, 400, FAINT, LINE);
+
+            // Clickable Value box (inline Win32 EDIT overlays this cell while `is_editing`)
+            let vr = override_val_rect(vis_i);
+            let val_hot = s.override_hot == Some(OverrideHit::Value(row_i));
+            let v_border = if is_editing {
+                0xff00_0000 | ACCENT
+            } else if val_hot {
+                BORDER_HOT_ARGB
+            } else {
+                BORDER_CRISP_ARGB
+            };
+            c.slate_panel(vr, INPUT_BG_ARGB, v_border);
+            if !is_editing {
+                let shown_val = if val.is_empty() { "(empty)" } else { val.as_str() };
+                c.text(
+                    shown_val,
+                    [vr[0] + 10, vr[1], vr[2] - 18, vr[3]],
+                    12,
+                    600,
+                    if val.is_empty() { FAINT } else { ACCENT },
+                    LINE,
+                );
+            }
+
+            // Description + clickable quick-value preset chips
+            let hints = spec.map_or(&[][..], |sp| sp.hints);
+            let prects = override_preset_rects(vis_i, hints);
+            let desc_right = prects.first().map_or(OV_COL_DEL_X - 10, |p| p[0] - 8);
+            let desc_w = (desc_right - OV_COL_DESC_X).max(60);
+            let desc = spec.map_or("Custom VICTORY_* environment override.", |sp| sp.desc);
+            c.text(desc, [OV_COL_DESC_X, r[1], desc_w, r[3]], 11, 400, SUBTEXT, LINE);
+            for (hi, (hint, pr)) in hints.iter().zip(prects.into_iter()).enumerate() {
+                let active_h = val == hint;
+                let hot_h = s.override_hot == Some(OverrideHit::Preset(row_i, hi));
+                let (bg, bd, fg) = if active_h {
+                    (0x2600_0000 | ACCENT, 0xff00_0000 | ACCENT, ACCENT)
+                } else if hot_h {
+                    (PANEL_HOVER_ARGB, BORDER_HOT_ARGB, INK)
+                } else {
+                    (INPUT_BG_ARGB, HAIRLINE_ARGB, DIM)
+                };
+                c.slate_panel(pr, bg, bd);
+                c.text(hint, pr, 10, 600, fg, LINE | DT_CENTER);
+            }
+
+            // Remove `×` button
+            let dr = override_del_rect(vis_i);
+            let del_hot = s.override_hot == Some(OverrideHit::Remove(row_i));
+            if del_hot {
+                c.slate_panel(dr, 0x3000_0000 | CLOSE_HOT, 0xff00_0000 | DANGER_FG);
+            }
+            c.text("\u{2715}", dr, 11, 700, if del_hot { DANGER_FG } else { DIM }, LINE | DT_CENTER);
+        }
+
+        // Scrollbar thumb when list exceeds visible rows.
+        if s.override_entries.len() > OV_VISIBLE_ROWS {
+            let track_x = OV_TABLE_X + OV_TABLE_W - 5;
+            let track_y = OV_TABLE_Y + OV_HEADER_H + 4;
+            let track_h = OV_ROW_H * OV_VISIBLE_ROWS as i32 - 8;
+            let thumb_h = ((track_h as f64 * OV_VISIBLE_ROWS as f64) / s.override_entries.len() as f64)
+                .round()
+                .max(24.0) as i32;
+            let max_s = s.override_entries.len().saturating_sub(OV_VISIBLE_ROWS).max(1);
+            let thumb_y = track_y + ((track_h - thumb_h) as f64 * s.override_scroll as f64 / max_s as f64).round() as i32;
+            c.fill_rect_argb([track_x, thumb_y, 3, thumb_h], 0xff5a6375);
+        }
+    }
+
+    // Bottom helper line
+    c.text(
+        "Click any Value box to edit inline \u{00b7} Press Enter when done \u{00b7} Scroll wheel to browse",
+        [OV_TABLE_X, OV_TABLE_Y + OV_TABLE_H + 10, 620, 18],
+        11,
+        400,
+        FAINT,
+        LINE,
+    );
+    let n = s.override_entries.len();
+    let count_lbl = format!("{n} active override{}", if n == 1 { "" } else { "s" });
+    c.text(&count_lbl, [OV_TABLE_X + OV_TABLE_W - 180, OV_TABLE_Y + OV_TABLE_H + 10, 180, 18], 11, 600, DIM, LINE | DT_RIGHT);
+}
+
+fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
+    // Dim backdrop over the launcher stage (leaves top bar clickable only to dismiss).
+    c.fill_rect_argb([0, TOP_H, WIDTH, HEIGHT - TOP_H], 0xc807080b);
+
+    let box_rect = [MODAL_X, MODAL_Y, MODAL_W, MODAL_H];
+    c.round_argb([MODAL_X - 2, MODAL_Y + 6, MODAL_W + 4, MODAL_H + 4], 3, 0x90030406);
+    c.slate_panel(box_rect, 0xff101319, 0xff00_0000 | ACCENT);
+
+    // Header
+    c.fill_rect_argb([MODAL_X + 16, MODAL_Y + 15, 2, 13], 0xff00_0000 | ACCENT);
+    c.text("ADD LAUNCH OVERRIDE", [MODAL_X + 26, MODAL_Y + 10, 320, 22], 12, 700, INK, LINE);
+    if modal.hot_close {
+        c.slate_panel(MODAL_CLOSE_RECT, PANEL_HOVER_ARGB, BORDER_HOT_ARGB);
+    }
+    c.text("\u{2715}", MODAL_CLOSE_RECT, 12, 700, if modal.hot_close { INK } else { DIM }, LINE | DT_CENTER);
+    c.line_argb(MODAL_X, MODAL_Y + 42, MODAL_X + MODAL_W, MODAL_Y + 42, 1.0, HAIRLINE_ARGB);
+
+    // Search + Category strip
+    c.fill_rect_argb([MODAL_X + 1, MODAL_Y + 43, MODAL_W - 2, 48], SIDEBAR_BG_ARGB);
+    c.slate_panel(MODAL_SEARCH_BOX, INPUT_BG_ARGB, BORDER_CRISP_ARGB);
+
+    let cat_open = s.open_dropdown.as_ref().is_some_and(|d| d.what == What::OverrideCategory);
+    let cat_border = if cat_open {
+        0xff00_0000 | ACCENT
+    } else if modal.hot_cat {
+        BORDER_HOT_ARGB
+    } else {
+        BORDER_CRISP_ARGB
+    };
+    c.slate_panel(MODAL_CAT_BOX, if cat_open || modal.hot_cat { PANEL_HOVER_ARGB } else { INPUT_BG_ARGB }, cat_border);
+    let cat_lbl = overrides::CATEGORIES.get(modal.category).copied().unwrap_or("All Categories");
+    c.text(cat_lbl, [MODAL_CAT_BOX[0] + 10, MODAL_CAT_BOX[1], MODAL_CAT_BOX[2] - 28, MODAL_CAT_BOX[3]], 12, 600, INK, LINE);
+    c.text(
+        if cat_open { "\u{25b4}" } else { "\u{25be}" },
+        [MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2] - 22, MODAL_CAT_BOX[1], 16, MODAL_CAT_BOX[3]],
+        12,
+        700,
+        if cat_open || modal.hot_cat { ACCENT } else { DIM },
+        LINE | DT_CENTER,
+    );
+    c.line_argb(MODAL_X, MODAL_Y + 91, MODAL_X + MODAL_W, MODAL_Y + 91, 1.0, HAIRLINE_ARGB);
+
+    // Catalog list rows
+    let rows = modal.rows();
+    let vis = rows.len().saturating_sub(modal.scroll).min(MODAL_VISIBLE_ROWS);
+    if rows.is_empty() {
+        c.text(
+            "No matching flags found. Type any VICTORY_* name to add a custom override.",
+            [MODAL_X + 20, MODAL_LIST_Y + 120, MODAL_W - 40, 24],
+            12,
+            400,
+            DIM,
+            LINE | DT_CENTER,
+        );
+    } else {
+        for vis_i in 0..vis {
+            let idx = modal.scroll + vis_i;
+            let ry = MODAL_LIST_Y + vis_i as i32 * MODAL_ROW_H;
+            let row_rect = [MODAL_X + 2, ry, MODAL_W - 4, MODAL_ROW_H];
+            let hot = modal.hot_row == Some(idx);
+            if hot {
+                c.fill_rect_argb(row_rect, 0xff181e2b);
+            }
+            c.line_argb(MODAL_X + 2, ry + MODAL_ROW_H, MODAL_X + MODAL_W - 2, ry + MODAL_ROW_H, 1.0, HAIRLINE_SOFT_ARGB);
+
+            match &rows[idx] {
+                ModalRow::Custom(name) => {
+                    c.text(name, [MODAL_X + 16, ry + 5, 290, 18], 12, 700, ACCENT, LINE);
+                    let badge = [MODAL_X + 312, ry + 6, 108, 17];
+                    c.slate_panel(badge, 0x2400_0000 | ACCENT, 0xff664b19);
+                    c.text("CUSTOM FLAG", badge, 9, 700, ACCENT, LINE | DT_CENTER);
+                    c.text(
+                        "Add custom environment override and edit its value in the list.",
+                        [MODAL_X + 16, ry + 24, MODAL_W - 120, 16],
+                        11,
+                        400,
+                        DIM,
+                        LINE,
+                    );
+                    let pill = [MODAL_X + MODAL_W - 84, ry + 11, 66, 22];
+                    c.round_argb(pill, 2, 0xff00_0000 | ACCENT);
+                    c.text("+ ADD", pill, 10, 700, INK_DARK, LINE | DT_CENTER);
+                }
+                ModalRow::Catalog(spec) => {
+                    let added = s.override_entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(spec.key));
+                    c.text(spec.key, [MODAL_X + 16, ry + 5, 250, 18], 12, 700, if added { GOOD } else { INK }, LINE);
+                    let cat_w = (spec.category.len() as i32 * 6 + 14).clamp(76, 134);
+                    let cat_badge = [MODAL_X + 272, ry + 6, cat_w, 17];
+                    c.slate_panel(cat_badge, PANEL_BG_ARGB, HAIRLINE_ARGB);
+                    c.text(spec.category, cat_badge, 9, 600, DIM, LINE | DT_CENTER);
+                    if !spec.default.is_empty() {
+                        c.text(
+                            &format!("default: {}", spec.default),
+                            [cat_badge[0] + cat_badge[2] + 8, ry + 6, 150, 17],
+                            10,
+                            400,
+                            FAINT,
+                            LINE,
+                        );
+                    }
+                    c.text(spec.desc, [MODAL_X + 16, ry + 24, MODAL_W - 112, 16], 11, 400, SUBTEXT, LINE);
+                    let pill = [MODAL_X + MODAL_W - 88, ry + 11, 70, 22];
+                    if added {
+                        c.slate_panel(pill, 0x2000_0000 | GOOD, 0xff2c6b46);
+                        c.text("ADDED", pill, 9, 700, GOOD, LINE | DT_CENTER);
+                    } else {
+                        c.slate_panel(pill, if hot { 0xff00_0000 | ACCENT } else { PANEL_BG_ARGB }, if hot { 0xff00_0000 | ACCENT } else { BORDER_CRISP_ARGB });
+                        c.text("+ ADD", pill, 10, 700, if hot { INK_DARK } else { SUBTEXT }, LINE | DT_CENTER);
+                    }
+                }
+            }
+        }
+
+        if rows.len() > MODAL_VISIBLE_ROWS {
+            let track_x = MODAL_X + MODAL_W - 6;
+            let track_y = MODAL_LIST_Y + 4;
+            let track_h = MODAL_ROW_H * MODAL_VISIBLE_ROWS as i32 - 8;
+            let thumb_h = ((track_h as f64 * MODAL_VISIBLE_ROWS as f64) / rows.len() as f64).round().max(22.0) as i32;
+            let max_s = modal.max_scroll(rows.len()).max(1);
+            let thumb_y = track_y + ((track_h - thumb_h) as f64 * modal.scroll as f64 / max_s as f64).round() as i32;
+            c.fill_rect_argb([track_x, thumb_y, 3, thumb_h], 0xff5a6375);
+        }
+    }
+
+    // Footer strip
+    let foot_y = MODAL_Y + MODAL_H - 36;
+    c.fill_rect_argb([MODAL_X + 1, foot_y, MODAL_W - 2, 35], SIDEBAR_BG_ARGB);
+    c.line_argb(MODAL_X, foot_y, MODAL_X + MODAL_W, foot_y, 1.0, HAIRLINE_ARGB);
+    let catalog_matches = overrides::filter_catalog(&modal.query, modal.category).len();
+    c.text(
+        &format!("Showing {catalog_matches} of {} known flags", overrides::CATALOG.len()),
+        [MODAL_X + 16, foot_y, 280, 35],
+        11,
+        400,
+        DIM,
+        LINE,
+    );
+    c.text(
+        "Click any item to add \u{00b7} Esc to close",
+        [MODAL_X + MODAL_W - 280, foot_y, 264, 35],
+        11,
+        400,
+        FAINT,
+        LINE | DT_RIGHT,
+    );
 }
 
 fn draw_settings(c: &Canvas, s: &State) {
@@ -1773,46 +2306,79 @@ fn draw_settings(c: &Canvas, s: &State) {
             };
             c.text(sync_note, [sync_box[0] + 16, sync_box[1] + 36, sync_box[2] - 32, 38], 12, 400, SUBTEXT, DT_WORDBREAK);
         }
-        SettingsSub::Engine => {
-            c.text("ENGINE & MEMORY", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Renderer presets, worker threads, pagefile health & overrides", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+        SettingsSub::Game => {
+            c.text("GAMEPLAY & STARTUP", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
+            c.text("Game executable, boot behavior, controller prompts & run logging", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
-            // Vertical divider between Engine column and Diagnostics column.
-            c.line_argb(688, 108, 688, 544, 1.0, HAIRLINE_SOFT_ARGB);
+            // Clean single-column Game Executable row (label + inline Verified badge + EDIT + Browse).
+            c.text("Game executable", [262, 106, 130, 18], 13, 600, INK, LINE);
+            let found = Path::new(&s.choices.exe).is_file();
+            let (st_lbl, st_col) = if found { ("VERIFIED", GOOD) } else { ("NOT SELECTED", AMBER) };
+            let badge = [392, 106, if found { 68 } else { 92 }, 18];
+            c.slate_panel(badge, 0x1e00_0000 | st_col, 0xff00_0000 | st_col);
+            c.text(st_lbl, badge, 9, 700, st_col, LINE | DT_CENTER);
+            c.slate_panel([260, 130, 728, 32], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
+            c.line_argb(260, 172, 1116, 172, 1.0, HAIRLINE_SOFT_ARGB);
 
-            if !s.advanced_engine {
-                let sum = [260, 318, 416, 160];
-                c.slate_panel(sum, PANEL_BG_ARGB, HAIRLINE_ARGB);
-                c.text("ACTIVE ENGINE PROFILE", [sum[0] + 14, sum[1] + 12, 240, 16], 10, 700, DIM, LINE);
-                c.line_argb(sum[0] + 14, sum[1] + 34, sum[0] + sum[2] - 14, sum[1] + 34, 1.0, HAIRLINE_SOFT_ARGB);
-                let items = [
-                    ("Fast renderer", s.choices.fast),
-                    ("Larger streaming limits", s.choices.stream),
-                    ("Software page table", s.choices.soft),
-                    ("Extra GPU optimizations", s.choices.gpu_opt),
-                ];
-                let mut ry = sum[1] + 42;
-                for (name, on) in items {
-                    c.fill_rect_argb([sum[0] + 16, ry + 7, 6, 6], 0xff00_0000 | if on { GOOD } else { FAINT });
-                    c.text(name, [sum[0] + 30, ry, 250, 22], 12, 400, if on { INK } else { DIM }, LINE);
-                    c.text(if on { "ON" } else { "OFF" }, [sum[0] + 300, ry, 100, 22], 11, 700, if on { GOOD } else { FAINT }, LINE | DT_RIGHT);
-                    ry += 27;
-                }
+            // Slim bottom ReVIctory Updates strip.
+            let upd_box = [260, 482, 856, 58];
+            c.slate_panel(upd_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
+            c.fill_rect_argb([upd_box[0] + 16, upd_box[1] + 25, 6, 6], 0xff00_0000 | GOOD);
+            c.text(
+                concat!("ReVIctory Launcher  v", env!("CARGO_PKG_VERSION")),
+                [upd_box[0] + 32, upd_box[1] + 11, 320, 18],
+                12,
+                700,
+                INK,
+                LINE,
+            );
+            c.text(
+                "Check GitHub Releases for newer runtime or launcher builds.",
+                [upd_box[0] + 32, upd_box[1] + 31, 600, 16],
+                11,
+                400,
+                DIM,
+                LINE,
+            );
+        }
+        SettingsSub::Engine => {
+            c.text("ENGINE & CACHE", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
+            c.text("Renderer profile, worker threads, pagefile health & shader caches", [500, 62, 616, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+
+            // Row 1: Renderer profile header (buttons sit on the right: Fast / Safe / Defaults / Flags).
+            c.text("Renderer profile", [262, 111, 300, 20], 13, 600, INK, LINE);
+            c.text(
+                "Fast renderer, streaming limits, software page table & GPU optimizations.",
+                [262, 132, 456, 18],
+                11,
+                400,
+                DIM,
+                LINE,
+            );
+            c.line_argb(260, 158, 1116, 158, 1.0, HAIRLINE_SOFT_ARGB);
+
+            // Optional expandable 2x2 Individual Renderer Flags drawer.
+            if s.advanced_engine {
+                let drawer = [260, 162, 856, 86];
+                c.slate_panel(drawer, PANEL_BG_ARGB, HAIRLINE_ARGB);
+                c.fill_rect_argb([drawer[0], drawer[1], 2, drawer[3]], 0xff00_0000 | ACCENT);
             }
 
-            // Live pagefile summary box (right column).
-            let pf_box = [700, 220, 416, 62];
+            // Row 4: Windows pagefile single-column row (shifts down smoothly when flags drawer is open).
+            let pf_y = if s.advanced_engine { 354 } else { 272 };
+            let pf_h = if s.advanced_engine { 48 } else { 54 };
             let pf_warn = s.pagefile.needs_attention();
-            c.slate_panel(pf_box, PANEL_BG_ARGB, if pf_warn { 0xff00_0000 | AMBER } else { HAIRLINE_ARGB });
-            c.fill_rect_argb([pf_box[0], pf_box[1], 2, pf_box[3]], 0xff00_0000 | if pf_warn { AMBER } else { GOOD });
-            let pf_status = match s.pagefile.health() {
-                PagefileHealth::Ok => ("Pagefile OK (32 GB+)", GOOD),
-                PagefileHealth::PendingReboot => ("Restart Windows to apply", AMBER),
-                PagefileHealth::Low => ("Below 32 GB recommended", AMBER),
+            let (pf_tag, pf_col) = match s.pagefile.health() {
+                PagefileHealth::Ok => ("OK \u{00b7} 32 GB+", GOOD),
+                PagefileHealth::PendingReboot => ("REBOOT NEEDED", AMBER),
+                PagefileHealth::Low => ("BELOW 32 GB", AMBER),
             };
-            c.text("WINDOWS PAGEFILE", [pf_box[0] + 14, pf_box[1] + 10, 150, 16], 10, 700, DIM, LINE);
-            c.text(pf_status.0, [pf_box[0] + 168, pf_box[1] + 10, pf_box[2] - 182, 16], 11, 700, pf_status.1, LINE | DT_RIGHT);
+            c.text("Windows pagefile", [262, pf_y + 7, 134, 20], 13, 600, INK, LINE);
+            let pbadge = [398, pf_y + 8, 92, 18];
+            c.slate_panel(pbadge, 0x1e00_0000 | pf_col, 0xff00_0000 | pf_col);
+            c.text(pf_tag, pbadge, 9, 700, pf_col, LINE | DT_CENTER);
             let pf_detail = format!(
                 "Active {} \u{00b7} RAM {} \u{00b7} Free {} on {}",
                 s.pagefile.live_gb_text(),
@@ -1820,71 +2386,84 @@ fn draw_settings(c: &Canvas, s: &State) {
                 pagefile::fmt_gb(s.pagefile.free_mb),
                 s.pagefile.drive
             );
-            c.text(&pf_detail, [pf_box[0] + 14, pf_box[1] + 33, pf_box[2] - 28, 18], 11, 400, SUBTEXT, LINE);
+            c.text(&pf_detail, [262, pf_y + 27, 680, 18], 11, 400, if pf_warn { AMBER } else { DIM }, LINE);
+            c.line_argb(260, pf_y + pf_h, 1116, pf_y + pf_h, 1.0, HAIRLINE_SOFT_ARGB);
 
-            // Launch overrides EDIT frame (right column).
-            c.text("LAUNCH OVERRIDES", [700, 296, 416, 18], 10, 700, DIM, LINE);
-            c.slate_panel([700, 318, 416, 36], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
-            c.text("Semicolon-separated VICTORY_* variables applied over all other settings.", [700, 360, 416, 32], 11, 400, DIM, DT_WORDBREAK);
-
-            if s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia()) {
-                let nv_box = [700, 406, 416, 68];
-                c.slate_panel(nv_box, PANEL_BG_ARGB, 0xff00_0000 | AMBER);
-                c.fill_rect_argb([nv_box[0], nv_box[1], 2, nv_box[3]], 0xff00_0000 | AMBER);
-                c.text("NVIDIA COMPATIBILITY MODE", [nv_box[0] + 14, nv_box[1] + 10, nv_box[2] - 28, 16], 10, 700, AMBER, LINE);
-                c.text("Enabled automatically on NVIDIA GPUs. NVIDIA support is still work in progress and may have visual or stability bugs.", [nv_box[0] + 14, nv_box[1] + 29, nv_box[2] - 28, 32], 11, 400, SUBTEXT, DT_WORDBREAK);
+            // Optional compact NVIDIA notice line when flags drawer is collapsed.
+            if !s.advanced_engine && (s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia())) {
+                let nv = [260, 342, 856, 52];
+                c.slate_panel(nv, PANEL_BG_ARGB, 0xff664b19);
+                c.fill_rect_argb([nv[0], nv[1], 2, nv[3]], 0xff00_0000 | AMBER);
+                c.text("NVIDIA COMPATIBILITY MODE", [nv[0] + 14, nv[1] + 8, 260, 16], 10, 700, AMBER, LINE);
+                c.text(
+                    "Auto-enabled on NVIDIA GPUs. Support is work in progress and may have visual or stability bugs.",
+                    [nv[0] + 14, nv[1] + 26, nv[2] - 28, 18],
+                    11,
+                    400,
+                    SUBTEXT,
+                    LINE,
+                );
             }
-        }
-        SettingsSub::Game => {
-            c.text("GAME EXECUTABLE & STARTUP", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            let found = Path::new(&s.choices.exe).is_file();
-            let (st_lbl, st_col) = if found { ("BINARY VERIFIED", GOOD) } else { ("NOT SELECTED", AMBER) };
-            c.slate_panel([982, 61, 134, 22], PANEL_BG_ARGB, 0xff00_0000 | st_col);
-            c.text(st_lbl, [982, 61, 134, 22], 10, 700, st_col, LINE | DT_CENTER);
-            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
-            // Native EDIT frame for game exe path.
-            c.slate_panel([260, 116, 732, 38], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
-
-            // Shaders & Pipeline Cache section.
-            c.line_argb(260, 276, 1116, 276, 1.0, HAIRLINE_ARGB);
-            c.text("SHADERS & PIPELINE CACHE", [260, 286, 340, 20], 12, 700, ACCENT, LINE);
-            let (csum, ccol) = cache_summary(s.cache);
-            c.text(&csum, [610, 286, 506, 20], 12, 700, ccol, LINE | DT_RIGHT);
-
-            let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col) = match s.cache {
-                CacheHealth::Checking => ("Checking...".into(), "Inspecting cache fingerprint".into(), SUBTEXT, "Checking...".into(), "Counting recorded pipelines".into(), SUBTEXT),
-                CacheHealth::Cold => ("Not translated".into(), "Run Translate Shaders first".into(), AMBER, "None recorded".into(), "Populates after first play or Warm All".into(), DIM),
+            // Unified bottom Shaders & Pipeline Cache strip.
+            let cache_box = [260, 412, 856, 132];
+            let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col, strip_col): (String, &str, u32, String, String, u32, u32) = match s.cache {
+                CacheHealth::Checking => (
+                    "Checking...".into(),
+                    "Inspecting cache fingerprint",
+                    SUBTEXT,
+                    "Checking...".into(),
+                    "Counting recorded pipelines".into(),
+                    SUBTEXT,
+                    DIM,
+                ),
+                CacheHealth::Cold => (
+                    "Not translated".into(),
+                    "Run Translate Shaders first",
+                    AMBER,
+                    "None recorded".into(),
+                    "Populates after first play or Warm All".into(),
+                    DIM,
+                    AMBER,
+                ),
                 CacheHealth::NeedsWork(cnt) | CacheHealth::Warm(cnt) => {
                     let (sv, ss, sc) = if cnt.shaders_fresh {
-                        (format!("{} shaders up to date", fmt_num(cnt.shaders_count)), "Matches current renderer flags".into(), GOOD)
+                        (format!("{} shaders up to date", fmt_num(cnt.shaders_count)), "Matches renderer flags", GOOD)
                     } else if cnt.shaders_any {
-                        ("Rebuild needed".into(), "Renderer settings changed since last build".into(), AMBER)
+                        ("Rebuild needed".into(), "Renderer settings changed", AMBER)
                     } else {
-                        ("Not translated".into(), "Run Translate Shaders first".into(), AMBER)
+                        ("Not translated".into(), "Run Translate Shaders first", AMBER)
                     };
                     let (pv, ps, pc) = if cnt.used_total == 0 {
                         ("None recorded yet".into(), "Run once or use Warm All".into(), DIM)
                     } else if cnt.used_missing > 0 {
-                        (format!("{} to warm", fmt_num(cnt.used_missing)), format!("{} total used pipelines recorded", fmt_num(cnt.used_total)), AMBER)
+                        (format!("{} to warm", fmt_num(cnt.used_missing)), format!("{} total used recorded", fmt_num(cnt.used_total)), AMBER)
                     } else {
-                        (format!("{} / {} warm", fmt_num(cnt.used_total), fmt_num(cnt.used_total)), "Ready for stutter-free launch".into(), GOOD)
+                        (format!("{} / {} warm", fmt_num(cnt.used_total), fmt_num(cnt.used_total)), "Ready for launch".into(), GOOD)
                     };
-                    (sv, ss, sc, pv, ps, pc)
+                    let sc_bar = if matches!(s.cache, CacheHealth::Warm(_)) { GOOD } else { AMBER };
+                    (sv, ss, sc, pv, ps, pc, sc_bar)
                 }
             };
-            let box_l = [260, 316, 418, 122];
-            let box_r = [698, 316, 418, 122];
-            for (bx, title, val, sub, col) in [
-                (box_l, "TRANSLATED SHADERS", sh_val, sh_sub, sh_col),
-                (box_r, "USED PIPELINES", pl_val, pl_sub, pl_col),
-            ] {
-                c.slate_panel(bx, PANEL_BG_ARGB, HAIRLINE_ARGB);
-                c.fill_rect_argb([bx[0], bx[1], 2, bx[3]], 0xff00_0000 | col);
-                c.text(title, [bx[0] + 18, bx[1] + 18, bx[2] - 32, 16], 10, 700, DIM, LINE);
-                c.text(&val, [bx[0] + 18, bx[1] + 46, bx[2] - 32, 26], 16, 700, col, LINE);
-                c.text(&sub, [bx[0] + 18, bx[1] + 84, bx[2] - 32, 20], 12, 400, SUBTEXT, LINE);
-            }
+            c.slate_panel(cache_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
+            c.fill_rect_argb([cache_box[0], cache_box[1], 2, cache_box[3]], 0xff00_0000 | strip_col);
+
+            // Top half: 2 side-by-side status columns.
+            c.text("TRANSLATED SHADERS", [cache_box[0] + 18, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
+            c.text(&sh_val, [cache_box[0] + 18, cache_box[1] + 33, 390, 22], 14, 700, sh_col, LINE);
+            c.text(&sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+
+            let mid_x = cache_box[0] + 428;
+            c.line_argb(mid_x, cache_box[1] + 16, mid_x, cache_box[1] + 74, 1.0, HAIRLINE_SOFT_ARGB);
+
+            c.text("USED PIPELINES", [mid_x + 20, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
+            c.text(&pl_val, [mid_x + 20, cache_box[1] + 33, 390, 22], 14, 700, pl_col, LINE);
+            c.text(&pl_sub, [mid_x + 20, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+
+            c.line_argb(cache_box[0] + 16, cache_box[1] + 78, cache_box[0] + cache_box[2] - 16, cache_box[1] + 78, 1.0, HAIRLINE_SOFT_ARGB);
+        }
+        SettingsSub::Overrides => {
+            draw_overrides_tab(c, s);
         }
     }
 
@@ -1895,53 +2474,54 @@ fn draw_settings(c: &Canvas, s: &State) {
         .or_else(|| s.selected.filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub)))
         .or_else(|| first_inspectable(s.settings_sub));
 
-    // Draw sub-nav items & visible controls on the active settings sub-tab.
+    // Draw sub-nav items & visible controls on the active settings sub-tab (buttons last so
+    // inline row buttons like `OPEN FOLDER` paint cleanly on top of row hover backgrounds).
     let mut choices_copy = s.choices.clone();
     let has_progress = s.progress.is_some();
-    for (n, w) in WIDGETS.iter().enumerate() {
-        if !widget_visible(w, s) {
-            continue;
-        }
-        if !matches!(w.scope, Scope::Tab(Tab::Settings) | Scope::Settings(_)) {
-            continue;
-        }
-        let on = usable(w.what, &s.choices, s.cache, has_progress);
-        let hot = s.hot == Some(n);
-        match w.kind {
-            Kind::SubTab => {
-                let selected = sub_of(w.what) == Some(s.settings_sub);
-                let count = match w.what {
-                    What::SubDisplay => "5",
-                    What::SubUpscaling => "6",
-                    What::SubEngine => "9",
-                    What::SubGame => "9",
-                    _ => "",
-                };
-                if selected {
-                    c.fill_rect_argb(w.at, 0xff151922);
-                    c.fill_rect_argb([w.at[0], w.at[1], 2, w.at[3]], 0xff00_0000 | ACCENT);
-                    c.text(w.label, [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 600, INK, LINE);
-                    c.text(count, [w.at[0] + w.at[2] - 34, w.at[1], 18, w.at[3]], 10, 700, ACCENT, LINE | DT_RIGHT);
-                } else {
-                    if hot {
-                        c.fill_rect_argb(w.at, 0xff12151c);
+    for pass_buttons in [false, true] {
+        for (n, w) in WIDGETS.iter().enumerate() {
+            if !widget_visible(w, s) {
+                continue;
+            }
+            if !matches!(w.scope, Scope::Tab(Tab::Settings) | Scope::Settings(_)) {
+                continue;
+            }
+            if (w.kind == Kind::Button) != pass_buttons {
+                continue;
+            }
+            let rect = widget_rect(w, s);
+            let on = usable(w.what, &s.choices, s.cache, has_progress);
+            let hot = s.hot == Some(n);
+            match w.kind {
+                Kind::SubTab => {
+                    let selected = sub_of(w.what) == Some(s.settings_sub);
+                    if selected {
+                        c.fill_rect_argb(rect, 0xff151922);
+                        c.fill_rect_argb([rect[0], rect[1], 2, rect[3]], 0xff00_0000 | ACCENT);
+                        c.text(w.label, [rect[0] + 20, rect[1], rect[2] - 36, rect[3]], 13, 600, INK, LINE);
+                    } else {
+                        if hot {
+                            c.fill_rect_argb(rect, 0xff12151c);
+                        }
+                        c.text(w.label, [rect[0] + 20, rect[1], rect[2] - 36, rect[3]], 13, 400, if hot { INK } else { SUBTEXT }, LINE);
                     }
-                    c.text(w.label, [w.at[0] + 20, w.at[1], w.at[2] - 46, w.at[3]], 13, 400, if hot { INK } else { SUBTEXT }, LINE);
-                    c.text(count, [w.at[0] + w.at[2] - 34, w.at[1], 18, w.at[3]], 10, 600, FAINT, LINE | DT_RIGHT);
+                    if w.what == What::SubOverrides && !s.override_entries.is_empty() {
+                        c.fill_rect_argb([rect[0] + rect[2] - 20, rect[1] + rect[3] / 2 - 3, 6, 6], 0xff00_0000 | ACCENT);
+                    }
                 }
+                Kind::Switch => {
+                    let set = switch_of(w.what, &mut choices_copy).is_some_and(|b| *b);
+                    draw_row_switch(c, w, rect, set, on, hot);
+                }
+                Kind::Dropdown => {
+                    let (all, at) = values_for(w.what, &s.choices, &s.profiles);
+                    let val = all.get(at).map_or("", String::as_str);
+                    let open = s.open_dropdown.as_ref().is_some_and(|d| d.what == w.what);
+                    draw_row_dropdown(c, w, rect, val, on, hot, open);
+                }
+                Kind::Button => draw_button(c, w, rect, s, on, hot),
+                _ => {}
             }
-            Kind::Switch => {
-                let set = switch_of(w.what, &mut choices_copy).is_some_and(|b| *b);
-                draw_row_switch(c, w, set, on, hot);
-            }
-            Kind::Dropdown => {
-                let (all, at) = values_for(w.what, &s.choices, &s.profiles);
-                let val = all.get(at).map_or("", String::as_str);
-                let open = s.open_dropdown.as_ref().is_some_and(|d| d.what == w.what);
-                draw_row_dropdown(c, w, val, on, hot, open);
-            }
-            Kind::Button => draw_button(c, w, s, on, hot),
-            _ => {}
         }
     }
 
@@ -2079,7 +2659,7 @@ fn draw_profiles(c: &Canvas, s: &State) {
             continue;
         }
         let on = usable(w.what, &s.choices, s.cache, has_progress);
-        draw_button(c, w, s, on, s.hot == Some(n));
+        draw_button(c, w, w.at, s, on, s.hot == Some(n));
     }
 }
 
@@ -2159,6 +2739,10 @@ fn draw(c: &Canvas, s: &State) {
 
     draw_top_bar(c, s);
 
+    if let Some(modal) = &s.override_modal {
+        draw_override_modal(c, s, modal);
+    }
+
     if let Some(drop) = &s.open_dropdown {
         draw_dropdown_popup(c, drop);
     }
@@ -2202,40 +2786,196 @@ fn again(window: HWND) {
 }
 
 fn sync_edits(window: HWND, tab: Tab, sub: SettingsSub) {
-    // SAFETY: child EDIT controls of our window; only shown on the sub-tab that hosts them.
+    let (modal_open, editing_rect) = with(|s| {
+        let modal_open = s.override_modal.is_some();
+        let editing_rect = if !modal_open && tab == Tab::Settings && sub == SettingsSub::Overrides {
+            s.override_editing.and_then(|row_i| {
+                let vis_i = row_i.checked_sub(s.override_scroll)?;
+                (vis_i < OV_VISIBLE_ROWS).then(|| override_val_rect(vis_i))
+            })
+        } else {
+            None
+        };
+        (modal_open, editing_rect)
+    })
+    .unwrap_or((false, None));
+
+    // SAFETY: child EDIT controls of our window; only shown on the active tab/cell/modal that hosts them.
     unsafe {
         let exe = GetDlgItem(window, EXE);
-        let extra = GetDlgItem(window, EXTRA);
         if !exe.is_null() {
-            ShowWindow(exe, if tab == Tab::Settings && sub == SettingsSub::Game { SW_SHOW } else { SW_HIDE });
+            ShowWindow(exe, if !modal_open && tab == Tab::Settings && sub == SettingsSub::Game { SW_SHOW } else { SW_HIDE });
         }
-        if !extra.is_null() {
-            ShowWindow(extra, if tab == Tab::Settings && sub == SettingsSub::Engine { SW_SHOW } else { SW_HIDE });
+        let val_edit = GetDlgItem(window, OVERRIDE_VAL_EDIT);
+        if !val_edit.is_null() {
+            if let Some(vr) = editing_rect {
+                MoveWindow(val_edit, px(vr[0] + 8), px(vr[1] + 6), px(vr[2] - 16), px(18), 1);
+                ShowWindow(val_edit, SW_SHOW);
+            } else {
+                ShowWindow(val_edit, SW_HIDE);
+            }
+        }
+        let search_edit = GetDlgItem(window, OVERRIDE_SEARCH_EDIT);
+        if !search_edit.is_null() {
+            if modal_open {
+                MoveWindow(
+                    search_edit,
+                    px(MODAL_SEARCH_BOX[0] + 10),
+                    px(MODAL_SEARCH_BOX[1] + 8),
+                    px(MODAL_SEARCH_BOX[2] - 20),
+                    px(18),
+                    1,
+                );
+                ShowWindow(search_edit, SW_SHOW);
+            } else {
+                ShowWindow(search_edit, SW_HIDE);
+            }
         }
     }
 }
 
-fn flush_extra_if_leaving_engine(window: HWND, was_engine: bool) {
-    if !was_engine {
+fn commit_override_edit(window: HWND) {
+    let was_editing = with(|s| s.override_editing).flatten();
+    let Some(row_i) = was_editing else {
         return;
-    }
-    let typed = text(window, EXTRA).trim().to_owned();
+    };
+    let typed = text(window, OVERRIDE_VAL_EDIT).trim().replace([';', '\r', '\n'], " ");
     let changed = with(|s| {
-        if s.choices.extra != typed {
-            s.choices.extra = typed;
-            true
-        } else {
-            false
+        s.override_editing = None;
+        if let Some((_, val)) = s.override_entries.get_mut(row_i) {
+            let diff = *val != typed;
+            *val = typed;
+            s.choices.extra = overrides::format_extra(&s.override_entries);
+            return diff;
         }
+        false
     })
     .unwrap_or(false);
+    if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+        sync_edits(window, tab, sub);
+    }
     if changed {
+        let _ = keep(&chosen(window));
         refresh_cache(window);
+    }
+    again(window);
+}
+
+fn begin_override_edit(window: HWND, row_i: usize) {
+    commit_override_edit(window);
+    let val = with(|s| {
+        if row_i >= s.override_entries.len() {
+            return None;
+        }
+        if row_i < s.override_scroll {
+            s.override_scroll = row_i;
+        } else if row_i >= s.override_scroll + OV_VISIBLE_ROWS {
+            s.override_scroll = row_i + 1 - OV_VISIBLE_ROWS;
+        }
+        s.override_editing = Some(row_i);
+        Some(s.override_entries[row_i].1.clone())
+    })
+    .flatten();
+    let Some(val) = val else { return };
+    set_text(window, OVERRIDE_VAL_EDIT, &val);
+    if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+        sync_edits(window, tab, sub);
+    }
+    // SAFETY: focus inline value EDIT and select its text so the user can type immediately.
+    unsafe {
+        let edit = GetDlgItem(window, OVERRIDE_VAL_EDIT);
+        if !edit.is_null() {
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL as u32, 0, -1);
+        }
+    }
+    again(window);
+}
+
+fn open_override_modal(window: HWND) {
+    commit_override_edit(window);
+    with(|s| {
+        s.open_dropdown = None;
+        s.override_hot = None;
+        s.override_modal = Some(OverrideModal::default());
+    });
+    set_text(window, OVERRIDE_SEARCH_EDIT, "");
+    if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+        sync_edits(window, tab, sub);
+    }
+    // SAFETY: focus modal search box immediately so the user can start typing.
+    unsafe {
+        let search = GetDlgItem(window, OVERRIDE_SEARCH_EDIT);
+        if !search.is_null() {
+            SetFocus(search);
+        }
+    }
+    again(window);
+}
+
+fn close_override_modal(window: HWND) {
+    let closed = with(|s| {
+        let was = s.override_modal.take().is_some();
+        if s.open_dropdown.as_ref().is_some_and(|d| d.what == What::OverrideCategory) {
+            s.open_dropdown = None;
+        }
+        was
+    })
+    .unwrap_or(false);
+    if closed {
+        if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+            sync_edits(window, tab, sub);
+        }
+        // SAFETY: return focus to launcher window.
+        unsafe { SetFocus(window) };
+        again(window);
+    }
+}
+
+fn add_override_entry(window: HWND, key: String, default_val: String) {
+    close_override_modal(window);
+    let idx = with(|s| {
+        if let Some(pos) = s.override_entries.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            pos
+        } else {
+            s.override_entries.push((key.clone(), default_val));
+            s.choices.extra = overrides::format_extra(&s.override_entries);
+            s.status = format!("Added launch override: {key}");
+            s.override_entries.len() - 1
+        }
+    });
+    if let Some(row_i) = idx {
+        let _ = keep(&chosen(window));
+        refresh_cache(window);
+        begin_override_edit(window, row_i);
+    }
+}
+
+fn remove_override_entry(window: HWND, row_i: usize) {
+    commit_override_edit(window);
+    let removed = with(|s| {
+        if row_i >= s.override_entries.len() {
+            return None;
+        }
+        let (k, _) = s.override_entries.remove(row_i);
+        let max_s = s.override_entries.len().saturating_sub(OV_VISIBLE_ROWS);
+        s.override_scroll = s.override_scroll.min(max_s);
+        s.override_hot = None;
+        s.choices.extra = overrides::format_extra(&s.override_entries);
+        s.status = format!("Removed launch override: {k}");
+        Some(k)
+    })
+    .flatten();
+    if removed.is_some() {
+        let _ = keep(&chosen(window));
+        refresh_cache(window);
+        again(window);
     }
 }
 
 fn switch_tab(window: HWND, tab: Tab) {
-    let was_engine = with(|s| s.tab == Tab::Settings && s.settings_sub == SettingsSub::Engine).unwrap_or(false);
+    commit_override_edit(window);
+    close_override_modal(window);
     let sub = with(|s| {
         if s.tab == tab {
             return None;
@@ -2243,6 +2983,7 @@ fn switch_tab(window: HWND, tab: Tab) {
         s.tab = tab;
         s.hot = None;
         s.hot_profile_row = None;
+        s.override_hot = None;
         s.open_dropdown = None;
         if tab == Tab::Settings {
             s.selected = first_inspectable(s.settings_sub);
@@ -2251,7 +2992,6 @@ fn switch_tab(window: HWND, tab: Tab) {
     })
     .flatten();
     if let Some(sub) = sub {
-        flush_extra_if_leaving_engine(window, was_engine);
         sync_edits(window, tab, sub);
         // SAFETY: return focus to main window so Q/E/Enter/Esc keep working cleanly.
         unsafe { SetFocus(window) };
@@ -2260,7 +3000,8 @@ fn switch_tab(window: HWND, tab: Tab) {
 }
 
 fn switch_settings_sub(window: HWND, sub: SettingsSub) {
-    let was_engine = with(|s| s.tab == Tab::Settings && s.settings_sub == SettingsSub::Engine).unwrap_or(false);
+    commit_override_edit(window);
+    close_override_modal(window);
     let changed = with(|s| {
         if s.tab == Tab::Settings && s.settings_sub == sub {
             return false;
@@ -2268,13 +3009,13 @@ fn switch_settings_sub(window: HWND, sub: SettingsSub) {
         s.tab = Tab::Settings;
         s.settings_sub = sub;
         s.hot = None;
+        s.override_hot = None;
         s.open_dropdown = None;
         s.selected = first_inspectable(sub);
         true
     })
     .unwrap_or(false);
     if changed {
-        flush_extra_if_leaving_engine(window, was_engine && sub != SettingsSub::Engine);
         sync_edits(window, Tab::Settings, sub);
         // SAFETY: keep keyboard shortcuts active.
         unsafe { SetFocus(window) };
@@ -2290,8 +3031,10 @@ fn text(window: HWND, id: i32) -> String {
 }
 
 fn set_text(window: HWND, id: i32, text: &str) {
+    SYNCING_EDIT.store(true, Ordering::Release);
     // SAFETY: a control of our window, a NUL-terminated text.
     unsafe { SetWindowTextW(GetDlgItem(window, id), wide(text).as_ptr()) };
+    SYNCING_EDIT.store(false, Ordering::Release);
 }
 
 pub(super) fn status(window: HWND, text: &str) {
@@ -2331,10 +3074,16 @@ pub(super) fn done(window: HWND, code: u32, job: Job) {
 }
 
 fn chosen(window: HWND) -> Choices {
-    let (exe, extra) = (text(window, EXE), text(window, EXTRA));
+    let exe = text(window, EXE);
+    let editing_val = with(|s| s.override_editing).flatten().map(|i| (i, text(window, OVERRIDE_VAL_EDIT)));
     with(|s| {
         s.choices.exe = exe.trim().trim_matches('"').to_owned();
-        s.choices.extra = extra.trim().to_owned();
+        if let Some((row_i, v)) = editing_val
+            && let Some((_, slot)) = s.override_entries.get_mut(row_i)
+        {
+            *slot = v.trim().replace([';', '\r', '\n'], " ");
+        }
+        s.choices.extra = overrides::format_extra(&s.override_entries);
         s.choices.clone()
     })
     .unwrap_or_default()
@@ -2342,8 +3091,18 @@ fn chosen(window: HWND) -> Choices {
 
 fn show(window: HWND, c: Choices) {
     set_text(window, EXE, &c.exe);
-    set_text(window, EXTRA, &c.extra);
-    with(|s| s.choices = c);
+    let entries = overrides::parse_extra(&c.extra);
+    with(|s| {
+        s.override_entries = entries;
+        s.override_scroll = 0;
+        s.override_editing = None;
+        s.override_hot = None;
+        s.override_modal = None;
+        s.choices = c;
+    });
+    if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+        sync_edits(window, tab, sub);
+    }
     again(window);
 }
 
@@ -2379,7 +3138,11 @@ fn browse(window: HWND) {
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `s`.
 fn under(s: &State, x: i32, y: i32) -> Option<usize> {
     WIDGETS.iter().position(|w| {
-        widget_visible(w, s) && (w.at[0]..w.at[0] + w.at[2]).contains(&x) && (w.at[1]..w.at[1] + w.at[3]).contains(&y)
+        if !widget_visible(w, s) {
+            return false;
+        }
+        let r = widget_rect(w, s);
+        (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y)
     })
 }
 
@@ -2418,6 +3181,18 @@ fn start_agility_install(window: HWND) {
 }
 
 fn apply_dropdown_choice(window: HWND, what: What, idx: usize) {
+    if what == What::OverrideCategory {
+        with(|s| {
+            s.open_dropdown = None;
+            if let Some(modal) = &mut s.override_modal {
+                modal.category = idx.min(overrides::CATEGORIES.len() - 1);
+                modal.scroll = 0;
+                modal.hot_row = None;
+            }
+        });
+        again(window);
+        return;
+    }
     let save_now = with(|s| {
         choose_for(what, idx, &mut s.choices, &s.profiles);
         s.open_dropdown = None;
@@ -2520,7 +3295,7 @@ fn pressed(window: HWND, n: usize, back: bool) {
                     } else if with(|s| matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()).unwrap_or(false) {
                         open_pagefile_helper(window);
                     } else {
-                        switch_settings_sub(window, SettingsSub::Game);
+                        switch_settings_sub(window, SettingsSub::Engine);
                     }
                 }
                 _ => {}
@@ -2537,7 +3312,7 @@ fn pressed(window: HWND, n: usize, back: bool) {
             } else if with(|s| matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()).unwrap_or(false) {
                 open_pagefile_helper(window);
             } else {
-                switch_settings_sub(window, SettingsSub::Game);
+                switch_settings_sub(window, SettingsSub::Engine);
             }
             return;
         }
@@ -3190,6 +3965,31 @@ fn act(window: HWND, what: What) {
             check_updates(window);
             return;
         }
+        What::OverrideAdd => {
+            open_override_modal(window);
+            return;
+        }
+        What::OverrideClearAll => {
+            commit_override_edit(window);
+            let had = with(|s| {
+                let any = !s.override_entries.is_empty();
+                s.override_entries.clear();
+                s.override_scroll = 0;
+                s.override_hot = None;
+                s.choices.extra.clear();
+                if any {
+                    s.status = "Cleared all launch overrides.".to_owned();
+                }
+                any
+            })
+            .unwrap_or(false);
+            if had {
+                let _ = keep(&chosen(window));
+                refresh_cache(window);
+                again(window);
+            }
+            return;
+        }
         What::Shaders => vec![Job::Shaders],
         What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],
@@ -3255,6 +4055,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     drop.hot_item = next_hot;
                     return diff;
                 }
+                if let Some(modal) = &mut s.override_modal {
+                    let total = modal.rows().len();
+                    let next_row = modal.row_at(x, y, total);
+                    let next_close = (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&x)
+                        && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&y);
+                    let next_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2]).contains(&x)
+                        && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3]).contains(&y);
+                    let diff = modal.hot_row != next_row || modal.hot_close != next_close || modal.hot_cat != next_cat;
+                    modal.hot_row = next_row;
+                    modal.hot_close = next_close;
+                    modal.hot_cat = next_cat;
+                    return diff;
+                }
                 let now = under(s, x, y);
                 let prev = std::mem::replace(&mut s.hot, now);
                 if let Some(i) = now
@@ -3265,7 +4078,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 let prof_hot = profile_row_at(s, x, y);
                 let prev_prof = std::mem::replace(&mut s.hot_profile_row, prof_hot);
-                prev != now || prev_prof != prof_hot
+                let ov_hot = override_hit_at(s, x, y);
+                let prev_ov = std::mem::replace(&mut s.override_hot, ov_hot);
+                prev != now || prev_prof != prof_hot || prev_ov != ov_hot
             })
             .unwrap_or(false);
             if changed {
@@ -3285,6 +4100,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             with(|s| {
                 s.hot = None;
                 s.hot_profile_row = None;
+                s.override_hot = None;
+                if let Some(modal) = &mut s.override_modal {
+                    modal.hot_row = None;
+                    modal.hot_close = false;
+                    modal.hot_cat = false;
+                }
                 if let Some(drop) = &mut s.open_dropdown {
                     drop.hot_item = None;
                 }
@@ -3295,6 +4116,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         WM_MOUSEWHEEL => {
             let delta = ((w >> 16) as u16 as i16) as i32;
             let step: i32 = if delta > 0 { -1 } else { 1 };
+            let mut scrolled_overrides = false;
             let changed = with(|s| {
                 if let Some(drop) = &mut s.open_dropdown {
                     let max_s = drop.max_scroll();
@@ -3304,6 +4126,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let next = (drop.scroll as i32 + step).clamp(0, max_s as i32) as usize;
                     let diff = next != drop.scroll;
                     drop.scroll = next;
+                    return diff;
+                }
+                if let Some(modal) = &mut s.override_modal {
+                    let max_s = modal.max_scroll(modal.rows().len());
+                    if max_s == 0 {
+                        return false;
+                    }
+                    let next = (modal.scroll as i32 + step).clamp(0, max_s as i32) as usize;
+                    let diff = next != modal.scroll;
+                    modal.scroll = next;
+                    return diff;
+                }
+                if s.tab == Tab::Settings
+                    && s.settings_sub == SettingsSub::Overrides
+                    && s.override_entries.len() > OV_VISIBLE_ROWS
+                {
+                    let max_s = s.override_entries.len().saturating_sub(OV_VISIBLE_ROWS);
+                    let next = (s.override_scroll as i32 + step).clamp(0, max_s as i32) as usize;
+                    let diff = next != s.override_scroll;
+                    s.override_scroll = next;
+                    scrolled_overrides = diff;
                     return diff;
                 }
                 if s.tab == Tab::Profiles && s.profiles.len() > PROF_VISIBLE_ROWS {
@@ -3316,6 +4159,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 false
             })
             .unwrap_or(false);
+            if scrolled_overrides {
+                commit_override_edit(window);
+            }
             if changed {
                 again(window);
             }
@@ -3323,8 +4169,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
             let (x, y) = place();
-            // SAFETY: our window.
-            unsafe { SetFocus(window) };
             let back = message == WM_RBUTTONDOWN;
 
             // If a dropdown popup is open, handle clicks inside it or dismiss it first.
@@ -3356,6 +4200,101 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                 }
             }
+
+            // If the `+ Add Override` modal is open, it owns clicks on the stage.
+            enum ModalClick {
+                Close,
+                CatDropdown(usize),
+                Pick(String, String),
+                Inside,
+            }
+            let modal_click = with(|s| {
+                let modal = s.override_modal.as_ref()?;
+                if (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&x)
+                    && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&y)
+                {
+                    return Some(ModalClick::Close);
+                }
+                if !OverrideModal::contains(x, y) {
+                    return Some(ModalClick::Close);
+                }
+                if (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2]).contains(&x)
+                    && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3]).contains(&y)
+                {
+                    return Some(ModalClick::CatDropdown(modal.category));
+                }
+                let rows = modal.rows();
+                if let Some(idx) = modal.row_at(x, y, rows.len()) {
+                    return match &rows[idx] {
+                        ModalRow::Custom(k) => Some(ModalClick::Pick(k.clone(), "1".to_owned())),
+                        ModalRow::Catalog(spec) => Some(ModalClick::Pick(spec.key.to_owned(), spec.default.to_owned())),
+                    };
+                }
+                Some(ModalClick::Inside)
+            })
+            .flatten();
+
+            if let Some(mc) = modal_click {
+                if !back {
+                    match mc {
+                        ModalClick::Close => close_override_modal(window),
+                        ModalClick::CatDropdown(cur) => {
+                            with(|s| s.open_dropdown = Some(build_modal_cat_dropdown(cur)));
+                            again(window);
+                        }
+                        ModalClick::Pick(k, v) => add_override_entry(window, k, v),
+                        ModalClick::Inside => {}
+                    }
+                }
+                return 0;
+            }
+
+            // Check Launch Overrides table hits BEFORE committing/clearing focus.
+            if !back
+                && let Some(ov_hit) = with(|s| override_hit_at(s, x, y)).flatten()
+            {
+                match ov_hit {
+                    OverrideHit::Value(row_i) => {
+                        begin_override_edit(window, row_i);
+                        return 0;
+                    }
+                    OverrideHit::Preset(row_i, hi) => {
+                        commit_override_edit(window);
+                        let updated = with(|s| {
+                            if let Some((key, val)) = s.override_entries.get_mut(row_i)
+                                && let Some(spec) = overrides::lookup(key)
+                                && let Some(&hint) = spec.hints.get(hi)
+                            {
+                                *val = hint.to_owned();
+                                s.choices.extra = overrides::format_extra(&s.override_entries);
+                                return true;
+                            }
+                            false
+                        })
+                        .unwrap_or(false);
+                        if updated {
+                            let _ = keep(&chosen(window));
+                            refresh_cache(window);
+                            again(window);
+                        }
+                        return 0;
+                    }
+                    OverrideHit::Remove(row_i) => {
+                        remove_override_entry(window, row_i);
+                        return 0;
+                    }
+                    OverrideHit::Row(_) => {
+                        commit_override_edit(window);
+                        // SAFETY: our window.
+                        unsafe { SetFocus(window) };
+                        return 0;
+                    }
+                }
+            }
+
+            commit_override_edit(window);
+            // SAFETY: our window.
+            unsafe { SetFocus(window) };
 
             // Check profile list row click on Tab::Profiles.
             if !back
@@ -3400,19 +4339,34 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             let mut at = POINT::default();
             // SAFETY: pointer position in our window's client space.
-            let hand = unsafe {
+            let cursor_kind = unsafe {
                 GetCursorPos(&mut at);
                 ScreenToClient(window, &mut at);
                 let dpi = DPI.load(Ordering::Relaxed) as i32;
                 let (cx, cy) = (at.x * 96 / dpi, at.y * 96 / dpi);
                 with(|s| {
                     if let Some(drop) = &s.open_dropdown {
-                        return drop.item_at(cx, cy).is_some();
+                        return if drop.item_at(cx, cy).is_some() { 1 } else { 0 };
+                    }
+                    if let Some(modal) = &s.override_modal {
+                        let on_close = (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&cx)
+                            && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&cy);
+                        let on_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2]).contains(&cx)
+                            && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3]).contains(&cy);
+                        let on_row = modal.row_at(cx, cy, modal.rows().len()).is_some();
+                        return if on_close || on_cat || on_row { 1 } else { 0 };
+                    }
+                    if let Some(hit) = override_hit_at(s, cx, cy) {
+                        return match hit {
+                            OverrideHit::Value(_) => 2, // I-beam on clickable Value box
+                            OverrideHit::Preset(_, _) | OverrideHit::Remove(_) => 1,
+                            OverrideHit::Row(_) => 0,
+                        };
                     }
                     if profile_row_at(s, cx, cy).is_some() && !BUSY.load(Ordering::Acquire) {
-                        return true;
+                        return 1;
                     }
-                    under(s, cx, cy).is_some_and(|n| {
+                    let on_w = under(s, cx, cy).is_some_and(|n| {
                         let w = &WIDGETS[n];
                         if matches!(w.what, What::HomeStatusArea | What::DockStatusArea) && s.progress.is_some() {
                             return false;
@@ -3421,33 +4375,82 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                             return false;
                         }
                         usable(w.what, &s.choices, s.cache, s.progress.is_some())
-                    })
+                    });
+                    if on_w { 1 } else { 0 }
                 })
-                .unwrap_or(false)
+                .unwrap_or(0)
+            };
+            let idc = match cursor_kind {
+                1 => IDC_HAND,
+                2 => IDC_IBEAM,
+                _ => IDC_ARROW,
             };
             // SAFETY: a standard system cursor.
-            unsafe { SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW })) };
+            unsafe { SetCursor(LoadCursorW(null_mut(), idc)) };
             1
         }
         WM_CTLCOLOREDIT => {
             static BRUSH: OnceLock<usize> = OnceLock::new();
             // SAFETY: the edit's own device context; a brush for the process's life.
             unsafe {
-                SetTextColor(w as HDC, colour(INK));
+                let is_val = l as HWND == GetDlgItem(window, OVERRIDE_VAL_EDIT);
+                SetTextColor(w as HDC, colour(if is_val { ACCENT } else { INK }));
                 SetBkColor(w as HDC, colour(FIELD_RGB));
                 *BRUSH.get_or_init(|| CreateSolidBrush(colour(FIELD_RGB)) as usize) as LRESULT
             }
         }
         WM_COMMAND if (w >> 16) as u32 == EN_CHANGE => {
+            if SYNCING_EDIT.load(Ordering::Acquire) {
+                return 0;
+            }
             let id = (w & 0xffff) as i32;
             if id == EXE {
                 let exe = text(window, EXE);
                 with(|s| s.choices.exe = exe.trim().trim_matches('"').to_owned());
                 refresh_profiles(window);
+            } else if id == OVERRIDE_VAL_EDIT {
+                let val = text(window, OVERRIDE_VAL_EDIT).replace([';', '\r', '\n'], " ");
+                with(|s| {
+                    if let Some(row_i) = s.override_editing
+                        && let Some((_, slot)) = s.override_entries.get_mut(row_i)
+                    {
+                        *slot = val;
+                        s.choices.extra = overrides::format_extra(&s.override_entries);
+                    }
+                });
+            } else if id == OVERRIDE_SEARCH_EDIT {
+                let q = text(window, OVERRIDE_SEARCH_EDIT);
+                with(|s| {
+                    if let Some(modal) = &mut s.override_modal {
+                        modal.query = q;
+                        modal.scroll = 0;
+                        modal.hot_row = None;
+                    }
+                });
+                again(window);
             }
             0
         }
         WM_KEYDOWN if w == usize::from(VK_RETURN) => {
+            if with(|s| s.override_editing.is_some()).unwrap_or(false) {
+                commit_override_edit(window);
+                // SAFETY: return focus to launcher window after committing inline value.
+                unsafe { SetFocus(window) };
+                return 0;
+            }
+            if let Some((k, v)) = with(|s| {
+                let modal = s.override_modal.as_ref()?;
+                let rows = modal.rows();
+                match rows.first()? {
+                    ModalRow::Custom(k) => Some((k.clone(), "1".to_owned())),
+                    ModalRow::Catalog(spec) => Some((spec.key.to_owned(), spec.default.to_owned())),
+                }
+            })
+            .flatten()
+            {
+                add_override_entry(window, k, v);
+                return 0;
+            }
             if !BUSY.load(Ordering::Acquire) {
                 act(window, What::HomePlay);
             }
@@ -3457,6 +4460,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             let closed_drop = with(|s| s.open_dropdown.take().is_some()).unwrap_or(false);
             if closed_drop {
                 again(window);
+                return 0;
+            }
+            if with(|s| s.override_modal.is_some()).unwrap_or(false) {
+                close_override_modal(window);
+                return 0;
+            }
+            if with(|s| s.override_editing.is_some()).unwrap_or(false) {
+                commit_override_edit(window);
+                // SAFETY: return focus to launcher window.
+                unsafe { SetFocus(window) };
                 return 0;
             }
             let on_play = with(|s| s.tab == Tab::Play).unwrap_or(true);
@@ -3637,11 +4650,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
     }
 }
 
-/// The two editable fields (shown only on the settings sub-tab that owns them).
+/// The editable child controls (shown only on the settings sub-tab/cell/modal that owns them).
 fn edits(window: HWND) {
-    for (id, [x, y, w, h], size, hint) in [
-        (EXE, [272, 126, 708, 18], 13, "game_scarlett_master.exe"),
-        (EXTRA, [710, 327, 396, 18], 13, "VICTORY_NAME=value; VICTORY_OTHER=value"),
+    for (id, [x, y, w, h], size, face, hint) in [
+        (EXE, [270, 137, 708, 18], 13, "Segoe UI", "game_scarlett_master.exe"),
+        (OVERRIDE_VAL_EDIT, [0, 0, 150, 18], 12, "Consolas", "value"),
+        (
+            OVERRIDE_SEARCH_EDIT,
+            [MODAL_SEARCH_BOX[0] + 10, MODAL_SEARCH_BOX[1] + 8, MODAL_SEARCH_BOX[2] - 20, 18],
+            12,
+            "Segoe UI",
+            "Search VICTORY_* name, description, or type a custom variable...",
+        ),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
         unsafe {
@@ -3659,7 +4679,7 @@ fn edits(window: HWND) {
                 GetModuleHandleW(null()),
                 null(),
             );
-            let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr());
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
             SendMessageW(edit, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
             EnableWindow(edit, 1);
@@ -3693,6 +4713,7 @@ pub(super) fn run() -> Result<()> {
     let gpu = selected_gpu(&first.adapter);
     let pf = pagefile::probe();
     let ready = if first.exe.is_empty() { "Choose the game's executable to begin." } else { "Ready." };
+    let initial_overrides = overrides::parse_extra(&first.extra);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
         choices: first.clone(),
         tab: Tab::Play,
@@ -3701,6 +4722,11 @@ pub(super) fn run() -> Result<()> {
         hot: None,
         hot_profile_row: None,
         profile_scroll: 0,
+        override_entries: initial_overrides,
+        override_scroll: 0,
+        override_editing: None,
+        override_hot: None,
+        override_modal: None,
         open_dropdown: None,
         selected: first_inspectable(SettingsSub::Display),
         status: ready.to_owned(),
@@ -3791,6 +4817,11 @@ impl State {
             hot: self.hot,
             hot_profile_row: self.hot_profile_row,
             profile_scroll: self.profile_scroll,
+            override_entries: self.override_entries.clone(),
+            override_scroll: self.override_scroll,
+            override_editing: self.override_editing,
+            override_hot: self.override_hot,
+            override_modal: self.override_modal.clone(),
             open_dropdown: self.open_dropdown.clone(),
             selected: self.selected,
             status: self.status.clone(),
@@ -3828,6 +4859,11 @@ mod tests {
             hot: None,
             hot_profile_row: None,
             profile_scroll: 0,
+            override_entries: Vec::new(),
+            override_scroll: 0,
+            override_editing: None,
+            override_hot: None,
+            override_modal: None,
             open_dropdown: None,
             selected: first_inspectable(sub),
             status: "Ready.".into(),
@@ -3853,24 +4889,55 @@ mod tests {
             (Tab::Play, SettingsSub::Display, false),
             (Tab::Settings, SettingsSub::Display, false),
             (Tab::Settings, SettingsSub::Upscaling, false),
+            (Tab::Settings, SettingsSub::Game, false),
             (Tab::Settings, SettingsSub::Engine, false),
             (Tab::Settings, SettingsSub::Engine, true),
-            (Tab::Settings, SettingsSub::Game, false),
+            (Tab::Settings, SettingsSub::Overrides, false),
             (Tab::Profiles, SettingsSub::Display, false),
         ];
         for (tab, sub, adv) in views {
             let state = test_state(tab, sub, adv);
             let visible: Vec<(usize, &Widget)> = WIDGETS.iter().enumerate().filter(|(_, w)| widget_visible(w, &state)).collect();
             for (pos, &(n, a)) in visible.iter().enumerate() {
-                let [x, y, w, h] = a.at;
+                let [x, y, w, h] = widget_rect(a, &state);
                 assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT, "{tab:?}/{sub:?} {:?}", a.what);
                 for &(_, b) in &visible[pos + 1..] {
-                    let apart = x + w <= b.at[0] || b.at[0] + b.at[2] <= x || y + h <= b.at[1] || b.at[1] + b.at[3] <= y;
+                    // `ToolsLogs` ("OPEN FOLDER") is intentionally nested inside the `Log` row.
+                    if matches!((a.what, b.what), (What::ToolsLogs, What::Log) | (What::Log, What::ToolsLogs)) {
+                        continue;
+                    }
+                    let [bx, by, bw, bh] = widget_rect(b, &state);
+                    let apart = x + w <= bx || bx + bw <= x || y + h <= by || by + bh <= y;
                     assert!(apart, "{tab:?}/{sub:?}: {:?} and {:?}", a.what, b.what);
                 }
                 assert_eq!(under(&state, x + w / 2, y + h / 2), Some(n), "{tab:?}/{sub:?} {:?}", a.what);
             }
         }
+    }
+
+    #[test]
+    fn override_table_hit_testing_matches_cells() {
+        let mut st = test_state(Tab::Settings, SettingsSub::Overrides, false);
+        st.override_entries = vec![
+            ("VICTORY_VIGNETTE".into(), "0".into()),
+            ("VICTORY_LOD_SCALE".into(), "0.75".into()),
+        ];
+        let row0_y = OV_TABLE_Y + OV_HEADER_H + OV_ROW_H / 2;
+        assert_eq!(override_hit_at(&st, OV_TABLE_X + 30, row0_y), Some(OverrideHit::Row(0)));
+        assert_eq!(override_hit_at(&st, OV_COL_VAL_X + 40, row0_y), Some(OverrideHit::Value(0)));
+        assert_eq!(override_hit_at(&st, OV_COL_DEL_X + 12, row0_y), Some(OverrideHit::Remove(0)));
+        // Preset chips sit on the right side of the Description & Quick Values column.
+        let hints = overrides::lookup("VICTORY_VIGNETTE").unwrap().hints;
+        let prects = override_preset_rects(0, hints);
+        assert_eq!(prects.len(), 2);
+        assert_eq!(
+            override_hit_at(&st, prects[0][0] + prects[0][2] / 2, prects[0][1] + prects[0][3] / 2),
+            Some(OverrideHit::Preset(0, 0))
+        );
+        assert_eq!(
+            override_hit_at(&st, prects[1][0] + prects[1][2] / 2, prects[1][1] + prects[1][3] / 2),
+            Some(OverrideHit::Preset(0, 1))
+        );
     }
 
     #[test]
@@ -4075,6 +5142,12 @@ mod tests {
             known_missing: 81_900,
         });
 
+        let sample_overrides = vec![
+            ("VICTORY_LOD_SCALE".to_string(), "0.75".to_string()),
+            ("VICTORY_VIGNETTE".to_string(), "0".to_string()),
+            ("VICTORY_PIPELINE_WAIT_MS".to_string(), "10".to_string()),
+        ];
+
         let mut scenarios: Vec<(&str, State)> = vec![
             (
                 "play",
@@ -4086,6 +5159,11 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -4108,6 +5186,11 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: sample_overrides.clone(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Display),
                     status: "Ready.".into(),
@@ -4130,8 +5213,67 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Upscaling),
+                    status: "Ready.".into(),
+                    cache: warm_cache,
+                    progress: None,
+                    gpu: amd_gpu.clone(),
+                    gpus: vec![amd_gpu.clone().unwrap()],
+                    pagefile: pf_ok.clone(),
+                    title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
+                    profiles: sample_profiles.clone(),
+                },
+            ),
+            (
+                "settings_game",
+                State {
+                    choices: sample.clone(),
+                    tab: Tab::Settings,
+                    settings_sub: SettingsSub::Game,
+                    advanced_engine: false,
+                    hot: None,
+                    hot_profile_row: None,
+                    profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
+                    open_dropdown: None,
+                    selected: first_inspectable(SettingsSub::Game),
+                    status: "Ready.".into(),
+                    cache: warm_cache,
+                    progress: None,
+                    gpu: amd_gpu.clone(),
+                    gpus: vec![amd_gpu.clone().unwrap()],
+                    pagefile: pf_ok.clone(),
+                    title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
+                    profiles: sample_profiles.clone(),
+                },
+            ),
+            (
+                "settings_engine_collapsed",
+                State {
+                    choices: sample.clone(),
+                    tab: Tab::Settings,
+                    settings_sub: SettingsSub::Engine,
+                    advanced_engine: false,
+                    hot: None,
+                    hot_profile_row: None,
+                    profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
+                    open_dropdown: None,
+                    selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
                     cache: warm_cache,
                     progress: None,
@@ -4152,6 +5294,11 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
@@ -4165,17 +5312,49 @@ mod tests {
                 },
             ),
             (
-                "settings_game",
+                "settings_overrides",
                 State {
                     choices: sample.clone(),
                     tab: Tab::Settings,
-                    settings_sub: SettingsSub::Game,
+                    settings_sub: SettingsSub::Overrides,
                     advanced_engine: false,
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: sample_overrides.clone(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: Some(OverrideHit::Row(0)),
+                    override_modal: None,
                     open_dropdown: None,
-                    selected: first_inspectable(SettingsSub::Game),
+                    selected: None,
+                    status: "Ready.".into(),
+                    cache: warm_cache,
+                    progress: None,
+                    gpu: amd_gpu.clone(),
+                    gpus: vec![amd_gpu.clone().unwrap()],
+                    pagefile: pf_ok.clone(),
+                    title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
+                    profiles: sample_profiles.clone(),
+                },
+            ),
+            (
+                "override_modal_open",
+                State {
+                    choices: sample.clone(),
+                    tab: Tab::Settings,
+                    settings_sub: SettingsSub::Overrides,
+                    advanced_engine: false,
+                    hot: None,
+                    hot_profile_row: None,
+                    profile_scroll: 0,
+                    override_entries: sample_overrides,
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: Some(OverrideModal::default()),
+                    open_dropdown: None,
+                    selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
                     progress: None,
@@ -4196,6 +5375,11 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -4218,6 +5402,11 @@ mod tests {
                     hot: None,
                     hot_profile_row: None,
                     profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Warming the pipelines you have used ...".into(),

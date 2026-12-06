@@ -164,6 +164,9 @@ pub(super) struct Choices {
     pub prepare: bool,
     /// Index of [`PROMPT_STYLES`] (`VICTORY_PROMPTS`: Xbox default, PlayStation, or Keyboard).
     pub prompts: usize,
+    /// Full PC keyboard & mouse controls (`VICTORY_KBM_GTA=1`, direct 1:1 raw mouse camera,
+    /// keyboard driving W/S + Shift/Ctrl + LMB/RMB, and GTA V PC `auto` vehicle camera).
+    pub kbm: bool,
     /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
     pub phone_youtube: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
@@ -268,6 +271,7 @@ impl Default for Choices {
             skip_intro: false,
             prepare: false,
             prompts: 0,
+            kbm: true,
             phone_youtube: false,
             save_profile: String::new(),
             extra: String::new(),
@@ -426,6 +430,7 @@ impl Choices {
         {
             c.prompts = pos;
         }
+        c.kbm = on("kbm", c.kbm);
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
@@ -472,6 +477,7 @@ impl Choices {
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
             ("prompts", prompts),
+            ("kbm", bit(self.kbm)),
             ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
             ("extra", self.extra.as_str()),
@@ -573,6 +579,13 @@ impl Choices {
             && !key.is_empty()
         {
             set("VICTORY_PROMPTS", key);
+        }
+        if self.kbm {
+            set("VICTORY_KBM_GTA", "1");
+            set("VICTORY_MOUSE_CAMERA", "direct");
+            set("VICTORY_MOUSE_RAW", "1");
+            set("VICTORY_KEYBOARD_DRIVING", "1");
+            set("VICTORY_VEHICLE_AUTO_CENTER", "auto");
         }
         if self.phone_youtube {
             set("VICTORY_PHONE_YOUTUBE", "1");
@@ -709,6 +722,7 @@ mod tests {
             skip_intro: true,
             prepare: true,
             prompts: 1,
+            kbm: false,
             phone_youtube: true,
             save_profile: "Testing".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),

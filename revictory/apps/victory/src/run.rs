@@ -386,6 +386,41 @@ pub fn run(
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
+            if style == Style::KeyCaps
+                && std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            {
+                use victory_core::pad::{
+                    PadControl as C, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+                    VK_TAB, VK_UP,
+                };
+                crate::prompts::use_bound_keys(vec![
+                    (C::Menu, vec![VK_ESCAPE, b'P']),
+                    (C::View, vec![b'V']),
+                    (C::A, vec![0xA0, VK_RETURN]), // Shift / Enter
+                    (C::B, vec![b'R', VK_BACK]),
+                    (C::X, vec![0x20, b'X']), // Space / X
+                    (C::Y, vec![b'F']),
+                    (C::Up, vec![VK_UP, b'M']),
+                    (C::Down, vec![VK_DOWN, b'Z']),
+                    (C::Left, vec![VK_LEFT, b'G']),
+                    (C::Right, vec![b'E', VK_RIGHT]),
+                    (C::LeftShoulder, vec![VK_TAB]),
+                    (C::RightShoulder, vec![b'Q']),
+                    (C::LeftStick, vec![0xA2]),  // Ctrl
+                    (C::RightStick, vec![b'C', 0x04]), // C / MMB
+                    (C::LeftTrigger, vec![0x02]),  // RMB
+                    (C::RightTrigger, vec![0x01]), // LMB
+                    (C::LeftStickUp, vec![b'W']),
+                    (C::LeftStickDown, vec![b'S']),
+                    (C::LeftStickLeft, vec![b'A']),
+                    (C::LeftStickRight, vec![b'D']),
+                ]);
+            }
             if hash.as_str() == SUPPORTED {
                 let offsets = HookOffsets {
                     movie_address_builder: PointerOffset(0x62f_3388),
@@ -630,6 +665,18 @@ pub fn run(
         // SAFETY: same as above; per-frame camera frame hook for live FOV & Free-Cam.
         unsafe { victory_loader::camera_hook::apply_asked(image.base(), size, cam_hook as usize) };
         victory_hle::sync_camera_hook_state();
+        // Native 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct|native|1, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // raw mouse motion to its camera deltas. Build hash and hook bytes are
+        // checked; a different build is left on the right stick.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
+        // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
+        // read from the title's entity state, and the auto-center call site's
+        // bytes and the build hash are checked before anything is written.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, &hash) };
     }
     // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
     // not already patching the upscaler) render scale / upscaler picker

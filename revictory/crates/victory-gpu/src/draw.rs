@@ -4550,15 +4550,7 @@ impl State {
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && (crate::ambient::on()
-                || (crate::ambient::glass_debug() > 0
-                    && matches!(
-                        role,
-                        crate::ambient::Role::Reflect(crate::ambient::ReflectKind {
-                            target: crate::ambient::ReflectTarget::Glass,
-                            ..
-                        }) | crate::ambient::Role::UpscaleAlpha
-                    )))
+            && crate::ambient::on()
             && self.ambient(list, p, role, [x, y, z])
         {
             self.host_pipeline = 0;
@@ -4602,7 +4594,7 @@ impl State {
             LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,
             PROBE_RAY_RAD, PROBE_RAYDIRS, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH, RAYMISS_META,
             RAYMISS_OUT, ROUGH_SPEC, ROUGH_SPEC_CB, ReflectKind, ReflectTarget, Role, SECONDARY_F32, SECONDARY_U32,
-            SKY_PROBE, STENCIL, UPSCALE_ALPHA_OUT, VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE,
+            SKY_PROBE, STENCIL, VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE,
             VIEW_SECONDARY, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
@@ -4851,32 +4843,6 @@ impl State {
                     flags: 0,
                 });
             }
-            Role::UpscaleAlpha => {
-                if crate::ambient::glass_debug() != 3 {
-                    return false;
-                }
-                let Some((out_d, out_h)) = entry(ResourceType::Uav, UPSCALE_ALPHA_OUT)
-                    .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width > 0 && d.Height > 0)
-                else {
-                    once!("no output UAV after CS_UpscaleAlpha");
-                    return false;
-                };
-                return crate::ambient::after(list, role, &Views {
-                    image: out_h,
-                    depth: out_h,
-                    aux0: None,
-                    aux1: None,
-                    stencil: None,
-                    normal: None,
-                    aux_uav: None,
-                    format: out_d.Format.0 as u32,
-                    size: [out_d.Width as u32, out_d.Height],
-                    slices: 1,
-                    probe: None,
-                    camera: None,
-                    flags: 0,
-                });
-            }
             _ => {}
         }
         let image = match role {
@@ -4893,8 +4859,7 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle
-            | Role::UpscaleAlpha => unreachable!(),
+            | Role::Particle => unreachable!(),
         };
         let depth = match role {
             Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
@@ -4905,8 +4870,7 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle
-            | Role::UpscaleAlpha => unreachable!(),
+            | Role::Particle => unreachable!(),
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -7148,15 +7112,7 @@ impl State {
             self.buffers_written();
             // The reflections' resolve runs indirectly (`crate::ambient`).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && (crate::ambient::on()
-                    || (crate::ambient::glass_debug() > 0
-                        && matches!(
-                            role,
-                            crate::ambient::Role::Reflect(crate::ambient::ReflectKind {
-                                target: crate::ambient::ReflectTarget::Glass,
-                                ..
-                            }) | crate::ambient::Role::UpscaleAlpha
-                        )))
+                && crate::ambient::on()
                 && self.ambient(list, p, role, [0, 0, 0])
             {
                 self.host_pipeline = 0;

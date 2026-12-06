@@ -122,7 +122,7 @@ fn run(base: usize) {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
         let Some(now) = collection(base).and_then(levels) else { continue };
-        enforce_taa(&now, &mut asked_taa);
+        enforce_taa(base, &now, &mut asked_taa);
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: the first values that are not all zero
         // and hold still over two looks are the run's start.
@@ -146,13 +146,24 @@ fn run(base: usize) {
     }
 }
 
+/// Global pointer dereferenced without a null check (`mov al, [rax+0x13]`) by
+/// the settings-changed listener at `+0x577d570` (`+0x577d590` loads this
+/// slot). Early startup runs `settings_update` before this subsystem exists;
+/// firing a runtime settings request before it is initialized crashes with
+/// `0xc0000005` reading `0x13`.
+const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
+
+fn listener_ready(base: usize) -> bool {
+    base != 0 && peek(base + SETTINGS_LISTENER_SINGLETON, 8).is_some_and(|p| p >= 0x1_0000)
+}
+
 /// The title's TAA, held at the level the layer wants while an external
 /// upscaler answers: when the title holds another level again (its own
 /// menu, a settings file reloaded), the layer's change is asked the menu's
 /// way and made at a call of the title's into ours (`title_thread_point`).
 /// One ask per level seen, so a refused one is not asked every second.
-fn enforce_taa(now: &[u32], asked: &mut Option<u32>) {
-    if !matches!(settings_hook::hooked(), Some(Ok(()))) {
+fn enforce_taa(base: usize, now: &[u32], asked: &mut Option<u32>) {
+    if !matches!(settings_hook::hooked(), Some(Ok(()))) || !listener_ready(base) {
         return;
     }
     let Some(&live) = taa_index().and_then(|i| now.get(i)) else { return };
@@ -267,14 +278,17 @@ pub extern "system" fn update_hook(manager: *mut u8) {
     } else {
         Vec::new()
     };
+    let Some(base) = crate::runtime::main_image() else { return };
     // The title's TAA, held at the level the layer wants while an external
     // upscaler answers, beside whatever the menu asked for; this update
-    // applies both right after.
-    let changes = with_taa(asked, taa_wanted(manager));
+    // applies both right after — once the settings-changed listeners'
+    // subsystems are initialized so early startup never faults on a null
+    // singleton (`+0x577d579` reading `[0x0 + 0x13]`).
+    let taa_want = if listener_ready(base) { taa_wanted(manager) } else { None };
+    let changes = with_taa(asked, taa_want);
     if changes.is_empty() {
         return;
     }
-    let Some(base) = crate::runtime::main_image() else { return };
     take(base, manager, &changes, Path::Update);
 }
 

@@ -25,18 +25,22 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 /// `victory_loader::title_quality::KNOBS`.
 pub const TAA: &str = "taa";
 
-/// `VICTORY_KEEP_GAME_TAA`, on for `1`/`true`/`on`/`yes` (case ignored,
-/// trimmed), off otherwise and when unset (the default).
+/// `VICTORY_KEEP_GAME_TAA`: defaults to **on** (`true`) because forcing
+/// `taa = 0` at runtime through the title's `settings_request` crashes inside
+/// the title's settings-changed listener (`+0x577d3fa` → `+0x577d480`,
+/// dereferencing a null context `[rsi + 0xc68]`) when PC FSR/DLSS is active.
+/// Set `VICTORY_KEEP_GAME_TAA=0` (`0`/`false`/`off`/`no`) to opt in to the
+/// automatic bypass.
 pub fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| switch_on(std::env::var("VICTORY_KEEP_GAME_TAA").ok().as_deref()))
+    *KEEP.get_or_init(|| !switch_off(std::env::var("VICTORY_KEEP_GAME_TAA").ok().as_deref()))
 }
 
-/// Whether the switch's text (`VICTORY_KEEP_GAME_TAA`) says on.
-fn switch_on(value: Option<&str>) -> bool {
+/// Whether the switch's text (`VICTORY_KEEP_GAME_TAA`) explicitly disables keeping game TAA.
+fn switch_off(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -108,13 +112,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_1_true_on_or_yes() {
-        assert!(!switch_on(None), "unset is off (the default)");
-        for on in ["1", " 1 ", "true", "TRUE", " on ", "on", "Yes"] {
-            assert!(switch_on(Some(on)), "{on:?} says on");
+    fn the_switch_defaults_to_keep_and_0_false_off_or_no_opts_in_to_bypass() {
+        assert!(!switch_off(None), "unset keeps game TAA (avoids +0x577d480 crash)");
+        for off in ["0", " 0 ", "false", "FALSE", " off ", "off", "No"] {
+            assert!(switch_off(Some(off)), "{off:?} opts in to bypass");
         }
-        for off in ["", "0", "false", "off", "no", "2", "onx", "truex", " y es "] {
-            assert!(!switch_on(Some(off)), "{off:?} says off");
+        for keep in ["", "1", "true", "on", "yes", "2", "offx", "falsex"] {
+            assert!(!switch_off(Some(keep)), "{keep:?} keeps game TAA");
         }
     }
 

@@ -2372,14 +2372,6 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
 }
 
 fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
-    entry_row_by_name(
-        ui,
-        state,
-        "VICTORY_GLASS_DEBUG",
-        Some(("0=off · 1=magenta after TemporalResolve · 2=t58 mask · 3=cyan after UpscaleAlpha", AMBER)),
-        inspector,
-    );
-    ui.add_space(4.0);
     let settings = super::feed::title_settings();
     let Some(settings) = settings.as_ref() else {
         ui.add_space(6.0);
@@ -5741,7 +5733,6 @@ fn dev_tab(
                     "VICTORY_AMBIENT_SETTLE ms",
                     "VICTORY_AMBIENT_SETTLE jump",
                     "VICTORY_REFLECT_GLASS",
-                    "VICTORY_GLASS_DEBUG",
                     "VICTORY_REFLECT_WATER",
                     "VICTORY_REFLECT_RAYMISS",
                     "VICTORY_REFLECT_STANDIN_MOST",

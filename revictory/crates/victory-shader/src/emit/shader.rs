@@ -763,6 +763,15 @@ impl Shader {
                 }
             }
         }
+        // Mark the SV_Position def-use chain `!dx.precise` (with fast-math
+        // flags stripped) on vertex/geometry/mesh shaders so separate passes
+        // (such as AlphaPrepass + AlphaTransmission with `DepthFunc = EQUAL`)
+        // compute bit-identical clip positions across host driver compiles.
+        if !self.pixel
+            && let Some(pos_id) = self.outputs.iter().position(|e| e.kind == 3)
+        {
+            self.m.mark_precise_output(pos_id as u32);
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).

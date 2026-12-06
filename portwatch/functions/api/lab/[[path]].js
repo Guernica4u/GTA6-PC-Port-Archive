@@ -868,8 +868,8 @@ const PROXY_OK = [
   ['GET', /^\/gateway\/bot$/], ['GET', /^\/channels\/\d+\/messages\/\d+$/], ['POST', /^\/channels\/\d+\/messages$/],
   ['DELETE', /^\/channels\/\d+\/messages\/\d+$/], ['PUT', /^\/channels\/\d+\/messages\/\d+\/reactions\/[^/]+\/@me$/],
   ['POST', /^\/users\/@me\/channels$/], ['GET', /^\/guilds\/\d+\/members\/\d+$/], ['PATCH', /^\/guilds\/\d+\/members\/\d+$/],
-  // The leaderboard in #results: find the channel and the bot's own last board, then edit or repost it.
-  ['GET', /^\/users\/@me$/], ['GET', /^\/guilds\/\d+\/channels$/], ['GET', /^\/channels\/\d+\/messages\?limit=\d+$/], ['PATCH', /^\/channels\/\d+\/messages\/\d+$/],
+  // The leaderboard in #results: find the channel and the bot's own last board, then edit or repost it. Roles: to find the helpers'.
+  ['GET', /^\/users\/@me$/], ['GET', /^\/guilds\/\d+\/channels$/], ['GET', /^\/guilds\/\d+\/roles$/], ['GET', /^\/channels\/\d+\/messages\?limit=\d+$/], ['PATCH', /^\/channels\/\d+\/messages\/\d+$/],
 ];
 async function adminFluxer(req, env) {
   const b = await req.json().catch(() => ({}));

@@ -12,6 +12,8 @@
 //    .torrent files, and requests for builds, executables or game files; each is a warning, stored in the
 //    Lab database, and every third in 30 days mutes (1 h, 24 h, a week). Links of any other kind are for
 //    Trusted Testers and up: below that they're removed with an explanation but no warning.
+//    Helpers (any role with "helper" in its name) are never warned or muted by automod, and banned words and
+//    the request check don't apply to them; download links and files are still removed.
 //  - Every two minutes, asks the Lab API to send queued role changes (levels → roles).
 //  - Banned words staff add with !banword (removed + a warning) or !censor (removed only), !unbanword and
 //    !bannedwords: kept in the Lab database, read every 2 minutes.
@@ -21,7 +23,8 @@
 // Optional settings: FLUXER_API (default https://fluxer.com/api/v1, the "api_public" address in
 // https://fluxer.com/.well-known/fluxer), LAB_API (default
 // https://portwatch-vi.xyz/api/lab), LAB_SITE (default https://portwatch-vi.xyz), STAFF_ROLE_IDS (comma
-// separated), TESTER_ROLE_ID, TRUSTED_ROLE_ID, LAB_EVIDENCE_CHANNEL, LAB_MODLOG_CHANNEL, LAB_LEADERBOARD_CHANNEL
+// separated), HELPER_ROLE_IDS (comma separated, on top of the roles named "helper"), TESTER_ROLE_ID,
+// TRUSTED_ROLE_ID, LAB_EVIDENCE_CHANNEL, LAB_MODLOG_CHANNEL, LAB_LEADERBOARD_CHANNEL
 // (default: the channel named "results"), LAB_BOTCMD_CHANNEL
 // (commands are answered only there and in DMs, staff excepted, so busy chat channels stay readable).
 //
@@ -206,6 +209,25 @@ async function loadBanned() {
 }
 const bannedHit = (text) => { const t = squeeze(fold(text)); return bannedWords.find((w) => w.re.test(t)) || null; };
 
+// Helpers answer questions all day, so they quote the very words automod looks for ("why we can't link that repo")
+// and kept getting timed out (owner, 2026-12-06). They aren't staff: no staff commands. Their roles are found by name,
+// at start and every 2 minutes; the last list read stays in use if Fluxer can't be reached.
+const HELPER_IDS = (env.HELPER_ROLE_IDS || '').split(',').map((s) => s.trim()).filter(Boolean);
+let helperRoles = new Set(HELPER_IDS);
+function setHelpers(roles) {
+  if (!Array.isArray(roles)) return;
+  const found = roles.filter((r) => /helper/i.test(String(r.name || '').normalize('NFKC')));
+  const next = new Set([...HELPER_IDS, ...found.map((r) => r.id)]);
+  if ([...next].sort().join() !== [...helperRoles].sort().join()) log('helper roles:', found.map((r) => r.name).join(', ') || 'none by name');
+  helperRoles = next;
+}
+async function loadHelpers() {
+  try {
+    setHelpers(await rest(`/guilds/${GUILD}/roles`));
+    if (!helperRoles.size) log('no role with "helper" in its name: set HELPER_ROLE_IDS');
+  } catch (e) { log('helper roles not loaded', e.message); }
+}
+
 // What's wrong with a message, or null. `warn` marks the ones that count as a warning: everything except
 // a plain link from someone below Trusted Tester, which is removed with an explanation but no warning,
 // since new testers can't know the rule yet.
@@ -213,8 +235,9 @@ function verdict(msg, member) {
   const roles = new Set(member?.roles || []);
   if ([...roles].some((r) => STAFF.has(r))) return null;
   const trusted = env.TRUSTED_ROLE_ID ? roles.has(env.TRUSTED_ROLE_ID) : false;
+  const helper = [...roles].some((r) => helperRoles.has(r));
   const text = msg.content || '';
-  const bad = (reason) => ({ reason, warn: true });
+  const bad = (reason) => ({ reason, warn: !helper });
   for (const a of msg.attachments || []) if (BAD_FILES.test(a.filename || '')) return bad('Executables, archives and torrent files can\'t be posted here.');
   // Blocked hosts are looked for anywhere in the text, so "mega.nz/…" without https:// is caught too.
   if (/magnet:\?/i.test(text)) return bad('Magnet links aren\'t allowed.');
@@ -223,10 +246,10 @@ function verdict(msg, member) {
   if (INVITES.test(text.replace(/fluxer\.(app|com)\/channels\/\S+/gi, ''))) return bad('Invites to other servers aren\'t allowed.');
   if (SHORTENERS.test(text)) return bad('Link shorteners aren\'t allowed: post the real link.');
   const censored = CENSORED.find((c) => c.re.test(text));
-  if (censored) return { reason: 'That name isn\'t allowed in this server.', warn: censored.warn };
-  const word = bannedHit(text);
+  if (censored) return { reason: 'That name isn\'t allowed in this server.', warn: censored.warn && !helper };
+  const word = helper ? null : bannedHit(text);
   if (word) return { reason: 'That word isn\'t allowed in this server.', warn: word.warn, detail: `banned word \`${word.word}\`` };
-  if (REQUESTS.some((re) => re.test(text))) return bad('Asking for builds, executables or game files isn\'t allowed. PortWatch never shares them, and copies are a common way to spread malware: build it yourself from the original GitHub repository.');
+  if (!helper && REQUESTS.some((re) => re.test(text))) return bad('Asking for builds, executables or game files isn\'t allowed. PortWatch never shares them, and copies are a common way to spread malware: build it yourself from the original GitHub repository.');
   if (!trusted && (text.match(URLS) || []).some((l) => !OWN_LINKS.test(l))) {
     return { reason: 'Links unlock at Trusted Tester (test 3 builds and earn 50 points; screenshots and logs earn extra). Until then, links to PortWatch and to messages in this server are fine.', warn: false };
   }
@@ -614,8 +637,12 @@ setInterval(() => { if (env.LAB_ADMIN_TOKEN) lab('/admin/roles', { method: 'POST
 loadBanned();
 setInterval(loadBanned, 120_000);
 
+// Helper roles, the same way.
+loadHelpers();
+setInterval(loadHelpers, 120_000);
+
 // A failed start retries with backoff instead of quitting: the host only restarts a crashed bot 10 times.
 connect().catch((e) => { log('could not connect', e.cause?.code || e.message); reconnectLater(); });
 
 // For tests.
-export { verdict, wordPattern, setBanned };
+export { verdict, wordPattern, setBanned, setHelpers };

@@ -23,6 +23,18 @@ use crate::{HleExport, HleModule};
 use victory_core::pad::{fallback_key, PadControl};
 
 mod hid;
+#[cfg(windows)]
+pub mod mousehook;
+/// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
+#[cfg(windows)]
+mod rawmouse;
+
+/// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
+/// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
+#[cfg(windows)]
+pub(crate) fn raw_mouse_input(lparam: isize) {
+    rawmouse::input(lparam);
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -39,9 +51,10 @@ const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
+/// The four bits `vehicle` composes at the wheel are `pub(crate)`.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
+pub(crate) const A: u32 = 0x4;
 const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
@@ -49,9 +62,9 @@ const UP: u32 = 0x40;
 const DOWN: u32 = 0x80;
 const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
+pub(crate) const LEFT_SHOULDER: u32 = 0x400;
+pub(crate) const RIGHT_SHOULDER: u32 = 0x800;
+pub(crate) const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
@@ -384,26 +397,27 @@ impl MouseButtons {
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
+/// `vehicle` builds the driving one from this.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
+pub(crate) struct KeyState {
+    pub(crate) scan_code: u32,
+    pub(crate) code_point: u32,
+    pub(crate) virtual_key: u8,
+    pub(crate) dead_key: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -843,7 +857,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        // At the wheel (`VICTORY_KEYBOARD_DRIVING=1`): W / S gas / brake,
+        // Shift / Ctrl lean, and the mouse buttons the shoulders. One call;
+        // with the switch off it is one atomic load and the pad is unchanged.
+        let stand_in = crate::vehicle::seated(merged(fallback(&keys), mouse), &keys, mouse);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1551,6 +1568,8 @@ mod host {
         hid: super::hid::Pads,
         hid_slots: [Option<u64>; PADS],
         mouse_locked: bool,
+        /// The last locked poll read raw device counts (not cursor deltas).
+        raw_live: bool,
         just_locked: bool,
         toggle_was_down: bool,
         anchor: (i32, i32),
@@ -1565,6 +1584,11 @@ mod host {
                 return;
             }
             self.mouse_locked = locked;
+            if locked {
+                rawmouse::begin();
+            } else {
+                rawmouse::end();
+            }
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if let Some(hwnd) = hwnd {
                 // Prompt the window's UI thread to run WM_SETCURSOR right away
@@ -1578,11 +1602,25 @@ mod host {
             }
         }
 
+        /// Hands the pointer back to the client centre when a raw-look
+        /// session ends. The raw path never calls `SetCursorPos` while it is
+        /// live; without this the hidden pointer could be left at a screen
+        /// edge when the overlay menu or a title menu takes the pointer.
+        fn restore_pointer(&mut self, hwnd: HWND) {
+            if !std::mem::take(&mut self.raw_live) {
+                return;
+            }
+            if let Some((left, top, right, bottom)) = client_rect_screen(hwnd) {
+                let _ = recenter_cursor(left + (right - left) / 2, top + (bottom - top) / 2);
+            }
+        }
+
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
             }
+            self.raw_live = false;
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
@@ -1710,6 +1748,15 @@ mod host {
                 || victory_gpu::overlay::feed::freecam_enabled()
                 || victory_gpu::phone_screen::is_capturing_input()
             {
+                // Raw look leaves the hidden pointer where the device moved
+                // it; hand it back to the client centre once, as the cursor
+                // path kept it, before the menu or Free-Cam uses it.
+                if self.mouse_locked && let Some(hwnd) = foreground_window() {
+                    self.restore_pointer(hwnd);
+                } else {
+                    self.raw_live = false;
+                }
+                rawmouse::pause();
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
                 self.just_locked = self.mouse_locked;
@@ -1723,6 +1770,10 @@ mod host {
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
+            // Register while the KB+M layer is active (not only while locked)
+            // so the sink is ready on the first F2. The sink checks the switch
+            // itself, so `VICTORY_MOUSE_RAW=0` never calls this API.
+            rawmouse::ensure(hwnd as isize);
 
             let key_down = |vk: i32| {
                 // SAFETY: plain async key state query.
@@ -1737,6 +1788,9 @@ mod host {
                 self.set_mouse_locked(next, Some(hwnd));
                 self.just_locked = next;
                 self.mouse_look.reset();
+                if !next {
+                    self.restore_pointer(hwnd);
+                }
                 tracing::info!(locked = next, "mouse look toggled");
             }
             self.toggle_was_down = toggle_down;
@@ -1747,6 +1801,7 @@ mod host {
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
                 self.mouse_look.reset();
+                self.restore_pointer(hwnd);
                 tracing::info!("mouse look unlocked (menu key)");
             }
 
@@ -1767,19 +1822,35 @@ mod host {
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
 
-            let (right_x, right_y) = if self.mouse_locked {
+            // Raw Input device counts while the sink is live; cursor deltas
+            // otherwise. Both land in the same `(dx, dy)` tuple, which is
+            // also what the native camera's `add_motion` seam consumes.
+            let raw_counts = if self.mouse_locked {
+                rawmouse::take()
+            } else {
+                None
+            };
+            let mut raw = (0, 0);
+            let (mut right_x, mut right_y) = if self.mouse_locked {
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
                 let (dx, dy) = if self.just_locked {
                     self.just_locked = false;
+                    // One anchor warp per lock, as today: it puts the hidden
+                    // pointer inside the client and gives the cursor fallback
+                    // a current anchor. Raw counts then take over without
+                    // further warps.
                     if let Some(anchor) = recenter_cursor(cx, cy) {
                         self.anchor = anchor;
+                        raw_counts.unwrap_or((0, 0))
                     } else {
                         self.set_mouse_locked(false, Some(hwnd));
                         self.mouse_look.reset();
                         tracing::warn!("mouse look unlocked (cursor warp failed)");
+                        (0, 0)
                     }
-                    (0, 0)
+                } else if let Some((dx, dy)) = raw_counts {
+                    (dx, dy)
                 } else {
                     let dx = pos.x - self.anchor.0;
                     let dy = pos.y - self.anchor.1;
@@ -1797,16 +1868,40 @@ mod host {
                         (0, 0)
                     }
                 };
+                self.raw_live = raw_counts.is_some() && self.mouse_locked;
                 if self.mouse_locked {
+                    raw = (dx, dy);
+                    if dx != 0 || dy != 0 {
+                        // The vehicle camera's `auto` mode holds it free for
+                        // 1.5 s after the mouse moved (`crate::vehicle`).
+                        crate::vehicle::note_mouse_motion();
+                    }
                     self.mouse_look
                         .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
                 } else {
                     (0.0, 0.0)
                 }
             } else {
+                self.raw_live = false;
                 self.mouse_look.reset();
                 (0.0, 0.0)
             };
+
+            // `VICTORY_MOUSE_CAMERA` (requires `VICTORY_KBM_GTA=1`): while the
+            // title asks for its look camera and no wheel or menu may be up,
+            // the raw counts go to the camera hook and the right stick reads
+            // rest. Otherwise the counts stay on the stick as before, and
+            // anything banked is dropped so the view cannot jump later.
+            if self.mouse_locked && super::mousehook::active() {
+                super::mousehook::refresh_radial_wheel_cache();
+                if super::mousehook::camera_live() {
+                    super::mousehook::add_motion(raw.0, raw.1);
+                    right_x = 0.0;
+                    right_y = 0.0;
+                } else {
+                    super::mousehook::clear_motion();
+                }
+            }
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);

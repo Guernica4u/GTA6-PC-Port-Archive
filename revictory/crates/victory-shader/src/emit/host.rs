@@ -18,12 +18,12 @@ pub struct Host {
 }
 
 /// Active AMD D3D12 shader-intrinsics extension (`IAmdExtD3DShaderIntrinsics`)
-/// keeping hardware BVH ray-node intersection (`IntersectBvhNode`) enabled for
+/// keeping hardware BVH4 ray-node intersection (`IntersectBvhNode`) enabled for
 /// the lifetime of its `ID3D12Device`.
 pub struct AmdExtGuard {
     /// Opcode emitted in the magic UAV atomic phases (`0x22` for `IntersectBvhNode`).
     pub opcode: u8,
-    /// `CheckSupport` capability code that succeeded (`0x19` on RDNA 2/3, `0x0D` on RDNA 4).
+    /// `CheckSupport` capability code that succeeded (`0x19` for BVH4 on RDNA 2/3).
     pub support_code: u32,
     intrinsics: *mut std::ffi::c_void,
     factory: *mut std::ffi::c_void,
@@ -68,7 +68,6 @@ pub fn enable_amd_bvh(device: &ID3D12Device) -> Option<AmdExtGuard> {
     const IID_FACTORY: GUID = GUID::from_u128(0x0149_37EC_9288_446F_A9AC_D75A_8E3A_984F);
     // IID_IAmdExtD3DShaderIntrinsics: {BA019D53-CCAB-4CBD-B56A-7230ED4330AD}
     const IID_INTRINSICS: GUID = GUID::from_u128(0xBA01_9D53_CCAB_4CBD_B56A_7230_ED43_30AD);
-    const SUPPORT_INTERSECT_INTERNAL: u32 = 0x0D;
     const SUPPORT_INTERSECT_BVH_NODE: u32 = 0x19;
     const OPCODE_INTERSECT_BVH_NODE: u8 = 0x22;
 
@@ -142,18 +141,16 @@ pub fn enable_amd_bvh(device: &ID3D12Device) -> Option<AmdExtGuard> {
         let check_support: CheckSupportFn = std::mem::transmute(*i_vtbl.add(4));
         let enable: EnableFn = std::mem::transmute(*i_vtbl.add(5));
 
-        let support_code = if check_support(intrinsics, SUPPORT_INTERSECT_BVH_NODE) == HRESULT(0) {
-            Some(SUPPORT_INTERSECT_BVH_NODE)
-        } else if check_support(intrinsics, SUPPORT_INTERSECT_INTERNAL) == HRESULT(0) {
-            Some(SUPPORT_INTERSECT_INTERNAL)
-        } else {
-            None
-        };
-        let Some(support_code) = support_code else {
+        // Only activate hardware BVH4 when the driver explicitly advertises
+        // `SUPPORT_INTERSECT_BVH_NODE` (0x19, RDNA 2/3). Falling back to
+        // `SUPPORT_INTERSECT_INTERNAL` (0x0D) on RDNA 4 (GFX12) leaves opcode
+        // 0x22 uninterpreted by amdxc64, returning all-zero ray results.
+        if check_support(intrinsics, SUPPORT_INTERSECT_BVH_NODE) != HRESULT(0) {
             release(intrinsics);
             release(factory);
             return None;
-        };
+        }
+        let support_code = SUPPORT_INTERSECT_BVH_NODE;
         if enable(intrinsics).is_err() {
             release(intrinsics);
             release(factory);
