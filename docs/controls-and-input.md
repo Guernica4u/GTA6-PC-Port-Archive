@@ -37,6 +37,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -61,6 +62,14 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+
+### Analog Trigger Keys (`F11`)
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
+- the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
+- a trigger stays where it is when no key is held;
+- those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
+
+A held key takes `analog_trigger_ms` (in `controls.ini`, or `LARP_ANALOG_TRIGGER_MS`; `800` by default) to move a trigger all the way. **`F11`** again turns them off and lets both triggers go. They are off at every start.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
