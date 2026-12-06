@@ -20,6 +20,11 @@ mod shader;
 mod subrender;
 mod translate;
 mod ziplogs;
+// ReVictory's launcher, shown when the program is started without arguments.
+#[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
+mod support;
 
 use std::path::PathBuf;
 
@@ -166,6 +171,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Started without arguments, as from Explorer: the launcher.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
+        return launcher::run();
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -197,7 +207,10 @@ fn main() -> Result<()> {
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
-            if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = std::env::var("LARP_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
@@ -274,6 +287,9 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         return Ok(paths);
     }
     let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
+    anyhow::ensure!(
+        game.is_some(),
+        "no paths given and LARP_GAME_DIR is not set"
+    );
     Ok(game.into_iter().collect())
 }
