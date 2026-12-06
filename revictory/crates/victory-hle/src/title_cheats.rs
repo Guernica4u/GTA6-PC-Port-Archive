@@ -1387,6 +1387,20 @@ static SPEEDO_VERIFIED: AtomicBool = AtomicBool::new(false);
 static SPEEDO_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SPEEDO_VEH_NAME: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
+/// State for a waypoint teleport waiting for distant terrain collision to
+/// stream in before unfreezing and snapping the entity onto the ground.
+struct PendingTeleport {
+    wx: f32,
+    wy: f32,
+    in_vehicle: bool,
+    started_ms: u64,
+    last_probe_ms: u64,
+    probe_step: usize,
+}
+
+static TELEPORT_PENDING: AtomicBool = AtomicBool::new(false);
+static PENDING_TELEPORT: Mutex<Option<PendingTeleport>> = Mutex::new(None);
+
 fn any_ticking() -> bool {
     GOD.load(Relaxed)
         || NEVER_WANTED.load(Relaxed)
@@ -1394,6 +1408,7 @@ fn any_ticking() -> bool {
         || INF_AMMO.load(Relaxed)
         || INF_STAMINA.load(Relaxed)
         || CUSTOM_GRAVITY_ACTIVE.load(Relaxed)
+        || TELEPORT_PENDING.load(Relaxed)
         || !CATALOGS_LOADED.load(Relaxed)
 }
 
@@ -1993,6 +2008,10 @@ fn periodic_tick(base: usize) {
         let gz = f32::from_bits(CUSTOM_GRAVITY_GZ.load(Relaxed));
         let _ = apply_ped_jump_height_scale(base, ped, gz);
     }
+
+    if TELEPORT_PENDING.load(Relaxed) && ped != 0 {
+        tick_pending_teleport(base, ped, now_ms);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2378,31 +2397,17 @@ fn refill_stamina_once(base: usize, ped: usize) -> Option<(f32, f32)> {
     Some((cur, target))
 }
 
-fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
-    type GpsGet = unsafe extern "system" fn() -> usize;
-    type GpsActive = unsafe extern "system" fn(usize) -> u8;
-    // SAFETY: verified at load (`GPS_WAYPOINT_GET` / `GPS_WAYPOINT_ACTIVE`).
-    let gps = unsafe { game::<GpsGet>(base, GPS_WAYPOINT_GET)() };
-    if gps == 0 || unsafe { game::<GpsActive>(base, GPS_WAYPOINT_ACTIVE)(gps) } == 0 {
-        return Err("No map waypoint is set. Place a waypoint on the map first.".to_owned());
+fn set_entity_frozen(target: usize, frozen: bool) {
+    if let Some(flags) = peek(target + ENTITY_FROZEN_BYTE, 1) {
+        let cur = flags as u8;
+        let next = if frozen { cur | 1 } else { cur & !1 };
+        if next != cur {
+            unsafe { std::ptr::write_volatile((target + ENTITY_FROZEN_BYTE) as *mut u8, next) };
+        }
     }
-    let wx = peek(gps + 0x14, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint X coordinate unreadable.")?;
-    let wy = peek(gps + 0x18, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint Y coordinate unreadable.")?;
-    if !wx.is_finite() || !wy.is_finite() {
-        return Err("Waypoint coordinates are not finite.".to_owned());
-    }
+}
 
-    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
-    let (target, in_vehicle) = if vehicle != 0 { (vehicle, true) } else { (ped, false) };
-
-    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
-    let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(wx, wy) };
-    let target_z = if gz.is_finite() && gz > -190.0 {
-        gz + if in_vehicle { 1.2 } else { 1.5 }
-    } else {
-        80.0
-    };
-
+fn set_entity_world_pos(target: usize, wx: f32, wy: f32, target_z: f32) -> Result<(), String> {
     let vtable = peek(target, 8).filter(|&v| v != 0).ok_or("Target entity vtable unreadable.")? as usize;
     let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
 
@@ -2446,15 +2451,158 @@ fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
     type SetMatrix = unsafe extern "system" fn(usize, *const Mat4, u8, u8, u8);
     // SAFETY: same virtual call (`vtable[+0x170]`) as `flip_vehicle` / `CHEAT_PlaceSpawnedVehicleCallback`.
     unsafe { std::mem::transmute::<usize, SetMatrix>(set_matrix_fn)(target, &m, 1, 1, 0) };
-    if let Some(flags) = peek(target + ENTITY_FROZEN_BYTE, 1)
-        && flags & 1 != 0
-    {
-        unsafe { std::ptr::write_volatile((target + ENTITY_FROZEN_BYTE) as *mut u8, (flags as u8) & !1) };
+    Ok(())
+}
+
+/// Safe Z clearance above the detected ground surface.
+fn teleport_clearance(in_vehicle: bool) -> f32 {
+    if in_vehicle { 1.2 } else { 1.5 }
+}
+
+/// Returns `true` when `GET_GROUND_Z` reported a valid loaded surface height.
+/// Unloaded chunks often return `-200.0` or `0.0`; `allow_zero` is only enabled
+/// after waiting briefly for collision to stream in (for genuine sea-level ground).
+fn valid_ground_z(gz: f32, allow_zero: bool) -> bool {
+    gz.is_finite() && gz > -190.0 && (allow_zero || gz.abs() > 0.05)
+}
+
+fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
+    type GpsGet = unsafe extern "system" fn() -> usize;
+    type GpsActive = unsafe extern "system" fn(usize) -> u8;
+    // SAFETY: verified at load (`GPS_WAYPOINT_GET` / `GPS_WAYPOINT_ACTIVE`).
+    let gps = unsafe { game::<GpsGet>(base, GPS_WAYPOINT_GET)() };
+    if gps == 0 || unsafe { game::<GpsActive>(base, GPS_WAYPOINT_ACTIVE)(gps) } == 0 {
+        return Err("No map waypoint is set. Place a waypoint on the map first.".to_owned());
     }
+    let wx = peek(gps + 0x14, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint X coordinate unreadable.")?;
+    let wy = peek(gps + 0x18, 4).map(|v| f32::from_bits(v as u32)).ok_or("Waypoint Y coordinate unreadable.")?;
+    if !wx.is_finite() || !wy.is_finite() {
+        return Err("Waypoint coordinates are not finite.".to_owned());
+    }
+
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    let (target, in_vehicle) = if vehicle != 0 { (vehicle, true) } else { (ped, false) };
+
+    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(wx, wy) };
+    if valid_ground_z(gz, false) {
+        if let Ok(mut pending) = PENDING_TELEPORT.lock() {
+            *pending = None;
+        }
+        TELEPORT_PENDING.store(false, Relaxed);
+        sync_ticking();
+        let target_z = gz + teleport_clearance(in_vehicle);
+        set_entity_world_pos(target, wx, wy, target_z)?;
+        set_entity_frozen(target, false);
+        return Ok(format!(
+            "Teleported {} to waypoint ({wx:.0}, {wy:.0}, z={target_z:.1}).",
+            if in_vehicle { "vehicle" } else { "player" }
+        ));
+    }
+
+    // Distant area collision is not streamed in yet: hover frozen at z=60 m so
+    // the world streams around (wx, wy) without dropping the player to their
+    // death, then let `tick_pending_teleport` snap cleanly onto the ground.
+    const INITIAL_HOVER_Z: f32 = 60.0;
+    set_entity_world_pos(target, wx, wy, INITIAL_HOVER_Z)?;
+    set_entity_frozen(target, true);
+    let now_ms = millis_since_start();
+    if let Ok(mut pending) = PENDING_TELEPORT.lock() {
+        *pending = Some(PendingTeleport {
+            wx,
+            wy,
+            in_vehicle,
+            started_ms: now_ms,
+            last_probe_ms: now_ms,
+            probe_step: 0,
+        });
+    }
+    TELEPORT_PENDING.store(true, Relaxed);
+    sync_ticking();
     Ok(format!(
-        "Teleported {} to waypoint ({wx:.0}, {wy:.0}, z={target_z:.1}).",
+        "Teleporting {} to ({wx:.0}, {wy:.0}): waiting for ground collision...",
         if in_vehicle { "vehicle" } else { "player" }
     ))
+}
+
+fn tick_pending_teleport(base: usize, ped: usize, now_ms: u64) {
+    const PROBE_INTERVAL_MS: u64 = 100;
+    const ALLOW_ZERO_AFTER_MS: u64 = 900;
+    const TIMEOUT_MS: u64 = 4000;
+    const HOVER_HEIGHTS: [f32; 4] = [60.0, 25.0, 120.0, 15.0];
+
+    let Some(mut state) = PENDING_TELEPORT.lock().ok().and_then(|mut g| g.take()) else {
+        TELEPORT_PENDING.store(false, Relaxed);
+        sync_ticking();
+        return;
+    };
+
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    let (target, in_vehicle) = if state.in_vehicle && vehicle != 0 { (vehicle, true) } else { (ped, false) };
+    set_entity_frozen(target, true);
+
+    let elapsed = now_ms.saturating_sub(state.started_ms);
+    if now_ms.saturating_sub(state.last_probe_ms) < PROBE_INTERVAL_MS && elapsed < TIMEOUT_MS {
+        if let Ok(mut g) = PENDING_TELEPORT.lock() {
+            *g = Some(state);
+        }
+        return;
+    }
+    state.last_probe_ms = now_ms;
+
+    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(state.wx, state.wy) };
+    if valid_ground_z(gz, elapsed >= ALLOW_ZERO_AFTER_MS) {
+        let target_z = gz + teleport_clearance(in_vehicle);
+        let _ = set_entity_world_pos(target, state.wx, state.wy, target_z);
+        set_entity_frozen(target, false);
+        TELEPORT_PENDING.store(false, Relaxed);
+        sync_ticking();
+        feed::cheat_outcome(
+            Cheat::TeleportWaypoint,
+            Outcome::Applied,
+            format!(
+                "Landed {} at waypoint ({:.0}, {:.0}, z={target_z:.1}).",
+                if in_vehicle { "vehicle" } else { "player" },
+                state.wx,
+                state.wy
+            ),
+        );
+        return;
+    }
+
+    if elapsed >= TIMEOUT_MS {
+        // Fallback for deep water / areas with no ground collision: release
+        // safely near sea level instead of dropping from 80 m.
+        let fallback_z = 3.0;
+        let _ = set_entity_world_pos(target, state.wx, state.wy, fallback_z);
+        set_entity_frozen(target, false);
+        TELEPORT_PENDING.store(false, Relaxed);
+        sync_ticking();
+        feed::cheat_outcome(
+            Cheat::TeleportWaypoint,
+            Outcome::Applied,
+            format!(
+                "Teleported {} to ({:.0}, {:.0}, z={fallback_z:.1}, no ground found).",
+                if in_vehicle { "vehicle" } else { "player" },
+                state.wx,
+                state.wy
+            ),
+        );
+        return;
+    }
+
+    // Cycle hover altitude every ~500 ms so collision streams cleanly for both
+    // low terrain and elevated highways/rooftops.
+    state.probe_step += 1;
+    if state.probe_step.is_multiple_of(5) {
+        let hover_z = HOVER_HEIGHTS[(state.probe_step / 5) % HOVER_HEIGHTS.len()];
+        let _ = set_entity_world_pos(target, state.wx, state.wy, hover_z);
+        set_entity_frozen(target, true);
+    }
+    if let Ok(mut g) = PENDING_TELEPORT.lock() {
+        *g = Some(state);
+    }
 }
 
 // ---------------------------------------------------------------------------

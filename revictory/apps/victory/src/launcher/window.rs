@@ -821,8 +821,19 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
         CacheHealth::Warm(c) => {
             if c.used_total > 0 {
                 (format!("Warm \u{00b7} {} pipelines", fmt_num(c.used_total)), GOOD)
-            } else {
+            } else if c.known_total > 0 && c.known_missing * 10 < c.known_total {
+                // Warm All has made (nearly) every known pipeline, though none
+                // is recorded as used yet: nothing left to hitch on.
                 (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
+            } else {
+                // Shaders are translated but no pipeline has been recorded yet
+                // (first run of this profile/build): the first session builds
+                // its pipelines while playing, so new places hitch until the
+                // next start warms them. Said here so it is not taken for a bug.
+                (
+                    "Shaders ready \u{00b7} first run records pipelines".into(),
+                    AMBER,
+                )
             }
         }
     }
@@ -2597,6 +2608,21 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     }
 }
 
+/// "The game has ended." with the last run's fps summary read back from its
+/// play log, when "Write a log" was on and the log has windows of play.
+fn ended_with_summary() -> String {
+    let summary = home()
+        .ok()
+        .and_then(|h| super::last_run::newest_play_log(&h.join("logs")))
+        .and_then(|log| super::last_run::summarize_file(&log))
+        // Fewer windows (about a minute of play) are too little to judge by.
+        .filter(|s| s.windows >= 12);
+    match summary {
+        Some(s) => format!("The game has ended. {}", s.line()),
+        None => "The game has ended.".to_owned(),
+    }
+}
+
 fn open_logs_folder(window: HWND) {
     let logs = match home() {
         Result::Ok(h) => h.join("logs"),
@@ -3578,7 +3604,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 SetForegroundWindow(window);
             }
             match code {
-                0 => status(window, if play { "The game has ended." } else { "Done." }),
+                0 if play => status(window, &ended_with_summary()),
+                0 => status(window, "Done."),
                 CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
@@ -3891,6 +3918,42 @@ mod tests {
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));
+    }
+
+    #[test]
+    fn cache_summary_warns_when_no_pipeline_is_recorded() {
+        let first_run = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 0,
+            used_missing: 0,
+            known_total: 83_702,
+            known_missing: 80_874,
+        });
+        let (msg, col) = cache_summary(first_run);
+        assert!(msg.contains("first run records pipelines"), "{msg}");
+        assert_eq!(col, AMBER);
+        let warmed_all = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 0,
+            used_missing: 0,
+            known_total: 84_000,
+            known_missing: 0,
+        });
+        assert_eq!(cache_summary(warmed_all).1, GOOD);
+        let warm = CacheHealth::Warm(crate::launcher::CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 25_985,
+            used_total: 2_100,
+            used_missing: 0,
+            known_total: 84_000,
+            known_missing: 81_900,
+        });
+        assert_eq!(cache_summary(warm).1, GOOD);
     }
 
     #[test]

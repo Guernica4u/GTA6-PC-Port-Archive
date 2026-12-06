@@ -123,9 +123,43 @@ fn short_fps_cap_badge(capped: bool, ms: f32) -> String {
     format!("{:.0} FPS cap", (1000.0 / ms).round())
 }
 
+/// Installs a system CJK fallback font (Windows) so localized Chinese,
+/// Japanese, or Korean vehicle/outfit names in the cheat overlay render
+/// instead of missing-glyph boxes (`□`), while keeping egui's default Latin
+/// fonts untouched.
+fn install_cjk_fallback_font(ctx: &egui::Context) {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let fonts_dir = root.join("Fonts");
+        let candidates = ["msyh.ttc", "msyh.ttf", "msjh.ttc", "YuGothM.ttc", "malgun.ttf", "simhei.ttf"];
+        for file in candidates {
+            if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("cjk".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    list.push("cjk".to_owned());
+                }
+                if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                    list.push("cjk".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                return;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ctx;
+}
+
 /// The overlay's look, put on a context once.
 pub(crate) fn apply_style(ctx: &egui::Context) {
     use egui::TextStyle;
+    install_cjk_fallback_font(ctx);
     ctx.set_visuals(egui::Visuals::dark());
     ctx.style_mut(|s| {
         s.text_styles.insert(TextStyle::Heading, FontId::proportional(17.0));
