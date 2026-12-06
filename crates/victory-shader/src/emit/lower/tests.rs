@@ -961,3 +961,76 @@ fn first_thread_constant_lds_init_lowers_and_validates() {
         v.validate(&mut s.dxil).expect("first_thread_init DXIL validates");
     }
 }
+
+fn lower_test_mesh(words: &[u32], threads: u32, max_vertices: u32, max_primitives: u32) -> Lowered {
+    use super::super::container::SigElement;
+    use super::super::validator::Validator;
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(crate::native::MeshIo {
+            threads,
+            max_vertices,
+            max_primitives,
+            topology: 2,
+            clip_cntl: 0,
+            lds_bytes: 0,
+            outputs: vec![],
+        }),
+        code,
+    };
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let outputs = vec![SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 1,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    }];
+    let mut s = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs,
+        prims: vec![],
+        mesh_stride: threads,
+    })
+    .expect("test mesh lowers");
+    if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+        v.validate(&mut s.dxil).expect("test mesh DXIL validates");
+    }
+    s
+}
+
+#[test]
+fn mesh_fit_clamps_max_outputs_to_threads_even_under_32kib() {
+    let min_ms = [0xF800_0141, 0x0000_0000, 0xF800_08CF, 0x0000_0000, S_ENDPGM];
+    let s = lower_test_mesh(&min_ms, 64, 128, 128);
+    let c = crate::dxbc::Container::parse(&s.dxil).unwrap();
+    let psv = c.part(crate::dxbc::FourCC::PSV0).unwrap().data;
+    let max_v = u16::from_le_bytes(psv[16..18].try_into().unwrap());
+    let max_p = u16::from_le_bytes(psv[18..20].try_into().unwrap());
+    assert_eq!((max_v, max_p), (64, 64));
+
+    let s2 = lower_test_mesh(&min_ms, 128, 36, 50);
+    let c2 = crate::dxbc::Container::parse(&s2.dxil).unwrap();
+    let psv2 = c2.part(crate::dxbc::FourCC::PSV0).unwrap().data;
+    let max_v2 = u16::from_le_bytes(psv2[16..18].try_into().unwrap());
+    let max_p2 = u16::from_le_bytes(psv2[18..20].try_into().unwrap());
+    assert_eq!((max_v2, max_p2), (36, 50));
+}

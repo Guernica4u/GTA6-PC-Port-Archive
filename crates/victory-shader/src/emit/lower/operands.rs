@@ -1566,16 +1566,16 @@ impl<'a> Lower<'a> {
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
-        // never reached: they come down to the lane count when the outputs
-        // do not fit.
+        // never reached: clamp them unconditionally to the lane count so both
+        // PSV0/DXIL maxima and the fallback emitIndices pass stay bounded.
         use super::super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        mesh.max_vertices = mesh.max_vertices.min(threads);
+        mesh.max_primitives = mesh.max_primitives.min(threads);
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
             // Still too much at 128 vertices (the ped and spatter programs'
             // 20 rows of 32-bit outputs, which the console exports as 15
             // with f16 pairs): the console group runs as MESH_SPLIT host
@@ -1585,8 +1585,8 @@ impl<'a> Lower<'a> {
                 max_vertices: 3 * MESH_QUARTER,
                 ..mesh
             };
-            let split = !fits(mesh) && mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
-            let over = !split && !fits(mesh);
+            let split = mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
+            let over = !split;
             if split {
                 mesh = quarters;
                 self.mesh_split = MESH_SPLIT;
@@ -1601,8 +1601,8 @@ impl<'a> Lower<'a> {
             if over && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
-            self.s.mesh = Some(mesh);
         }
+        self.s.mesh = Some(mesh);
         Ok(())
     }
 
@@ -1646,43 +1646,37 @@ impl<'a> Lower<'a> {
 
     pub(super) fn mesh_prologue(&mut self, mesh: super::super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
-        let e = self.s.entry;
-        let void = self.s.t.void;
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
+        self.emit_mesh_counts(v, p, threads > mesh.max_primitives);
+        Ok(())
+    }
+
+    /// Emits `setMeshOutputCounts(nv, np)` and initializes primitive indices up
+    /// to `np` (`<= threads` after `mesh_fit`) to degenerate `(0, 0, 0)` so
+    /// unwritten primitive slots are culled.
+    pub(super) fn emit_mesh_counts(&mut self, nv: V, np: V, guard_emit: bool) {
+        let void = self.s.t.void;
         self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+            .op(self.cur, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[nv, np]);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
-        // Every primitive of the declared count starts culled, also those
-        // past the lanes (a count of 256 with 128 lanes): lane n culls
-        // primitives n, n + lanes, ... The host draws all it was promised,
-        // and one never written has whatever indices its memory held: long
-        // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
-        for pass in 0..passes {
-            let index = if pass == 0 {
-                flat
-            } else {
-                let past = self.s.m.i32(pass * threads);
-                self.s.m.bin(self.cur, Bin::Add, flat, past)
-            };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
-                .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
-            let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
-            self.end_guarded(at, &[]);
-        }
-        Ok(())
+        // Every primitive of the active count starts culled so unwritten
+        // primitive slots hold zero-area `(0, 0, 0)` indices rather than
+        // uninitialized memory.
+        let guard = guard_emit.then(|| self.s.m.cmp(self.cur, pred::IULT, flat, np));
+        let at = self.begin_guarded(guard);
+        self.s.op(
+            self.cur,
+            "emitIndices",
+            Attr::NoUnwind,
+            void,
+            169,
+            &[flat, z, z, z],
+        );
+        self.end_guarded(at, &[]);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
