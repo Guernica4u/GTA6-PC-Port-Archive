@@ -969,6 +969,56 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
+/// Appends bottom-level entries and their optional holds. The table and offsets have one
+/// item per bottom level; the hold lists and ranges contain only present values.
+fn live_parts<'a, I, B, L, S, R>(
+    items: I,
+    count: usize,
+) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
+where
+    I: IntoIterator<
+        Item = (
+            bool,
+            u64,
+            u64,
+            u32,
+            &'a B,
+            Option<&'a L>,
+            Option<&'a S>,
+            Option<&'a R>,
+        ),
+    >,
+    B: Clone + 'a,
+    L: Clone + 'a,
+    S: Clone + 'a,
+    R: Clone + 'a,
+{
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    let mut buffers = Vec::with_capacity(count);
+    let mut leases = Vec::with_capacity(count);
+    let mut spans = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
+    for (top, address, gpu, offset, buffer, lease, span, range) in items {
+        if top {
+            continue;
+        }
+        table.extend_from_slice(&[address, gpu]);
+        offsets.push(offset);
+        buffers.push(buffer.clone());
+        if let Some(lease) = lease {
+            leases.push(lease.clone());
+        }
+        if let Some(span) = span {
+            spans.push(span.clone());
+        }
+        if let Some(range) = range {
+            ranges.push(range.clone());
+        }
+    }
+    (table, offsets, buffers, leases, spans, ranges)
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
@@ -1007,28 +1057,23 @@ fn live() -> Arc<Live> {
         // intermediate tuple Vec cloned every resource and Arc, then
         // cloned the Arcs again into the arrays below.
         let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let mut table = Vec::with_capacity(count * 2);
-        let mut offsets = Vec::with_capacity(count);
-        let mut buffers = Vec::with_capacity(count);
-        let mut leases = Vec::with_capacity(count);
-        let mut spans = Vec::with_capacity(count);
-        let mut ranges = Vec::with_capacity(count);
-        if let Some(m) = m.as_ref() {
-            for (&address, structure) in m.iter().filter(|(_, s)| !s.top) {
-                table.extend_from_slice(&[address, structure.gpu]);
-                offsets.push(structure.range.as_ref().map_or(NONE, |r| r.at as u32));
-                buffers.push(structure.resource.clone());
-                if let Some(range) = &structure.range {
-                    ranges.push(range.clone());
-                }
-                if let Some(lease) = &structure.lease {
-                    leases.push(lease.clone());
-                }
-                if let Some(span) = &structure.span {
-                    spans.push(span.clone());
-                }
-            }
-        }
+        let items = m
+            .as_ref()
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .map(|(&address, s)| {
+                (
+                    s.top,
+                    address,
+                    s.gpu,
+                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                    &s.resource,
+                    s.lease.as_ref(),
+                    s.span.as_ref(),
+                    s.range.as_ref(),
+                )
+            });
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
         (at, table, offsets, buffers, leases, spans, ranges)
     };
     // (in the order of the title addresses: the map's)
@@ -4954,5 +4999,58 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod live_parts_tests {
+    use super::live_parts;
+
+    #[test]
+    fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
+        let buffers = [1u8, 2, 3, 4];
+        let leases = [10u8];
+        let spans = [20u8];
+        let ranges = [30u8, 40];
+        let items = [
+            (
+                true,
+                0x01,
+                0x101,
+                99,
+                &buffers[0],
+                Some(&leases[0]),
+                Some(&spans[0]),
+                Some(&ranges[0]),
+            ),
+            (false, 0x10, 0x110, 1, &buffers[1], None, None, None),
+            (
+                false,
+                0x20,
+                0x220,
+                2,
+                &buffers[2],
+                Some(&leases[0]),
+                None,
+                Some(&ranges[0]),
+            ),
+            (
+                false,
+                0x30,
+                0x330,
+                3,
+                &buffers[3],
+                None,
+                Some(&spans[0]),
+                Some(&ranges[1]),
+            ),
+        ];
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        assert_eq!(offsets, [1, 2, 3]);
+        assert_eq!(buffers, [2, 3, 4]);
+        assert_eq!(leases, [10]);
+        assert_eq!(spans, [20]);
+        assert_eq!(ranges, [30, 40]);
     }
 }
