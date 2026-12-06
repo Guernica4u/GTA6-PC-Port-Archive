@@ -925,6 +925,36 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// A blended picture's buffer on the card and its size: a repaint sends it only the rows
+        /// that changed, and the frames read it there, not from upload memory.
+        card: Option<(ID3D12Resource, (u32, u32))>,
+        /// The picture last sent to `card` (to find the rows that changed).
+        last: Option<std::sync::Arc<Vec<[u8; 4]>>>,
+    }
+
+    /// The first and the end of the rows of `width` pixels in which `now` differs from `before`
+    /// (as large as each other); empty when none does.
+    fn changed_rows(before: &[[u8; 4]], now: &[[u8; 4]], width: usize) -> (usize, usize) {
+        if width == 0 || before.len() != now.len() {
+            return (0, now.len().checked_div(width).unwrap_or(0));
+        }
+        let (b, n) = (before.chunks_exact(width), now.chunks_exact(width));
+        let rows = n.len();
+        let Some(first) = b.clone().zip(n.clone()).position(|(x, y)| x != y) else { return (0, 0) };
+        let from_end = b.rev().zip(n.rev()).position(|(x, y)| x != y).unwrap_or(0);
+        (first, rows - from_end)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_the_rows_that_changed_are_sent() {
+        let before = vec![[0u8; 4]; 4 * 5];
+        let mut now = before.clone();
+        assert_eq!(changed_rows(&before, &now, 4), (0, 0));
+        now[4 + 2] = [1, 0, 0, 0];
+        now[4 * 3] = [0, 0, 2, 0];
+        assert_eq!(changed_rows(&before, &now, 4), (1, 4));
+        assert_eq!(changed_rows(&before, &now[..8], 4), (0, 2));
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -969,11 +999,15 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for &place in PLACES.iter().filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)) {
+            let mut keep = Vec::new();
+            if let Some(b) = record_one(host, list, back, format, texel, width, height, place, &mut keep) {
+                buffers.push(b);
+            }
+            // (An upload a changed picture's rows were copied from, kept even if its drawing failed.)
+            buffers.append(&mut keep);
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -988,6 +1022,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        keep: &mut Vec<ID3D12Resource>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -995,7 +1030,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, card: None, last: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1016,9 +1051,55 @@ mod copy {
         if let Some((number, mut picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+                let dims = (picture.width, picture.height);
+                // (The card's buffer kept while the picture's size is; a new one gets every row.)
+                if d.card.as_ref().is_none_or(|c| c.1 != dims) {
+                    d.last = None;
+                    d.card = crate::heaps::buffer(
+                        &host.device,
+                        crate::heaps::Kind::Card,
+                        crate::hostmem::Pool::Upload,
+                        pitch * u64::from(picture.height),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_FLAG_NONE,
+                    )
+                    .map(|b| (b, dims));
+                }
+                let (first, end) = match &d.last {
+                    Some(before) => changed_rows(before, rgba, picture.width as usize),
+                    None => (0, picture.height as usize),
+                };
+                let resource = if end > first {
+                    let bytes = (end - first) * pitch as usize;
+                    let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes as u64)?;
+                    // SAFETY: the new buffer, mapped, holds the changed rows; nothing reads it yet.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>().add(first * pitch as usize), data, bytes)
+                    };
+                    match &d.card {
+                        Some((card, _)) => {
+                            // SAFETY: an open list; the card's buffer is in the common state (or
+                            // promoted to a copy's) and the upload holds `bytes`; the caller keeps
+                            // both until the list has run.
+                            unsafe {
+                                list.CopyBufferRegion(card, first as u64 * pitch, &upload, 0, bytes as u64);
+                                list.ResourceBarrier(&[crate::host::transition(
+                                    card,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                )]);
+                            }
+                            keep.push(upload);
+                            d.last = Some(rgba.clone());
+                            card.clone()
+                        }
+                        // (No buffer on the card: the frames read the upload, holding every row.)
+                        None => upload,
+                    }
+                } else {
+                    d.last = Some(rgba.clone());
+                    d.card.as_ref().map(|c| c.0.clone())?
+                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1036,11 +1117,12 @@ mod copy {
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
+            d.last = None;
             // (A painted picture's rows without their alpha, only here where it is not blended.)
-            if picture.pixels.is_empty() {
-                if let Some(rgba) = &picture.rgba {
-                    picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-                }
+            if picture.pixels.is_empty()
+                && let Some(rgba) = &picture.rgba
+            {
+                picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
