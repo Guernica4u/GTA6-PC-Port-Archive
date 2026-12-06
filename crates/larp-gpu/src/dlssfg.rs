@@ -1493,11 +1493,21 @@ impl Presenting {
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
-        let back = unsafe {
+        let buffer = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(buffer) = buffer else { return };
+        // Our list on the graphics queue, the swap chain on the present
+        // queue: only that queue may write the buffer, so the list draws
+        // into a texture of its own, copied there at the present.
+        let staged = match on_queue {
+            None if self.on_queue.is_none() => {
+                crate::present_queue::get().and_then(|own| own.staging(&host.device, &buffer))
+            }
+            _ => None,
+        };
+        let back = staged.clone().unwrap_or_else(|| buffer.clone());
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1541,7 +1551,7 @@ impl Presenting {
         let ran = match on_queue {
             None => {
                 // Our list on the graphics queue, the swap chain on the
-                // present queue: the list waits until that buffer is free.
+                // present queue: the list waits until what it writes is free.
                 if self.on_queue.is_none()
                     && let Some(own) = crate::present_queue::get()
                 {
@@ -1571,7 +1581,7 @@ impl Presenting {
             }
         }
         if ran {
-            self.present(host);
+            self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
         }
     }
 
@@ -1635,14 +1645,22 @@ impl Presenting {
         }
     }
 
-    fn present(&self, host: &Host) {
+    /// `staged`: the swap chain's buffer and the texture our list drew
+    /// into in its place ([`Self::show_from`]).
+    fn present(&self, host: &Host, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let own = crate::present_queue::get();
-        // Our list ran on the graphics queue: the present waits for it.
+        // Our list ran on the graphics queue: the present waits for it,
+        // behind the copy of what it drew into the buffer.
         if self.on_queue.is_none()
             && let Some(own) = own
         {
-            own.behind(host.graphics_queue());
+            match staged {
+                Some((buffer, staging)) => {
+                    own.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                }
+                None => own.behind(host.graphics_queue()),
+            }
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });

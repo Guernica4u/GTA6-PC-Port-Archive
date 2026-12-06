@@ -10,10 +10,14 @@
 //! (issue #173). On a queue of its own each copy and present waits only for
 //! what it reads, through a fence: frame generation's pictures for the list
 //! that made them (`crate::dlssfg`), the title's plain present for the
-//! graphics queue's work so far ([`PresentQueue::behind`]). DXGI holds back
-//! only the swap chain's own queue until a buffer is free again: the
-//! graphics queue's copy into a buffer waits for this queue's last present
-//! ([`PresentQueue::presented`], [`PresentQueue::before_copy`]).
+//! graphics queue's work so far ([`PresentQueue::behind`]). Only the swap
+//! chain's own queue may write its buffers (native Windows removes the
+//! device otherwise; Wine does not check): what is drawn on the graphics
+//! queue goes into a texture of this queue's own, copied into the buffer
+//! here right before the present ([`PresentQueue::staging`],
+//! [`PresentQueue::copy_to_back`]). The graphics queue's next drawing into
+//! it waits for this queue's last present ([`PresentQueue::presented`],
+//! [`PresentQueue::before_copy`]).
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
