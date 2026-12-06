@@ -2011,20 +2011,45 @@ impl Staging {
         if !crate::flashrec::recording() || (at.Width, at.Height) != (128, 72) || !matches!(at.Format.0, 39 | 41) {
             return;
         }
-        let (mut least, mut most, mut sum, mut zeros) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0);
-        for y in 0..72usize {
-            // SAFETY: the level's rows in the mapped staging buffer.
-            let row = unsafe { self.data.add(f.Offset as usize + y * at.RowPitch as usize).cast::<f32>() };
-            for x in 0..128 {
-                // SAFETY: as above; a float.
-                let v = unsafe { row.add(x).read_volatile() };
-                (least, most, sum) = (least.min(v), most.max(v), sum + f64::from(v));
-                zeros += usize::from(v == 0.0);
-            }
-        }
         // As title memory is at this moment, before anything else is done.
         let mut now = vec![0u8; self.read];
         let there = crate::host::read_into(self.memory, &mut now);
+        let (mut least, mut most, mut sum, mut zeros) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64, 0);
+        if self.gpu_detile {
+            if there {
+                // Raw tiled staging (`VICTORY_GPU_DETILE`): its bytes are tiled,
+                // so the note detiles the one subresource it reads from the
+                // title memory read just above, which is the image the upload
+                // sends. (Diagnostics only: one 36 KiB buffer and one detile per
+                // note, and routing these textures to the CPU path instead would
+                // take every 16 KiB+ occlusion texture off the card.)
+                let pitch = at.RowPitch as usize;
+                let mut linear = vec![0u8; pitch * 72];
+                if self.layout.detile(&now, self.first, 0, &mut linear, pitch, pitch * 72).is_ok() {
+                    for y in 0..72usize {
+                        // SAFETY: row `y` lies in the detiled buffer.
+                        let row = unsafe { linear.as_ptr().add(y * pitch) }.cast::<f32>();
+                        for x in 0..128 {
+                            // SAFETY: the detiled rows hold this subresource's floats.
+                            let v = unsafe { row.add(x).read_volatile() };
+                            (least, most, sum) = (least.min(v), most.max(v), sum + f64::from(v));
+                            zeros += usize::from(v == 0.0);
+                        }
+                    }
+                }
+            }
+        } else {
+            for y in 0..72usize {
+                // SAFETY: the level's rows in the mapped staging buffer.
+                let row = unsafe { self.data.add(f.Offset as usize + y * at.RowPitch as usize).cast::<f32>() };
+                for x in 0..128 {
+                    // SAFETY: as above; a float.
+                    let v = unsafe { row.add(x).read_volatile() };
+                    (least, most, sum) = (least.min(v), most.max(v), sum + f64::from(v));
+                    zeros += usize::from(v == 0.0);
+                }
+            }
+        }
         let same = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             there && last.hash == Some(digest(&now))
@@ -2430,10 +2455,17 @@ impl Staging {
         // tiled bytes as they are; the card detiles them in the prelude
         // (`crate::gpudetile`), with the levels judged above zeroed there.
         if self.gpu_detile {
+            // No level of an old copy can be kept on the card for raw tiled
+            // staging (`PreludeUpload::card` has the same answer): let the
+            // old copy go now rather than leave `Card::Offered` holding it.
+            *self.card.lock().unwrap_or_else(|e| e.into_inner()) = Card::None;
             let n = tiled.len().min(self.bytes as usize);
             // SAFETY: `data` maps `bytes` of the staging buffer, and `tiled`
             // is the memory read, of `n` bytes or more.
             unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, n) };
+            // The read was whole: the descriptor host's `SHORT` entry for
+            // this memory must not outlive it as it did on the CPU path.
+            crate::descriptor::host::read_all(self.memory as u64);
             use std::sync::atomic::Ordering::Release;
             self.dirty.store(true, Release);
             self.staged.store(true, Release);

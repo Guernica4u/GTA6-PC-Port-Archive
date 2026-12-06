@@ -1600,13 +1600,6 @@ impl Host {
         })
     }
 
-    /// The last fence value the card has completed (`crate::gpudetile`'s
-    /// scratch ring gives back what such a submission wrote).
-    pub(crate) fn completed(&self) -> u64 {
-        // SAFETY: a free-threaded D3D12 fence read.
-        unsafe { self.fence.GetCompletedValue() }
-    }
-
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -4978,7 +4971,6 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
-    crate::gpudetile::line(frames);
     prep::line(frames);
     crate::picked::log(frames);
     crate::bake::log();

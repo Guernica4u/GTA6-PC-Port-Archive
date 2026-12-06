@@ -9,7 +9,9 @@
 //! RX 6800-compliant Enhanced Buffer Barrier (`COMPUTE_SHADING/UAV -> COPY/COPY_SOURCE`)
 //! and `CopyTextureRegion` into each destination `HostTexture`.
 //!
-//! Rollback switch: `VICTORY_GPU_DETILE=0` (default ON).
+//! Switch: `VICTORY_GPU_DETILE=1` (opt-in; off by default while it
+//! stabilizes; `0` or unset leaves the CPU detile as it was), and
+//! `VICTORY_GPU_DETILE_RING_MB` for the scratch ring's size.
 //! Tiny (`< 16 KiB`), linear, XOR, MSAA, oversized, or scratch-ring-overflow
 //! uploads fall back cleanly to CPU `Layout::detile`.
 
@@ -54,19 +56,17 @@ fn part_sent(i: usize, spared: u64) -> bool {
     i >= 64 || spared & (1 << i) == 0
 }
 
-/// Whether GPU compute detiling is enabled (`VICTORY_GPU_DETILE=0` disables it).
+/// Whether GPU compute detiling is enabled: `VICTORY_GPU_DETILE=1` opts in,
+/// and anything else (unset, `0`) leaves it off while it stabilizes.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        // The upload path tests assert the CPU staging shape; the detiler's
-        // own tests (`gpudetile_exhaustive_byte_exact_warp_and_hardware`) run
-        // it directly. A test that sets the switch gets the GPU path.
-        let default = !cfg!(test);
-        match std::env::var_os("VICTORY_GPU_DETILE") {
-            None => default,
-            Some(v) => v != "0",
-        }
-    })
+    *ON.get_or_init(|| enabled(std::env::var_os("VICTORY_GPU_DETILE").as_deref()))
+}
+
+/// The switch's meaning, kept apart from the environment so `on`'s cached
+/// answer can be tested.
+fn enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_str() == Some("1"))
 }
 
 /// Whether the device takes enhanced barriers (`D3D12_OPTIONS12`), which the
@@ -466,11 +466,19 @@ impl DetilerPipeline {
 }
 
 /// Monotonic fence-tracked circular allocator inside the device-local scratch UAV buffer.
+///
+/// Slices are committed with the number of the submission whose lists write
+/// them (`host::STARTED`/`host::FINISHED`, as `Host::submissions` gives
+/// them), and given back only once that submission has finished. The host
+/// fence's *value* is a different domain: cross-queue pre-sync signals can
+/// advance it ahead of the submission it belongs to (`host/send_stage.rs`),
+/// so reclaiming with it could free a slice the card still copies from.
 struct RingTracker {
     size: u64,
     head: u64,
     tail: u64,
     committed_head: u64,
+    /// `(submission number, head at its commit)`, oldest first.
     in_flight: VecDeque<(u64, u64)>,
 }
 
@@ -485,9 +493,10 @@ impl RingTracker {
         }
     }
 
-    fn reclaim(&mut self, completed_fence: u64) {
-        while let Some(&(fence, end_head)) = self.in_flight.front() {
-            if fence <= completed_fence {
+    /// Frees what submissions up to and including `finished` wrote.
+    fn reclaim(&mut self, finished: u64) {
+        while let Some(&(submission, end_head)) = self.in_flight.front() {
+            if submission <= finished {
                 self.in_flight.pop_front();
                 self.tail = self.tail.max(end_head);
             } else {
@@ -496,18 +505,20 @@ impl RingTracker {
         }
     }
 
-    fn commit(&mut self, fence: u64) {
+    /// Commits the slices allocated since the last commit to `submission`
+    /// (a `STARTED`/`FINISHED` number, not a host fence value).
+    fn commit(&mut self, submission: u64) {
         if self.head > self.committed_head {
             self.committed_head = self.head;
-            self.in_flight.push_back((fence, self.head));
+            self.in_flight.push_back((submission, self.head));
         }
     }
 
     /// [`Self::commit`] then [`Self::reclaim`], for a synchronous wait.
     #[cfg(test)]
-    fn reclaim_all_sync(&mut self, fence: u64) {
-        self.commit(fence);
-        self.reclaim(fence);
+    fn reclaim_all_sync(&mut self, submission: u64) {
+        self.commit(submission);
+        self.reclaim(submission);
     }
 
 
@@ -585,9 +596,45 @@ impl ScratchRing {
     }
 }
 
+/// Whether the next enhanced-barrier use of the scratch ring is its first
+/// (the buffer is still in `COMMON`, so there is no earlier access to wait
+/// for) or a later one (the last use left it in `COPY_SOURCE`).
+#[derive(Default)]
+struct BarrierState(bool);
+
+/// What a buffer barrier on the scratch ring begins with ([`BarrierState`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierUse {
+    /// The buffer has been accessed by nothing yet (`COMMON`).
+    First,
+    /// The last use's copies left it in `COPY_SOURCE`.
+    Again,
+}
+
+impl BarrierState {
+    fn next(&mut self) -> BarrierUse {
+        let use_ = if self.0 { BarrierUse::Again } else { BarrierUse::First };
+        self.0 = true;
+        use_
+    }
+}
+
+impl BarrierUse {
+    /// `(SyncBefore, AccessBefore)` of a barrier that starts a compute use.
+    fn before(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        match self {
+            BarrierUse::First => (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS),
+            BarrierUse::Again => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+        }
+    }
+}
+
 struct GpuDetiler {
     pipeline: DetilerPipeline,
     ring: Mutex<ScratchRing>,
+    /// The ring buffer's barrier state under enhanced barriers (the legacy
+    /// path returns the buffer to `COMMON` after every use).
+    barrier: Mutex<BarrierState>,
 }
 
 // SAFETY: D3D12 pipelines, root signatures, and buffers are free-threaded;
@@ -625,6 +672,7 @@ fn detiler(host: &Host) -> Option<&'static GpuDetiler> {
             Some(GpuDetiler {
                 pipeline,
                 ring: Mutex::new(ring),
+                barrier: Mutex::new(BarrierState::default()),
             })
         })
         .as_ref()
@@ -671,21 +719,23 @@ pub(crate) fn eligible(
 }
 
 /// Associates all scratch-ring allocations recorded during the current submission
-/// with `fence` (signalled right after `ExecuteCommandLists`).
-pub(crate) fn commit_flight(fence: u64) {
+/// with its number (`STARTED`/`FINISHED` domain; not a host fence value).
+pub(crate) fn commit_flight(submission: u64) {
     if let Some(Some(d)) = DETILER.get() {
-        d.ring.lock().unwrap_or_else(|e| e.into_inner()).tracker.commit(fence);
+        d.ring.lock().unwrap_or_else(|e| e.into_inner()).tracker.commit(submission);
     }
 }
 
-/// Reclaims scratch-ring allocations whose GPU fence has completed (non-blocking).
-pub(crate) fn reclaim(completed_fence: u64) {
+/// Reclaims scratch-ring allocations of the submissions up to and including
+/// `finished` (`host::submissions().1`, the same domain they were committed
+/// with: never the host fence's value).
+pub(crate) fn reclaim(finished: u64) {
     if let Some(Some(d)) = DETILER.get() {
         d.ring
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .tracker
-            .reclaim(completed_fence);
+            .reclaim(finished);
     }
 }
 
@@ -750,9 +800,13 @@ pub(crate) fn record_uploads<F: FnMut(&ID3D12Resource)>(
         return;
     }
 
-    // (What the last completed submission wrote into the ring is free again.)
-    let completed_fence = host.completed();
-    reclaim(completed_fence);
+    // (What the submissions that have finished wrote into the ring is free
+    // again. Slices are committed with submission numbers, so reclaim in
+    // that same `STARTED`/`FINISHED` domain: the host fence's completed
+    // value is another domain, which pre-sync signals can advance ahead of
+    // the submission it belongs to (`host/send_stage.rs`), so it could free
+    // a slice the card is still copying from.)
+    reclaim(crate::host::submissions().1);
 
     let Some(detiler) = detiler(host) else {
         for job in &pending_gpu {
@@ -788,15 +842,18 @@ pub(crate) fn record_uploads<F: FnMut(&ID3D12Resource)>(
         // process-lifetime `DEFAULT` UAV buffer; every `job.src_buffer` and
         // `job.dst_texture` is kept alive by the prelude until the flight lands.
         unsafe {
-            // 1. Pre-dispatch barrier: ensure any prior `CopyTextureRegion` reads
-            //    from the scratch ring complete before compute overwrites it.
+            // 1. Pre-dispatch barrier: on the ring's first use it is
+            //    `COMMON`/`NO_ACCESS` (nothing has awaited it); after that
+            //    the previous use's copies left it `COPY_SOURCE`.
             if let Some(l7) = list7.as_ref() {
+                let use_ = detiler.barrier.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let (before_sync, before_access) = use_.before();
                 emit_buffer_barrier(
                     l7,
                     &ring_buffer,
-                    D3D12_BARRIER_SYNC_COPY,
+                    before_sync,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    before_access,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 );
             } else {
@@ -981,7 +1038,38 @@ pub(crate) fn record_uploads<F: FnMut(&ID3D12Resource)>(
     commit_flight(submission);
 }
 
-/// Clean CPU `Layout::detile` fallback when the 32 MiB scratch UAV ring is full.
+/// The destination of [`cpu_fallback_upload`]: pooled mapped staging memory
+/// when the pool takes it (`crate::pool::staging`), else an upload buffer of
+/// its own. A pooled slice goes back to the pool only after the submission
+/// has finished on the card (`crate::host::retire`).
+struct FallbackDestination {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    base: u64,
+    piece: Option<crate::pool::StagingPiece>,
+}
+
+fn fallback_destination(host: &Host, bytes: u64) -> Option<FallbackDestination> {
+    match crate::pool::staging(host, bytes) {
+        Some((piece, buffer, base, data)) => Some(FallbackDestination {
+            buffer,
+            data,
+            base,
+            piece: Some(piece),
+        }),
+        None => {
+            let (buffer, data) = host.upload_buffer(bytes)?;
+            Some(FallbackDestination { buffer, data, base: 0, piece: None })
+        }
+    }
+}
+
+/// Clean CPU `Layout::detile` fallback when the 32 MiB scratch UAV ring is
+/// full (or a dispatch the shader cannot express): the staged raw tiled
+/// bytes are detiled straight into the destination's mapped memory, which is
+/// pooled like any other staging. No snapshot `Vec` and no committed
+/// resource of its own are made per upload. (The read of the staged bytes
+/// is the CPU path's own; the common path above does not read them back.)
 fn cpu_fallback_upload<F: FnMut(&ID3D12Resource)>(
     host: &Host,
     cmd_list: &ID3D12GraphicsCommandList,
@@ -996,18 +1084,23 @@ fn cpu_fallback_upload<F: FnMut(&ID3D12Resource)>(
     if mips_count == 0 || job.footprints.len() != job.rows.len() {
         return;
     }
-    // Copy raw tiled snapshot out of upload memory once into cached CPU RAM
-    // before running `Layout::detile` so we avoid random reads from WC pages.
-    let mut tiled = vec![0u8; job.src_bytes];
-    // SAFETY: `job.src_data` points to `job.src_bytes` mapped bytes kept alive by `Staging`.
-    unsafe { std::ptr::copy_nonoverlapping(job.src_data, tiled.as_mut_ptr(), job.src_bytes) };
-
-    let Some((upload_buf, upload_ptr)) = host.upload_buffer(job.linear_bytes) else {
+    // SAFETY: `job.src_data` maps `job.src_bytes` of the staging buffer, kept
+    // alive by its `Staging` until the list has run. Consumed once, in place:
+    // no copy of the raw tiled bytes is taken.
+    let tiled = unsafe { std::slice::from_raw_parts(job.src_data, job.src_bytes) };
+    let Some(dst) = fallback_destination(host, job.linear_bytes) else {
         return;
     };
-    keep(&upload_buf);
-    // SAFETY: `upload_ptr` holds `job.linear_bytes` writable bytes owned exclusively by this list.
-    let linear_all = unsafe { std::slice::from_raw_parts_mut(upload_ptr, job.linear_bytes as usize) };
+    keep(&dst.buffer);
+    if let Some(piece) = dst.piece {
+        // The pooled slice is read by the copies below until this submission
+        // finishes; only then may the pool take it back.
+        crate::host::retire(piece);
+    }
+    // SAFETY: `dst.data` maps `job.linear_bytes` writable bytes of the
+    // destination staging memory, which this list owns alone (the resource is
+    // kept by `keep` and, if pooled, the slice by `retire`).
+    let linear_all = unsafe { std::slice::from_raw_parts_mut(dst.data, job.linear_bytes as usize) };
     for (i, (footprint, &rows)) in job.footprints.iter().zip(job.rows).enumerate() {
         if !part_sent(i, job.spared) {
             continue;
@@ -1028,7 +1121,7 @@ fn cpu_fallback_upload<F: FnMut(&ID3D12Resource)>(
             linear.fill(0);
             continue;
         }
-        if let Err(e) = job.layout.detile(&tiled, mip, slice, linear, pitch, depth_pitch) {
+        if let Err(e) = job.layout.detile(tiled, mip, slice, linear, pitch, depth_pitch) {
             tracing::warn!(?e, mip, slice, "gpudetile CPU fallback failed to detile subresource");
             return;
         }
@@ -1046,11 +1139,14 @@ fn cpu_fallback_upload<F: FnMut(&ID3D12Resource)>(
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed pointer; `upload_buf` is held by `keep` until the list is done.
-            pResource: unsafe { std::mem::transmute_copy(&upload_buf) },
+            // SAFETY: borrowed pointer; `dst.buffer` is held by `keep` until the list is done.
+            pResource: unsafe { std::mem::transmute_copy(&dst.buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: dst.base + footprint.Offset,
+                    ..*footprint
+                },
             },
         };
         // SAFETY: open prelude list, destination texture is in `COPY_DEST`.
@@ -1359,12 +1455,14 @@ mod tests {
                     .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
                     .flatten();
                 if let Some(l7) = list7.as_ref() {
+                    // (A fresh `COMMON` scratch: the first-use barrier.)
+                    let (sync_before, access_before) = BarrierUse::First.before();
                     emit_buffer_barrier(
                         l7,
                         &scratch,
-                        D3D12_BARRIER_SYNC_COPY,
+                        sync_before,
                         D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        access_before,
                         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     );
                 } else {
@@ -1586,12 +1684,14 @@ mod tests {
                         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
                         .flatten();
                     if let Some(l7) = list7.as_ref() {
+                        // (A fresh `COMMON` scratch: the first-use barrier.)
+                        let (sync_before, access_before) = BarrierUse::First.before();
                         emit_buffer_barrier(
                             l7,
                             &scratch,
-                            D3D12_BARRIER_SYNC_COPY,
+                            sync_before,
                             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            access_before,
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                         );
                     } else {
@@ -1951,5 +2051,127 @@ mod tests {
         })
         .unwrap();
         assert!(!layout_eligible(&xor, xor.size as usize, xor.size, 0, 1));
+    }
+
+    /// A ring slice belongs to the submission it was recorded for
+    /// (`STARTED`/`FINISHED` numbers), and is free only once that submission
+    /// has finished, never when some other value domain says "done".
+    #[test]
+    fn gpudetile_ring_reclaim_is_per_own_submission() {
+        let mut ring = RingTracker::new(8192);
+        assert_eq!(ring.try_alloc(2048), Some(0));
+        assert_eq!(ring.try_alloc(2048), Some(2048));
+        ring.commit(7);
+        // Nothing before 7 (a host fence value that cross-queue pre-sync
+        // signals advanced ahead of it could look like this) frees it.
+        ring.reclaim(6);
+        assert_eq!(ring.tail, 0, "a slice of a running submission was reclaimed");
+        // 7 has finished: its slices are free.
+        ring.reclaim(7);
+        assert_eq!(ring.tail, 4096);
+        // A later submission's slices stay held by the same domain.
+        assert_eq!(ring.try_alloc(2048), Some(4096));
+        ring.commit(9);
+        ring.reclaim(8);
+        assert_eq!(ring.tail, 4096);
+        ring.reclaim(9);
+        assert_eq!(ring.tail, 6144);
+    }
+
+    /// The reclaim call site uses `host::submissions().1`, the domain
+    /// `commit_flight` commits with, not the host fence's completed value.
+    #[test]
+    fn gpudetile_ring_reclaims_in_the_submission_domain() {
+        let src = include_str!("gpudetile.rs");
+        let host_fence = concat!("host.", "completed(");
+        assert!(!src.contains(host_fence), "the ring must not reclaim against the host fence value");
+        let finished = concat!("crate::host::", "submissions().1");
+        assert!(src.contains(finished), "the ring must reclaim with FINISHED (the submission domain)");
+    }
+
+    /// The ring's first enhanced use is `COMMON`/`NO_ACCESS`; every later
+    /// use follows the previous use's copies (`COPY_SOURCE`).
+    #[test]
+    fn gpudetile_barrier_state_first_use_is_none_then_copy_source() {
+        let mut state = BarrierState::default();
+        assert_eq!(state.next(), BarrierUse::First);
+        assert_eq!(
+            BarrierUse::First.before(),
+            (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
+        );
+        assert_eq!(state.next(), BarrierUse::Again);
+        assert_eq!(
+            BarrierUse::Again.before(),
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        );
+        assert_eq!(state.next(), BarrierUse::Again);
+    }
+
+    /// Off unless `VICTORY_GPU_DETILE=1` opts in, while the feature settles.
+    #[test]
+    fn gpudetile_is_off_unless_opted_in() {
+        use std::ffi::OsStr;
+        assert!(!enabled(None));
+        assert!(!enabled(Some(OsStr::new(""))));
+        assert!(!enabled(Some(OsStr::new("0"))));
+        assert!(!enabled(Some(OsStr::new("false"))));
+        assert!(enabled(Some(OsStr::new("1"))));
+        assert!(!enabled(Some(OsStr::new("on"))));
+        assert!(!enabled(Some(OsStr::new("true"))));
+    }
+
+    /// `gpudetile::line` drains the counters: a second call site would read
+    /// zeros. (`late_line` in `host.rs` had one beside `present.rs`'s.)
+    #[test]
+    fn gpudetile_line_has_one_caller() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("the crate's sources") {
+                let path = entry.expect("a source").path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        // (The needle is split so this test's own source does not count.)
+        let needle = concat!("crate::gpudetile::", "line(");
+        let calls: usize = files
+            .iter()
+            .map(|p| std::fs::read_to_string(p).expect("a source").matches(needle).count())
+            .sum();
+        assert_eq!(calls, 1, "gpudetile::line must be called once per second, from one place only");
+    }
+
+    /// The upload-ahead worker never detiles raw tiled staging itself (a copy
+    /// queue cannot run the compute, and doing it on the CPU means reading
+    /// write-combined upload memory back and a buffer of its own per upload):
+    /// those uploads are left to the prelude's card detile.
+    #[test]
+    fn gpudetile_ahead_leaves_raw_staging_to_the_prelude() {
+        let ahead = include_str!("texture/ahead.rs");
+        let detile_linear = concat!("detile", "_linear");
+        assert!(!ahead.contains(detile_linear), "upload-ahead must not CPU-detile raw tiled staging");
+        let snapshot = concat!("vec!", "[0u8; s.read]");
+        assert!(!ahead.contains(snapshot), "upload-ahead must not snapshot the staged bytes");
+        let left_to_prelude = concat!("!", "s.gpu_detile");
+        assert!(ahead.contains(left_to_prelude), "upload-ahead must turn raw tiled staging down");
+    }
+
+    /// The CPU fallback detiles straight into the destination's mapped
+    /// staging memory, taken from the pool (`crate::pool::staging`) and given
+    /// back after the submission runs: no snapshot `Vec`, no committed
+    /// resource of its own per upload.
+    #[test]
+    fn gpudetile_fallback_detiles_into_pooled_staging() {
+        let src = include_str!("gpudetile.rs");
+        let snapshot = concat!("vec![0u8;", " job.src_bytes]");
+        assert!(!src.contains(snapshot), "the CPU fallback must not snapshot the staged bytes");
+        let pooled = concat!("crate::pool::", "staging(host, bytes)");
+        assert!(src.contains(pooled), "the CPU fallback must take its destination from the pool");
+        let retired = concat!("crate::host::", "retire(piece)");
+        assert!(src.contains(retired), "a pooled destination must go back only after the submission ran");
     }
 }

@@ -330,8 +330,10 @@ impl Meter {
                 tracing::info!(
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
-                crate::gpudetile::line(frames);
             }
+            // (Once a second, from here only: a second call would drain the
+            // counters before the first and the line would read zeros.)
+            crate::gpudetile::line(frames);
             if !stats {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
