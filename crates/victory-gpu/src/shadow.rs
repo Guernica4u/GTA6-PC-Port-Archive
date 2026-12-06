@@ -4116,6 +4116,114 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// What one refresh takes of a copy `[start, end)` whose first page is
+/// `base` ([`plan_pages`]).
+#[derive(Default)]
+struct PagePlan {
+    /// Runs to take, as [`Shadow::take`] wants them: `(from, to, known)`,
+    /// `known` for a page the copy held before.
+    runs: Vec<(usize, usize, bool)>,
+    /// Pages (indices in `copied`) the union of the ranges holds whole: all
+    /// their bytes of the copy go from title memory, so they are taken.
+    taken: Vec<usize>,
+    /// Pages the copy held before and which were written since, with the
+    /// asking they were taken at, in page order (for [`by_parts`]).
+    again: Vec<(usize, u64)>,
+}
+
+/// What a refresh whose ranges are `ranges` (title addresses, in order)
+/// copies of a copy `[start, end)` whose first page is `base`: the runs to
+/// take, the pages to mark taken, and the pages to take again by their parts
+/// (`copied`: the asking after which each page was taken; `written`: last
+/// writes by page, in page order; `ranged`: a range holding these was taken
+/// whole after this asking, 0 if none).
+///
+/// A page is taken only when the union of the ranges holds its whole part in
+/// the copy: every byte of it was read from title memory. A page they hold
+/// only in part is copied in part and stays stale, and no byte of it is
+/// copied twice by a range of the refresh that holds it again. (`ranges` are
+/// the free subranges of one refresh: [`Shadow::update_in`] cuts around what
+/// shaders may be writing. With [`Shadow::page_take_union`] the range's ends
+/// are widened to whole pages first, so only the pages at such a cut, or at
+/// the copy's own ends, are ever held in part.)
+fn plan_pages(
+    start: usize,
+    end: usize,
+    ranges: &[(usize, usize)],
+    base: usize,
+    copied: &[u64],
+    written: &[(usize, u64)],
+    ranged: u64,
+) -> PagePlan {
+    let mut plan = PagePlan::default();
+    let mut clipped: Vec<(usize, usize)> =
+        ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|&(a, b)| a < b).collect();
+    if clipped.is_empty() {
+        return plan;
+    }
+    clipped.sort_unstable_by_key(|&(a, _)| a);
+    // The union of the ranges: ones that overlap or touch joined, so that a
+    // page held by several is not copied again for each.
+    let mut union: Vec<(usize, usize)> = Vec::with_capacity(clipped.len());
+    for (a, b) in clipped {
+        match union.last_mut() {
+            Some((_, e)) if a <= *e => *e = (*e).max(b),
+            _ => union.push((a, b)),
+        }
+    }
+    let first = union[0].0 / PAGE;
+    let last = (union[union.len() - 1].1 - 1) / PAGE;
+    let mut writes = written.iter().peekable();
+    for page in first..=last {
+        while writes.peek().is_some_and(|&&(p, _)| p < page) {
+            writes.next();
+        }
+        let write = match writes.peek() {
+            Some(&&(p, w)) if p == page => w,
+            _ => 0,
+        };
+        let lo = (page * PAGE).max(start);
+        let hi = ((page + 1) * PAGE).min(end);
+        if lo >= hi {
+            continue;
+        }
+        // The parts of the page the refresh's ranges hold, in order: each
+        // byte of it once, however many of them hold it.
+        let parts: Vec<(usize, usize)> = union
+            .iter()
+            .filter_map(|&(a, b)| {
+                let (a, b) = (a.max(lo), b.min(hi));
+                (a < b).then_some((a, b))
+            })
+            .collect();
+        if parts.is_empty() {
+            // Between two ranges: not the refresh's.
+            continue;
+        }
+        let taken = copied.get(page - base).copied().unwrap_or(0).max(ranged);
+        if taken != 0 && write <= taken {
+            // As it was: a range that was taken whole, and not written
+            // since, is the title's still.
+            continue;
+        }
+        if parts.len() == 1 && parts[0] == (lo, hi) {
+            plan.taken.push(page - base);
+        }
+        let known = taken != 0;
+        if known {
+            plan.again.push((page, taken));
+        }
+        // Cut where pages taken before meet pages never taken.
+        for (a, b) in parts {
+            match plan.runs.last_mut() {
+                Some((_, e, k)) if *k == known && *e == a => *e = b,
+                _ => plan.runs.push((a, b, known)),
+            }
+        }
+    }
+    plan
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -4235,6 +4343,117 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod page_plan_tests {
+    use super::{PAGE, Shadow, plan_pages};
+
+    /// Copies of `pages` pages from title address 0.
+    const START: usize = 0;
+
+    fn taken(plan: &super::PagePlan) -> Vec<usize> {
+        plan.taken.clone()
+    }
+
+    /// The union of two adjacent ranges holds the page whole: it is taken,
+    /// and its bytes are taken once.
+    #[test]
+    fn a_page_two_adjacent_ranges_cover_whole_is_taken_once() {
+        let end = 2 * PAGE;
+        let mid = PAGE + PAGE / 2;
+        let plan = plan_pages(START, end, &[(PAGE, mid), (mid, 2 * PAGE)], 0, &[0, 0], &[], 0);
+        assert_eq!(plan.runs, [(PAGE, 2 * PAGE, false)]);
+        assert_eq!(taken(&plan), [1]);
+        assert!(plan.again.is_empty());
+    }
+
+    /// A page held only in part stays stale for the rest, and a range that
+    /// holds what another already did adds nothing to the copy.
+    #[test]
+    fn a_page_held_in_part_stays_stale_and_is_not_copied_twice() {
+        let end = 2 * PAGE;
+        let plan = plan_pages(
+            START,
+            end,
+            &[(PAGE + 1000, PAGE + 30_000), (PAGE + 20_000, PAGE + 50_000)],
+            0,
+            &[0, 0],
+            &[],
+            0,
+        );
+        assert_eq!(plan.runs, [(PAGE + 1000, PAGE + 50_000, false)]);
+        assert!(plan.taken.is_empty());
+        // The bookkeeping before the union (a range as asked) leaves the
+        // same page stale: copied in part at every refresh.
+        let (from, to) = Shadow::widened(PAGE + 1000, PAGE + 30_000, START, end, false, false);
+        assert_eq!((from, to), (PAGE + 1000, PAGE + 30_000));
+        let plan = plan_pages(START, end, &[(from, to)], 0, &[0], &[], 0);
+        assert_eq!(plan.runs, [(PAGE + 1000, PAGE + 30_000, false)]);
+        assert!(plan.taken.is_empty());
+    }
+
+    /// The page the copy ends in, held to the copy's end, is taken whole.
+    #[test]
+    fn a_page_at_the_copys_end_held_to_its_end_is_taken() {
+        let end = 2 * PAGE + 1000;
+        let plan = plan_pages(START, end, &[(2 * PAGE, end)], 0, &[0, 0, 0], &[], 0);
+        assert_eq!(plan.runs, [(2 * PAGE, end, false)]);
+        assert_eq!(taken(&plan), [2]);
+        // A range that stops short of the end widens to it when it may, and
+        // to the page's start.
+        assert_eq!(Shadow::widened(2 * PAGE + 10, end - 10, START, end, true, true), (2 * PAGE, end));
+        // A copy whose first byte is inside a page takes that page from its
+        // first byte, no further back than the copy.
+        let start = 100;
+        assert_eq!(Shadow::widened(start + 10, start + 20, start, end, true, true), (start, PAGE));
+    }
+
+    /// Ranges that overlap or touch hold the page once, whole or not.
+    #[test]
+    fn overlapping_ranges_hold_the_page_once() {
+        let end = 2 * PAGE;
+        let whole = plan_pages(START, end, &[(PAGE, PAGE + 40_000), (PAGE + 30_000, 2 * PAGE)], 0, &[0, 0], &[], 0);
+        assert_eq!(whole.runs, [(PAGE, 2 * PAGE, false)]);
+        assert_eq!(taken(&whole), [1]);
+        let part = plan_pages(START, end, &[(PAGE + 10, PAGE + 40_000), (PAGE + 30_000, PAGE + 60_000)], 0, &[0, 0], &[], 0);
+        assert_eq!(part.runs, [(PAGE + 10, PAGE + 60_000, false)]);
+        assert!(part.taken.is_empty());
+    }
+
+    /// A page taken before and written since keeps the run it had (the
+    /// landing's echo is still looked at), and one not written since is left
+    /// alone.
+    #[test]
+    fn a_page_taken_before_keeps_its_landing_run() {
+        let end = 2 * PAGE;
+        let written = [(1, 6)];
+        let plan = plan_pages(START, end, &[(PAGE, 2 * PAGE)], 0, &[0, 5], &written, 0);
+        // Written since (6 > 5): taken again, and the run keeps the copy's
+        // side: `take_landed` is looked at, the echo rule as it was.
+        assert_eq!(plan.runs, [(PAGE, 2 * PAGE, true)]);
+        assert_eq!(plan.again, [(1, 5)]);
+        assert_eq!(plan.taken, [1]);
+        // Not written since: the copy has it, nothing is taken again.
+        let plan = plan_pages(START, end, &[(PAGE, 2 * PAGE)], 0, &[0, 5], &[], 0);
+        assert!(plan.runs.is_empty());
+        assert!(plan.taken.is_empty());
+    }
+
+    /// A range holding pages through a range a shader may be writing: the
+    /// pages they hold in part stay stale, and the pages held whole are
+    /// taken.
+    #[test]
+    fn the_pages_at_a_cut_are_taken_only_where_whole() {
+        let end = 3 * PAGE;
+        // Shaders may be writing [PAGE + 100, PAGE + 200): the gap below it
+        // holds the rest of page 1 in part.
+        let plan = plan_pages(START, end, &[(PAGE, PAGE + 100), (PAGE + 200, 3 * PAGE)], 0, &[0, 0, 0], &[], 0);
+        assert_eq!(plan.runs, [(PAGE, PAGE + 100, false), (PAGE + 200, 3 * PAGE, false)]);
+        assert_eq!(taken(&plan), [2]);
+        // Page 1 is held in part: stale, and copied once.
+        assert!(!plan.taken.contains(&1));
     }
 }
 
@@ -5925,35 +6144,58 @@ impl Shadow {
 
     /// [`Shadow::update`] of `[from, to)`, inside the copy.
     fn update_in(&self, from: usize, to: usize) -> usize {
+        // The whole page each end lies in may be taken only if the bytes
+        // added are the title's at all: not memory only the GPU uses, whose
+        // bytes are the copy's and nothing may be copied over them.
+        let (own_below, own_above) = if Self::page_take_union() { self.widen_ends(from, to) } else { (false, false) };
         if !self.pending_any.load(Ordering::Acquire) {
-            return self.update_free(from, to);
+            // Nothing a shader may be writing on the copy: both ends of the
+            // range may take the whole of the page they lie in
+            // ([`page_take_union`]).
+            return self.update_free(from, to, own_below, own_above);
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        // The ends may widen to their pages only where no range shaders are
+        // writing lies in the part of the page outside the range: that part
+        // is the copy's, newer than title memory, and must not be copied
+        // over.
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let may_below =
+            own_below && !pending.iter().any(|&(a, e)| a < from && e > (from / PAGE * PAGE).max(start));
+        let may_above = own_above
+            && !pending.iter().any(|&(a, e)| a < to.div_ceil(PAGE).saturating_mul(PAGE).min(end) && e > to);
+        let mut busy: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, e)| a < to && e > from).collect();
+        drop(pending);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
+            // gaps whole cost ~1 s per frame). Only the range's outer ends
+            // are its own: a gap that ends at a range shaders may be
+            // writing stops there, its page taken in part and left stale.
             busy.sort_unstable();
             let (mut at, mut bytes) = (from, 0);
             for (a, e) in busy {
                 if a > at {
-                    bytes += self.update_free(at, a);
+                    bytes += self.update_free(at, a, at == from && may_below, false);
                 }
                 at = at.max(e);
             }
             if at < to {
-                bytes += self.update_free(at, to);
+                bytes += self.update_free(at, to, at == from && may_below, may_above);
             }
             return bytes;
         }
-        self.update_free(from, to)
+        self.update_free(from, to, may_below, may_above)
+    }
+
+    /// Whether the pages a refresh of `[from, to)` begins and ends in may be
+    /// taken whole: the bytes added to the range are title memory (not
+    /// memory only the GPU uses, [`crate::watch::gpu_only`]).
+    fn widen_ends(&self, from: usize, to: usize) -> (bool, bool) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let below = (from / PAGE * PAGE).max(start);
+        let above = to.div_ceil(PAGE).saturating_mul(PAGE).min(end);
+        (!crate::watch::gpu_only(below, from), !crate::watch::gpu_only(to, above))
     }
 
     /// Lock-free fast subset of [`Shadow::nothing_new`]: returns `true` only
@@ -6112,20 +6354,21 @@ impl Shadow {
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    /// shader writes. `below` and `above`: the range's ends are its own, so
+    /// the pages they lie in may be taken whole ([`page_take_union`]).
+    fn update_free(&self, from: usize, to: usize, below: bool, above: bool) -> usize {
         if let Some(copied) = crate::finals::refresh_whole(&self.finals, from, to, |a, b| {
             self.copy(a, b);
             b - a
         }) {
             return copied;
         }
-        self.update_free_plain(from, to)
+        self.update_free_plain(from, to, below, above)
     }
 
     /// Plain (non-final) path of [`Shadow::update_free`]: asks write-watching
     /// / guards or copies `[from, to)` whole.
-    fn update_free_plain(&self, from: usize, to: usize) -> usize {
+    fn update_free_plain(&self, from: usize, to: usize, below: bool, above: bool) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
@@ -6145,7 +6388,17 @@ impl Shadow {
                     || crate::soft::involved(from, to)
                     || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                // The pages the range's ends lie in go in whole (the asking
+                // above covers whole pages, so the answer does too): each is
+                // marked taken and no later range of the refresh copies it
+                // again ([`page_take_union`]).
+                let (copy_from, copy_to) = if Self::page_take_union() {
+                    let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                    Self::widened(from, to, start, end, below, above)
+                } else {
+                    (from, to)
+                };
+                let copied = self.copy_stale(copy_from, copy_to, now, &written);
                 #[cfg(feature = "diagnostics")]
                 UPDATE_NS[1].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 self.refresh_check(from, to, now, &written);
@@ -6270,64 +6523,59 @@ impl Shadow {
         )
     }
 
+    /// Whether the page a refresh's range begins or ends in is taken whole
+    /// (`VICTORY_PAGE_TAKE_UNION=0`: the bookkeeping before, where a page the
+    /// range holds only in part is copied in part and stays stale).
+    ///
+    /// A copy of the heap reads its buffer views, a few tens of KiB each,
+    /// at ranges that begin and end inside 64 KiB pages: the two pages at
+    /// the ends were never marked taken, and their ends were copied again at
+    /// every refresh of the range, written or not. Each range's ends widen
+    /// to their pages now; the page is marked taken and a later range of
+    /// the refresh (or the next frame's) copies nothing of it. The extra
+    /// bytes lie in the same copy and the asking covers whole pages, so the
+    /// answer to it covers them too.
+    fn page_take_union() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::toggled!("VICTORY_PAGE_TAKE_UNION");
+            if on {
+                tracing::info!(
+                    "a page a refresh's range covers only in part is taken whole (VICTORY_PAGE_TAKE_UNION=0 restores the earlier bookkeeping)"
+                );
+            }
+            on
+        })
+    }
+
+    /// `[from, to)` widened to the whole of the pages its ends lie in, inside
+    /// the copy `[start, end)`: `below` and `above` say the ends are the
+    /// refresh's own, so no range shaders may be writing lies in the bytes
+    /// added.
+    fn widened(from: usize, to: usize, start: usize, end: usize, below: bool, above: bool) -> (usize, usize) {
+        let from = if below { (from / PAGE * PAGE).max(start) } else { from };
+        let to = if above { to.div_ceil(PAGE).saturating_mul(PAGE).min(end) } else { to };
+        (from, to)
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-            }
+        let plan = plan_pages(start, end, &[(from, to)], base, &copied, written, ranged);
+        // Under the lock: a page is marked only once all its bytes of the
+        // copy are in, and no refresh sees it half taken.
+        for page in plan.taken {
+            copied[page] = now;
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = if again_at.is_empty() || self.watched.load(Ordering::Relaxed) == GUARDED {
-            runs
+        let runs = if plan.again.is_empty() || self.watched.load(Ordering::Relaxed) == GUARDED {
+            plan.runs
         } else {
-            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+            by_parts(plan.runs, &plan.again, &crate::watch::parts_written(&plan.again))
         };
         let bytes = self.take_all(runs);
         if crate::watch::light() {

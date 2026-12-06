@@ -525,20 +525,28 @@ mod refresh_tests {
                 crate::watch::ask_once_end();
                 copied
             };
-            assert_eq!(look(false, "never taken"), len);
+            // The pages its ends lie in go in whole (`page_take_union`), the
+            // 500 bytes below the range and the page above it too: 6 pages.
+            assert_eq!(look(false, "never taken"), 6 * PAGE);
             assert_eq!(look(true, "taken"), 0);
             assert_eq!(look(true, "taken"), 0);
             // SAFETY: the test's own memory.
             unsafe { ((region + 600) as *mut u8).write_volatile(1) };
-            // (The kernel names the 4 KiB, the guards only the block.)
-            assert_eq!(look(false, "written at its end"), if view { PAGE } else { 4096 } - 500);
+            // (The kernel names the 4 KiB, the guards only the block; the
+            // page goes in whole from its start, which the range's own end
+            // widening made it hold.)
+            assert_eq!(look(false, "written at its end"), if view { PAGE } else { 4096 });
             assert_eq!(look(true, "taken again"), 0);
-            // Outside the range, on its last page.
+            // Outside the range, on its last page: the page was taken whole
+            // with the range, so its write is taken too, whole again.
             // SAFETY: as above.
             unsafe { ((region + 5 * PAGE + 600) as *mut u8).write_volatile(1) };
-            assert_eq!(look(false, "written on its last page"), 500);
-            // A longer range was never taken whole.
-            assert!(!copy.nothing_new(region, 6 * PAGE));
+            assert_eq!(look(false, "written on its last page"), if view { PAGE } else { 4096 });
+            // The pages the range's ends lie in were taken whole: a longer
+            // range is known too (asked for here, as a submission asks).
+            crate::watch::ask_once(&[(region, region + 6 * PAGE)]);
+            assert!(copy.nothing_new(region, 6 * PAGE));
+            crate::watch::ask_once_end();
         }
     }
 
