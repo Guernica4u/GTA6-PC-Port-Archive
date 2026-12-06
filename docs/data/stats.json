@@ -90,7 +90,7 @@
   "updated": 1795715930
  },
  "victory-xmem": {
-  "issues": 212,
+  "issues": 213,
   "prs": 163,
   "comments": 1171,
   "updated": 1796504887
@@ -98,7 +98,7 @@
  "revictory": {
   "issues": 0,
   "prs": 19,
-  "comments": 359,
+  "comments": 364,
   "updated": 1796545621
  },
  "foxhound": {
@@ -108,9 +108,9 @@
   "updated": 1796207142
  },
  "larp": {
-  "issues": 644,
+  "issues": 680,
   "prs": 220,
-  "comments": 2342,
-  "updated": 1796560484
+  "comments": 2563,
+  "updated": 1796569536
  }
 }
