@@ -90,6 +90,8 @@ Once configured, you can start the game simply with:
 
 `linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
+`options.ini` in the package folder is read only by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`); `linux/run.sh` does not read it, so its `stream_budget` and `frame_rate` have no effect on Linux. Set the streaming budget in `F10` → **Memory** → **Streaming budget** (a tab of the new menu look: `F10` → Picture → **Menu style** → new), or pass it to `larp.exe` after `--`, as `./linux/run.sh -- --stream-budget 3000`; either takes effect at the next start. The frame rate is `LARP_FRAME_RATE` in `linux.env` (default `60`).
+
 ---
 
 ## GPU & Driver Notes
