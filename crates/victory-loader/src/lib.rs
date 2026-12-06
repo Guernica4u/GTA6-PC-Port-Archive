@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod bench_route;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
@@ -37,6 +39,7 @@ pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
