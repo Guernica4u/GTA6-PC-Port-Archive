@@ -31,7 +31,7 @@
 //! kept or skipped, never single stages, and a kept stage reads only what a
 //! kept one wrote ([`Lean::real`]).
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -108,7 +108,7 @@ enum Verdict {
 /// as the title's calls came.
 #[derive(Default)]
 struct Lean {
-    real: HashSet<u64>,
+    real: BTreeSet<u64>,
 }
 
 impl Lean {
@@ -154,6 +154,15 @@ impl Lean {
         (runs, lost)
     }
 
+    /// Forget real builder outputs when their title allocation is freed.
+    fn forget(&mut self, lo: u64, hi: u64) -> usize {
+        if lo >= hi { return 0; }
+        let keys: Vec<_> = self.real.range(lo..hi).copied().collect();
+        let n = keys.len();
+        for key in keys { self.real.remove(&key); }
+        n
+    }
+
     /// A copy of the structure at `src` to `dest`: kept if the source is
     /// real, and then the destination is.
     fn copy(&mut self, dest: u64, src: u64) -> bool {
@@ -180,6 +189,16 @@ fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
 /// 10 dispatches that read title memory by address with the switch on
 /// ([`walked`]).
 static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static FREED_REAL: AtomicU64 = AtomicU64::new(0);
+
+/// The title frees memory before any subsequent builder decision can use it.
+pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
+    if !on() || lo >= hi { return; }
+    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lean) = lean.as_mut() {
+        FREED_REAL.fetch_add(lean.forget(lo, hi) as u64, Ordering::Relaxed);
+    }
+}
 
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
@@ -260,6 +279,7 @@ pub(crate) fn report(frames: f64) {
     let c = |i: usize| COUNTS[i].load(Ordering::Relaxed);
     let dropped = COUNTS[8].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
     let real = with(|l| l.real.len());
+    tracing::info!(freed_real = FREED_REAL.load(Ordering::Relaxed), "lean builder: real structures invalidated by title frees");
     tracing::info!(
         "lean builder: requests kept {} (they ask a size), skipped builds {} / updates {} / top-level {} / \
          rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), dispatches that read title memory \
@@ -310,6 +330,35 @@ mod tests {
     }
 
     #[test]
+    fn freed_real_structures_are_not_used_as_builder_sources() {
+        let mut l = Lean::default();
+        l.plan(&[blas(0x100, true), blas(0x200, true), blas(0x300, true)]);
+        assert_eq!(l.forget(0x100, 0x300), 2);
+        assert!(!l.copy(0x400, 0x100));
+        assert!(l.copy(0x500, 0x300));
+        assert_eq!(l.plan(&[update(0x200, 0x200, true)]).1, 1);
+        assert_eq!(l.plan(&[blas(0x200, true)]).1, 0);
+        assert!(l.copy(0x600, 0x200));
+        assert_eq!(l.forget(0x200, 0x200), 0);
+        assert!(l.real.contains(&0x200));
+    }
+
+    #[test]
+    fn repeated_streaming_laps_reclaim_lean_addresses() {
+        let mut l = Lean::default();
+        for lap in 0..8u64 {
+            let lo = 0x10000 + lap * 4096 * 256;
+            let hi = lo + 4096 * 256;
+            for va in (lo..hi).step_by(256) {
+                assert_eq!(l.build(blas(va, true)), Verdict::Keep);
+            }
+            assert_eq!(l.real.len(), 4096);
+            assert_eq!(l.forget(lo, hi), 4096);
+            assert!(l.real.is_empty());
+        }
+    }
+
+    #[test]
     fn a_request_is_read_from_the_titles_description() {
         // SAFETY: plain data.
         let mut d: XboxBuildDesc = unsafe { std::mem::zeroed() };
@@ -352,7 +401,7 @@ mod tests {
         );
         // Every request is in one run, once.
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), batch.len());
-        assert_eq!(l.real, HashSet::from([0x200, 0x300, 0x600]));
+        assert_eq!(l.real, BTreeSet::from([0x200, 0x300, 0x600]));
         // A call that asks nothing is one skipped run; an empty one, none.
         assert_eq!(l.plan(&[blas(0x700, false), tlas(0x800, false)]).0, [Run { start: 0, len: 2, keep: false }]);
         assert_eq!(l.plan(&[]).0, []);
@@ -403,6 +452,6 @@ mod tests {
         let (runs, lost) = l.plan(&[blas(0x400, true), update(0x400, 0x400, true), update(0x500, 0x400, true)]);
         assert_eq!(lost, 0);
         assert_eq!(runs, [Run { start: 0, len: 3, keep: true }]);
-        assert_eq!(l.real, HashSet::from([0x400, 0x500]));
+        assert_eq!(l.real, BTreeSet::from([0x400, 0x500]));
     }
 }
