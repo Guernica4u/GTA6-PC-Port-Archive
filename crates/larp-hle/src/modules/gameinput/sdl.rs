@@ -87,9 +87,10 @@ const AXES: usize = 6;
 const VALVE: u16 = 0x28DE;
 /// The Steam Controller's (SDL 3.4's `SDL_hidapi_steam_triton.c`) joystick
 /// buttons for a press of its left and right touchpads, which its gamepad
-/// mapping leaves out.
-const TRITON_LEFT_PRESS: c_int = 16;
-const TRITON_RIGHT_PRESS: c_int = 15;
+/// mapping leaves out: after QAM (11) and the back buttons R4, L4, R5, L5
+/// (12 to 15), the right touchpad's press is 16 and the left one's 17.
+const TRITON_LEFT_PRESS: c_int = 17;
+const TRITON_RIGHT_PRESS: c_int = 16;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
