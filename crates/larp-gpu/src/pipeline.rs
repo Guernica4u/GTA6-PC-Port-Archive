@@ -598,9 +598,10 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Pipelines made and the title's waits for them since the last call
-/// (`make::since_report`): `[made, waits, waited_us, longest_us]`.
-pub(crate) fn since_report() -> [u64; 4] {
+/// Pipelines made and the title's ended waits for them since the last
+/// call, and the waits, makes and queue under way now
+/// (`make::since_report`).
+pub(crate) fn since_report() -> SinceReport {
     make::since_report()
 }
 
@@ -957,6 +958,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::SinceReport;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

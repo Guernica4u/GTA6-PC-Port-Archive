@@ -1708,17 +1708,26 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
 }
 
 /// The line after the frame line, indented as its continuation, while
-/// there were any: the host pipelines made (loaded or compiled) since the
-/// last line, and the waits of title threads for one, their milliseconds
-/// and the longest (`crate::pipeline::since_report`). A long frame beside a
-/// wait says the pipeline is why; none beside it says it is not.
-fn pipelines_line([made, waits, waited_us, longest_us]: [u64; 4]) -> Option<String> {
-    (made != 0 || waits != 0).then(|| {
+/// there is anything to say (`crate::pipeline::since_report`): the host
+/// pipelines made (loaded or compiled) and the title threads' waits for one
+/// that ended since the last line, their milliseconds and the longest; then
+/// what is under way at this line: title threads waiting, title threads
+/// making one themselves, and pipelines queued. A wait or a make that spans
+/// a line is counted when it ends and shows as under way until then. The
+/// counts are of the stretch since the last line and do not say which
+/// frame a wait made long.
+fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
+    (s != crate::pipeline::SinceReport::default()).then(|| {
         format!(
-            "  pipelines since the last line: {made} made, {waits} waits for one, {:.1} ms waited, \
-             the longest {:.1} ms",
-            waited_us as f64 / 1e3,
-            longest_us as f64 / 1e3,
+            "  pipelines since the last line: {} made, {} waits for one ended, {:.1} ms waited, \
+             the longest {:.1} ms; under way now: {} title threads waiting, {} making one, {} queued",
+            s.made,
+            s.waits,
+            s.waited_us as f64 / 1e3,
+            s.longest_us as f64 / 1e3,
+            s.waiting_now,
+            s.making_now,
+            s.queued,
         )
     })
 }
@@ -13788,21 +13797,46 @@ mod meter_tests {
 
     #[test]
     fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
-        assert_eq!(pipelines_line([0; 4]), None);
+        use crate::pipeline::SinceReport;
+        assert_eq!(pipelines_line(SinceReport::default()), None);
+        let ended = SinceReport {
+            made: 99,
+            waits: 107,
+            waited_us: 19_267_000,
+            longest_us: 2_437_000,
+            ..SinceReport::default()
+        };
         assert_eq!(
-            pipelines_line([99, 107, 19_267_000, 2_437_000]).as_deref(),
+            pipelines_line(ended).as_deref(),
             Some(
-                "  pipelines since the last line: 99 made, 107 waits for one, 19267.0 ms waited, \
-                 the longest 2437.0 ms"
+                "  pipelines since the last line: 99 made, 107 waits for one ended, 19267.0 ms waited, \
+                 the longest 2437.0 ms; under way now: 0 title threads waiting, 0 making one, 0 queued"
             )
         );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_a_wait_under_way_before_any_ends() {
+        use crate::pipeline::SinceReport;
+        // A compile longer than the stretch between two lines: nothing made
+        // and no wait ended yet, one title thread waiting for it and one
+        // making it, three more queued.
+        let under_way = SinceReport {
+            waiting_now: 1,
+            making_now: 1,
+            queued: 3,
+            ..SinceReport::default()
+        };
         assert_eq!(
-            pipelines_line([3, 0, 0, 0]).as_deref(),
+            pipelines_line(under_way).as_deref(),
             Some(
-                "  pipelines since the last line: 3 made, 0 waits for one, 0.0 ms waited, \
-                 the longest 0.0 ms"
+                "  pipelines since the last line: 0 made, 0 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 1 title threads waiting, 1 making one, 3 queued"
             )
         );
+        // Only queued, the workers busy with them: said too.
+        let queued = SinceReport { queued: 40, ..SinceReport::default() };
+        assert!(pipelines_line(queued).is_some_and(|l| l.ends_with(", 40 queued")));
     }
 
     #[test]

@@ -657,18 +657,43 @@ static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Library loads and compiles at the last [`since_report`].
 static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
 
-/// Pipelines made (loaded or compiled) and the waits for them since the
-/// last call: `[made, waits, waited_us, longest_us]`. For the stats line
-/// every 5 s: a frame over 50 ms beside a wait says the pipeline is why.
-pub(crate) fn since_report() -> [u64; 4] {
+/// What [`since_report`] returns, for the stats line every 5 s. The
+/// pipelines made (loaded or compiled) and the waits in [`wait_for`] that
+/// ended since the last call, with their microseconds and the longest; then,
+/// as they are at this call, what is under way. A wait or a make counts
+/// when it ends: one that spans the call is not among the ended ones yet
+/// (a compile can take many seconds), so the ones under way are said beside
+/// them. The counts say whether pipelines were made or waited for in the
+/// stretch, not which frame a wait made long: the "waited for its pipeline
+/// in play" records ([`long_in_play`]) say that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SinceReport {
+    pub(crate) made: u64,
+    pub(crate) waits: u64,
+    pub(crate) waited_us: u64,
+    pub(crate) longest_us: u64,
+    /// Title threads waiting in [`wait_for`] now ([`IN_WAIT`]).
+    pub(crate) waiting_now: u64,
+    /// Title threads making a pipeline themselves now ([`HERE_NOW`]).
+    pub(crate) making_now: u64,
+    /// Pipelines queued and not made yet ([`waiting`]).
+    pub(crate) queued: u64,
+}
+
+/// The pipelines made and the ended waits since the last call, and what is
+/// under way now ([`SinceReport`]).
+pub(crate) fn since_report() -> SinceReport {
     let made = made_so_far();
     let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
-    [
-        made.saturating_sub(before),
-        WAITED[0].swap(0, Ordering::Relaxed),
-        WAITED[1].swap(0, Ordering::Relaxed),
-        WAITED[2].swap(0, Ordering::Relaxed),
-    ]
+    SinceReport {
+        made: made.saturating_sub(before),
+        waits: WAITED[0].swap(0, Ordering::Relaxed),
+        waited_us: WAITED[1].swap(0, Ordering::Relaxed),
+        longest_us: WAITED[2].swap(0, Ordering::Relaxed),
+        waiting_now: IN_WAIT.load(Ordering::Relaxed),
+        making_now: HERE_NOW.load(Ordering::Relaxed),
+        queued: WAITING.load(Ordering::Relaxed),
+    }
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
