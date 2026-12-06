@@ -132,7 +132,7 @@ takes precedence over `VICTORY_WARM_JOBS`.
 | Setting | Default | Values | Effect |
 |---|---|---|---|
 | `VICTORY_PLACED_COPIED` | unset | 0, 1 | Shares GPU-written mips with compatible placed views, including views made after a copy |
-| `VICTORY_KEEP_GPU_WRITTEN` | unset | 0, 1 | Keeps GPU-written mips through deferred uploads. `VICTORY_PLACED_COPIED=1` enables it unless this is set to `0` |
+| `VICTORY_KEEP_GPU_WRITTEN` | unset | 0, 1 | Deferred uploads preserve mips written by earlier GPU submissions by default. `1` also refreshes CPU-backed mips in new uploads after a GPU copy. `VICTORY_PLACED_COPIED=1` selects that behavior when unset. `0` disables the protection for comparison. |
 | `VICTORY_GLASS_DITHER_OFF` | unset | 0, 1 | Stops blinking stripes on house window glass |
 | `VICTORY_GLASS_DIRT_OPACITY` | unset | 0.2 to 0.6 | Removes grey vertical drips on house window glass; 0.4 keeps average brightness |
 | `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |

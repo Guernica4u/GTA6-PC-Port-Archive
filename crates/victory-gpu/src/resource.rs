@@ -4879,8 +4879,8 @@ mod tests {
     ///
     /// The streamed one: the same with a copy into the small level only.
     /// The small level holds what the copy wrote and the large one what
-    /// the memory held when the first list was submitted; and a list
-    /// recorded after the copy still brings the large level up to date.
+    /// the memory held when the first list was submitted. A newly recorded
+    /// upload can refresh the large level with per-level refresh enabled.
     #[cfg(windows)]
     #[test]
     fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
@@ -5100,7 +5100,12 @@ mod tests {
         assert_eq!((held(streamed, 0), held(streamed, 1)), (0x22, COPIED));
         fill(streamed, 0x33);
         submit(reads(streamed));
-        assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
+        let large = if crate::texture::refresh_unwritten_texture_levels() {
+            0x33
+        } else {
+            0x22
+        };
+        assert_eq!((held(streamed, 0), held(streamed, 1)), (large, COPIED));
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets

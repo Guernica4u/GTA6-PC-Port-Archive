@@ -1418,14 +1418,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too. With
-    // `VICTORY_KEEP_GPU_WRITTEN` works level by level: the levels copies
-    // write keep them, the others still come from title memory, so the
-    // upload is asked for while there is such a level among those from
-    // `first` on, and what it leaves out is decided when the list is
-    // submitted (`PreludeUpload::finish_refresh`).
-    if host_written && !(keep_gpu_written() && title_levels_left(resource, first)) {
+    // Keep host contents after a GPU copy. With per-level refresh enabled,
+    // ask for an upload if a level from `first` onward still comes from
+    // title memory. The prelude checks which copies have been submitted.
+    if host_written && !(refresh_unwritten_texture_levels() && title_levels_left(resource, first)) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -1471,22 +1467,41 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
-/// `VICTORY_KEEP_GPU_WRITTEN=1`: an upload from title
-/// memory leaves out the levels the host GPU copied into, also when the
-/// copy was recorded after the upload was asked for and submitted before it
-/// ([`GpuWritten`]). Off, a texture the host copied into is not uploaded
-/// again from the copy's recording on, and nothing else is kept.
-pub(crate) fn keep_gpu_written() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_KEEP_GPU_WRITTEN")
-            .map_or_else(|_| crate::resource::placed_copied(), |v| v.trim() == "1");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuWrittenPolicy {
+    Disabled,
+    PreserveSubmitted,
+    RefreshUnwritten,
+}
+
+fn gpu_written_policy() -> GpuWrittenPolicy {
+    use GpuWrittenPolicy::*;
+    static POLICY: std::sync::OnceLock<GpuWrittenPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let value = std::env::var("VICTORY_KEEP_GPU_WRITTEN").ok();
+        let policy = match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some("1") => RefreshUnwritten,
+            Some(_) => Disabled,
+            None if crate::resource::placed_copied() => RefreshUnwritten,
+            None => PreserveSubmitted,
+        };
         tracing::info!(
-            on,
+            on = policy != Disabled,
+            refresh_unwritten = policy == RefreshUnwritten,
             "uploads over textures the host GPU wrote since they were asked for are left out (VICTORY_KEEP_GPU_WRITTEN)"
         );
-        on
+        policy
     })
+}
+
+/// Protects uploads recorded before an earlier submission wrote the texture.
+pub(crate) fn keep_gpu_written() -> bool {
+    gpu_written_policy() != GpuWrittenPolicy::Disabled
+}
+
+/// Allows new uploads to refresh CPU-backed levels of a GPU-written texture.
+pub(crate) fn refresh_unwritten_texture_levels() -> bool {
+    gpu_written_policy() == GpuWrittenPolicy::RefreshUnwritten
 }
 
 /// What lists' copies and resolves write of a host copy on the host GPU, a
@@ -1708,7 +1723,6 @@ impl PreludeUpload {
         // levels earlier lists copied into are left out and the rest
         // uploaded. (This list's own copies are not told yet: its uploads
         // run before them.)
-        // (With the switch off no copy is noted, and nothing is spared.)
         let parts = self.staging.footprints.len();
         let first = self.staging.first - self.staging.level0;
         self.spared = self.copy.gpu_written.submitted_of(first, parts);

@@ -278,8 +278,9 @@ VICTORY_LATE_FENCE=
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=
 
-# Keep individual GPU-written mips through deferred uploads.
-# label: Keep GPU-written mips
+# Deferred uploads preserve GPU-written mips by default. Set to 1 to also
+# refresh CPU-backed mips in new uploads after a GPU copy.
+# label: Refresh CPU-backed mips
 VICTORY_KEEP_GPU_WRITTEN=
 
 # 0: open the game without preparing pipelines first (made at first use).
