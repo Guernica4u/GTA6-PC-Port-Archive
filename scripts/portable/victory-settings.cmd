@@ -15,6 +15,11 @@ rem For "victory-play.cmd fsr3 framegen" the same folder also holds
 rem amd_fidelityfx_framegeneration_dx12.dll from the same SDK release.
 if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0fidelityfx\amd_fidelityfx_upscaler_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0fidelityfx"
 
+rem Keyboard and mouse: GTA V PC-style keys and mouse look (F2 or ~ locks the
+rem mouse; Esc frees it), used while no controller is connected. Set to 0 to turn it off.
+if not defined VICTORY_KBM_GTA set VICTORY_KBM_GTA=1
+if not defined VICTORY_MOUSE_SENS set VICTORY_MOUSE_SENS=1.0
+
 rem Base settings.
 set VICTORY_TEXTURE_NO_WAIT=1
 set VICTORY_RELAY_COPY=1

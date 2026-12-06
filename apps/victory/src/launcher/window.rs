@@ -38,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::agility::{self, PromptChoice};
 use super::choices::{
     CAPS, Choices, DLSS5_MODES, DLSS5_PRESETS, DLSS5_SCALES, DLSS5_STRENGTHS, DLSS5_STYLES,
-    INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, THREAD_PROFILES, extra, logical_cpus,
+    INPLACE_MODES, MOUSE_SENS, OUTPUT_RESOLUTIONS, PROFILES, THREAD_PROFILES, extra, logical_cpus,
     thread_counts, threads_for,
 };
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -148,6 +148,7 @@ enum SettingsSub {
     Dlss5,
     Engine,
     Game,
+    Controls,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,12 +185,16 @@ enum What {
     SubDlss5,
     SubEngine,
     SubGame,
+    SubControls,
     // Settings -> Display & Output
     Resolution,
     Ultrawide,
     Cap,
     Borderless,
     Console,
+    Kbm,
+    MouseSens,
+    InvertY,
     // Settings -> Upscaling & Quality
     Fsr,
     FsrVersion,
@@ -265,6 +270,10 @@ const fn disp_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
     Widget { what, scope: Scope::Settings(SettingsSub::Display), kind, label, help, at: [260, y, 856, 56] }
 }
 
+const fn ctrl_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
+    Widget { what, scope: Scope::Settings(SettingsSub::Controls), kind, label, help, at: [260, y, 856, 56] }
+}
+
 const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
     Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 52] }
 }
@@ -281,7 +290,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 61] = [
+const WIDGETS: [Widget; 65] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, engine tuning, shader cache, and diagnostics.", at: [306, 0, 124, 46] },
@@ -305,12 +314,16 @@ const WIDGETS: [Widget; 61] = [
     Widget { what: What::SubDlss5, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "DLSS 5 Neural", help: "NVIDIA DLSS 5 Neural Rendering on AMD GPUs via ZLUDA/HIP (Super Resolution & Frame Gen remain AMD FSR).", at: [0, 166, 226, 40] },
     Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Memory", help: "Fast/Safe presets, worker threads, in-place memory, logs, pagefile, and overrides.", at: [0, 206, 226, 40] },
     Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Game & Cache", help: "Game executable location, startup options, shader translation, and pipeline warming.", at: [0, 246, 226, 40] },
+    Widget { what: What::SubControls, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Controls", help: "Keyboard and mouse: on or off, mouse sensitivity, invert Y, and the keys.", at: [0, 286, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
     disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 164, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
     disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
     disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
     disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    ctrl_row(What::Kbm, Kind::Switch, "Keyboard & mouse", 106, "Play with keyboard and mouse: WASD, Shift sprint, Space jump, F vehicle, mouse buttons aim and shoot. F2 or ~ locks the mouse for looking around; Esc frees it. Used while no controller is connected."),
+    ctrl_row(What::MouseSens, Kind::Dropdown, "Mouse sensitivity", 164, "How far the camera turns for a mouse movement (1.0 is the default)."),
+    ctrl_row(What::InvertY, Kind::Switch, "Invert mouse Y", 222, "Moving the mouse up looks down."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 104, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 158, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
@@ -608,6 +621,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             (names, at)
         }
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::MouseSens => fixed(&MOUSE_SENS, c.mouse_sens.min(MOUSE_SENS.len() - 1)),
         What::Dlss5Scale => fixed(&DLSS5_SCALES.map(|(_, label)| label), c.dlss5_scale.min(DLSS5_SCALES.len() - 1)),
         What::Dlss5Mode => fixed(&DLSS5_MODES, usize::from(c.dlss5_sync)),
         What::Dlss5Preset => fixed(&DLSS5_PRESETS.map(|(_, label)| label), c.dlss5_preset.min(DLSS5_PRESETS.len() - 1)),
@@ -718,6 +732,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
             }
         }
         What::Console => c.series_s = at == 1,
+        What::MouseSens => c.mouse_sens = at.min(MOUSE_SENS.len() - 1),
         What::Dlss5Scale => c.dlss5_scale = at.min(DLSS5_SCALES.len() - 1),
         What::Dlss5Mode => c.dlss5_sync = at == 1,
         What::Dlss5Preset => c.dlss5_preset = at.min(DLSS5_PRESETS.len() - 1),
@@ -752,6 +767,8 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Framegen => &mut c.framegen,
         What::Ultrawide => &mut c.ultrawide,
         What::Borderless => &mut c.borderless,
+        What::Kbm => &mut c.kbm,
+        What::InvertY => &mut c.invert_y,
         What::RayTracing => &mut c.ray_tracing,
         What::PcQuality => &mut c.pc_quality,
         What::Fast => &mut c.fast,
@@ -777,6 +794,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::Dlss5Mode | What::Dlss5Preset | What::Dlss5Style | What::Dlss5Strength => c.dlss5_scale != 0,
         What::Dlss5Motion => c.dlss5_scale != 0 && !c.dlss5_sync,
         What::Threads => c.fast,
+        What::MouseSens | What::InvertY => c.kbm,
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
         What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => !BUSY.load(Ordering::Acquire),
         What::ProfileRename | What::ProfileDelete => {
@@ -1023,6 +1041,7 @@ fn sub_of(what: What) -> Option<SettingsSub> {
         What::SubDlss5 => Some(SettingsSub::Dlss5),
         What::SubEngine => Some(SettingsSub::Engine),
         What::SubGame => Some(SettingsSub::Game),
+        What::SubControls => Some(SettingsSub::Controls),
         _ => None,
     }
 }
@@ -1487,6 +1506,9 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
+        What::Kbm => "WASD + mouse look (F2 or ~ locks the mouse, Esc frees it); used while no controller is connected.",
+        What::MouseSens => "How far the camera turns for a mouse movement.",
+        What::InvertY => "Moving the mouse up looks down.",
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
         What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
         What::Framegen => "Interpolates generated frames between real frames (requires a PC upscaler).",
@@ -1658,16 +1680,16 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
 }
 
 fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
-    c.line_argb(20, 298, 206, 298, 1.0, HAIRLINE_ARGB);
+    c.line_argb(20, 338, 206, 338, 1.0, HAIRLINE_ARGB);
     let Some(wgt) = active_idx.and_then(|i| WIDGETS.get(i)) else {
         return;
     };
     let x = 20;
     let w = 186;
-    let y = 310;
+    let y = 350;
     c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
     c.text(&wgt.label.to_ascii_uppercase(), [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
-    c.text(wgt.help, [x, y + 24, w, 168], 11, 400, SUBTEXT, DT_WORDBREAK);
+    c.text(wgt.help, [x, y + 24, w, 128], 11, 400, SUBTEXT, DT_WORDBREAK);
 
     // Compact live metadata readout at the bottom of the left rail.
     let (k, v, col) = match wgt.what {
@@ -1857,6 +1879,38 @@ fn draw_settings(c: &Canvas, s: &State) {
                 c.text("Enabled automatically on NVIDIA GPUs. NVIDIA support is still work in progress and may have visual or stability bugs.", [nv_box[0] + 14, nv_box[1] + 29, nv_box[2] - 28, 32], 11, 400, SUBTEXT, DT_WORDBREAK);
             }
         }
+        SettingsSub::Controls => {
+            c.text("KEYBOARD & MOUSE", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text("Played without a controller connected", [560, 62, 556, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+            let keys = [260, 300, 856, 248];
+            c.slate_panel(keys, PANEL_BG_ARGB, HAIRLINE_ARGB);
+            c.fill_rect_argb([keys[0], keys[1], 2, keys[3]], 0xff00_0000 | ACCENT);
+            c.text("THE KEYS", [keys[0] + 16, keys[1] + 12, 300, 16], 10, 700, DIM, LINE);
+            let rows: [(&str, &str); 14] = [
+                ("W A S D", "Move"),
+                ("Mouse", "Look (F2 or ~ locks it; Esc frees it)"),
+                ("Left / right button", "Shoot / aim"),
+                ("Shift", "Sprint"),
+                ("Space", "Jump, climb"),
+                ("F", "Enter or leave a vehicle"),
+                ("R", "Reload, melee"),
+                ("Q", "Cover, handbrake"),
+                ("Ctrl", "Crouch, horn"),
+                ("Tab", "Weapon wheel"),
+                ("E", "Interact"),
+                ("V", "Camera"),
+                ("M  /  Up", "Phone"),
+                ("P  /  Esc", "Pause, map"),
+            ];
+            for (i, (k, v)) in rows.iter().enumerate() {
+                let (col, row) = (i / 7, i % 7);
+                let x = keys[0] + 16 + col as i32 * 420;
+                let y = keys[1] + 40 + row as i32 * 28;
+                c.text(k, [x, y, 150, 24], 12, 700, INK, LINE);
+                c.text(v, [x + 156, y, 250, 24], 12, 400, SUBTEXT, LINE);
+            }
+        }
         SettingsSub::Game => {
             c.text("GAME EXECUTABLE & STARTUP", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
             let found = Path::new(&s.choices.exe).is_file();
@@ -1937,6 +1991,7 @@ fn draw_settings(c: &Canvas, s: &State) {
                     What::SubUpscaling => "6",
                     What::SubEngine => "9",
                     What::SubGame => "6",
+                    What::SubControls => "3",
                     _ => "",
                 };
                 if selected {

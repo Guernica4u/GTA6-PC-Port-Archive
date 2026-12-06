@@ -148,6 +148,13 @@ pub(super) struct Choices {
     pub ultrawide: bool,
     pub series_s: bool,
     pub borderless: bool,
+    /// Keyboard and mouse: GTA V PC-style keys and mouse look on the stand-in
+    /// pad (`VICTORY_KBM_GTA=1`; F2 or `~` locks the mouse to look around).
+    pub kbm: bool,
+    /// Index of [`MOUSE_SENS`] (`VICTORY_MOUSE_SENS`).
+    pub mouse_sens: usize,
+    /// `VICTORY_MOUSE_INVERT_Y=1`.
+    pub invert_y: bool,
     pub ray_tracing: bool,
     pub pc_quality: bool,
     pub fast: bool,
@@ -261,6 +268,19 @@ pub(super) fn logical_cpus() -> usize {
     std::thread::available_parallelism().map_or(16, usize::from)
 }
 
+/// Mouse-look sensitivities offered (`VICTORY_MOUSE_SENS`); 1.0 is the default.
+pub(super) const MOUSE_SENS: [&str; 7] = ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0"];
+/// [`MOUSE_SENS`] as the switches they set.
+const MOUSE_SENS_SETS: [Set; 7] = [
+    &[("VICTORY_MOUSE_SENS", "0.5")],
+    &[("VICTORY_MOUSE_SENS", "0.75")],
+    &[("VICTORY_MOUSE_SENS", "1.0")],
+    &[("VICTORY_MOUSE_SENS", "1.25")],
+    &[("VICTORY_MOUSE_SENS", "1.5")],
+    &[("VICTORY_MOUSE_SENS", "2.0")],
+    &[("VICTORY_MOUSE_SENS", "3.0")],
+];
+
 /// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on `logical` CPUs.
 pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
     let n = logical.max(2);
@@ -293,6 +313,9 @@ impl Default for Choices {
             ultrawide: false,
             series_s: false,
             borderless: false,
+            kbm: true,
+            mouse_sens: 2,
+            invert_y: false,
             ray_tracing: false,
             pc_quality: true,
             fast: true,
@@ -439,6 +462,11 @@ impl Choices {
         c.ultrawide = on("ultrawide", c.ultrawide);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
+        c.kbm = on("kbm", c.kbm);
+        c.invert_y = on("invert_y", c.invert_y);
+        if let Some(pos) = own.get("mouse_sens").and_then(|v| MOUSE_SENS.iter().position(|s| s == v)) {
+            c.mouse_sens = pos;
+        }
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.pc_quality = on("pc_quality", c.pc_quality);
         c.fast = on("fast", c.fast);
@@ -541,6 +569,9 @@ impl Choices {
             ("ultrawide", bit(self.ultrawide)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
+            ("kbm", bit(self.kbm)),
+            ("mouse_sens", MOUSE_SENS[self.mouse_sens.min(MOUSE_SENS.len() - 1)]),
+            ("invert_y", bit(self.invert_y)),
             ("ray_tracing", bit(self.ray_tracing)),
             ("pc_quality", bit(self.pc_quality)),
             ("fast", bit(self.fast)),
@@ -596,6 +627,15 @@ impl Choices {
         }
         if self.borderless {
             put(BORDERLESS);
+        }
+        // Keyboard and mouse (`gameinput.rs`): its keys and mouse look on the
+        // stand-in pad, used while no controller is connected.
+        if self.kbm {
+            put(&[("VICTORY_KBM_GTA", "1")]);
+            put(MOUSE_SENS_SETS[self.mouse_sens.min(MOUSE_SENS_SETS.len() - 1)]);
+            if self.invert_y {
+                put(&[("VICTORY_MOUSE_INVERT_Y", "1")]);
+            }
         }
         if self.skip_intro {
             put(SKIP_INTRO);
@@ -758,6 +798,9 @@ mod tests {
             ultrawide: true,
             series_s: true,
             borderless: true,
+            kbm: false,
+            mouse_sens: 4,
+            invert_y: true,
             ray_tracing: true,
             pc_quality: false,
             fast: false,
