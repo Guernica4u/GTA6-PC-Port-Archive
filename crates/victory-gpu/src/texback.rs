@@ -124,6 +124,28 @@ fn recycle(size: u64, buffer: ID3D12Resource) {
 
 static WAITING: Mutex<Vec<Back>> = Mutex::new(Vec::new());
 static WAITS: AtomicBool = AtomicBool::new(false);
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static UNTILED: AtomicU64 = AtomicU64::new(0);
+static DIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LINEAR_TEXBACK"))
+}
+
+pub(crate) fn direct_line(frames: f64) {
+    if direct_enabled() {
+        let [copies, bytes] = DIRECT
+            .each_ref()
+            .map(|n| n.swap(0, Ordering::Relaxed) as f64);
+        tracing::info!(
+            target: "stats",
+            copies = crate::two(copies / frames),
+            mb = crate::two(bytes / 1048576.0 / frames),
+            "linear_texback"
+        );
+    }
+}
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket {
@@ -295,6 +317,86 @@ impl Back {
     fn key(&self) -> (usize, usize, usize) {
         (self.ticket.owner, self.ticket.at, self.ticket.end)
     }
+
+    /// The bytes of a single tightly packed linear subresource in our buffer.
+    /// The title's trailing allocation padding stays untouched.
+    fn linear_span(&self) -> Option<(usize, usize)> {
+        use victory_formats::texture::{Dimension, Swizzle};
+
+        let [mip] = self.layout.mips.as_slice() else {
+            return None;
+        };
+        let [footprint] = self.footprints.as_slice() else {
+            return None;
+        };
+        let [rows] = self.rows.as_slice() else {
+            return None;
+        };
+        let format = footprint.Footprint;
+        let desc = self.layout.desc;
+        let row_bytes = u64::from(mip.width).checked_mul(u64::from(desc.element_bytes))?;
+        if desc.dimension != Dimension::Tex2d
+            || desc.swizzle != Swizzle::LINEAR
+            || desc.samples != 1
+            || desc.block != 1
+            || self.layout.slices != 1
+            || self.mips != 1
+            || mip.offset != 0
+            || mip.depth != 1
+            || format.Depth != 1
+            || mip.width != format.Width
+            || mip.height != format.Height
+            || mip.width != mip.pitch
+            || mip.height != *rows
+            || row_bytes != u64::from(format.RowPitch)
+        {
+            return None;
+        }
+        let bytes = row_bytes.checked_mul(u64::from(*rows))?;
+        let title_size = self.ticket.end.checked_sub(self.ticket.at)?;
+        if bytes == 0
+            || bytes > self.layout.size
+            || bytes > title_size as u64
+            || footprint.Offset.checked_add(bytes)? > self.size
+        {
+            return None;
+        }
+        Some((
+            usize::try_from(footprint.Offset).ok()?,
+            usize::try_from(bytes).ok()?,
+        ))
+    }
+
+    /// Copies the linear span while the ticket is locked and the GPU work has landed.
+    fn copy_linear(&self) -> Option<usize> {
+        let (from, len) = self.linear_span()?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the GPU has completed this readback. The span was checked
+        // against the mapped buffer and title allocation by linear_span.
+        unsafe {
+            self.buffer.Map(0, None, Some(&mut data)).ok()?;
+            let src = data.cast::<u8>().wrapping_add(from);
+            let copied = !data.is_null() && !crate::um::touches_card(src as usize, len);
+            if copied {
+                crate::host::copy_mapped(self.ticket.at as *mut u8, src, len, true);
+            }
+            self.buffer.Unmap(0, None);
+            copied.then_some(len)
+        }
+    }
+
+    fn note_landing(&self, size: usize) {
+        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+        if copied == 1 || copied.is_multiple_of(128) {
+            tracing::info!(
+                copied,
+                bytes = size,
+                swizzle = self.layout.desc.swizzle.0,
+                not_tiled = UNTILED.load(Ordering::Relaxed),
+                "texture readback landed"
+            );
+        }
+    }
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -330,10 +432,8 @@ pub(crate) fn flush() {
 }
 
 fn put(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _busy = back.ticket.busy.lock().unwrap_or_else(|e| e.into_inner());
-    static UNTILED: AtomicU64 = AtomicU64::new(0);
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -347,6 +447,18 @@ fn put(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let key = back.key();
+    if direct_enabled()
+        && let Some(len) = back.copy_linear()
+    {
+        // Any earlier tiled snapshot for this allocation precedes the write.
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(older, _)| *older != key);
+        DIRECT[0].fetch_add(1, Ordering::Relaxed);
+        DIRECT[1].fetch_add(len as u64, Ordering::Relaxed);
+        back.note_landing(len);
+        return;
+    }
     let kept = {
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         kept.iter()
@@ -413,16 +525,7 @@ fn put(back: &Back) {
             .unwrap_or_else(|e| e.into_inner())
             .push((key, tiled));
     }
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(
-            copied,
-            bytes = size,
-            swizzle = back.layout.desc.swizzle.0,
-            not_tiled = UNTILED.load(Ordering::Relaxed),
-            "texture readback landed"
-        );
-    }
+    back.note_landing(size);
 }
 
 #[cfg(test)]
@@ -432,6 +535,93 @@ mod tests {
     #[test]
     fn the_phone_photo_target_is_copied_back() {
         assert!(kinds().contains(&(960, 536, 28)));
+    }
+
+    #[test]
+    fn tight_readback_preserves_the_title_payload_and_padding() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 4;
+        const PITCH: u32 = WIDTH * 4;
+        const BYTES: usize = (PITCH * HEIGHT) as usize;
+        const OFFSET: u64 = 512;
+        const START: usize = 37;
+        const END: usize = START + BYTES + 29;
+        const PAD: u8 = 0xa5;
+
+        let host = crate::host::host().expect("a D3D12 device");
+        let (upload, mapped) = host.upload_buffer(BYTES as u64).expect("an upload buffer");
+        let pattern: Vec<_> = (0..BYTES)
+            .map(|i| (i * 13 + i / PITCH as usize) as u8)
+            .collect();
+        // SAFETY: the buffer is mapped and has BYTES writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped, BYTES) };
+        let size = OFFSET + BYTES as u64;
+        let buffer = host.read_back_buffer(size).expect("a readback buffer");
+        let list = host.new_list().expect("an open command list");
+        // SAFETY: the two buffers cover these ranges and support the copy states.
+        unsafe {
+            list.list
+                .CopyBufferRegion(&buffer, OFFSET, &upload, 0, BYTES as u64)
+        };
+        list.close();
+        host.execute(&[&list]);
+
+        let mut target = vec![PAD; END];
+        let base = target.as_mut_ptr() as usize;
+        let mut back = Back {
+            buffer,
+            size,
+            footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: OFFSET,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: WIDTH,
+                    Height: HEIGHT,
+                    Depth: 1,
+                    RowPitch: PITCH,
+                },
+            }],
+            rows: vec![HEIGHT],
+            mips: 1,
+            layout: Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: WIDTH,
+                height: HEIGHT,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("a tightly packed linear layout"),
+            ticket: track(95, base + START, base + END),
+        };
+
+        assert_eq!(back.linear_span(), Some((OFFSET as usize, BYTES)));
+        back.footprints[0].Footprint.RowPitch = PITCH * 2;
+        assert_eq!(back.linear_span(), None);
+        back.footprints[0].Footprint.RowPitch = PITCH;
+        back.size -= 1;
+        assert_eq!(back.linear_span(), None);
+        back.size = size;
+        back.layout.desc.swizzle = Swizzle(2);
+        assert_eq!(back.linear_span(), None);
+        back.layout.desc.swizzle = Swizzle::LINEAR;
+
+        let before = DIRECT[0].load(Ordering::Relaxed);
+        put(&back);
+        assert_eq!(
+            DIRECT[0].load(Ordering::Relaxed) - before,
+            u64::from(direct_enabled())
+        );
+        assert_eq!(&target[START..START + BYTES], pattern.as_slice());
+        assert_eq!(&target[..START], &[PAD; START]);
+        assert_eq!(&target[START + BYTES..END], &[PAD; 29]);
+        released(back.ticket.owner);
     }
 
     #[test]
