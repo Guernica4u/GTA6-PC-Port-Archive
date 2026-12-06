@@ -2178,6 +2178,10 @@ pub fn handle_window_message(
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
     }
+    // The menus' items (`crate::menupointer`, `LARP_MENU_POINTER`): hover,
+    // clicks and wheel while a menu with the cursor actions is on and the
+    // mouse is let go (not on the world map, not with the `F10` menu).
+    crate::menupointer::on_message(hwnd, message, wparam, lparam);
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
     // when the 8 ms poll recently confirmed the map is closed.
@@ -2885,6 +2889,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (map.x, X),
         (map.left_shoulder, LEFT_SHOULDER),
         (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    // The menus' clicks (`crate::menupointer`): short presses of A, B and the D-pad.
+    let menu = crate::menupointer::pad();
+    for (pressed, bit) in [
+        (menu.a, A),
+        (menu.b, B),
+        (menu.up, UP),
+        (menu.down, DOWN),
+        (menu.left, LEFT),
+        (menu.right, RIGHT),
     ] {
         if pressed {
             buttons |= bit;

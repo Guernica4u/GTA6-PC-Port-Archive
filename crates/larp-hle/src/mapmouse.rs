@@ -10,14 +10,27 @@
 //! While the map is open the mouse is let go (`gameinput::mouse` releases
 //! its capture and takes it back when the map closes) and:
 //! - the map's own cursor follows the Windows cursor;
-//! - a left click (no drag) presses A: a waypoint where the cursor is, or
-//!   the blip under it;
+//! - a left click (no drag) sets the destination where the cursor is: the
+//!   map cursor's own message handler (`uiMapCursorBehavior` slot 21,
+//!   `0x23236e0`) gets the message the pad's A gives it
+//!   (`rage__fwuiInputMessageMapAddWaypoint`, type `0x2a53e80`), on the map's
+//!   thread, right after the cursor is put where the click was; its branch
+//!   asks `0x2324150` (cursor `+0x140` on the map) and sets the request byte
+//!   `+0xb1` that the map's update (`0x2325160`) turns into the waypoint;
 //! - left or middle drag pans the map 1:1 under the cursor
 //!   (`LARP_MAP_DRAG_SENS`, default 2.5; `LARP_MAP_DRAG_INVERT=1`);
 //! - the wheel zooms around the cursor (`LARP_MAP_WHEEL_INVERT=1` turns
 //!   it around); in an interior, wheel down leaves the interior view;
-//! - a middle click presses X, a right click B (back), the side buttons LB
-//!   and RB.
+//! - a middle click: the same handler with `MapAddPlayerMarker` (type
+//!   `0x2a53ee0`, what the pad's X gives; its own conditions: `+0x155`);
+//! - the right click is not ours: it is the mouse source of the action
+//!   `INPUT_MAP_MENU_CANCEL` in the key table (back / exit, as Esc); the side
+//!   buttons are nothing here (the tabs are `crate::menupointer`'s);
+//! - on the map screen's tab bar or side bar (`crate::menupointer::map_ui_at`)
+//!   no click, drag or zoom.
+//! With the keys by action (`LARP_NATIVE_KEYMAP=1`) no pad is pressed;
+//! otherwise (the default) the clicks keep their pad pulses (A/B/X/LB/RB/LT/RT)
+//! as before; `LARP_MAP_MOUSE_PAD=1`/`0` picks either way.
 //!
 //! Hooks: `MapInputHandler` update / bind / unbind / destructor (which
 //! handler is live), the call that fetches the handler's `MapCam` (where the
@@ -82,6 +95,29 @@ const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// The map cursor's message handler (vtable slot 21) and the waypoint
+/// request it calls, with their first bytes in build 1.0.2.1; the type-id
+/// getters of `MapAddWaypoint` / `MapAddPlayerMarker` and the ids they read
+/// (joaat of the class names, initialized data).
+const MAP_CURSOR_HANDLER: usize = 0x0232_36e0;
+const MAP_CURSOR_HANDLER_PROLOGUE: [u8; 17] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xd0, 0x00, 0x00, 0x00,
+];
+const MAP_WAYPOINT_REQUEST: usize = 0x0232_4150;
+const MAP_WAYPOINT_REQUEST_PROLOGUE: [u8; 21] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x40, 0xc5, 0xfb, 0x10, 0xb1, 0x40, 0x01,
+    0x00, 0x00,
+];
+const WAYPOINT_TYPE_READ: usize = 0x02a5_3e80;
+const WAYPOINT_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x9a, 0x57, 0xf1, 0x03, 0x89, 0x01, 0xc3];
+const WAYPOINT_TYPE_ID: usize = 0x0696_9620;
+const WAYPOINT_TYPE_VALUE: u32 = 0x059a_633a;
+const MARKER_TYPE_READ: usize = 0x02a5_3ee0;
+const MARKER_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x7a, 0x57, 0xf1, 0x03, 0x89, 0x01, 0xc3];
+const MARKER_TYPE_ID: usize = 0x0696_9660;
+const MARKER_TYPE_VALUE: u32 = 0x990a_4041;
+/// `uiMapCursorBehavior`'s size (its factory `0x23228d0` allocates 0x170).
+const MAP_CURSOR_BYTES: usize = 0x170;
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
@@ -99,6 +135,15 @@ fn var_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
+/// The pad pulses of the clicks (A/B/X/LB/RB/LT/RT), as before this change,
+/// unless the keys go by action (`LARP_NATIVE_KEYMAP=1`): then the clicks go
+/// to the map cursor's own handler and no pad is pressed. `LARP_MAP_MOUSE_PAD`
+/// = `1` / `0` sets it either way.
+static PAD_PULSES: LazyLock<bool> = LazyLock::new(|| match std::env::var("LARP_MAP_MOUSE_PAD").as_deref().map(str::trim) {
+    Ok("1") => true,
+    Ok("0") => false,
+    _ => !crate::keymap::requested(),
+});
 static ON: LazyLock<bool> =
     LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
@@ -121,6 +166,11 @@ static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
+/// The handler, the request and both type getters have build 1.0.2.1's bytes.
+static NATIVE_OK: AtomicBool = AtomicBool::new(false);
+/// Pad presses this module put in (only with `LARP_MAP_MOUSE_PAD=1`).
+static PAD_PRESSES_SENT: AtomicU64 = AtomicU64::new(0);
+static NATIVE_MESSAGES: AtomicU64 = AtomicU64::new(0);
 static LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
@@ -133,6 +183,18 @@ static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
+
+/// A message for the map cursor's handler, asked for by a click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapAsk {
+    /// `MapAddWaypoint` (left click).
+    Waypoint,
+    /// `MapAddPlayerMarker` (middle click).
+    Marker,
+}
+
+/// Clicks waiting for the map's thread: what, and where (share of the window).
+static ASKS: Mutex<Vec<(MapAsk, [f32; 2])>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// Calls of the `MapCam` getter under way on this thread: their real return.
@@ -538,8 +600,123 @@ unsafe fn after_pan_or_zoom(base: usize, map_cam: u64, handler: u64) {
     }
 }
 
-fn take_map_inputs() -> (Option<DragStep>, i32) {
-    (lock(&DRAG_STEP).take(), WHEEL_DELTA.swap(0, Ordering::AcqRel))
+fn take_map_inputs() -> (Option<DragStep>, i32, Vec<(MapAsk, [f32; 2])>) {
+    (lock(&DRAG_STEP).take(), WHEEL_DELTA.swap(0, Ordering::AcqRel), std::mem::take(&mut *lock(&ASKS)))
+}
+
+/// The message handed to the map cursor's handler: `vt[1](msg, &type)` gives
+/// its type (what the handler compares with each getter), `vt[0](msg,
+/// &type)` says whether it is of that type; nothing else is asked of it on
+/// the waypoint and marker branches.
+#[repr(C)]
+struct MapMessage {
+    vtable: *const usize,
+    kind: u32,
+}
+
+unsafe extern "C" fn map_message_is(this: *const MapMessage, type_id: *const u32) -> u8 {
+    // SAFETY: called by the title's handler with our message and a type id.
+    unsafe { u8::from(!type_id.is_null() && *type_id == (*this).kind) }
+}
+
+unsafe extern "C" fn map_message_type(this: *const MapMessage, out: *mut u32) {
+    if !out.is_null() {
+        // SAFETY: the handler's out parameter (a u32 on its stack).
+        unsafe { *out = (*this).kind };
+    }
+}
+
+unsafe extern "C" fn map_message_none() -> u64 {
+    0
+}
+
+static MAP_MESSAGE_VTABLE: LazyLock<[usize; 8]> = LazyLock::new(|| {
+    let none = map_message_none as *const () as usize;
+    [map_message_is as *const () as usize, map_message_type as *const () as usize, none, none, none, none, none, none]
+});
+
+/// `[at, at + len)` is committed, readable memory (VirtualQuery).
+fn readable(at: u64, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualQuery,
+    };
+    if !ptr_ok(at) {
+        return false;
+    }
+    // SAFETY: a plain query of our own process' memory map.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && info.Protect & PAGE_READWRITE != 0
+        && at + len as u64 <= info.BaseAddress as u64 + info.RegionSize as u64
+}
+
+/// Hands `ask` to the live map cursor's own handler (slot 21, `0x23236e0`),
+/// after putting the map's cursor where the click was. The map's thread
+/// (inside its update), the handler validated this frame (class by vtable,
+/// bound, its 0x170 bytes readable and writable).
+///
+/// # Safety
+/// `handler` is the live `uiMapCursorBehavior` of this frame, every call's
+/// bytes matched at install.
+unsafe fn hand_map_message(base: usize, handler: u64, ask: MapAsk, norm: [f32; 2]) {
+    if !NATIVE_OK.load(Ordering::Relaxed) || !HELPERS_OK.load(Ordering::Relaxed) || !readable(handler, MAP_CURSOR_BYTES) {
+        tracing::warn!(?ask, "mouse and keyboard: map: click not handed (the handler or its calls are not build 1.0.2.1's)");
+        return;
+    }
+    type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
+    type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
+    type TypeFn = unsafe extern "C" fn(*mut u32);
+    type HandleFn = unsafe extern "C" fn(u64, *const MapMessage) -> u32;
+    // SAFETY: the caller's promise; prologues matched at install.
+    unsafe {
+        CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
+        CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+        ensure_map_cursor_ready(base, handler);
+        let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
+        let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
+        set_norm(handler, &norm);
+        set_active(handler, 1);
+        let getter = match ask {
+            MapAsk::Waypoint => WAYPOINT_TYPE_READ,
+            MapAsk::Marker => MARKER_TYPE_READ,
+        };
+        let mut kind = 0u32;
+        std::mem::transmute::<usize, TypeFn>(base + getter)(&mut kind);
+        let msg = MapMessage {
+            vtable: MAP_MESSAGE_VTABLE.as_ptr(),
+            kind,
+        };
+        let marker_ready = ((handler + 0x155) as *const u8).read();
+        let result = std::mem::transmute::<usize, HandleFn>(base + MAP_CURSOR_HANDLER)(handler, &msg);
+        let on_target = ((handler + 0xb0) as *const u8).read();
+        let waypoint_asked = ((handler + 0xb1) as *const u8).read();
+        let marker_asked = ((handler + 0xb2) as *const u8).read();
+        let n = NATIVE_MESSAGES.fetch_add(1, Ordering::Relaxed);
+        if n < 40 {
+            tracing::info!(
+                ?ask,
+                message = match ask {
+                    MapAsk::Waypoint => "rage__fwuiInputMessageMapAddWaypoint",
+                    MapAsk::Marker => "rage__fwuiInputMessageMapAddPlayerMarker",
+                },
+                kind = format_args!("{kind:#010x}"),
+                handler = format_args!("{handler:#x}"),
+                result,
+                cursor_on_map_point = on_target,
+                waypoint_request_b1 = waypoint_asked,
+                marker_request_b2 = marker_asked,
+                marker_ready_155 = marker_ready,
+                nx = norm[0],
+                ny = norm[1],
+                pad_presses_from_us = PAD_PRESSES_SENT.load(Ordering::Relaxed),
+                "mouse and keyboard: map: click handed to the map cursor's own handler (0x23236e0, slot 21) as the pad's message; no pad pressed"
+            );
+        }
+    }
 }
 
 /// The map's `MapCam` getter returned (on the title's map thread): put the
@@ -572,9 +749,9 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     if unsafe { ((rax + 0x450) as *const u32).read_unaligned() } != 0 {
         return;
     }
-    let (drag_step, wheel_delta) = take_map_inputs();
+    let (drag_step, wheel_delta, asks) = take_map_inputs();
     let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
-    if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
+    if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 && asks.is_empty() {
         return;
     }
 
@@ -657,6 +834,11 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         }
                     }
                 }
+            }
+
+            // The clicks: the pad's messages to the map cursor's own handler.
+            for (ask, norm) in asks {
+                hand_map_message(base, handler, ask, norm);
             }
         }
     });
@@ -801,6 +983,24 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     }
 }
 
+/// The mouse (share of the client area) is on the map screen's tab bar or
+/// side bar (`crate::menupointer::map_ui_at`): logged the first times.
+fn on_map_ui(norm: [f32; 2], what: &str) -> bool {
+    if !crate::menupointer::map_ui_at(norm) {
+        return false;
+    }
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+        tracing::info!(
+            what,
+            nx = norm[0],
+            ny = norm[1],
+            "mouse and keyboard: map: on the tab bar or side bar: left to the menu pointer (no click, drag or zoom on the map)"
+        );
+    }
+    true
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if BASE.load(Ordering::Relaxed) == 0 {
@@ -831,6 +1031,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            // On the map's tab bar or side bar the press is `crate::menupointer`'s:
+            // no click (A on release) and no drag start here.
+            if on_map_ui(norm, "press") {
+                return;
+            }
             let held = Some(Held {
                 origin: (x, y),
                 last: (x, y),
@@ -850,7 +1055,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             if let Some(held) = ui.lmb.take()
                 && !held.dragged
             {
-                ui.push(Press::A, now);
+                if *PAD_PULSES {
+                    ui.push(Press::A, now);
+                } else {
+                    ask(MapAsk::Waypoint, held.last_norm);
+                }
             }
         }
         wm::WM_MBUTTONUP => {
@@ -858,16 +1067,22 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             if let Some(held) = ui.mmb.take()
                 && !held.dragged
             {
-                ui.push(Press::X, now);
+                if *PAD_PULSES {
+                    ui.push(Press::X, now);
+                } else {
+                    ask(MapAsk::Marker, held.last_norm);
+                }
             }
         }
+        // The right click is the key table's (`INPUT_MAP_MENU_CANCEL` =
+        // `MOUSE_RIGHT`, the device's mouse): only the old pad pulse here.
         wm::WM_RBUTTONDOWN => {
-            if !ui.swallow_rmb {
+            if *PAD_PULSES && !ui.swallow_rmb {
                 ui.push(Press::B, now);
             }
         }
         wm::WM_RBUTTONUP => ui.swallow_rmb = false,
-        wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
+        wm::WM_XBUTTONDOWN if *PAD_PULSES => match (wparam >> 16) & 0xffff {
             1 => ui.push(Press::LeftShoulder, now),
             2 => ui.push(Press::RightShoulder, now),
             _ => {}
@@ -875,15 +1090,27 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
             let delta = if *WHEEL_INVERT { -delta } else { delta };
+            // Over the map's tab bar or side bar the wheel is `crate::menupointer`'s (no zoom).
+            if on_map_ui(cursor_norm(), "wheel") {
+                return;
+            }
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             if ZOOM_OK.load(Ordering::Relaxed) {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if delta != 0 {
-                // No zoom call: the triggers zoom, one notch a press.
+            } else if delta != 0 && *PAD_PULSES {
+                // No zoom call: the triggers zoom, one notch a press (old pulses only).
                 ui.push(if delta > 0 { Press::RightTrigger } else { Press::LeftTrigger }, now);
             }
         }
         _ => {}
+    }
+}
+
+/// A click for the map's thread (the next `MapCam` fetch of its update).
+fn ask(what: MapAsk, norm: [f32; 2]) {
+    let mut asks = lock(&ASKS);
+    if asks.len() < 8 {
+        asks.push((what, norm));
     }
 }
 
@@ -895,12 +1122,14 @@ pub(crate) fn on_focus_lost() {
     ui.on_map = on_map;
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
+    lock(&ASKS).clear();
 }
 
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if BASE.load(Ordering::Relaxed) == 0 {
+    // No pad presses unless the old pulses are asked for (to compare).
+    if BASE.load(Ordering::Relaxed) == 0 || !*PAD_PULSES {
         return pad;
     }
     let mut ui = lock(&UI);
@@ -923,6 +1152,9 @@ pub(crate) fn pad() -> MapPad {
             Press::LeftTrigger => pad.left_trigger = true,
             Press::RightTrigger => pad.right_trigger = true,
         }
+    }
+    if pad != MapPad::default() {
+        PAD_PRESSES_SENT.fetch_add(1, Ordering::Relaxed);
     }
     pad
 }
@@ -1002,6 +1234,16 @@ pub unsafe fn install(base: usize) {
         && bytes_match(base, MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
         && bytes_match(base, MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
     HELPERS_OK.store(helpers_ok, Ordering::Release);
+    let native_ok = bytes_match(base, MAP_CURSOR_HANDLER, &MAP_CURSOR_HANDLER_PROLOGUE)
+        && bytes_match(base, MAP_WAYPOINT_REQUEST, &MAP_WAYPOINT_REQUEST_PROLOGUE)
+        && bytes_match(base, WAYPOINT_TYPE_READ, &WAYPOINT_TYPE_READ_CODE)
+        && bytes_match(base, MARKER_TYPE_READ, &MARKER_TYPE_READ_CODE)
+        && bytes_match(base, WAYPOINT_TYPE_ID, &WAYPOINT_TYPE_VALUE.to_le_bytes())
+        && bytes_match(base, MARKER_TYPE_ID, &MARKER_TYPE_VALUE.to_le_bytes())
+        // SAFETY: inside the image (`MAP_INPUT_HANDLER_VTABLE` slot 21).
+        && MAP_INPUT_HANDLER_VTABLE + 22 * 8 <= image_size(base)
+        && unsafe { ((base + MAP_INPUT_HANDLER_VTABLE + 21 * 8) as *const usize).read_unaligned() } == base + MAP_CURSOR_HANDLER;
+    NATIVE_OK.store(native_ok, Ordering::Release);
     let cursor_kept = helpers_ok
         // SAFETY: the caller's promise; `redirect_call` checks the call's target.
         && match unsafe {
@@ -1018,9 +1260,11 @@ pub unsafe fn install(base: usize) {
         zoom_ok,
         raycast_ok,
         helpers_ok,
+        native_clicks = native_ok,
+        pad_pulses = *PAD_PULSES,
         cursor_kept,
         drag_sens = *DRAG_SENS,
-        "mouse and keyboard: map mouse hooks installed (click = A, drag pans, wheel zooms, right click = B)"
+        "mouse and keyboard: map mouse hooks installed (drag pans, wheel zooms; with pad_pulses the clicks press A/X/B as before, without them click = MapAddWaypoint and middle = MapAddPlayerMarker to the map cursor's own handler 0x23236e0, right click = the key table's INPUT_MAP_MENU_CANCEL)"
     );
 }
 

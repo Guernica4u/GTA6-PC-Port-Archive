@@ -710,6 +710,9 @@ pub(crate) fn tracking() -> bool {
 /// click on the let-go mouse is the cursor's, not a "capture the mouse"
 /// click (`gameinput::mouse`).
 pub(crate) fn wants_clicks() -> bool {
+    if crate::menupointer::wants_clicks() {
+        return true;
+    }
     if crate::menumappings::wants_clicks() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {

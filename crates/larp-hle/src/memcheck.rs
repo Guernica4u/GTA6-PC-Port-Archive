@@ -14,7 +14,7 @@
 //! What is kept, and the same guarantees as before:
 //! - A region is what `VirtualQuery` answered: `[BaseAddress, BaseAddress +
 //!   RegionSize)`, its protection and its type. Only committed regions
-//!   are kept, for [`TTL_MS`] (200 ms;
+//!   are kept, for [`TTL_MS`] (200 ms, as `crate::menupointer` did;
 //!   `LARP_MEMCHECK_TTL_MS`, `0` = no cache: a query per check, the old
 //!   behaviour), at most [`MOST_REGIONS`], shared by every thread.
 //! - Nothing is read outside a committed, readable region, and never a
@@ -342,12 +342,13 @@ fn guarded_copy(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub enum Hook {
     PromptIcons = 0,
     MouseLook = 1,
-    LastInput = 2,
-    MouseSens = 3,
+    MenuPointer = 2,
+    LastInput = 3,
+    MouseSens = 4,
 }
 
-const HOOKS: usize = 4;
-const HOOK_NAMES: [&str; HOOKS] = ["prompticons", "mouselook", "lastinput", "mousesens"];
+const HOOKS: usize = 5;
+const HOOK_NAMES: [&str; HOOKS] = ["prompticons", "mouselook", "menupointer", "lastinput", "mousesens"];
 static HOOK_NS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 static HOOK_CALLS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 const SUMMARY_EVERY_US: u64 = 5_000_000;
