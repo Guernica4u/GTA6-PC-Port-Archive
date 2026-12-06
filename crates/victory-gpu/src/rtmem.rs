@@ -15,14 +15,22 @@
 //!
 //! Ported from larp (`crates/larp-gpu/src/rt.rs` `block`, `freed`, `range_at`, and
 //! `crates/larp-gpu/src/bvh.rs` `handed_out`, `in_arena`; gamingwithhomie/larp,
-//! GPL-3.0-or-later). Not ported yet: larp's reserved (sparse) blocks, which map memory
-//! only where structures lie; a block here is committed whole.
+//! GPL-3.0-or-later). A block is a reserved buffer where the card has tiled resources
+//! (`crate::sparse`): each structure holds a span of its bytes, so card memory is mapped
+//! only where structures lie; else, or with `VICTORY_HW_RT_WHOLE=1`, it is made whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use std::sync::Arc;
+
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, ID3D12Resource};
+
+use crate::sparse::Sparse;
+
+/// A reserved block's chunk: 64 KiB, D3D12's tile (larp's `BLOCK_CHUNK`).
+const BLOCK_CHUNK: u64 = 64 << 10;
 
 /// Whether the title's structure memory is to be host buffers: hardware ray tracing
 /// asked for, and `VICTORY_HW_RT_MEM` not `0`.
@@ -65,6 +73,8 @@ static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// A block of the title's structure memory that is a host buffer.
 struct Block {
     resource: ID3D12Resource,
+    /// The reserved buffer it is (`crate::sparse`); `None` for a block made whole.
+    sparse: Option<Arc<Sparse>>,
     /// The size the title asked for.
     len: u64,
 }
@@ -121,13 +131,22 @@ fn meets_process_memory(at: u64, len: u64) -> bool {
 
 /// A host buffer of `size` bytes in the structures' state whose card range is no
 /// process address ([`meets_process_memory`]); one that is, is kept aside until another
-/// is made, then released, so that the next is not the same range again.
-fn structure_buffer(size: u64) -> Option<ID3D12Resource> {
+/// is made, then released, so that the next is not the same range again. A reserved buffer
+/// (`crate::sparse`, mapped chunk by chunk where structures lie) where the card can, else one
+/// made whole.
+#[allow(clippy::type_complexity)]
+fn structure_buffer(size: u64) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     let mut aside = Vec::new();
     loop {
-        let made = crate::hwrt::structure_block_buffer(size)?;
+        let made = match Sparse::new(size, BLOCK_CHUNK, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) {
+            Some(s) => (s.resource().clone(), Some(s)),
+            None => {
+                crate::sparse::whole();
+                (crate::hwrt::structure_block_buffer(size)?, None)
+            }
+        };
         // SAFETY: a live buffer.
-        let (gpu, width) = unsafe { (made.GetGPUVirtualAddress(), made.GetDesc().Width) };
+        let (gpu, width) = unsafe { (made.0.GetGPUVirtualAddress(), made.0.GetDesc().Width) };
         if !meets_process_memory(gpu, width) {
             return Some(made);
         }
@@ -153,7 +172,7 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if !hooked() || !crate::hwrt::active() {
         return title(size);
     }
-    let Some(resource) = structure_buffer(size) else {
+    let Some((resource, sparse)) = structure_buffer(size) else {
         C[C_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -171,7 +190,7 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { resource.GetGPUVirtualAddress() };
-    blocks().by_gpu.insert(gpu, Block { resource, len: size });
+    blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size });
     C[C_MADE].fetch_add(1, Ordering::Relaxed);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of structure memory made");
     gpu
@@ -209,6 +228,9 @@ pub fn freed(at: u64) -> bool {
     if let Some(block) = block {
         crate::hwrt::structures_ended(at, block.len);
         C[C_RELEASED].fetch_add(1, Ordering::Relaxed);
+        // (a reserved block maps its mapped chunks to NULL and goes at the next
+        // submission once no structure's span holds it: `crate::sparse`)
+        drop(block.sparse);
         crate::host::retire_resource(block.resource);
         return false;
     }
@@ -230,9 +252,10 @@ pub fn freed(at: u64) -> bool {
 /// The block a structure the title allocated at `dest` lies in, and the size of the range
 /// the title gave it: the arena's size entry for an address in the arena's block (0 for one
 /// it did not hand out), the block's size for a block's own address, else 0. `None`: in no
-/// block of ours. Calls the arena's entries, which take a lock of the title's: call it with
-/// no lock of the layer held.
-pub(crate) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64)> {
+/// block of ours. With a reserved block's buffer, and `dest`'s offset in it. Calls the arena's
+/// entries, which take a lock of the title's: call it with no lock of the layer held.
+#[allow(clippy::type_complexity)]
+pub(crate) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
     if !hooked() {
         return None;
     }
@@ -250,7 +273,7 @@ pub(crate) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64)> {
     } else {
         0
     };
-    Some((block.resource.clone(), range))
+    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
 }
 
 /// Reads a `u64` of title memory at `at`; None if it is not readable.

@@ -6646,6 +6646,9 @@ impl Host {
             }
             return;
         }
+        // The mappings of reserved buffers' chunks ahead of the lists that use them
+        // (`crate::sparse`: the title's ray-tracing structure memory).
+        crate::sparse::send(&self.queue);
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
         let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();

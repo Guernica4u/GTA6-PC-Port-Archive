@@ -113,6 +113,7 @@ pub mod shader_cache;
 #[cfg(windows)]
 pub mod hwrt;
 pub mod rtmem;
+mod sparse;
 #[cfg(windows)]
 mod shader_replace;
 #[cfg(windows)]

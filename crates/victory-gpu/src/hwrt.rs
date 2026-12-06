@@ -1079,6 +1079,9 @@ struct HostAs {
     /// and it lives until the title frees its range or block, never let go for
     /// being idle.
     in_block: bool,
+    /// In a reserved block: the span of its bytes, which keeps their chunks mapped
+    /// while it lives (`crate::sparse`).
+    span: Option<crate::sparse::Span>,
     /// TLAS only: structures let go while this TLAS's last build may still name
     /// them. Kept until its next build is recorded, then held by that list until
     /// it has run (so no trace walks into a freed BLAS).
@@ -1164,6 +1167,9 @@ impl Drop for HostAs {
     fn drop(&mut self) {
         // Defer GPU resource release past in-flight submissions.
         retire_resource(self.buffer.clone());
+        if let Some(span) = self.span.take() {
+            crate::host::retire(span);
+        }
     }
 }
 
@@ -1513,6 +1519,7 @@ impl HwRtManager {
             num_descs: 0,
             seen_ms: AtomicU64::new(now_ms()),
             in_block: false,
+            span: None,
             graveyard: Mutex::new(Vec::new()),
         }))
     }
@@ -1611,17 +1618,23 @@ impl HwRtManager {
         // the card by the address the title gave it, so a top level's instances
         // name it as they are. Else a buffer of ours, named through the remap
         // table as before.
-        let placed = crate::rtmem::range_at(console_va).and_then(|(block, range)| {
+        let placed = crate::rtmem::range_at(console_va).and_then(|(block, range, sparse)| {
             if need <= range {
+                // A reserved block's chunks under the structure are mapped before the
+                // list that builds it runs; refused where no memory can be had.
+                let span = match sparse {
+                    Some((s, at)) => Some(s.span(at, need)?),
+                    None => None,
+                };
                 STATS[20].fetch_add(1, Ordering::Relaxed);
-                Some((block, console_va, range))
+                Some((block, console_va, range, span))
             } else {
                 STATS[21].fetch_add(1, Ordering::Relaxed);
                 None
             }
         });
         let in_block = placed.is_some();
-        let (buffer, gpu_va, alloc_size) = match placed {
+        let (buffer, gpu_va, alloc_size, span) = match placed {
             Some(p) => p,
             None => {
                 let buffer = create_default_buffer(
@@ -1633,7 +1646,7 @@ impl HwRtManager {
                 .ok()?;
                 // SAFETY: live resource.
                 let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu_va, alloc_size)
+                (buffer, gpu_va, alloc_size, None)
             }
         };
         let entry = Arc::new(HostAs {
@@ -1648,6 +1661,7 @@ impl HwRtManager {
             num_descs,
             seen_ms: AtomicU64::new(now_ms()),
             in_block,
+            span,
             graveyard: Mutex::new(Vec::new()),
         });
         let replaced = {
@@ -3120,6 +3134,7 @@ impl HwRtManager {
                     in_title_range = STATS[20].load(Ordering::Relaxed),
                     range_too_small = STATS[21].load(Ordering::Relaxed),
                     title_blocks = ?crate::rtmem::counts(),
+                    reserved = ?crate::sparse::counts(),
                     recipes =self.recipes.lock().unwrap_or_else(|e| e.into_inner()).len(),
                     instances = inputs.NumDescs,
                     dest_va = format_args!("{:#x}", b.dest_va),
