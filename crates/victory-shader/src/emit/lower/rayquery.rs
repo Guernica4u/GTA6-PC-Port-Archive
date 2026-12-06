@@ -667,14 +667,15 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 // Main Analysis Entry Point
 // ---------------------------------------------------------------------------
 
-/// Whether traversal loops are lifted at all (`VICTORY_HW_RT_LIFT=0`: the
-/// host structures are still built, the shaders keep their software walk;
-/// for telling a fault in the builds from one in the lifted shaders). Part
-/// of the translation (the shader cache keys on `VICTORY_HW_RT` only, so
-/// clear the cache when switching it).
+/// Whether this generic lifter runs (`VICTORY_HW_RT_LIFT=1`; off by default).
+/// The programs larp's table lists are substituted before lowering, each
+/// checked against its entry (`crate::emit::sites`); this lifter recognises
+/// walks by shape alone, unchecked per program, and is kept for comparison
+/// only. Part of the translation (the shader cache keys on `VICTORY_HW_RT`
+/// only, so clear the cache when switching it).
 fn lift_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_LIFT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "1"))
 }
 
 /// Analyzes `parts` and builds a [`Plan`] lifting every fully-verified BVH

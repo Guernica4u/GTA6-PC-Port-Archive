@@ -43,6 +43,7 @@ mod settings;
 mod wave_plan;
 /// Hardware DXR 1.1 `RayQuery` lifting for BVH traversal loops (`VICTORY_HW_RT=1`).
 mod rayquery;
+mod siteq;
 
 pub use settings::{
     PixelMask, host_max_wave, host_native_fp16, host_nvidia, host_settings, legacy_mul_key,
@@ -508,6 +509,8 @@ struct Lower<'a> {
     tlas_srvs: Vec<(u8, u8, u32)>,
     /// Hardware-RT `RayQuery` lifting plan (empty unless `VICTORY_HW_RT=1`).
     rq: rayquery::Plan,
+    /// The open query of each [`super::sites`] site with a candidate body, by site.
+    ray_queries: HashMap<u32, siteq::OpenQuery>,
     /// The ray query handle of each lifted query.
     rq_handles: HashMap<usize, V>,
     /// The join of each merged query's results.
@@ -1206,6 +1209,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
+            ray_queries: HashMap::new(),
             rq_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
             strides: HashMap::new(),
@@ -2648,6 +2652,10 @@ impl<'a> Lower<'a> {
         }
         if self.rq.attr_loads.contains_key(&(b, i)) {
             return self.emit_rq_attr_load(b, i).map_err(|w| unsupported(offset, w));
+        }
+        // A host ray query in place of a listed structure walk (`super::sites`).
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let name = inst.name();
         self.f16_round = self.round_modes.get(b).and_then(|r| r.get(i).copied()).unwrap_or(None);

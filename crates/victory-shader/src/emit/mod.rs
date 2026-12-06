@@ -117,6 +117,7 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+pub mod sites;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -642,13 +643,29 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     let p = crate::spill::build(&native)?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let built = |p: &ir::Program| -> Result<HostShader, ShaderError> {
+        // Structurisation first: tracing per-lane descriptors needs it (its
+        // failure is reported after the earlier stages').
+        let st = structure::structure(p);
+        let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = io::raise(p, &native)?;
+        let st = st?;
+        emit(&c, &native, p, &st, &io, &res)
+    };
+    // With hardware ray tracing: host ray queries in place of the structure walks of the
+    // programs `sites` lists, every check passed (larp's per-program table); as before if
+    // that form does not translate.
+    if hw_rt() {
+        let digest = blake3::hash(container);
+        let hash = u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+        if let Some(q) = sites::substituted(hash, &native, &p) {
+            match built(&q) {
+                Ok(shader) => return Ok(shader),
+                Err(e) => sites::note(hash, &format!("translated with its walks: {e}")),
+            }
+        }
+    }
+    built(&p)
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
