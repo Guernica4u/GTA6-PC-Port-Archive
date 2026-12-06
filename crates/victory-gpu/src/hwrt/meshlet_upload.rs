@@ -20,6 +20,7 @@ pub(super) fn stats() -> Stats {
 }
 
 pub(super) struct MeshletBlock {
+    id: u64,
     pub buffer: ID3D12Resource,
     pub gpu_va: u64,
     pub charge: u64,
@@ -58,10 +59,11 @@ impl Writer {
             return Err(windows::core::Error::empty());
         }
         let charge = capacity.next_multiple_of(BLOCK);
-        MADE.fetch_add(1, Ordering::Relaxed);
+        let id=MADE.fetch_add(1, Ordering::Relaxed)+1;
+        assert!(id<=u64::MAX>>1,"meshlet block identity exhausted");
         LIVE.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(charge, Ordering::Relaxed);
-        Ok(Self { block: Arc::new(MeshletBlock { buffer, gpu_va, charge }), ptr: ptr as usize, capacity, used: 0 })
+        Ok(Self { block: Arc::new(MeshletBlock { id, buffer, gpu_va, charge }), ptr: ptr as usize, capacity, used: 0 })
     }
 
     fn append(&mut self, bytes: &[u8], width: u64) -> Option<(Arc<MeshletBlock>, u64)> {
@@ -88,33 +90,40 @@ pub(super) struct MeshletUploads {
     current: Option<Writer>,
 }
 
-pub(super) enum MeshletUpload {
-    Dedicated { buffer: ID3D12Resource, gpu_va: u64, charge: u64 },
-    Packed { block: Arc<MeshletBlock>, gpu_va: u64 },
+// The hot lookup reads a direct COM handle, just like the original
+// DecodedIb. Packed slots also own their immutable block's retirement
+// token; the extra COM clone happens only once at admission.
+pub(super) struct MeshletUpload {
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+    charge: u64,
+    block: Option<Arc<MeshletBlock>>,
 }
 
 impl MeshletUpload {
-    pub(super) fn buffer(&self) -> &ID3D12Resource {
-        match self { Self::Dedicated { buffer, .. } => buffer, Self::Packed { block, .. } => &block.buffer }
+    #[inline(always)]
+    pub(super) fn buffer(&self) -> &ID3D12Resource { &self.buffer }
+
+    #[inline(always)]
+    pub(super) fn gpu_va(&self) -> u64 { self.gpu_va }
+
+    fn packed(block:Arc<MeshletBlock>,gpu_va:u64)->Self {
+        Self {buffer:block.buffer.clone(),gpu_va,charge:block.charge,block:Some(block)}
     }
 
-    pub(super) fn gpu_va(&self) -> u64 {
-        match self { Self::Dedicated { gpu_va, .. } | Self::Packed { gpu_va, .. } => *gpu_va }
+    pub(super) fn cache_charge(&self)->(Option<u64>,u64) {
+        (self.block.as_ref().map(|b|b.id),self.charge)
     }
 
-    pub(super) fn allocation(&self) -> (u64, u64) {
-        match self {
-            Self::Dedicated { gpu_va, charge, .. } => (*gpu_va, *charge),
-            Self::Packed { block, .. } => (block.gpu_va, block.charge),
-        }
+    #[cfg(test)]
+    pub(super) fn allocation(&self)->(u64,u64) {
+        (self.block.as_ref().map_or(self.gpu_va,|b|b.gpu_va),self.charge)
     }
 }
 
 impl Drop for MeshletUpload {
     fn drop(&mut self) {
-        if let Self::Dedicated { buffer, .. } = self {
-            retire_resource(buffer.clone());
-        }
+        if self.block.is_none() { retire_resource(self.buffer.clone()); }
     }
 }
 
@@ -128,7 +137,7 @@ fn dedicated(device: &ID3D12Device, bytes: &[u8], width: u64) -> windows::core::
         buffer.Unmap(0, None);
         buffer.GetGPUVirtualAddress()
     };
-    Ok(MeshletUpload::Dedicated { buffer, gpu_va, charge: width.next_multiple_of(BLOCK) })
+    Ok(MeshletUpload { buffer, gpu_va, charge: width.next_multiple_of(BLOCK), block:None })
 }
 
 pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<MeshletUploads>) -> windows::core::Result<MeshletUpload> {
@@ -136,7 +145,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<Meshle
     if width >= BLOCK { return dedicated(device, bytes, width); }
     let mut uploads = uploads.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((block, gpu_va)) = uploads.current.as_mut().and_then(|w| w.append(bytes, width)) {
-        return Ok(MeshletUpload::Packed { block, gpu_va });
+        return Ok(MeshletUpload::packed(block,gpu_va));
     }
     // At most one extra partial block is owned by the cursor beyond
     // the unique cache block budget. No published bytes are overwritten.
@@ -145,7 +154,7 @@ pub(super) fn upload(device: &ID3D12Device, bytes: &[u8], uploads: &Mutex<Meshle
         Ok(mut writer) => {
             let (block, gpu_va) = writer.append(bytes, width).expect("fresh block fits");
             uploads.current = Some(writer);
-            Ok(MeshletUpload::Packed { block, gpu_va })
+            Ok(MeshletUpload::packed(block,gpu_va))
         }
         Err(_) => {
             drop(uploads);
@@ -254,4 +263,181 @@ mod tests {
             }
         }
     }
+    struct OldEntry {
+        buffer: ID3D12Resource,
+        va: u64,
+        charge: u64,
+    }
+
+    impl Drop for OldEntry {
+        fn drop(&mut self) { retire_resource(self.buffer.clone()); }
+    }
+
+    type Key = (u64,u32,bool);
+    #[derive(Clone,Copy)]
+    enum CacheStep { Read(usize), Free(u64,u64) }
+    fn key(i:usize)->Key {(0x100000+i as u64*256,3,false)}
+
+    struct ActualCache {
+        old: RwLock<AddressMap<Key,Arc<OldEntry>>>,
+        packed: RwLock<MeshletCache<MeshletUpload>>,
+        uploads: Mutex<MeshletUploads>,
+        made: u64,
+        misses: u64,
+        charged: u64,
+        peak: u64,
+    }
+
+    impl ActualCache {
+        fn new(budget:u64)->Self {
+            Self { old:RwLock::new(AddressMap::new(true)),
+                packed:RwLock::new(MeshletCache::new_packed(true,budget)),
+                uploads:Mutex::new(MeshletUploads::default()),made:0,misses:0,charged:0,peak:0 }
+        }
+
+        // Same lock, resource retention, Map/write and admission paths as
+        // cached_meshlet_ib, with deterministic already-decoded input.
+        fn read(&mut self,h:&crate::host::Host,list:&HostList,i:usize,bytes:&[u8],packed:bool)
+            ->(ID3D12Resource,u64) {
+            let k=key(i);
+            if packed {
+                if let Some(e)=self.packed.read().unwrap().get_packed(&k) {
+                    list.keep(e.buffer());
+                    return (e.buffer().clone(),e.gpu_va());
+                }
+                let e=upload(&h.device,bytes,&self.uploads).unwrap();
+                let (group,charge)=e.cache_charge();
+                list.keep(e.buffer());
+                let ret=(e.buffer().clone(),e.gpu_va());
+                self.packed.write().unwrap().insert_packed(k,e,group,charge);
+                self.misses+=1;
+                ret
+            } else {
+                if let Some(e)=self.old.read().unwrap().get(&k) {
+                    list.keep(&e.buffer);
+                    return (e.buffer.clone(),e.va);
+                }
+                let (buffer,va,charge)=original(&h.device,bytes);
+                list.keep(&buffer);
+                let ret=(buffer.clone(),va);
+                self.old.write().unwrap().insert(k,Arc::new(OldEntry{buffer,va,charge}));
+                self.misses+=1;self.made+=1;self.charged+=charge;self.peak=self.peak.max(self.charged);
+                ret
+            }
+        }
+
+        fn free(&mut self,lo:u64,hi:u64,packed:bool) {
+            let spans=freed::Spans::One((lo,hi));
+            if packed { self.packed.write().unwrap().invalidate(&spans); }
+            else {
+                let mut removed=0;
+                self.old.write().unwrap().invalidate(&spans,|_,e,_|removed+=e.charge);
+                self.charged-=removed;
+            }
+        }
+    }
+
+    fn actual_arm(h:&crate::host::Host,payloads:&[Vec<u8>],ops:&[CacheStep],warm:usize,budget:u64,packed:bool,hot:bool)
+        ->(u128,u64,u64,u64) {
+        let list=h.new_list().unwrap();
+        let mut cache=ActualCache::new(budget);
+        let before=MADE.load(Ordering::Relaxed);
+        for i in 0..warm {
+            std::hint::black_box(cache.read(h,&list,i,&payloads[i],packed));
+        }
+        let warm_misses=cache.misses;
+        let mut verify=Vec::new();
+        let mut unique=HashMap::new();
+        let start=Instant::now();
+        for (n,&op) in ops.iter().enumerate() {
+            match op {
+                CacheStep::Read(i)=>{
+                    let (buffer,va)=cache.read(h,&list,i,&payloads[i],packed);
+                    if !hot || n%1024==0 {verify.push((buffer,va,i));}
+                    else {std::hint::black_box((buffer,va));}
+                }
+                CacheStep::Free(lo,hi)=>cache.free(lo,hi,packed)
+            }
+        }
+        let ns=start.elapsed().as_nanos();
+        let misses=cache.misses-warm_misses;
+        let peak=if packed {cache.packed.read().unwrap().stats().peak} else {cache.peak};
+        // Count actual dedicated and shared resources appearing in recorded
+        // reads; keep all old versions through submission.
+        for (buffer,_,_) in &verify {
+            unique.insert(unsafe{buffer.GetGPUVirtualAddress()},());
+        }
+        let made=if packed {MADE.load(Ordering::Relaxed)-before} else {cache.made};
+        let total:usize=verify.iter().map(|(_,_,i)|payloads[*i].len()).sum();
+        let back=h.read_back_buffer(total as u64).unwrap();
+        let l=list4(&list).unwrap();
+        let mut at=0u64;
+        for (buffer,va,i) in &verify {
+            let size=payloads[*i].len() as u64;
+            let base=unsafe{buffer.GetGPUVirtualAddress()};
+            unsafe{l.CopyBufferRegion(&back,at,buffer,va-base,size);}
+            at+=size;
+        }
+        list.keep(&back);
+        // All cache and cursor references disappear before execution. The
+        // real command list must preserve every resource/slot it names.
+        drop(cache);
+        list.close();h.execute(&[&list]);
+        assert!(unsafe{h.device.GetDeviceRemovedReason()}.is_ok());
+        let mut ptr=std::ptr::null_mut();
+        unsafe{back.Map(0,None,Some(&mut ptr)).unwrap();}
+        let got=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>(),total)};
+        let mut at=0;
+        for (_,_,i) in &verify {
+            let data=&payloads[*i];
+            assert_eq!(&got[at..at+data.len()],data);
+            at+=data.len();
+        }
+        unsafe{back.Unmap(0,None);}
+        list.reset();
+        if packed {assert!(peak<=budget);}
+        // Unique observed resources are exact for the streaming workloads;
+        // the hot workload samples verification reads and reports no total.
+        (ns,misses,peak,if hot {made} else {unique.len() as u64})
+    }
+
+    #[test]
+    #[ignore = "requires WARP device; run explicitly"]
+    fn hwrt_meshlet_cache_warp_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        let id=h.adapter_id();
+        assert_eq!(u32::from_le_bytes(id[..4].try_into().unwrap()),0x1414);
+        println!("actual_meshlet_cache,scenario,block,variant,ns,misses,peak,observed_allocations");
+        for (name,hot,pressure) in [("hot",true,false),("streaming",false,false),("pressure",false,true)] {
+            let warm=if hot {256} else {16};
+            let n=if hot {warm} else {256};
+            let payloads:Vec<Vec<u8>>=(0..n).map(|i|{
+                let sizes=if pressure {[4096,32768,65536,98304,8192]} else {[128,512,768,1536,4096]};
+                (0..sizes[i%5]).map(|j|((i*73+j*31)&255) as u8).collect()
+            }).collect();
+            let mut ops=Vec::new();
+            if hot {
+                for i in 0..32000 {ops.push(CacheStep::Read(i%warm));}
+            } else {
+                for i in warm..n {
+                    ops.push(CacheStep::Read(i%warm));ops.push(CacheStep::Read(i));
+                    if i%32==31 {ops.push(CacheStep::Free(key(i-15).0,key(i+1).0));}
+                }
+            }
+            let budget=if pressure {2<<20} else {meshlet_cache::BUDGET};
+            actual_arm(h,&payloads,&ops,warm,budget,false,hot);
+            actual_arm(h,&payloads,&ops,warm,budget,true,hot);
+            for b in 0..8 {
+                let mut misses=[0;2];
+                for packed in if b%2==0 {[false,true]} else {[true,false]} {
+                    let r=actual_arm(h,&payloads,&ops,warm,budget,packed,hot);
+                    misses[packed as usize]=r.1;
+                    println!("actual_meshlet_cache,{name},{b},{},{},{},{},{}",if packed {"packed"} else {"original"},r.0,r.1,r.2,r.3);
+                }
+                if !pressure {assert_eq!(misses[0],misses[1]);}
+            }
+        }
+    }
+
 }

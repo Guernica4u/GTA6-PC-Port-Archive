@@ -247,9 +247,13 @@ fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
 /// need entropy in both the bucket bits and the control-byte fingerprint.
 /// Keep the ordinary flat and overflow tables on RandomState.
 #[derive(Clone, Copy)]
-struct DirectHashBuilder(u64);
+pub(super) struct DirectHashBuilder(u64);
 
-struct DirectHash(u64);
+pub(super) struct DirectHash(u64);
+
+impl DirectHashBuilder {
+    pub(super) fn seeded() -> Self { Self(RandomState::new().hash_one(0u64)) }
+}
 
 impl BuildHasher for DirectHashBuilder {
     type Hasher = DirectHash;
@@ -563,7 +567,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         })
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
+    pub(super) fn get(&self,key:&K)->Option<&V> {self.get_inline(key)}
+
+    #[inline(always)]
+    pub(super) fn get_inline(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
             Layout::Partitioned(parts) => {
@@ -589,7 +596,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         }
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub(super) fn insert(&mut self,key:K,value:V)->Option<V> {self.insert_inline(key,value)}
+
+    #[inline(always)]
+    pub(super) fn insert_inline(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
             Layout::Partitioned(parts) => {
@@ -647,7 +657,10 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         old
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(super) fn remove(&mut self,key:&K)->Option<V> {self.remove_inline(key)}
+
+    #[inline(always)]
+    pub(super) fn remove_inline(&mut self, key: &K) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.remove(key),
             Layout::Partitioned(parts) => {
