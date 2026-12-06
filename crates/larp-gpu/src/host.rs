@@ -13685,6 +13685,11 @@ mod meter_tests {
     #[test]
     fn reflex_sleeps_follow_the_frame_line_at_info_while_there_are_any() {
         let _serial = serial();
+        // The device is made once per process, by its first asker, and says
+        // so at info: made here, under the capture below (run alone, or
+        // ahead of every other test that asks for it), its lines would come
+        // between the frame line and Reflex's. Made first, outside it.
+        let _ = host();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let reports =
             tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
