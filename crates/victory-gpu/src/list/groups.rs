@@ -898,6 +898,389 @@ impl Joined {
     }
 }
 
+/// Strips redundant sync bits already superseded by an aggregate sync bit
+/// (`ALL`, `ALL_SHADING`, `NON_PIXEL_SHADING`, `DRAW`) per the D3D12 Enhanced
+/// Barriers specification.
+pub(crate) fn normalize_sync(mut s: u32) -> u32 {
+    use sync::*;
+    if s & ALL != 0 {
+        return ALL;
+    }
+    if s & ALL_SHADING != 0 {
+        s &= !(VERTEX_SHADING | PIXEL_SHADING | COMPUTE_SHADING | NON_PIXEL_SHADING);
+    } else if s & NON_PIXEL_SHADING != 0 {
+        s &= !(VERTEX_SHADING | COMPUTE_SHADING);
+    }
+    if s & DRAW != 0 {
+        s &= !(INDEX_INPUT | VERTEX_SHADING | PIXEL_SHADING | DEPTH_STENCIL | RENDER_TARGET);
+    }
+    s
+}
+
+/// Expands aggregate sync bits (`ALL_SHADING`, `NON_PIXEL_SHADING`, `DRAW`)
+/// into their constituent stage bits for exact subsumption checks.
+fn expand_sync(s: u32) -> u32 {
+    use sync::*;
+    let mut out = s;
+    if s & ALL_SHADING != 0 {
+        out |= VERTEX_SHADING | PIXEL_SHADING | COMPUTE_SHADING | NON_PIXEL_SHADING;
+    }
+    if s & NON_PIXEL_SHADING != 0 {
+        out |= VERTEX_SHADING | COMPUTE_SHADING;
+    }
+    if s & DRAW != 0 {
+        out |= INDEX_INPUT | VERTEX_SHADING | PIXEL_SHADING | DEPTH_STENCIL | RENDER_TARGET;
+    }
+    out
+}
+
+/// Whether sync scope `wider` covers every stage in `narrower`.
+pub(crate) fn sync_subsumes(wider: u32, narrower: u32) -> bool {
+    if narrower == sync::NONE || wider & sync::ALL != 0 {
+        return true;
+    }
+    if narrower & sync::ALL != 0 {
+        return false;
+    }
+    let w = expand_sync(wider);
+    let n = expand_sync(narrower);
+    (n & !w) == 0
+}
+
+/// Whether access mask `wider` covers every access in `narrower`.
+pub(crate) fn access_subsumes(wider: u32, narrower: u32) -> bool {
+    if narrower == access::NO_ACCESS || wider == access::COMMON {
+        return true;
+    }
+    if narrower == access::COMMON || wider == access::NO_ACCESS {
+        return false;
+    }
+    (narrower & !wider) == 0
+}
+
+/// Whether global barrier `wider` strictly covers every dependency of `narrower`.
+pub(crate) fn scopes_subsumes(wider: Scopes, narrower: Scopes) -> bool {
+    sync_subsumes(wider.sync_before, narrower.sync_before)
+        && sync_subsumes(wider.sync_after, narrower.sync_after)
+        && access_subsumes(wider.access_before, narrower.access_before)
+        && access_subsumes(wider.access_after, narrower.access_after)
+}
+
+/// Narrow host sync scope for `SyncBefore` on enhanced barriers:
+/// - `EXECUTE_INDIRECT` adds `COMPUTE_SHADING` (host argument clamps read
+///   arguments in compute, never in vertex/mesh/pixel shaders) so `valid()`
+///   does not widen `SHADER_RESOURCE` all the way to `ALL_SHADING`;
+/// - `COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW` add `ALL_SHADING | COPY`.
+pub(crate) fn widen_before_narrow(scope: u32, indirect_copy: bool) -> u32 {
+    use sync::*;
+    if scope == NONE {
+        return NONE;
+    }
+    if scope & ALL != 0 || scope & !KNOWN != 0 {
+        return ALL;
+    }
+    let mut out = scope;
+    if scope & EXECUTE_INDIRECT != 0 {
+        out |= COMPUTE_SHADING;
+        if indirect_copy {
+            out |= COPY;
+        }
+    }
+    if scope & (COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW) != 0 {
+        out |= ALL_SHADING | COPY;
+    }
+    out
+}
+
+/// Narrow host sync scope for `SyncAfter` on enhanced barriers:
+/// - `EXECUTE_INDIRECT` adds `COMPUTE_SHADING` for host argument clamps (and
+///   `COPY` only when `indirect_copy` / `VICTORY_FLASH` is enabled);
+/// - `DRAW | INDEX_INPUT | VERTEX_SHADING` do NOT add `COMPUTE_SHADING` (host
+///   rectangle expansion is CPU-side and vertex pulling runs in `VERTEX_SHADING`);
+/// - `COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW` add `ALL_SHADING | COPY`.
+pub(crate) fn widen_after_narrow(scope: u32, indirect_copy: bool) -> u32 {
+    use sync::*;
+    if scope == NONE {
+        return NONE;
+    }
+    if scope & ALL != 0 || scope & !KNOWN != 0 {
+        return ALL;
+    }
+    let mut out = scope;
+    if scope & EXECUTE_INDIRECT != 0 {
+        out |= COMPUTE_SHADING;
+        if indirect_copy {
+            out |= COPY;
+        }
+    }
+    if scope & (COPY | RESOLVE | CLEAR_UNORDERED_ACCESS_VIEW) != 0 {
+        out |= ALL_SHADING | COPY;
+    }
+    out
+}
+
+/// Narrow host access widening: omits `COPY_SOURCE` for `INDIRECT_ARGUMENT`
+/// unless `indirect_copy` (`VICTORY_FLASH`) is active, and keeps pure
+/// `INDEX_BUFFER` in `INDEX_INPUT` (host index buffers use `IASetIndexBuffer`,
+/// not shader SRV reads).
+pub(crate) fn widen_access_narrow(a: u32, indirect_copy: bool) -> u32 {
+    use access::*;
+    let mut out = a;
+    if a & (INDIRECT_ARGUMENT | COPY_SOURCE | VERTEX_BUFFER) != 0 {
+        out |= SHADER_RESOURCE;
+    }
+    if indirect_copy && a & INDIRECT_ARGUMENT != 0 {
+        out |= COPY_SOURCE;
+    }
+    if a & COPY_DEST != 0 {
+        out |= UNORDERED_ACCESS;
+    }
+    out
+}
+
+/// Legacy `D3D12_RESOURCE_STATES` for post-write transitions of plain textures
+/// written as `RENDER_TARGET`, `RESOLVE_DEST`, or `COPY_DEST`, or `None` if
+/// the target access mask is unsupported or combines read + write states.
+pub(crate) fn target_after_state(access_after: u32, sync_after: u32) -> Option<u32> {
+    const LEGACY_RENDER_TARGET: u32 = 0x4;
+    const LEGACY_UAV: u32 = 0x8;
+    const LEGACY_SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    const LEGACY_COPY_SOURCE: u32 = 0x800;
+    const LEGACY_RESOLVE_SOURCE: u32 = 0x2000;
+    const ALLOWED_READS: u32 = access::SHADER_RESOURCE | access::COPY_SOURCE | access::RESOLVE_SOURCE;
+    if sync_after == sync::NONE || access_after & access::NO_ACCESS != 0 {
+        return None;
+    }
+    if access_after == access::COMMON {
+        return Some(0);
+    }
+    if access_after == access::UNORDERED_ACCESS {
+        return Some(LEGACY_UAV);
+    }
+    if access_after == access::RENDER_TARGET {
+        return Some(LEGACY_RENDER_TARGET);
+    }
+    if access_after & !ALLOWED_READS != 0 {
+        return None;
+    }
+    let mut state = 0u32;
+    if access_after & access::SHADER_RESOURCE != 0 {
+        state |= LEGACY_SHADER_RESOURCE;
+    }
+    if access_after & access::COPY_SOURCE != 0 {
+        state |= LEGACY_COPY_SOURCE;
+    }
+    if access_after & access::RESOLVE_SOURCE != 0 {
+        state |= LEGACY_RESOLVE_SOURCE;
+    }
+    (state != 0).then_some(state)
+}
+
+/// Strips handled plain-texture write bits (`RENDER_TARGET`, `RESOLVE_DEST`,
+/// `COPY_DEST`) from `before` scopes after `ensure_state` emitted the
+/// per-texture legacy transition.
+pub(crate) fn strip_target_write(mut s: Scopes, bits: u32) -> Scopes {
+    let rest = s.access_before & !bits;
+    if rest == 0 {
+        s.sync_before = sync::NONE;
+        s.access_before = access::NO_ACCESS;
+    } else {
+        s.access_before = rest;
+        if bits & access::RENDER_TARGET != 0 && s.sync_before & !sync::RENDER_TARGET != 0 {
+            s.sync_before &= !sync::RENDER_TARGET;
+        }
+        if bits & access::RESOLVE_DEST != 0
+            && rest & access::RESOLVE_SOURCE == 0
+            && s.sync_before & !sync::RESOLVE != 0
+        {
+            s.sync_before &= !sync::RESOLVE;
+        }
+        if bits & access::COPY_DEST != 0
+            && rest & access::COPY_SOURCE == 0
+            && s.sync_before & !sync::COPY != 0
+        {
+            s.sync_before &= !sync::COPY;
+        }
+    }
+    s
+}
+
+/// Enhanced multi-scope barrier plan: preserves independent `(sync_before,
+/// sync_after)` pairs in separate `D3D12_GLOBAL_BARRIER` entries (submitted in
+/// one `ID3D12GraphicsCommandList7::Barrier` call) so unrelated stages do not
+/// cross-stall each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnhancedPlan {
+    Nothing,
+    Globals(Vec<Scopes>),
+    Drain(Why),
+}
+
+/// Maximum distinct `(sync_before, sync_after)` global barrier buckets kept
+/// separate per enhanced barrier call (`VICTORY_ENHANCED_BUCKETS`, default 1,
+/// clamped to `1..=6`). Measured on AMD RX 9070 XT (RDNA 4 / PAL): `1` beats
+/// `6` by 0.22–0.24 ms/frame across all benchmark spots by avoiding duplicate
+/// PAL barrier packets within a single `Barrier()` call.
+pub(crate) fn enhanced_max_buckets() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_ENHANCED_BUCKETS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 6))
+            .unwrap_or(1)
+    })
+}
+
+/// Plans an enhanced barrier call using the configured bucket cap
+/// ([`enhanced_max_buckets`]).
+pub(crate) fn plan_enhanced(
+    items: &[Item],
+    targets: bool,
+    indirect_copy: bool,
+) -> (EnhancedPlan, bool) {
+    plan_enhanced_with(items, targets, indirect_copy, enhanced_max_buckets())
+}
+
+/// Plans an enhanced barrier call with an explicit `max_buckets` cap
+/// (`1` merges into one narrow global barrier; `> 1` keeps distinct
+/// `(sync_before, sync_after)` pairs separate).
+pub(crate) fn plan_enhanced_with(
+    items: &[Item],
+    targets: bool,
+    indirect_copy: bool,
+    max_buckets: usize,
+) -> (EnhancedPlan, bool) {
+    let mut out: Vec<Scopes> = Vec::new();
+    let mut used_targets = false;
+
+    for item in items {
+        let (scopes, is_texture) = match item {
+            Item::Global(s) => (s, false),
+            Item::Texture(t) => (&t.scopes, true),
+            Item::Buffer(b) => (&b.scopes, false),
+        };
+        let need = match needs(scopes, is_texture, targets) {
+            Ok(Some(need)) => need,
+            Ok(None) => continue,
+            Err(why) => return (EnhancedPlan::Drain(why), false),
+        };
+        if matches!(need.0, Side::Targets(_)) {
+            used_targets = true;
+        }
+        let make_side = |title_sync: u32, side: Side, is_before: bool| -> (u32, u32) {
+            match side {
+                Side::Every => (sync::ALL, access::COMMON),
+                Side::Some(a) => {
+                    let s = if is_before {
+                        widen_before_narrow(title_sync, indirect_copy)
+                    } else {
+                        widen_after_narrow(title_sync, indirect_copy)
+                    };
+                    (s, widen_access_narrow(a, indirect_copy))
+                }
+                Side::Targets(a) => {
+                    let own = if a & access::RENDER_TARGET != 0 { sync::RENDER_TARGET } else { 0 }
+                        | if a & access::DEPTH_STENCIL_WRITE != 0 { sync::DEPTH_STENCIL } else { 0 }
+                        | if a & access::RESOLVE_DEST != 0 { sync::RESOLVE } else { 0 };
+                    let s = if is_before {
+                        widen_before_narrow(title_sync | own, indirect_copy)
+                    } else {
+                        widen_after_narrow(title_sync | own, indirect_copy)
+                    };
+                    (s, widen_access_narrow(a, indirect_copy))
+                }
+                Side::No => (sync::NONE, access::NO_ACCESS),
+            }
+        };
+        let (sb, ab) = make_side(scopes.sync_before, need.0, true);
+        let (sa, aa) = make_side(scopes.sync_after, need.1, false);
+        let Some(mut v) = valid(Scopes {
+            sync_before: sb,
+            sync_after: sa,
+            access_before: ab,
+            access_after: aa,
+        }) else {
+            return (EnhancedPlan::Drain(Why::Invalid), false);
+        };
+        v.sync_before = normalize_sync(v.sync_before);
+        v.sync_after = normalize_sync(v.sync_after);
+        if !scopes_valid(&v) {
+            return (EnhancedPlan::Drain(Why::Invalid), false);
+        }
+        insert_global_scope(&mut out, v, max_buckets);
+    }
+
+    if out.is_empty() {
+        (EnhancedPlan::Nothing, false)
+    } else {
+        (EnhancedPlan::Globals(out), used_targets)
+    }
+}
+
+/// Inserts a validated, normalized global barrier `v` into `out`, dropping
+/// strictly subsumed entries, merging entries with identical `(sync_before,
+/// sync_after)`, and capping distinct entries at `max_buckets`.
+pub(crate) fn insert_global_scope(out: &mut Vec<Scopes>, v: Scopes, max_buckets: usize) {
+    if out.iter().any(|&e| scopes_subsumes(e, v)) {
+        return;
+    }
+    out.retain(|&e| !scopes_subsumes(v, e));
+    if let Some(same) = out
+        .iter_mut()
+        .find(|e| e.sync_before == v.sync_before && e.sync_after == v.sync_after)
+    {
+        let join_a = |a1: u32, a2: u32| {
+            if a1 == access::COMMON || a2 == access::COMMON {
+                access::COMMON
+            } else {
+                a1 | a2
+            }
+        };
+        let candidate = Scopes {
+            sync_before: same.sync_before,
+            sync_after: same.sync_after,
+            access_before: join_a(same.access_before, v.access_before),
+            access_after: join_a(same.access_after, v.access_after),
+        };
+        if let Some(mut merged) = valid(candidate) {
+            merged.sync_before = normalize_sync(merged.sync_before);
+            merged.sync_after = normalize_sync(merged.sync_after);
+            if scopes_valid(&merged) {
+                *same = merged;
+                return;
+            }
+        }
+    }
+    if out.len() >= max_buckets
+        && let Some(last) = out.last_mut()
+    {
+        let join_side = |s1: u32, a1: u32, s2: u32, a2: u32| {
+            if a1 == access::COMMON || a2 == access::COMMON {
+                (sync::ALL, access::COMMON)
+            } else {
+                (s1 | s2, a1 | a2)
+            }
+        };
+        let (sb, ab) = join_side(last.sync_before, last.access_before, v.sync_before, v.access_before);
+        let (sa, aa) = join_side(last.sync_after, last.access_after, v.sync_after, v.access_after);
+        if let Some(mut merged) = valid(Scopes {
+            sync_before: sb,
+            sync_after: sa,
+            access_before: ab,
+            access_after: aa,
+        }) {
+            merged.sync_before = normalize_sync(merged.sync_before);
+            merged.sync_after = normalize_sync(merged.sync_after);
+            if scopes_valid(&merged) {
+                *last = merged;
+                return;
+            }
+        }
+    }
+    out.push(v);
+}
+
 /// What the barriers of a call become: with enhanced barriers on the host,
 /// or else with `texture` telling what a title texture is.
 pub(crate) fn plan(items: &[Item], enhanced: bool, texture: impl Fn(This) -> Texture) -> Plan {
@@ -1474,6 +1857,172 @@ mod tests {
             Plan::Global(scopes(sync::ALL_SHADING, SRV, sync::ALL_SHADING, UAV))
         );
     }
+
+    #[test]
+    fn normalize_and_subsumption_collapse_redundant_aggregate_bits() {
+        assert_eq!(normalize_sync(sync::ALL | sync::COPY | sync::COMPUTE_SHADING), sync::ALL);
+        assert_eq!(
+            normalize_sync(sync::ALL_SHADING | sync::COMPUTE_SHADING | sync::PIXEL_SHADING),
+            sync::ALL_SHADING
+        );
+        assert_eq!(
+            normalize_sync(sync::NON_PIXEL_SHADING | sync::VERTEX_SHADING | sync::COMPUTE_SHADING),
+            sync::NON_PIXEL_SHADING
+        );
+        assert_eq!(
+            normalize_sync(sync::DRAW | sync::RENDER_TARGET | sync::PIXEL_SHADING | sync::INDEX_INPUT),
+            sync::DRAW
+        );
+        assert_eq!(
+            normalize_sync(sync::ALL_SHADING | sync::EXECUTE_INDIRECT),
+            sync::ALL_SHADING | sync::EXECUTE_INDIRECT
+        );
+
+        let wide = scopes(sync::ALL_SHADING, UAV | SRV, sync::ALL_SHADING, UAV | SRV);
+        let narrow = scopes(sync::COMPUTE_SHADING, UAV, sync::PIXEL_SHADING, SRV);
+        assert!(scopes_subsumes(wide, narrow));
+        assert!(!scopes_subsumes(narrow, wide));
+        let ei = scopes(sync::COMPUTE_SHADING, UAV, sync::EXECUTE_INDIRECT, access::INDIRECT_ARGUMENT);
+        assert!(!scopes_subsumes(wide, ei));
+        let common = scopes(sync::ALL, access::COMMON, sync::ALL, access::COMMON);
+        assert!(scopes_subsumes(common, ei));
+        assert!(scopes_subsumes(common, wide));
+    }
+
+    #[test]
+    fn narrow_widening_omits_bogus_copy_and_compute_stalls() {
+        assert_eq!(
+            widen_before_narrow(sync::EXECUTE_INDIRECT, false),
+            sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING
+        );
+        assert_eq!(
+            widen_before_narrow(sync::EXECUTE_INDIRECT, true),
+            sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING | sync::COPY
+        );
+        assert_eq!(
+            widen_after_narrow(sync::EXECUTE_INDIRECT, false),
+            sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING
+        );
+        assert_eq!(
+            widen_after_narrow(sync::EXECUTE_INDIRECT, true),
+            sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING | sync::COPY
+        );
+        assert_eq!(widen_after_narrow(sync::VERTEX_SHADING, false), sync::VERTEX_SHADING);
+        assert_eq!(widen_after_narrow(sync::INDEX_INPUT, false), sync::INDEX_INPUT);
+        assert_eq!(widen_after_narrow(sync::DRAW, false), sync::DRAW);
+        assert_eq!(
+            widen_access_narrow(access::INDIRECT_ARGUMENT, false),
+            access::INDIRECT_ARGUMENT | SRV
+        );
+        assert_eq!(
+            widen_access_narrow(access::INDIRECT_ARGUMENT, true),
+            access::INDIRECT_ARGUMENT | SRV | access::COPY_SOURCE
+        );
+        assert_eq!(widen_access_narrow(access::INDEX_BUFFER, false), access::INDEX_BUFFER);
+        assert_eq!(
+            widen_access_narrow(access::VERTEX_BUFFER, false),
+            access::VERTEX_BUFFER | SRV
+        );
+    }
+
+    #[test]
+    fn target_after_state_and_strip_target_write_handle_plain_rt_and_copy() {
+        assert_eq!(target_after_state(SRV, sync::ALL_SHADING), Some(0x40 | 0x80));
+        assert_eq!(target_after_state(UAV, sync::COMPUTE_SHADING), Some(0x8));
+        assert_eq!(target_after_state(access::COPY_SOURCE, sync::COPY), Some(0x800));
+        assert_eq!(target_after_state(access::RESOLVE_SOURCE, sync::RESOLVE), Some(0x2000));
+        assert_eq!(target_after_state(access::RENDER_TARGET, sync::RENDER_TARGET), Some(0x4));
+        assert_eq!(target_after_state(access::COMMON, sync::ALL), Some(0));
+        assert_eq!(target_after_state(access::COMMON, sync::NONE), None);
+        assert_eq!(target_after_state(SRV | UAV, sync::ALL_SHADING), None);
+        assert_eq!(target_after_state(access::NO_ACCESS, sync::ALL), None);
+
+        let rt = scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::PIXEL_SHADING, SRV);
+        let stripped = strip_target_write(rt, access::RENDER_TARGET | access::RESOLVE_DEST | access::COPY_DEST);
+        assert_eq!(stripped.sync_before, sync::NONE);
+        assert_eq!(stripped.access_before, access::NO_ACCESS);
+        let item = Item::Texture(texture(stripped, (2, 6), 1));
+        assert_eq!(plan_enhanced(&[item], true, false), (EnhancedPlan::Nothing, false));
+
+        let mixed = scopes(
+            sync::RENDER_TARGET | sync::COMPUTE_SHADING,
+            access::RENDER_TARGET | UAV,
+            sync::PIXEL_SHADING,
+            SRV,
+        );
+        let stripped_mixed = strip_target_write(mixed, access::RENDER_TARGET);
+        assert_eq!(stripped_mixed.sync_before, sync::COMPUTE_SHADING);
+        assert_eq!(stripped_mixed.access_before, UAV);
+    }
+
+    #[test]
+    fn plan_enhanced_keeps_distinct_stage_pairs_separate_and_valid() {
+        let rt_to_ps = Item::Texture(texture(
+            scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::PIXEL_SHADING, SRV),
+            (2, 6),
+            1,
+        ));
+        let cs_to_ei = Item::Buffer(buffer(
+            scopes(sync::COMPUTE_SHADING, UAV, sync::EXECUTE_INDIRECT, access::INDIRECT_ARGUMENT),
+            2,
+        ));
+        let (EnhancedPlan::Globals(list), used_targets) =
+            plan_enhanced_with(&[rt_to_ps, cs_to_ei], true, false, 6)
+        else {
+            panic!("expected EnhancedPlan::Globals");
+        };
+        assert!(used_targets);
+        assert_eq!(list.len(), 2, "unrelated stages stay separate when max_buckets=6: {list:x?}");
+        assert!(list.iter().all(scopes_valid));
+        // Neither barrier should contain COPY/COPY_SOURCE when indirect_copy=false,
+        // and RT->PS must not wait on COMPUTE_SHADING or block EXECUTE_INDIRECT.
+        assert!(list.iter().any(|s| {
+            s.sync_before == sync::RENDER_TARGET
+                && s.sync_after == sync::PIXEL_SHADING
+                && s.access_before == access::RENDER_TARGET
+                && s.access_after == SRV
+        }));
+        assert!(list.iter().any(|s| {
+            s.sync_before == sync::COMPUTE_SHADING
+                && s.sync_after == (sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING)
+                && s.access_before == UAV
+                && s.access_after == (access::INDIRECT_ARGUMENT | SRV)
+        }));
+        // Single-bucket default (`max_buckets = 1`) merges into one valid narrow global.
+        let (EnhancedPlan::Globals(merged), merged_targets) =
+            plan_enhanced_with(&[rt_to_ps, cs_to_ei], true, false, 1)
+        else {
+            panic!("expected single merged EnhancedPlan::Globals");
+        };
+        assert!(merged_targets);
+        assert_eq!(merged.len(), 1);
+        assert!(scopes_valid(&merged[0]));
+
+        // `EXECUTE_INDIRECT (INDIRECT_ARGUMENT) -> COMPUTE_SHADING (UAV)` must
+        // widen SyncBefore only to `EXECUTE_INDIRECT | COMPUTE_SHADING`, NEVER
+        // to `ALL_SHADING` (which would stall graphics pixel/vertex/mesh shaders).
+        let ei_to_cs = Item::Buffer(buffer(
+            scopes(sync::EXECUTE_INDIRECT, access::INDIRECT_ARGUMENT, sync::COMPUTE_SHADING, UAV),
+            3,
+        ));
+        let (EnhancedPlan::Globals(ei_list), _) = plan_enhanced(&[ei_to_cs], true, false) else {
+            panic!("expected EnhancedPlan::Globals for EI->CS");
+        };
+        assert_eq!(ei_list.len(), 1);
+        assert_eq!(ei_list[0].sync_before, sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING);
+        assert_eq!(ei_list[0].access_before, access::INDIRECT_ARGUMENT | SRV);
+        assert_eq!(ei_list[0].sync_after, sync::COMPUTE_SHADING);
+        assert_eq!(ei_list[0].access_after, UAV);
+
+        // Every title barrier item planned via `plan_enhanced` must be D3D12-valid.
+        for item in super::title::items() {
+            if let (EnhancedPlan::Globals(scopes_list), _) = plan_enhanced(&[item], true, false) {
+                for s in scopes_list {
+                    assert!(scopes_valid(&s), "invalid planned scope {s:x?} for {item:x?}");
+                }
+            }
+        }
+    }
 }
 
 /// On the card (returns early without one that takes enhanced barriers): a
@@ -1832,7 +2381,15 @@ mod gpu {
         });
         assert_eq!(
             plan_with_info(&[depth_item], true, true, |_| Texture::Plain),
-            (Plan::Drain(Why::Target), false)
+            (
+                Plan::Global(Scopes {
+                    sync_before: sync::DEPTH_STENCIL,
+                    sync_after: sync::COMPUTE_SHADING,
+                    access_before: access::COMMON,
+                    access_after: access::COMMON,
+                }),
+                true,
+            )
         );
 
         let Item::Texture(mut stripped_tb) = depth_item else { unreachable!() };

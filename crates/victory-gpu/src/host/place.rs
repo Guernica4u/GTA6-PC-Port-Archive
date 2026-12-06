@@ -406,6 +406,38 @@ pub(super) fn read_by_but(runs: &[&HostList], written: &[(usize, usize)], done: 
 #[cfg(feature = "diagnostics")]
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+const COPY_SHADER_SYNC: u32 = crate::list::groups::sync::ALL_SHADING
+    | crate::list::groups::sync::COPY
+    | crate::list::groups::sync::EXECUTE_INDIRECT
+    | crate::list::groups::sync::INDEX_INPUT;
+const COPY_BUFFER_ACCESS: u32 = crate::list::groups::access::VERTEX_BUFFER
+    | crate::list::groups::access::CONSTANT_BUFFER
+    | crate::list::groups::access::INDEX_BUFFER
+    | crate::list::groups::access::UNORDERED_ACCESS
+    | crate::list::groups::access::SHADER_RESOURCE
+    | crate::list::groups::access::INDIRECT_ARGUMENT
+    | crate::list::groups::access::COPY_DEST
+    | crate::list::groups::access::COPY_SOURCE;
+
+/// Targeted enhanced buffer barrier for `place_copy` / `place_source` when
+/// enhanced barriers are supported (eliminating global cache flushes and
+/// legacy `between` buffer transitions).
+fn place_buf_barrier(
+    resource: &ID3D12Resource,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> D3D12_BUFFER_BARRIER {
+    super::rec::buffer_barrier(
+        resource,
+        D3D12_BARRIER_SYNC(sync_before as i32),
+        D3D12_BARRIER_SYNC(sync_after as i32),
+        D3D12_BARRIER_ACCESS(access_before as i32),
+        D3D12_BARRIER_ACCESS(access_after as i32),
+    )
+}
+
 /// Scoped buffer-copy barrier for `place_copy` / `place_source`: synchronizes
 /// shaders, indirect argument fetch, index input, and copies with
 /// `CopyBufferRegion` via `Rec::global()` (coalescing back-to-back copies and
@@ -416,28 +448,19 @@ pub(super) static READERS: [std::sync::atomic::AtomicU64; 6] = [const { std::syn
 /// An open list.
 unsafe fn copy_barrier(host: &Host, rec: &super::rec::Rec, before: bool) {
     use crate::list::groups::{access, sync};
-    const SHADER_SYNC: u32 = sync::ALL_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::INDEX_INPUT;
-    const BUFFER_ACCESS: u32 = access::VERTEX_BUFFER
-        | access::CONSTANT_BUFFER
-        | access::INDEX_BUFFER
-        | access::UNORDERED_ACCESS
-        | access::SHADER_RESOURCE
-        | access::INDIRECT_ARGUMENT
-        | access::COPY_DEST
-        | access::COPY_SOURCE;
     let barrier = if before {
         D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(SHADER_SYNC as i32),
+            SyncBefore: D3D12_BARRIER_SYNC(COPY_SHADER_SYNC as i32),
             SyncAfter: D3D12_BARRIER_SYNC(sync::COPY as i32),
-            AccessBefore: D3D12_BARRIER_ACCESS(BUFFER_ACCESS as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(COPY_BUFFER_ACCESS as i32),
             AccessAfter: D3D12_BARRIER_ACCESS((access::COPY_DEST | access::COPY_SOURCE) as i32),
         }
     } else {
         D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync::COPY as i32),
-            SyncAfter: D3D12_BARRIER_SYNC(SHADER_SYNC as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(COPY_SHADER_SYNC as i32),
             AccessBefore: D3D12_BARRIER_ACCESS(access::COPY_DEST as i32),
-            AccessAfter: D3D12_BARRIER_ACCESS(BUFFER_ACCESS as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(COPY_BUFFER_ACCESS as i32),
         }
     };
     // SAFETY: caller's open list; `barrier` has valid D3D12 sync/access scopes.
@@ -585,34 +608,152 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
-        unsafe { copy_barrier(host, &self.list, true) };
-        match (&own, &scratch) {
-            (Some(from), _) => {
-                from.refresh(self, src as u64, len as u64);
-                let offset = from.offset(src as u64);
-                if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
-                        return false;
-                    };
-                    unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        copy_barrier(host, &self.list, true);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+        let enhanced = self.list.has_enhanced();
+        // SAFETY: an open list; live buffers (the list holds the copies and its
+        // scratch memory), ranges inside them.
+        if enhanced {
+            use crate::list::groups::{access, sync};
+            self.keep(&to.buffer);
+            match (&own, &scratch) {
+                (Some(from), _) => {
+                    from.refresh(self, src as u64, len as u64);
+                    self.keep(&from.buffer);
+                    let offset = from.offset(src as u64);
+                    if from.buffer.as_raw() == to.buffer.as_raw() {
+                        let Some(between) = self.between(host, len as u64) else {
+                            return false;
+                        };
+                        unsafe {
+                            let pre = place_buf_barrier(
+                                &from.buffer,
+                                COPY_SHADER_SYNC,
+                                sync::COPY,
+                                COPY_BUFFER_ACCESS,
+                                access::COPY_SOURCE,
+                            );
+                            let _ = self.list.buffer_barriers(&[pre]);
+                            self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                            let mid = [
+                                place_buf_barrier(
+                                    &between,
+                                    sync::COPY,
+                                    sync::COPY,
+                                    access::COPY_DEST,
+                                    access::COPY_SOURCE,
+                                ),
+                                place_buf_barrier(
+                                    &to.buffer,
+                                    COPY_SHADER_SYNC,
+                                    sync::COPY,
+                                    COPY_BUFFER_ACCESS,
+                                    access::COPY_DEST,
+                                ),
+                            ];
+                            let _ = self.list.buffer_barriers(&mid);
+                            self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                            let post = place_buf_barrier(
+                                &to.buffer,
+                                sync::COPY,
+                                COPY_SHADER_SYNC,
+                                access::COPY_DEST,
+                                COPY_BUFFER_ACCESS,
+                            );
+                            let _ = self.list.buffer_barriers(&[post]);
+                        }
+                    } else {
+                        unsafe {
+                            let pre = [
+                                place_buf_barrier(
+                                    &from.buffer,
+                                    COPY_SHADER_SYNC,
+                                    sync::COPY,
+                                    COPY_BUFFER_ACCESS,
+                                    access::COPY_SOURCE,
+                                ),
+                                place_buf_barrier(
+                                    &to.buffer,
+                                    COPY_SHADER_SYNC,
+                                    sync::COPY,
+                                    COPY_BUFFER_ACCESS,
+                                    access::COPY_DEST,
+                                ),
+                            ];
+                            let _ = self.list.buffer_barriers(&pre);
+                            self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                            let post = [
+                                place_buf_barrier(
+                                    &from.buffer,
+                                    sync::COPY,
+                                    sync::ALL_SHADING | sync::COPY,
+                                    access::COPY_SOURCE,
+                                    access::UNORDERED_ACCESS | access::COPY_DEST,
+                                ),
+                                place_buf_barrier(
+                                    &to.buffer,
+                                    sync::COPY,
+                                    COPY_SHADER_SYNC,
+                                    access::COPY_DEST,
+                                    COPY_BUFFER_ACCESS,
+                                ),
+                            ];
+                            let _ = self.list.buffer_barriers(&post);
+                        }
                     }
-                } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    STATS[2].fetch_add(1, Ordering::Relaxed);
                 }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+                (None, Some((from, offset, _))) => unsafe {
+                    let pre = place_buf_barrier(
+                        &to.buffer,
+                        COPY_SHADER_SYNC,
+                        sync::COPY,
+                        COPY_BUFFER_ACCESS,
+                        access::COPY_DEST,
+                    );
+                    let _ = self.list.buffer_barriers(&[pre]);
+                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                    let post = place_buf_barrier(
+                        &to.buffer,
+                        sync::COPY,
+                        COPY_SHADER_SYNC,
+                        access::COPY_DEST,
+                        COPY_BUFFER_ACCESS,
+                    );
+                    let _ = self.list.buffer_barriers(&[post]);
+                },
+                (None, None) => return false,
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
-            (None, None) => return false,
+        } else {
+            unsafe { copy_barrier(host, &self.list, true) };
+            match (&own, &scratch) {
+                (Some(from), _) => {
+                    from.refresh(self, src as u64, len as u64);
+                    let offset = from.offset(src as u64);
+                    if from.buffer.as_raw() == to.buffer.as_raw() {
+                        let Some(between) = self.between(host, len as u64) else {
+                            return false;
+                        };
+                        unsafe {
+                            self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                            self.list.barriers(&[transition(
+                                &between,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            copy_barrier(host, &self.list, true);
+                            self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        }
+                    } else {
+                        unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    }
+                    STATS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                (None, Some((from, offset, _))) => unsafe {
+                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                },
+                (None, None) => return false,
+            }
+            unsafe { copy_barrier(host, &self.list, false) };
         }
-        unsafe { copy_barrier(host, &self.list, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -653,11 +794,42 @@ impl HostList {
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
-        unsafe {
-            copy_barrier(host, &self.list, true);
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            copy_barrier(host, &self.list, false);
+        if self.list.has_enhanced() {
+            use crate::list::groups::{access, sync};
+            self.keep(&from.buffer);
+            unsafe {
+                let pre = place_buf_barrier(
+                    &from.buffer,
+                    COPY_SHADER_SYNC,
+                    sync::COPY,
+                    COPY_BUFFER_ACCESS,
+                    access::COPY_SOURCE,
+                );
+                let _ = self.list.buffer_barriers(&[pre]);
+                self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                let post = [
+                    place_buf_barrier(
+                        &from.buffer,
+                        sync::COPY,
+                        sync::ALL_SHADING | sync::COPY,
+                        access::COPY_SOURCE,
+                        access::UNORDERED_ACCESS | access::COPY_DEST,
+                    ),
+                    place_buf_barrier(&between, sync::COPY, sync::COPY, access::COPY_DEST, access::COPY_SOURCE),
+                ];
+                let _ = self.list.buffer_barriers(&post);
+            }
+        } else {
+            unsafe {
+                copy_barrier(host, &self.list, true);
+                self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+                self.list.barriers(&[transition(
+                    &between,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                copy_barrier(host, &self.list, false);
+            }
         }
         Some(between)
     }
@@ -748,5 +920,54 @@ mod tests {
         // Onto itself: not kept.
         s.copied(0x3000, 0x3080, 0x100);
         assert_eq!(s.from(0x3000, 0x10), None);
+    }
+
+    #[test]
+    fn place_enhanced_buffer_barriers_are_valid_and_sequentially_ordered() {
+        use crate::list::groups::{Scopes, access, scopes_valid, sync, sync_subsumes};
+        let from_pre = Scopes {
+            sync_before: COPY_SHADER_SYNC,
+            sync_after: sync::COPY,
+            access_before: COPY_BUFFER_ACCESS,
+            access_after: access::COPY_SOURCE,
+        };
+        let from_post = Scopes {
+            sync_before: sync::COPY,
+            sync_after: sync::ALL_SHADING | sync::COPY,
+            access_before: access::COPY_SOURCE,
+            access_after: access::UNORDERED_ACCESS | access::COPY_DEST,
+        };
+        let to_pre = Scopes {
+            sync_before: COPY_SHADER_SYNC,
+            sync_after: sync::COPY,
+            access_before: COPY_BUFFER_ACCESS,
+            access_after: access::COPY_DEST,
+        };
+        let to_post = Scopes {
+            sync_before: sync::COPY,
+            sync_after: COPY_SHADER_SYNC,
+            access_before: access::COPY_DEST,
+            access_after: COPY_BUFFER_ACCESS,
+        };
+        for s in [from_pre, from_post, to_pre, to_post] {
+            assert!(scopes_valid(&s), "invalid place buffer barrier scopes: {s:x?}");
+        }
+        // Per D3D12 Enhanced Barriers Sequential Barriers rule: every subsequent
+        // barrier's `SyncBefore` on the same buffer MUST fully contain the
+        // preceding barrier's `SyncAfter` (e.g. copy-to followed by copy-from,
+        // self-copy, or copy-from followed by copy-to/copy-from).
+        for prev_post in [to_post, from_post] {
+            for next_pre in [from_pre, to_pre] {
+                assert!(
+                    sync_subsumes(next_pre.sync_before, prev_post.sync_after),
+                    "next SyncBefore {:#x} fails to contain prev SyncAfter {:#x}",
+                    next_pre.sync_before,
+                    prev_post.sync_after,
+                );
+            }
+        }
+        // Self-copy chain: from_pre -> to_pre -> to_post.
+        assert!(sync_subsumes(to_pre.sync_before, from_pre.sync_after));
+        assert!(sync_subsumes(to_post.sync_before, to_pre.sync_after));
     }
 }

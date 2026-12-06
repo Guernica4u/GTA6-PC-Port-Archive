@@ -2749,8 +2749,56 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         let mut split_items: Option<Vec<groups::Item>> = None;
         if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
-            const UNORDERED_ACCESS: u32 = 0x8;
+            #[cfg(feature = "diagnostics")]
+            if crate::host::rec::audit::on() {
+                use crate::host::rec::audit;
+                audit::add(audit::GROUPS_CALLS, 1);
+                let mut first_pair: Option<(u32, u32)> = None;
+                let mut diff = false;
+                for item in raw {
+                    let s = match item {
+                        groups::Item::Global(s) => {
+                            audit::add(audit::ITEM_GLOBAL, 1);
+                            s
+                        }
+                        groups::Item::Buffer(b) => {
+                            audit::add(audit::ITEM_BUFFER, 1);
+                            &b.scopes
+                        }
+                        groups::Item::Texture(tb) => {
+                            audit::add(audit::ITEM_TEXTURE, 1);
+                            if tb.scopes.access_before & groups::access::RENDER_TARGET != 0 {
+                                audit::add(audit::TEX_RT, 1);
+                                if texture_kind(tb.resource) == groups::Texture::Plain {
+                                    audit::add(audit::TEX_RT_PLAIN, 1);
+                                }
+                            }
+                            if tb.scopes.access_before & groups::access::COPY_DEST != 0 {
+                                audit::add(audit::TEX_COPY_DEST, 1);
+                            }
+                            &tb.scopes
+                        }
+                    };
+                    if s.sync_before != groups::sync::NONE && s.sync_after != groups::sync::NONE {
+                        let pair = (s.sync_before, s.sync_after);
+                        if let Some(f) = first_pair {
+                            if f != pair {
+                                diff = true;
+                            }
+                        } else {
+                            first_pair = Some(pair);
+                        }
+                    }
+                }
+                if diff {
+                    audit::add(audit::MULTI_DISTINCT_SCOPES, 1);
+                }
+            }
+            const UAV_STATE: u32 = 0x8; // D3D12_RESOURCE_STATE_UNORDERED_ACCESS
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            const COPY_DEST_STATE: u32 = 0x400;
+            const RESOLVE_DEST_STATE: u32 = 0x1000;
+            const RENDER_TARGET_STATE: u32 = 0x4;
             let is_uav_layout = |layout: u32| {
                 layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
                     || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
@@ -2785,14 +2833,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     && crate::resource::twin(tb.resource).is_none()
                     && let Some(copy) = crate::resource::made_copy(tb.resource)
                 {
+                    let tracked = crate::resource::direct_alias_of(tb.resource).unwrap_or(tb.resource);
                     if tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
                         && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
                         && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
                             || is_read_layout(tb.layout_after))
                     {
-                        let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                        let prev = ensure_state_from(list, tracked, SHADER_READ);
                         if split_uav
-                            && prev == Some(UNORDERED_ACCESS)
+                            && prev == Some(UAV_STATE)
                             && texture_kind(tb.resource) == groups::Texture::Plain
                             && tb.scopes.sync_before != groups::sync::NONE
                             && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
@@ -2802,17 +2851,92 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                                 == 0
                             && tb.scopes.access_after == groups::access::SHADER_RESOURCE
                         {
+                            #[cfg(feature = "diagnostics")]
+                            crate::host::rec::audit::add(crate::host::rec::audit::TEX_UAV_STRIPPED, 1);
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
                                 dst.scopes = groups::strip_uav_write(dst.scopes);
                             }
+                        } else {
+                            #[cfg(feature = "diagnostics")]
+                            crate::host::rec::audit::add(
+                                if prev.is_none() {
+                                    crate::host::rec::audit::TEX_UAV_UNSTRIPPED_NONE
+                                } else {
+                                    crate::host::rec::audit::TEX_UAV_UNSTRIPPED_OTHER
+                                },
+                                1,
+                            );
                         }
                     } else if tb.scopes.access_after & groups::access::TARGET_WRITES == 0
                         && (tb.scopes.access_after & groups::access::UNORDERED_ACCESS != 0
                             || is_uav_layout(tb.layout_after))
                         && copy.flags() & 0x4 != 0
                     {
-                        ensure_state(list, tb.resource, UNORDERED_ACCESS);
+                        let prev = ensure_state_from(list, tracked, UAV_STATE);
+                        if split_uav
+                            && prev.is_some_and(|cur| cur != UAV_STATE)
+                            && tb.scopes.sync_before != groups::sync::NONE
+                            && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                            && tb.scopes.access_before == groups::access::SHADER_RESOURCE
+                            && tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            && texture_kind(tb.resource) == groups::Texture::Plain
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            crate::host::rec::audit::add(crate::host::rec::audit::TEX_SRV_TO_UAV_STRIPPED, 1);
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes.sync_before = groups::sync::NONE;
+                                dst.scopes.access_before = groups::access::NO_ACCESS;
+                            }
+                        }
+                    }
+                }
+                // Plain texture target/copy writes (`RENDER_TARGET`, `RESOLVE_DEST`,
+                // `COPY_DEST`) always pass through `ensure_state` on the host, so
+                // transitioning the exact host texture here (or via prelude if
+                // written in an earlier list) eliminates global CB/copy flushes
+                // and avoids a duplicate transition on the next `readable()` call.
+                if split_depth
+                    && let groups::Item::Texture(tb) = item
+                    && tb.scopes.sync_before != groups::sync::NONE
+                    && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                    && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                    && tb.scopes.access_before
+                        & (groups::access::RENDER_TARGET | groups::access::RESOLVE_DEST | groups::access::COPY_DEST)
+                        != 0
+                    && tb.scopes.access_before
+                        & (groups::access::DEPTH_STENCIL_WRITE
+                            | groups::access::UNORDERED_ACCESS
+                            | groups::access::STREAM_OUTPUT)
+                        == 0
+                    && texture_kind(tb.resource) == groups::Texture::Plain
+                    && let Some(legacy_state) =
+                        groups::target_after_state(tb.scopes.access_after, tb.scopes.sync_after)
+                {
+                    let same_write = (tb.scopes.access_before & groups::access::RENDER_TARGET != 0
+                        && legacy_state == RENDER_TARGET_STATE)
+                        || (tb.scopes.access_before & groups::access::RESOLVE_DEST != 0
+                            && legacy_state == RESOLVE_DEST_STATE)
+                        || (tb.scopes.access_before & groups::access::COPY_DEST != 0
+                            && legacy_state == COPY_DEST_STATE);
+                    let tracked = crate::resource::direct_alias_of(tb.resource).unwrap_or(tb.resource);
+                    let legal = legacy_state == 0
+                        || crate::resource::made_copy(tracked)
+                            .is_some_and(|c| crate::host::legal_for(c.flags(), legacy_state) != 0);
+                    if !same_write && legal {
+                        ensure_state(list, tracked, legacy_state);
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::rec::audit::add(crate::host::rec::audit::TEX_RT_STRIPPED, 1);
+                        let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                        if let groups::Item::Texture(dst) = &mut edited[i] {
+                            dst.scopes = groups::strip_target_write(
+                                dst.scopes,
+                                groups::access::RENDER_TARGET
+                                    | groups::access::RESOLVE_DEST
+                                    | groups::access::COPY_DEST,
+                            );
+                        }
                     }
                 }
                 if split_depth
@@ -2830,7 +2954,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     && crate::resource::made_copy(tb.resource)
                         .is_some_and(|c| crate::host::legal_for(c.flags(), legacy_state) != 0)
                 {
-                    ensure_state(list, tb.resource, legacy_state);
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::rec::audit::add(crate::host::rec::audit::TEX_DEPTH_STRIPPED, 1);
+                    let tracked = crate::resource::direct_alias_of(tb.resource).unwrap_or(tb.resource);
+                    ensure_state(list, tracked, legacy_state);
                     let edited = split_items.get_or_insert_with(|| raw.to_vec());
                     if let groups::Item::Texture(dst) = &mut edited[i] {
                         dst.scopes = groups::strip_depth_write(dst.scopes);
@@ -2907,33 +3034,41 @@ fn texture_kind(resource: This) -> groups::Texture {
 #[cfg(windows)]
 fn precise(list: &crate::host::HostList, count: u32, items: Option<&[groups::Item]>) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (plan, target_writes) = match items {
-        Some(items) if groups::targets() && enhanced() => {
-            let (plan, used_targets) = groups::plan_with_info(items, true, true, texture_kind);
-            let tw = used_targets && matches!(plan, groups::Plan::Global(_));
-            (plan, tw)
+    if let Some(items) = items
+        && enhanced()
+    {
+        #[cfg(feature = "diagnostics")]
+        let indirect_copy = crate::flash::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let indirect_copy = false;
+        let (enh_plan, used_targets) = groups::plan_enhanced(items, groups::targets(), indirect_copy);
+        let plan = match enh_plan {
+            groups::EnhancedPlan::Nothing => groups::Plan::Nothing,
+            groups::EnhancedPlan::Drain(why) => groups::Plan::Drain(why),
+            groups::EnhancedPlan::Globals(scopes) => {
+                if scopes.iter().all(groups::scopes_valid) {
+                    // SAFETY: open list; all scopes validated above.
+                    if unsafe { list.list.globals(&scopes) } {
+                        groups::Plan::Global(scopes[0])
+                    } else {
+                        groups::Plan::Drain(groups::Why::NoList7)
+                    }
+                } else {
+                    groups::Plan::Drain(groups::Why::Invalid)
+                }
+            }
+        };
+        groups::count(count, &plan);
+        if used_targets && matches!(plan, groups::Plan::Global(_)) {
+            groups::targets_made_global(count);
         }
-        Some(items) => (groups::plan(items, enhanced(), texture_kind), false),
+        return !matches!(plan, groups::Plan::Drain(_));
+    }
+    let (plan, target_writes) = match items {
+        Some(items) => (groups::plan(items, false, texture_kind), false),
         None => (groups::Plan::Drain(groups::Why::Uncarried), false),
     };
     let plan = match plan {
-        // (Made valid by the plan; never recorded otherwise: a barrier the
-        // runtime refuses fails the list's close.)
-        groups::Plan::Global(s) if !groups::scopes_valid(&s) => groups::Plan::Drain(groups::Why::Invalid),
-        groups::Plan::Global(s) => {
-            let barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
-                SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
-                AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
-                AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
-            };
-            // SAFETY: an open list.
-            if unsafe { list.list.global(&barrier) } {
-                groups::Plan::Global(s)
-            } else {
-                groups::Plan::Drain(groups::Why::NoList7)
-            }
-        }
         groups::Plan::Uav(textures) => {
             let host: Option<Vec<Barrier>> = textures
                 .iter()

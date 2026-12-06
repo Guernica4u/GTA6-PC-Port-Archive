@@ -49,8 +49,13 @@ pub const TABLE: u64 = table_bytes(JOBS);
 pub const SLOT: u32 = 32;
 /// The source buffers a pass of the default shape can read.
 pub const SOURCES: usize = 4;
-/// The most a pass of any shape reads.
+/// The legacy wide source count (kept at 8 for `victory-replay` compatibility).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 pub const MOST_SOURCES: usize = 8;
+/// The wide source count used live (`VICTORY_INDIRECT_BATCH_WIDE=1`); fits in
+/// the 4-bit source field (`job.x & 15`) and within the 64-DWORD root signature
+/// limit (16 source SRVs + 1 jobs SRV + 2 UAVs = 38 DWORDs).
+pub const WIDE_SOURCES: usize = 16;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub const TIMES: u32 = 31;
@@ -84,7 +89,7 @@ impl Shape {
             let scan = on("VICTORY_CLAMP_SCAN") && super::rest() == 1;
             let shape = Shape {
                 jobs: if wide { WIDE_JOBS } else { JOBS },
-                sources: if wide { MOST_SOURCES } else { SOURCES },
+                sources: if wide { WIDE_SOURCES } else { SOURCES },
                 scan,
             };
             if shape != Shape::OLD {
@@ -200,8 +205,12 @@ groupshared uint all_asked;
 #endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
+    uint first = group.x * 64u;
+    if (first >= count) {
+        return;
+    }
     bool active = id.x < count;
 #if !CHECK_BUDGET
     if (!active) {
@@ -238,8 +247,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
+    uint n = min(64u, count - first);
     if (gi == 0 && n > 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
@@ -322,13 +330,17 @@ groupshared uint biggest_all;
 [numthreads(JOBS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
-    bool active = group.x == 0 && gi < count;
+    uint active_n = min(count, JOBS);
+    if (group.x != 0 || active_n == 0) {
+        return;
+    }
+    bool active = gi < active_n;
 #if !CHECK_BUDGET
     if (!active) {
         return;
     }
 #endif
-    uint4 job = jobs.Load4(16 + gi * 16);
+    uint4 job = active ? jobs.Load4(16 + gi * 16) : uint4(0, 0, 0, 0);
 #if CHECK_BUDGET
     uint4 noted = uint4(0, 0, 0, 0);
     uint biggest_noted = 0;
@@ -364,9 +376,9 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    // Inclusive prefix sums, in lane order.
-    [unroll]
-    for (uint d = 1; d < JOBS; d <<= 1) {
+    // Inclusive prefix sums, in lane order (uniform bound `active_n` skips
+    // redundant workgroup barriers when a batch holds far fewer than `JOBS`).
+    for (uint d = 1; d < active_n; d <<= 1) {
         uint add = gi >= d ? sums[gi - d] : 0u;
         GroupMemoryBarrierWithGroupSync();
         sums[gi] = min(sums[gi] + add, SAT);
@@ -383,8 +395,8 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         InterlockedMax(biggest_all, cost, was);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && group.x == 0) {
-        uint total = sums[JOBS - 1];
+    if (gi == 0) {
+        uint total = sums[active_n - 1];
         uint next = before + total > BUDGET ? BUDGET : before + total;
         // Diagnostics as the passes of 64 note them: the largest group count
         // a mesh record asked for and the groups asked in all; the records
@@ -440,7 +452,7 @@ pub struct Table {
     jobs: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
-    sources: [u64; MOST_SOURCES],
+    sources: [u64; WIDE_SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
@@ -459,7 +471,7 @@ impl Table {
     }
 
     /// A table of `jobs` jobs at `at` that names `sources` (at most
-    /// [`MOST_SOURCES`]), with no job yet.
+    /// [`WIDE_SOURCES`]), with no job yet.
     ///
     /// # Safety
     /// `at` is [`table_bytes`] of `jobs` bytes of mapped upload memory,
@@ -468,11 +480,17 @@ impl Table {
     pub unsafe fn with_jobs(at: *mut u8, base: u32, sources: &[u64], jobs: u32) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        let mut named = [0; MOST_SOURCES];
+        let mut named = [0; WIDE_SOURCES];
         for (to, from) in named.iter_mut().zip(sources) {
             *to = *from;
         }
         Table { at: at as usize, base, jobs, sources: named, ..Table::default() }
+    }
+
+    /// Whether this batch table has reached its maximum job capacity.
+    #[cfg(feature = "diagnostics")]
+    pub fn is_full(&self) -> bool {
+        self.times.len() as u32 >= self.jobs
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -572,41 +590,82 @@ pub(super) fn record(
 }
 
 /// Same as [`record`], recording through [`crate::host::rec::Rec`] so that:
-/// - when `join_first` ([`join_barriers`]) is set, `first` coalesces with
-///   previously held barriers and flushes right before `Dispatch` (via `Deref`
-///   on `rec`) instead of prematurely flushing before `record_rec` is entered;
-/// - the trailing `dst: UAV -> INDIRECT_ARGUMENT` transition goes through
-///   `rec.barriers` so it coalesces with following title barriers before the
-///   next `ExecuteIndirect`.
+/// - when `enhanced` is set (D3D12 Enhanced Barriers supported and flash
+///   readback inactive), eliminates legacy NULL UAV drains and legacy buffer
+///   state transitions:
+///   - source argument sync is skipped when a pending enhanced global barrier
+///     already covers `UAV -> COMPUTE_SHADING SRV`, otherwise emits a narrow
+///     `ALL_SHADING -> COMPUTE_SHADING` (`UAV -> SRV`) global barrier (never
+///     draining `RENDER_TARGET`, `DEPTH_STENCIL`, `COPY`, or `EXECUTE_INDIRECT`);
+///   - `dst` emits zero pre-barrier on first use in the list (`COMMON`) and a
+///     narrow `EXECUTE_INDIRECT -> COMPUTE_SHADING` `D3D12_BUFFER_BARRIER` on
+///     reuse, followed by `COMPUTE_SHADING -> EXECUTE_INDIRECT` post-dispatch;
+///   - `budget_sync` (only present on 2nd+ clamps when `CHECK_BUDGET=1`) emits
+///     a targeted `COMPUTE_SHADING -> COMPUTE_SHADING` `D3D12_BUFFER_BARRIER`;
+/// - otherwise falls back to the legacy `ResourceBarrier` path (coalescing
+///   through `Rec` when `join_first` is set).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_rec(
     c: &Clamp,
     shape: Shape,
     rec: &crate::host::rec::Rec,
     join_first: bool,
+    enhanced: bool,
+    skip_src_sync: bool,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
+    budget_sync: Option<&ID3D12Resource>,
     sources: &[u64],
     jobs: u64,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
-    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        if join_first {
-            if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
-                rec.barriers(&[trans]);
+        if enhanced {
+            if skip_src_sync || rec.clamp_src_synced() {
+                #[cfg(feature = "diagnostics")]
+                crate::host::rec::audit::add(crate::host::rec::audit::CLAMP_SRC_SKIPPED, 1);
             } else {
-                rec.barriers(&[uav_barrier(), trans]);
+                let src_barrier = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                };
+                let _ = rec.global(&src_barrier);
+            }
+            let mut pre_bufs = [D3D12_BUFFER_BARRIER::default(), D3D12_BUFFER_BARRIER::default()];
+            let mut pre_n = 0usize;
+            if before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT {
+                pre_bufs[pre_n] = crate::host::rec::buffer_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                pre_n += 1;
+            }
+            if let Some(budget_res) = budget_sync {
+                pre_bufs[pre_n] = crate::host::rec::buffer_barrier(
+                    budget_res,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                pre_n += 1;
+            }
+            if pre_n > 0 {
+                let _ = rec.buffer_barriers(&pre_bufs[..pre_n]);
             }
         } else {
-            let first = [uav_barrier(), trans];
-            rec.ResourceBarrier(&first);
+            let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            if join_first {
+                rec.barriers(&first);
+            } else {
+                rec.ResourceBarrier(&first);
+            }
         }
         let s = rec.quiet();
         s.SetComputeRootSignature(&c.root);
@@ -619,8 +678,25 @@ pub(super) fn record_rec(
         s.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         s.SetComputeRootUnorderedAccessView(n + 2, budget);
         rec.Dispatch(shape.groups(), 1, 1);
-        // Nothing else the pass writes is read before the next full wait
-        // (the budget, by the next pass): only the records have to be there.
-        rec.barriers(&[after]);
+        // Nothing else the pass writes is read before the next clamp's targeted
+        // budget barrier: only the clamped records in `dst` must become visible
+        // to `EXECUTE_INDIRECT`.
+        if enhanced {
+            let post = crate::host::rec::buffer_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            );
+            let _ = rec.buffer_barriers(&[post]);
+        } else {
+            let after = transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            rec.barriers(&[after]);
+        }
     }
 }

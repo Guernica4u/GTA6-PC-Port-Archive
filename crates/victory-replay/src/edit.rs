@@ -202,8 +202,8 @@ fn join(have: &mut Vec<Barrier>, b: Barrier) {
 /// (`victory_gpu::replay::support::batch::Shape`; the clamp of one execution has no such
 /// parameter).
 pub fn batch_scratch_param(param: u32) -> bool {
-    use victory_gpu::replay::support::batch::{MOST_SOURCES, SOURCES};
-    param as usize == SOURCES + 1 || param as usize == MOST_SOURCES + 1
+    use victory_gpu::replay::support::batch::{MOST_SOURCES, SOURCES, WIDE_SOURCES};
+    param as usize == SOURCES + 1 || param as usize == MOST_SOURCES + 1 || param as usize == WIDE_SOURCES + 1
 }
 
 /// A clamp pass of ours found in a list.

@@ -928,6 +928,19 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
 }
 
 fn uav_barrier(list: &crate::host::rec::Rec) {
+    if list.has_enhanced() {
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        };
+        // SAFETY: an open list; `ambient` runs strictly after compute dispatches
+        // and only synchronizes compute UAV outputs against subsequent shaders.
+        if unsafe { list.global(&global) } {
+            return;
+        }
+    }
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.barriers(&[barrier]) };
@@ -936,6 +949,29 @@ fn uav_barrier(list: &crate::host::rec::Rec) {
 fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
     if resources.is_empty() {
         return;
+    }
+    if list.has_enhanced() {
+        let mut barriers = [
+            D3D12_BUFFER_BARRIER::default(),
+            D3D12_BUFFER_BARRIER::default(),
+            D3D12_BUFFER_BARRIER::default(),
+            D3D12_BUFFER_BARRIER::default(),
+            D3D12_BUFFER_BARRIER::default(),
+        ];
+        let n = resources.len().min(barriers.len());
+        for (dst, &res) in barriers[..n].iter_mut().zip(resources[..n].iter()) {
+            *dst = crate::host::rec::buffer_barrier(
+                res,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+        }
+        // SAFETY: an open list; every `Pass` buffer is `'static` and kept alive on `list`.
+        if unsafe { list.buffer_barriers(&barriers[..n]) } {
+            return;
+        }
     }
     let mut barriers = [const {
         D3D12_RESOURCE_BARRIER {

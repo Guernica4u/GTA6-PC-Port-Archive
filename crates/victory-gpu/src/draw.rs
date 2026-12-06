@@ -503,6 +503,10 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Per-list MRU of recent indirect argument host copies (weak refs kept
+    /// across list resets so parallel list threads do not evict each other's
+    /// argument sources from [`ARGUMENT_COPIES`]).
+    recent_arg_copies: Vec<std::sync::Weak<crate::shadow::Shadow>>,
     /// `HostList::use_id()` when `batch` was last validated.
     batch_list_id: u64,
     /// `HostList::use_id()` and strides GPU VA already registered by
@@ -1916,7 +1920,9 @@ impl State {
         // grew again draw by draw, each growth rehashing it (2 % of the
         // translating threads' time in a profile while driving).
         let mut entries = std::mem::take(&mut self.entries_ready);
+        let recent_arg_copies = std::mem::take(&mut self.recent_arg_copies);
         *self = State::default();
+        self.recent_arg_copies = recent_arg_copies;
         // (The map holds as much as it did until this reset anyway.)
         if crate::toggled!("VICTORY_MEMO_ROOM") && entries.0.capacity() <= EntriesReady::ROOM {
             entries.clear();
@@ -6951,8 +6957,16 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.any_stores) {
-            self.batch = None;
+        match p {
+            Some(p) if p.any_stores => self.buffers_written(),
+            None => {
+                #[cfg(feature = "diagnostics")]
+                if self.batch.is_some() {
+                    crate::host::rec::audit::add(crate::host::rec::audit::BREAK_DREW_STORES, 1);
+                }
+                self.batch = None;
+            }
+            _ => {}
         }
         if let Some(p) = p
             && p.has_probe
@@ -6964,12 +6978,18 @@ impl State {
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
+        #[cfg(feature = "diagnostics")]
+        if self.batch.is_some() {
+            crate::host::rec::audit::add(crate::host::rec::audit::BREAK_COPIED, 1);
+        }
         self.batch = None;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            #[cfg(feature = "diagnostics")]
+            crate::host::rec::audit::add(crate::host::rec::audit::BREAK_SYNCED, 1);
             self.batch = None;
         }
     }
@@ -6999,23 +7019,78 @@ impl State {
         let use_id = list.use_id();
         if self.batch_list_id != use_id {
             self.batch_list_id = use_id;
+            #[cfg(feature = "diagnostics")]
+            if self.batch.is_some() {
+                crate::host::rec::audit::add(crate::host::rec::audit::BREAK_NEW_LIST, 1);
+            }
             self.batch = None;
         }
-        // A draw after dispatches waits for them.
-        if kind != DISPATCH {
-            self.synced();
+        // Without VICTORY_BATCH_PFP, a draw after dispatches ends the batch;
+        // with VICTORY_BATCH_PFP (default), only waits that hold the prefetch
+        // parser make newly written arguments readable by ExecuteIndirect.
+        if !crate::list::syncs::batch_pfp()
+            && kind != DISPATCH
+            && self.batch.as_ref().is_some_and(|b| b.wrote)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::host::rec::audit::add(crate::host::rec::audit::BREAK_DRAW_AFTER_DISP, 1);
+            self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at));
+        // Update per-list MRU of argument buffers (cap = shape.sources).
+        let cap = crate::indirect::batch::Shape::current().sources;
+        let mut local_live: Vec<std::sync::Arc<crate::shadow::Shadow>> = self
+            .recent_arg_copies
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| s.id() != id)
+            .collect();
+        self.recent_arg_copies = std::iter::once(args)
+            .chain(&local_live)
+            .take(cap)
+            .map(std::sync::Arc::downgrade)
+            .collect();
+        if let Some(b) = &mut self.batch {
+            if let Some(at) = b.table.place(id, offset, kind) {
+                #[cfg(feature = "diagnostics")]
+                crate::host::rec::audit::add(crate::host::rec::audit::BATCH_HITS, 1);
+                return Some((b.scratch.clone(), at));
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::host::rec::audit::add(
+                if b.table.is_full() {
+                    crate::host::rec::audit::BREAK_TABLE_FULL
+                } else {
+                    crate::host::rec::audit::BREAK_SRC_MISS
+                },
+                1,
+            );
         }
+        // If an open batch existed and no shader that writes buffers has run
+        // since it opened (only reopening due to `src_miss` or `table_full`),
+        // all source argument buffers are already synced for compute SRV reads.
+        let reopen_clean = self.batch.as_ref().is_some_and(|b| !b.wrote);
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        // Prioritize this list's own recent argument copies before global ones
+        // so parallel list-recording threads never evict each other's sources.
+        let mut recent: Vec<(u64, ID3D12Resource)> = local_live
+            .drain(..)
+            .map(|s| (s.id(), s.buffer.clone()))
+            .collect();
+        for (gid, gbuf) in argument_copies(args) {
+            if recent.len() >= cap - 1 {
+                break;
+            }
+            if gid != id && !recent.iter().any(|(lid, _)| *lid == gid) {
+                recent.push((gid, gbuf));
+            }
+        }
+        let (mut table, scratch) = crate::indirect::open_batch_with(list, (id, &args.buffer), &recent, reopen_clean)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
+        #[cfg(feature = "diagnostics")]
+        crate::host::rec::audit::add(crate::host::rec::audit::BATCH_HITS, 1);
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }

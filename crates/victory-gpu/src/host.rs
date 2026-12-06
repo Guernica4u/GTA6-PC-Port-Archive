@@ -1768,31 +1768,48 @@ mod tests {
     }
 }
 
-/// The batches of clamped records per scratch buffer in each ping-pong pair
-/// ([`HostList::batch_place`]).
-const BATCHES: u32 = 16;
+/// 4-way ring parameters for [`HostList::batch_place`]: 4 buffers x 8 slots =
+/// 32 batches (same 1 MiB footprint as 2 x 16, 4x fewer same-buffer reuses so
+/// the first 4 batches of every list need zero pre-clamp buffer barrier).
+const BATCH_RING_WIDTH: usize = 4;
+const BATCH_RING_SLOTS: u32 = 8;
+
+/// Maps sequential batch `index` into `(buffer_index, slot_in_buffer, is_first_in_buffer)`
+/// rotating across `width`-buffer rings of capacity `per_buf` each.
+pub(crate) fn batch_ring_slot(index: u32, per_buf: u32, width: usize) -> (usize, u32, bool) {
+    let w = width.max(1) as u32;
+    let ring = (index / (w * per_buf)) as usize;
+    let within = index % (w * per_buf);
+    let buf = ring * width.max(1) + (within % w) as usize;
+    let slot = within / w;
+    (buf, slot, slot == 0)
+}
+
+/// Number of ring scratch buffers touched by `total` sequential batches.
+pub(crate) fn batch_ring_buffers_used(total: u32, per_buf: u32, width: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let w = width.max(1) as u32;
+    let last = total - 1;
+    let ring = (last / (w * per_buf)) as usize;
+    let within_count = (last % (w * per_buf)) + 1;
+    ring * width.max(1) + within_count.min(w) as usize
+}
 
 /// Maps sequential batch `index` into `(buffer_index, slot_in_buffer, is_first_in_buffer)`
 /// alternating across pairs of buffers of capacity `per_buf` so consecutive
 /// batches avoid `INDIRECT_ARGUMENT -> UAV -> INDIRECT_ARGUMENT` hazards on
 /// the same resource.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn batch_slot(index: u32, per_buf: u32) -> (usize, u32, bool) {
-    let pair = (index / (2 * per_buf)) as usize;
-    let within = index % (2 * per_buf);
-    let buf = pair * 2 + (within as usize & 1);
-    let slot = within / 2;
-    (buf, slot, slot == 0)
+    batch_ring_slot(index, per_buf, 2)
 }
 
 /// Number of ping-pong scratch buffers touched by `total` sequential batches.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn batch_buffers_used(total: u32, per_buf: u32) -> usize {
-    if total == 0 {
-        return 0;
-    }
-    let last = total - 1;
-    let pair = (last / (2 * per_buf)) as usize;
-    let within_count = (last % (2 * per_buf)) + 1;
-    pair * 2 + within_count.min(2) as usize
+    batch_ring_buffers_used(total, per_buf, 2)
 }
 
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
@@ -2998,6 +3015,10 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Whether an indirect clamp dispatch has already written the budget UAV
+    /// in this recording (so subsequent clamps emit a targeted CS->CS UAV
+    /// buffer barrier on the budget buffer instead of a global UAV drain).
+    budget_clamped: bool,
     /// The host copies this list's copies and resolves write, each with the
     /// subresources as [`crate::texture::GpuWritten::record`] gave them:
     /// told to the host copy once more when the list is submitted
@@ -3109,6 +3130,7 @@ impl Deferred {
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
+        self.budget_clamped = false;
         self.copied_into.clear();
         self.indirect_readable = 0;
         self.held.clear();
@@ -8859,6 +8881,7 @@ impl HostList {
             }
         }
         // SAFETY: the list is not executing.
+        self.list.reset_state();
         let reset = unsafe {
             self.allocator
                 .Reset()
@@ -9569,7 +9592,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_pipeline(&self, name: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, name);
+            timer.mark(self.list.quiet(), name);
         }
     }
 
@@ -9577,7 +9600,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_tag(&self, tag: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, tag);
+            timer.mark(self.list.quiet(), tag);
         }
     }
 
@@ -9947,7 +9970,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list.list2_quiet()?;
         // 256 bytes per list: placed together (`crate::card_pool`).
         let host = host()?;
         let buffer = crate::card_pool::buffer(&host.device, 256).or_else(|| host.later_uav_buffer(256))?;
@@ -9955,19 +9978,73 @@ impl HostList {
         Some(buffer)
     }
 
+    /// Whether indirect scratch buffers (`batch_args` / `indirect_args`) use
+    /// pure enhanced `D3D12_BUFFER_BARRIER`s on this list (disabled under
+    /// `VICTORY_FLASH=1` which issues legacy readback transitions on them).
+    pub(crate) fn uses_enhanced_indirect(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::flash::on() {
+            return false;
+        }
+        self.list.has_enhanced()
+    }
+
+    /// Returns `(budget_gpu_va, budget_sync_resource)` for an indirect clamp
+    /// pass: `budget_sync_resource` is `Some(buf)` only when
+    /// `budget_enabled()` is active and a prior clamp already wrote `buf` in
+    /// this recording (needing a targeted CS->CS UAV buffer barrier).
+    pub(crate) fn budget_for_clamp(&self) -> Option<(u64, Option<ID3D12Resource>)> {
+        let va = self.budget()?;
+        if !crate::indirect::budget_enabled() {
+            return Some((va, None));
+        }
+        let mut deferred = self.deferred();
+        let already = deferred.budget_clamped;
+        deferred.budget_clamped = true;
+        drop(deferred);
+        if !already {
+            return Some((va, None));
+        }
+        let res = self
+            .card_budget
+            .get()
+            .and_then(Option::as_ref)
+            .cloned()
+            .or_else(|| self.budget.get().and_then(Option::as_ref).map(|(b, _)| b.clone()));
+        Some((va, res))
+    }
+
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
+        if self.list.has_enhanced() {
+            let Some(list2) = self.list.list2_quiet() else {
+                return;
+            };
+            // SAFETY: open list; `card` is a private, untouched list-owned
+            // buffer in COMMON state (barrier-free COPY_DEST), so zeroing it
+            // via `list2_quiet()` does not flush or disturb pending title
+            // barriers, allowing `post` to coalesce into the clamp's Barrier().
+            unsafe {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                let post = rec::buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                let _ = self.list.buffer_barriers(&[post]);
+            }
+            return;
+        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -9976,6 +10053,9 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
+            let Some(list2) = self.list.list2() else {
+                return;
+            };
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.barriers(&[transition(
                 card,
@@ -9999,6 +10079,23 @@ impl HostList {
         else {
             return;
         };
+        if self.list.has_enhanced() {
+            // SAFETY: open list; both buffers are the list's own. Enhanced
+            // buffers have no layout so no post-copy transition to COMMON is
+            // needed before `ExecuteCommandLists` completion.
+            unsafe {
+                let pre = rec::buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                let _ = self.list.buffer_barriers(&[pre]);
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            }
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -10055,25 +10152,29 @@ impl HostList {
     pub(crate) fn batch_place(&self, jobs: u32) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::SLOT;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, slot, first) = batch_slot(args.1, BATCHES);
+        let (buffer, slot, first) = batch_ring_slot(args.1, BATCH_RING_SLOTS, BATCH_RING_WIDTH);
         while args.0.len() <= buffer {
-            let size = u64::from(BATCHES * jobs * SLOT);
+            let size = u64::from(BATCH_RING_SLOTS * jobs * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
         args.1 += 1;
         // (Each buffer's first batch finds it as the recording before left
-        // it: `batches_common`.)
+        // it: `batches_common`, or implicitly COMMON under enhanced barriers.)
         let state = if first { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
         Some((args.0[buffer].clone(), slot * jobs * SLOT, state))
     }
 
-    /// Before the list closes: the scratch buffers of the batched clamps go
-    /// back to the common state, where the next recording expects them.
+    /// Before the list closes: resets the batch counter so [`HostList::reset`]
+    /// returns buffers to the pool, and emits legacy `INDIRECT_ARGUMENT ->
+    /// COMMON` transitions only when enhanced barriers were not used.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let total = std::mem::take(&mut args.1);
-        let used = batch_buffers_used(total, BATCHES);
+        if self.uses_enhanced_indirect() {
+            return;
+        }
+        let used = batch_ring_buffers_used(total, BATCH_RING_SLOTS, BATCH_RING_WIDTH);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -10087,10 +10188,8 @@ impl HostList {
 
     /// Moves `scratch` back to the common state if a clamp left it readable
     /// as indirect arguments ([`HostList::indirect_readable`]): where the
-    /// list's first clamp expects it. Done before the list closes and before
-    /// a bigger scratch buffer replaces it: one barrier per list (where
-    /// there was one per indirect execution), and the list ends as it
-    /// begins however it is submitted.
+    /// list's first clamp expects it. Under enhanced barriers, buffers have no
+    /// layout and require no end-of-list transition.
     fn indirect_common(&self, scratch: &ID3D12Resource) {
         {
             let mut deferred = self.deferred();
@@ -10098,6 +10197,9 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        if self.uses_enhanced_indirect() {
+            return;
         }
         let barrier = transition(
             scratch,

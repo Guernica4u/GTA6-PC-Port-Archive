@@ -507,10 +507,12 @@ pub(crate) fn bound_split(
     (kind, stride, records): (u32, u32, u32),
     split: u32,
 ) -> Option<ID3D12Resource> {
+    #[cfg(feature = "diagnostics")]
+    crate::host::rec::audit::add(crate::host::rec::audit::BOUND_SPLIT, 1);
     let bytes = validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, (budget, budget_sync), dst) = (clamp()?, list.budget_for_clamp()?, list.indirect_scratch(bytes)?);
     let kind = if kind == 10 && split > 1 { kind | split.min(255) << 8 } else { kind };
-    clamp_into(list, c, &dst, budget, src, count, (kind, stride, records), false).then_some(dst)
+    clamp_into(list, c, &dst, budget, budget_sync.as_ref(), src, count, (kind, stride, records), false).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -528,9 +530,11 @@ pub(crate) fn bound_ahead(
     src: (&ID3D12Resource, u64),
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
+    #[cfg(feature = "diagnostics")]
+    crate::host::rec::audit::add(crate::host::rec::audit::BOUND_AHEAD, 1);
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    let (c, (budget, budget_sync), dst) = (clamp()?, list.budget_for_clamp()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, budget_sync.as_ref(), src, None, spec, true).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -542,6 +546,7 @@ fn clamp_into(
     c: &Clamp,
     dst: &ID3D12Resource,
     budget: u64,
+    budget_sync: Option<&ID3D12Resource>,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
@@ -553,9 +558,10 @@ fn clamp_into(
         c,
         &list.list,
         batch::join_barriers(),
-        crate::list::enhanced(),
+        list.uses_enhanced_indirect(),
         (dst, before),
         budget,
+        budget_sync,
         src,
         count,
         spec,
@@ -585,21 +591,22 @@ fn record_clamp_as(
     ahead: bool,
 ) -> bool {
     let rec = crate::host::rec::Rec::new(l.clone());
-    record_clamp_rec(c, &rec, false, false, dst, budget, src, count, spec, ahead)
+    record_clamp_rec(c, &rec, false, false, dst, budget, None, src, count, spec, ahead)
 }
 
 /// Records the clamp into `dst` through [`crate::host::rec::Rec`] (which is in
-/// state `before`, left in `INDIRECT_ARGUMENT`) and coalesces pre/post
-/// barriers with adjacent enhanced global barriers when `join_barriers` and
-/// `use_enhanced` are enabled.
+/// state `before`, left in `INDIRECT_ARGUMENT`) and uses narrow enhanced
+/// barriers when `enhanced` is enabled (otherwise coalescing legacy barriers
+/// when `join_barriers` is on).
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_rec(
     c: &Clamp,
     rec: &crate::host::rec::Rec,
     join_barriers: bool,
-    use_enhanced: bool,
+    enhanced: bool,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
+    budget_sync: Option<&ID3D12Resource>,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
@@ -659,23 +666,58 @@ fn record_clamp_rec(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
     unsafe {
-        if join_barriers {
-            if !waits || (use_enhanced && rec.global(&crate::host::rec::uav_global_barrier())) {
-                rec.barriers(&[trans]);
-            } else {
-                rec.barriers(&[uav_barrier(), trans]);
+        if enhanced {
+            if waits {
+                if rec.clamp_src_synced() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::rec::audit::add(crate::host::rec::audit::CLAMP_SRC_SKIPPED, 1);
+                } else {
+                    let src_barrier = D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    };
+                    let _ = rec.global(&src_barrier);
+                }
+            }
+            let mut pre_bufs = [D3D12_BUFFER_BARRIER::default(), D3D12_BUFFER_BARRIER::default()];
+            let mut pre_n = 0usize;
+            if before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT {
+                pre_bufs[pre_n] = crate::host::rec::buffer_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                pre_n += 1;
+            }
+            if waits && let Some(budget_res) = budget_sync {
+                pre_bufs[pre_n] = crate::host::rec::buffer_barrier(
+                    budget_res,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                pre_n += 1;
+            }
+            if pre_n > 0 {
+                let _ = rec.buffer_barriers(&pre_bufs[..pre_n]);
             }
         } else {
-            let first = [uav_barrier(), trans];
+            let first = [
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ];
             let skip = usize::from(!waits);
-            rec.ResourceBarrier(&first[skip..]);
+            if join_barriers {
+                rec.barriers(&first[skip..]);
+            } else {
+                rec.ResourceBarrier(&first[skip..]);
+            }
         }
         if records > 0 {
             let s = rec.quiet();
@@ -688,13 +730,28 @@ fn record_clamp_rec(
             s.SetComputeRootUnorderedAccessView(4, budget);
             rec.Dispatch(records.div_ceil(64), 1, 1);
         }
-        // Only `dst` is read before the next clamp pass (which starts with a UAV
-        // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
-        // suffices without a trailing global UAV drain.
-        if join_barriers {
-            rec.barriers(&[after]);
+        // Only `dst` is read before the next clamp pass: narrow CS -> EXECUTE_INDIRECT
+        // on `dst` avoids stalling graphics/pixel/mesh shaders.
+        if enhanced {
+            let post = crate::host::rec::buffer_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            );
+            let _ = rec.buffer_barriers(&[post]);
         } else {
-            rec.ResourceBarrier(&[after]);
+            let after = transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            if join_barriers {
+                rec.barriers(&[after]);
+            } else {
+                rec.ResourceBarrier(&[after]);
+            }
         }
     }
     true
@@ -725,14 +782,24 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
+#[cfg(test)]
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
+    open_batch_with(list, source, recent, false)
+}
+
+pub(crate) fn open_batch_with(
+    list: &HostList,
+    source: (u64, &ID3D12Resource),
+    recent: &[(u64, ID3D12Resource)],
+    skip_src_sync: bool,
+) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let shape = batch::Shape::current();
-    let budget = list.budget()?;
+    let (budget, budget_sync) = list.budget_for_clamp()?;
     let (jobs, at) = list.scratch(shape.table())?;
     let (dst, base, before) = list.batch_place(shape.jobs)?;
     let gpu = |b: &ID3D12Resource| {
@@ -740,8 +807,8 @@ pub(crate) fn open_batch(
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
     // A source there is none of is the first again, which no job names.
-    let mut ids = [0u64; batch::MOST_SOURCES];
-    let mut sources = [gpu(source.1)?; batch::MOST_SOURCES];
+    let mut ids = [0u64; batch::WIDE_SOURCES];
+    let mut sources = [gpu(source.1)?; batch::WIDE_SOURCES];
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(shape.sources - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -753,15 +820,24 @@ pub(crate) fn open_batch(
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    {
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        crate::host::rec::audit::add(crate::host::rec::audit::OPEN_BATCH, 1);
+        if list.list.has_held_global() {
+            crate::host::rec::audit::add(crate::host::rec::audit::OPEN_BATCH_HELD_GLOBAL, 1);
+        }
+    }
     list.time_tag("indirect_clamp");
     batch::record_rec(
         c,
         shape,
         &list.list,
         batch::join_barriers(),
+        list.uses_enhanced_indirect(),
+        skip_src_sync,
         (&dst, before),
         budget,
+        budget_sync.as_ref(),
         &sources[..shape.sources],
         jobs,
     );
@@ -2397,6 +2473,20 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+    #[test]
+    fn wide_16_sources_batch_shapes_compile() {
+        let Some(host) = host() else { return };
+        for scan in [false, true] {
+            let shape = batch::Shape {
+                jobs: batch::WIDE_JOBS,
+                sources: batch::WIDE_SOURCES,
+                scan,
+            };
+            make_from(&host.device, &shape.source())
+                .expect("16-source batched clamp shader & root signature must compile");
+        }
+    }
+
     /// The shapes a batch pass can have ([`batch::Shape`]).
     fn shapes() -> [batch::Shape; 4] {
         use batch::{JOBS, MOST_SOURCES, SOURCES, Shape, WIDE_JOBS};
@@ -2518,6 +2608,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             enhanced,
             (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
             budget_gpu,
+            None,
             (&src_buf, 0),
             None,
             (2, 16, 1),
@@ -2537,6 +2628,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 enhanced,
                 (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                 budget_gpu,
+                None,
                 (&src_buf, 0),
                 None,
                 (2, 16, 0),

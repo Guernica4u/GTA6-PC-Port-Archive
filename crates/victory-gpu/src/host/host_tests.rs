@@ -896,6 +896,31 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
+    fn batch_four_way_ring_slot_and_used_count() {
+        let cases = [
+            (0u32, (0usize, 0u32, true), 0usize),
+            (1, (1, 0, true), 1),
+            (2, (2, 0, true), 2),
+            (3, (3, 0, true), 3),
+            (4, (0, 1, false), 4),
+            (7, (3, 1, false), 4),
+            (31, (3, 7, false), 4),
+            (32, (4, 0, true), 4),
+            (35, (7, 0, true), 7),
+            (36, (4, 1, false), 8),
+        ];
+        for (idx, expected_slot, expected_used_if_total) in cases {
+            assert_eq!(super::super::batch_ring_slot(idx, 8, 4), expected_slot, "idx={idx}");
+            assert_eq!(
+                super::super::batch_ring_buffers_used(idx, 8, 4),
+                expected_used_if_total,
+                "total={idx}"
+            );
+        }
+        assert_eq!(super::super::batch_ring_buffers_used(37, 8, 4), 8);
+    }
+
+    #[test]
     fn shared_bucket_for_rounds_power_of_two_on_all_gpus() {
         assert_eq!(super::super::shared_bucket_for(0), 0);
         assert_eq!(super::super::shared_bucket_for(4096), 65_536);
