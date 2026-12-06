@@ -267,7 +267,7 @@ impl Object {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct HeapBounds {
     count: usize,
     min: usize,
@@ -453,6 +453,17 @@ impl ObjectsFast {
         }
     }
 
+    /// Publishes `table.heaps` under the seqlock writer protocol (C++11
+    /// `[atomics.fences]` / Boehm 2012 §4). Caller MUST serialize writers
+    /// via `ObjectIndex::table.write()`.
+    ///
+    /// Writer ordering:
+    /// 1. Store odd `seq` (`Relaxed`) to mark an in-progress update.
+    /// 2. `fence(Release)` so the odd `seq` store cannot sink past the payload
+    ///    stores and pairs with both the reader's `Acquire` payload loads and
+    ///    the reader's `fence(Acquire)`.
+    /// 3. Store the 6 bounds fields (`Relaxed`).
+    /// 4. Store even `seq` (`Release`) to publish the completed snapshot.
     fn publish(&self, table: &ObjectsTable) {
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
@@ -468,6 +479,22 @@ impl ObjectsFast {
         self.seq.store(s.wrapping_add(2), Release);
     }
 
+    /// Reads a consistent bounds snapshot, or returns `None` if a concurrent
+    /// publish is observed so the caller falls back to `table.read()`.
+    ///
+    /// Reader ordering:
+    /// 1. `s1 = seq.load(Acquire)` synchronizes with the writer's even
+    ///    `seq.store(..., Release)` so all stores from generation `<= s1`
+    ///    happen-before step 2. Bail if `s1` is odd.
+    /// 2. Load each of the 6 bounds fields with `Acquire`. An `Acquire` load
+    ///    orders subsequent accesses (including step 4's `seq` re-check) after
+    ///    itself AND synchronizes directly with `publish`'s `fence(Release)`
+    ///    (C++11 `[atomics.fences]`), so observing any field from a newer
+    ///    generation `> s1` guarantees the writer's odd `seq` store
+    ///    happens-before step 4, forcing `s2 != s1`.
+    /// 3. `fence(Acquire)` before `seq.load(Acquire)` preserves the matching
+    ///    fence-to-fence edge as well. On x86_64 all `Acquire` loads and
+    ///    `fence(Acquire)` compile to plain `mov` instructions with no barriers.
     #[inline]
     fn snapshot(&self) -> Option<[HeapBounds; 2]> {
         let s1 = self.seq.load(Acquire);
@@ -475,14 +502,14 @@ impl ObjectsFast {
             return None;
         }
         let wc = HeapBounds {
-            count: self.wc_count.load(Relaxed),
-            min: self.wc_min.load(Relaxed),
-            max: self.wc_max.load(Relaxed),
+            count: self.wc_count.load(Acquire),
+            min: self.wc_min.load(Acquire),
+            max: self.wc_max.load(Acquire),
         };
         let coh = HeapBounds {
-            count: self.coh_count.load(Relaxed),
-            min: self.coh_min.load(Relaxed),
-            max: self.coh_max.load(Relaxed),
+            count: self.coh_count.load(Acquire),
+            min: self.coh_min.load(Acquire),
+            max: self.coh_max.load(Acquire),
         };
         fence(Acquire);
         if self.seq.load(Acquire) != s1 {
@@ -1759,6 +1786,96 @@ mod tests {
             rescans * 50 < MUTATIONS,
             "boundary rescan frequency too high: {rescans} rescans in {MUTATIONS} mutations"
         );
+    }
+
+    #[test]
+    fn objects_fast_seqlock_litmus_never_accepts_mixed_generation() {
+        use std::sync::Barrier;
+
+        let fast = ObjectsFast::new();
+
+        // Helper encoding generation `g` across all 6 bounds fields.
+        let publish_gen = |f: &ObjectsFast, g: usize| {
+            let mut table = ObjectsTable::new();
+            table.heaps = [
+                HeapBounds {
+                    count: g,
+                    min: g << 12,
+                    max: (g << 12) + 0x1000,
+                },
+                HeapBounds {
+                    count: g + 1,
+                    min: 0x8000_0000usize.wrapping_add(g << 12),
+                    max: 0x8000_1000usize.wrapping_add(g << 12),
+                },
+            ];
+            f.publish(&table);
+        };
+
+        // 1. Deterministic odd-sequence rejection litmus: an in-progress publish
+        //    (odd seq) must always yield `None`, and completion restores `Some`.
+        publish_gen(&fast, 1);
+        assert!(fast.snapshot().is_some());
+        let even_seq = fast.seq.load(Acquire);
+        assert_eq!(even_seq & 1, 0);
+        fast.seq.store(even_seq + 1, Release);
+        assert!(fast.snapshot().is_none(), "odd seq must never yield a snapshot");
+        fast.seq.store(even_seq, Release);
+        let [wc, coh] = fast.snapshot().expect("even seq must yield snapshot");
+        assert_eq!((wc.count, coh.count), (1, 2));
+
+        // 2. Concurrent multi-reader generation-coherence litmus: every accepted
+        //    snapshot must agree across all 6 fields on a single generation `g`
+        //    and advance monotonically per reader.
+        const READERS: usize = 4;
+        const GENS: usize = 10_000;
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(READERS + 1);
+        let (fast_ref, done_ref, start_ref) = (&fast, &done, &start);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..READERS {
+                handles.push(s.spawn(move || {
+                    start_ref.wait();
+                    let mut accepted = 0u64;
+                    let mut last_g = 0usize;
+                    while !done_ref.load(Acquire) || accepted == 0 {
+                        if let Some([wc, coh]) = fast_ref.snapshot() {
+                            let g = wc.count;
+                            assert!(
+                                g >= last_g,
+                                "non-monotonic generation observed: {g} < {last_g}"
+                            );
+                            assert_eq!(
+                                (wc.min, wc.max, coh.count, coh.min, coh.max),
+                                (
+                                    g << 12,
+                                    (g << 12) + 0x1000,
+                                    g + 1,
+                                    0x8000_0000usize.wrapping_add(g << 12),
+                                    0x8000_1000usize.wrapping_add(g << 12),
+                                ),
+                                "torn/mixed seqlock snapshot across fields for gen={g}: wc={wc:?} coh={coh:?}"
+                            );
+                            last_g = g;
+                            accepted += 1;
+                        }
+                    }
+                    accepted
+                }));
+            }
+            s.spawn(move || {
+                start_ref.wait();
+                for g in 2..=GENS {
+                    publish_gen(fast_ref, g);
+                }
+                done_ref.store(true, Release);
+            });
+            for h in handles {
+                assert!(h.join().unwrap() > 0);
+            }
+        });
     }
 
     #[test]
