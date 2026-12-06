@@ -812,8 +812,8 @@ static OWN_TAB: LazyLock<bool> =
     LazyLock::new(|| *MODE == Mode::On && std::env::var("LARP_KEYMAP_TAB").is_ok_and(|v| v.trim() == "1"));
 /// The button as the PC reference shows its `keyMapping` item (`dependencyConditions`
 /// `uiConditionIsEditingMouseKeyboardSettings`, hidden otherwise): only while
-/// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=sempre`: with the pad
-/// too.
+/// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=always` (or `sempre`): with
+/// the pad too.
 static BUTTON_ALWAYS: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("LARP_KEYMAP_BUTTON").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "sempre" | "always"))
 });
@@ -828,7 +828,8 @@ static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
 
-/// The columns of a row (`LARP_KEYMAP_COLS`): `b2` (default) the label is
+/// The columns of a row (`LARP_KEYMAP_COLS`). Unset or any other value:
+/// [`Cols::Lines`] (the default). `b2`: the label is
 /// the title's rich text with a Flash `TEXTFORMAT TABSTOPS` and a tab before
 /// each cell (action | key 1 | key 2, the keys as their icons); `b1` the same
 /// columns with the keys' names (the native "value" row the study proposed,
