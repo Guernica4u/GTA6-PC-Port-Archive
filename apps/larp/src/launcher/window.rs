@@ -4320,6 +4320,7 @@ fn pressed(window: HWND, n: usize, back: bool) {
                     What::Close => {
                         PostMessageW(window, WM_CLOSE, 0, 0);
                     }
+                    What::Language => act(window, What::Language),
                     _ => {}
                 }
             }
