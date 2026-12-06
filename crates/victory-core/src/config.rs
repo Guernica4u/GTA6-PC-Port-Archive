@@ -139,10 +139,16 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 /// `%LOCALAPPDATA%/revictory/<name>` (elsewhere the XDG or home cache). It was
 /// `victory` until 2026-11-28; nothing there is looked for any more.
 pub(crate) fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    default_dir_in(name, |k| std::env::var_os(k))
+}
+
+/// [`default_dir`] with the environment passed in. An empty variable counts as
+/// unset, like the other path variables, so it never makes a relative path.
+fn default_dir_in(name: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = var("LOCALAPPDATA")
+        .or_else(|| var("XDG_CACHE_HOME"))
+        .or_else(|| var("HOME").map(|h| h.join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("revictory").join(name))
 }
@@ -208,6 +214,24 @@ mod tests {
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
         );
+    }
+
+    #[test]
+    fn empty_user_dir_variables_are_skipped() {
+        let env = |k: &str| match k {
+            "LOCALAPPDATA" | "XDG_CACHE_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("home")),
+            _ => None,
+        };
+        assert_eq!(
+            default_dir_in("cache", env).unwrap(),
+            PathBuf::from("home")
+                .join(".cache")
+                .join("revictory")
+                .join("cache")
+        );
+        let all_empty = |_: &str| Some(OsString::new());
+        assert!(default_dir_in("cache", all_empty).is_err());
     }
 
     #[test]
