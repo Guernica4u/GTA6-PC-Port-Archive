@@ -562,21 +562,21 @@ fn parse_multi_drop(raw: Option<&str>, default_on: bool) -> bool {
     }
 }
 
-/// When `LARP_PIPELINE_WAIT_MS` is set, keep using the per-frame wait budget for
-/// non-lasting pipelines across subsequent frames instead of falling back to a
-/// full blocking wait after the first drop (`dropped_once`). Defaults **on**
-/// whenever a wait budget is active; set `LARP_PIPELINE_WAIT_MULTI_DROP=0` to
-/// restore the one-drop-then-block behaviour. `Pending::lasting` still waits in full.
+/// When `LARP_PIPELINE_WAIT_MS` is set **and** `LARP_PIPELINE_WAIT_MULTI_DROP=1`,
+/// keep using the per-frame wait budget for non-lasting pipelines across frames
+/// instead of falling back to a full blocking wait after the first drop
+/// (`dropped_once`). Explicit opt-in only (default off): a draw can then be
+/// skipped every frame until its pipeline is ready — #942 saw persistent
+/// lighting/water defects under repeated drops. `Pending::lasting` still waits
+/// in full.
 fn pipeline_wait_multi_drop() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Read WAIT_MS directly (do not call `pipeline_wait_budget` — OnceLock cycle).
-        let wait_on = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref()).is_some();
-        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref(), wait_on);
+        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref(), false);
         if on {
             tracing::info!(
                 "pipelines: non-lasting graphics pipelines keep per-frame wait budget across frames \
-                 (LARP_PIPELINE_WAIT_MULTI_DROP default-on with WAIT_MS, or explicitly enabled)"
+                 (LARP_PIPELINE_WAIT_MULTI_DROP=1); a draw may be skipped every frame until ready"
             );
         }
         on
