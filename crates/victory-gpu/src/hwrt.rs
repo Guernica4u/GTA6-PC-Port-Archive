@@ -87,6 +87,10 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
+mod freed;
+mod remap;
+use freed::AddressMap;
+
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
@@ -1737,9 +1741,8 @@ pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
 /// The addresses of `live` inside the `size` bytes a build at `dest` was
 /// given, but for `dest` itself (its own structure, kept or made anew by
 /// the build).
-fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
-    let end = dest.saturating_add(size);
-    live.filter(|&va| dest < va && va < end).collect()
+fn inside_build<V>(live: &AddressMap<u64, V>, dest: u64, size: u64) -> Vec<u64> {
+    live.keys_in((dest.saturating_add(1), dest.saturating_add(size)))
 }
 
 // ---------------------------------------------------------------------------
@@ -3406,36 +3409,32 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
 /// The layout of a title geometry as a refit must keep it (what DXR 1.1
 /// requires of an update, in the title's own terms): its addresses left out
 /// but for the index buffer (the topology) and whether it has a transform.
+fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
+    match *g {
+        OwnedGeometry::Triangles {
+            flags, transform3x4, index_format, vertex_format,
+            index_count, vertex_count, index_buffer, ..
+        } => OwnedGeometry::Triangles {
+            flags,
+            transform3x4: u64::from(transform3x4 != 0),
+            index_format,
+            vertex_format,
+            index_count,
+            vertex_count,
+            index_buffer,
+            vertex_buffer: 0,
+            vertex_stride: 0,
+        },
+        OwnedGeometry::Aabbs { flags, count, .. } => {
+            OwnedGeometry::Aabbs { flags, count, start_address: 0, stride: 0 }
+        }
+        OwnedGeometry::Null => OwnedGeometry::Null,
+    }
+}
+
+/// Build the same normalized keys as the original full-build path.
 fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
-    geometries
-        .iter()
-        .map(|g| match *g {
-            OwnedGeometry::Triangles {
-                flags,
-                transform3x4,
-                index_format,
-                vertex_format,
-                index_count,
-                vertex_count,
-                index_buffer,
-                ..
-            } => OwnedGeometry::Triangles {
-                flags,
-                transform3x4: u64::from(transform3x4 != 0),
-                index_format,
-                vertex_format,
-                index_count,
-                vertex_count,
-                index_buffer,
-                vertex_buffer: 0,
-                vertex_stride: 0,
-            },
-            OwnedGeometry::Aabbs { flags, count, .. } => {
-                OwnedGeometry::Aabbs { flags, count, start_address: 0, stride: 0 }
-            }
-            OwnedGeometry::Null => OwnedGeometry::Null,
-        })
-        .collect()
+    geometries.iter().map(title_geometry).collect()
 }
 
 struct PreparedBlas {
@@ -4167,7 +4166,7 @@ fn copy_need(src: &HostAs) -> u64 {
 /// there before (`Some(kind)` or `Some(None)`).
 #[allow(clippy::too_many_arguments)]
 fn tap_take(
-    registry: &RwLock<HashMap<u64, TapEntry>>,
+    registry: &RwLock<AddressMap<u64, TapEntry>>,
     va: u64,
     kind: AsKind,
     need: u64,
@@ -4213,10 +4212,11 @@ fn tap_take(
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
 /// ([`HwRtManager::demote`]) is not.
-fn refits(made: &TapMade, refit_flags: i32, layout: &[OwnedGeometry]) -> bool {
+fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-        && made.layout == layout
+        && made.layout.as_slice().len() == geometries.len()
+        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -4357,12 +4357,12 @@ enum Event<T> {
 /// lists were translated in. `T` is the host structure (a plain number in
 /// the tests).
 struct Ledger<T> {
-    map: HashMap<u64, Placed<T>>,
+    map: AddressMap<u64, Placed<T>>,
     /// Raised whenever the host BLAS of a console BLAS changes or goes.
     version: u64,
     /// Frees of title memory not applied yet, in their order: their place
     /// among the tap's calls ([`next_seq`]) and the range.
-    frees: Vec<(u64, u64, u64)>,
+    frees: Vec<(u64, freed::Spans)>,
     /// Writes that came after one of a newer host structure at the same
     /// address (the title's order of making them is not the card's).
     out_of_order: u64,
@@ -4382,7 +4382,7 @@ struct Ledger<T> {
 impl<T: Clone> Ledger<T> {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: AddressMap::new(freed_index_on()),
             version: 1,
             frees: Vec::new(),
             out_of_order: 0,
@@ -4397,8 +4397,12 @@ impl<T: Clone> Ledger<T> {
     /// calls: what is there goes before the first event of a later call
     /// ([`Ledger::catch_up`]); lists of earlier calls still find it.
     fn free(&mut self, seq: u64, lo: u64, hi: u64) {
+        self.free_spans(seq, freed::Spans::One((lo, hi)));
+    }
+
+    fn free_spans(&mut self, seq: u64, spans: freed::Spans) {
         let at = self.frees.partition_point(|f| f.0 < seq);
-        self.frees.insert(at, (seq, lo, hi));
+        self.frees.insert(at, (seq, spans));
     }
 
     /// The frees made before call `seq`, applied; the events after are
@@ -4406,14 +4410,10 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
-        let due: Vec<(u64, u64, u64)> = self.frees.drain(..n).collect();
-        for (_, lo, hi) in due {
+        let due: Vec<_> = self.frees.drain(..n).collect();
+        for (_, spans) in due {
             let mut blas = false;
-            self.map.retain(|&va, p| {
-                let keep = !(lo <= va && va < hi);
-                blas |= !keep && p.blas;
-                keep
-            });
+            self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
             if blas {
                 self.version += 1;
             }
@@ -4773,12 +4773,19 @@ impl Reuse {
     }
 
     /// Title memory `[lo, hi)` was freed: nothing is noted there.
+    #[cfg(test)]
     fn forget(&mut self, lo: u64, hi: u64) {
-        let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
-        for a in gone {
-            self.spans.remove(&a);
+        self.forget_spans(&freed::Spans::One((lo, hi)));
+    }
+
+    fn forget_spans(&mut self, spans: &freed::Spans) {
+        for &(lo, hi) in spans.as_slice() {
+            let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
+            for a in gone {
+                self.spans.remove(&a);
+            }
         }
-        self.dropped.retain(|&a, _| !(lo <= a && a < hi));
+        self.dropped.retain(|&a, _| spans.containing(a).is_none());
     }
 }
 
@@ -4792,6 +4799,7 @@ pub(crate) fn reuse_step() {
     if !reuse_on() {
         return;
     }
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     let heads = std::mem::take(&mut *mgr.heads.lock().unwrap_or_else(|e| e.into_inner()));
     if heads.is_empty() {
@@ -5168,7 +5176,7 @@ unsafe impl Send for ScratchPool {}
 /// The remap table (`console BLAS -> host BLAS`) in cached memory, made again
 /// only when the ledger's BLASes change ([`Ledger::version`]).
 #[derive(Default)]
-struct CachedBlasTable {
+struct NamedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
@@ -5183,55 +5191,60 @@ struct CachedBlasTable {
     left_out: usize,
 }
 
+/// The remap table (`console BLAS -> host BLAS`) in cached memory and its
+/// latest immutable GPU-readable snapshot, keyed by [`Ledger::version`].
+type CachedBlasTable = remap::TableCache<TablePiece, BlasRefs>;
+
 /// The indirect arguments of a TLAS's instance remap ([`REMAP_HLSL`]): the
 /// table's address (root SRV `t1`), its mask (root constant 1), the groups.
 const REMAP_ARGS: u64 = 24;
+
+struct RemapBuf {
+    _resource: ID3D12Resource,
+    bucket: u64,
+}
+
+impl Drop for RemapBuf {
+    fn drop(&mut self) {
+        REMAP_DIAG[4].fetch_sub(self.bucket, Ordering::Relaxed);
+    }
+}
 
 /// A piece of upload memory holding a remap table, given back to
 /// [`HwRtManager::tables`] when let go (past the submissions that read it:
 /// see [`RemapCell`]).
 struct TablePiece {
-    buffer: Option<ID3D12Resource>,
+    buffer: Option<RemapBuf>,
     gpu_va: u64,
     ptr: *mut u8,
     bucket: u64,
 }
 
-// SAFETY: D3D12 resources are free-threaded; the mapping is written by one
-// thread at a time (the submitting one).
+// SAFETY: D3D12 resources are free-threaded; the mapping is written once per
+// snapshot/table allocation on the submitting thread.
 unsafe impl Send for TablePiece {}
 // SAFETY: as above.
 unsafe impl Sync for TablePiece {}
 
 impl Drop for TablePiece {
     fn drop(&mut self) {
-        let Some(buffer) = self.buffer.take() else { return };
-        let piece = (buffer, self.gpu_va, self.ptr as usize);
+        let Some(buf) = self.buffer.take() else { return };
+        let piece = (buf, self.gpu_va, self.ptr as usize);
         let gone = match manager() {
             Some(mgr) => mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, piece, now_ms()),
             None => vec![piece],
         };
-        for (buffer, ..) in gone {
-            retire_resource(buffer);
+        for (buf, ..) in gone {
+            retire(buf);
         }
     }
 }
 
-/// What a TLAS's remap step wrote for its list's last run: the table and
-/// the BLASes it names, kept until the list is reset or runs again, and the
-/// number of that submission.
-#[derive(Default)]
-struct RemapRun {
-    number: u64,
-    piece: Option<TablePiece>,
-    refs: Option<Arc<BlasRefs>>,
-}
-
-/// [`RemapRun`] of one remap in a list, which the list holds
+/// [`remap::RemapRun`] of one remap in a list, which the list holds
 /// ([`HostList::hold`], at translation: the step may not, the list's steps
 /// being locked while they run).
 #[derive(Default)]
-struct RemapCell(Mutex<RemapRun>);
+struct RemapCell(Mutex<remap::RemapRun<TablePiece, BlasRefs>>);
 
 /// A remap's indirect arguments in its list's upload memory (alive while
 /// the list's steps are).
@@ -5248,9 +5261,16 @@ unsafe impl Sync for ArgsAt {}
 /// memory, or larger than their host structure's buffer): each a loss,
 /// counted.
 static NOT_DONE: AtomicU64 = AtomicU64::new(0);
-/// Remap tables written again for a run of their list while an earlier run
-/// of it may still be on the card (it may read the later table).
+/// Remap tables written again within the same submission when a duplicate
+/// list appears (`same_sub_conflict`); earlier executions' args are preserved.
 static REMAP_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Remap snapshot diagnostics:
+/// 0 hits, 1 misses, 2 copied bytes, 3 new upload buffer allocations,
+/// 4 retained table bytes (live + cached + spare + retired), 5 spare pool takes,
+/// 6 microseconds in `write_table`, 7 indirect arg writes, 8 indirect arg skips,
+/// 9 waited prior submissions, 10 same-submission duplicate list conflicts,
+/// 11 unexpected in-flight prior reuse violations, 12 upload allocation failures.
+static REMAP_DIAG: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// A queue of our own for the empty build a new host TLAS gets before
 /// anything can name it; waited for.
@@ -5394,22 +5414,23 @@ struct HwRtManager {
     zero_table: ID3D12Resource,
     /// Upload memory for remap tables ([`TablePiece`]): buffer, GPU address,
     /// mapping.
-    tables: Mutex<LeasePool<(ID3D12Resource, u64, usize)>>,
+    tables: Mutex<LeasePool<(RemapBuf, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
     /// calls come ([`TapEntry`]).
-    registry: RwLock<HashMap<u64, TapEntry>>,
+    registry: RwLock<AddressMap<u64, TapEntry>>,
     /// The card's map ([`Ledger`]), changed by the lists' steps only.
     ledger: Mutex<Ledger<Arc<HostAs>>>,
     blas_table: Mutex<CachedBlasTable>,
+    named_blas_table: Mutex<NamedBlasTable>,
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<HashMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<AddressMap<(u64, u32, bool), Arc<DecodedIb>>>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
     /// as a loss).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<AddressMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// The armed compaction of each console address ([`Ticket`]: a
     /// `COMPACT` copy's or a rehydrate's), decided at the next card point
@@ -5587,6 +5608,7 @@ pub(crate) fn report_line(frames: f64) {
     if !requested() {
         return;
     }
+    let _rt = rt_activity();
     crate::builder_lean::report(frames);
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
@@ -5677,8 +5699,11 @@ pub(crate) fn report_line(frames: f64) {
             (leases.free_bytes, leases.by_bucket(), leases.low.read(now_ms()), leases.gone, idle)
         };
         let idle_tables = mgr.tables.lock().unwrap_or_else(|e| e.into_inner()).trim(now_ms());
-        for buffer in idle.into_iter().chain(idle_tables.into_iter().map(|(buffer, ..)| buffer)) {
+        for buffer in idle {
             retire_resource(buffer);
+        }
+        for (buf, ..) in idle_tables {
+            retire(buf);
         }
         let k = |i: usize| COST[i].load(Ordering::Relaxed);
         tracing::info!(
@@ -6114,7 +6139,7 @@ pub(crate) fn report_line(frames: f64) {
                 Some(e.host.mem().map_or(0, |m| m.size))
             };
             let (mut known, mut unknown) = ((0u64, 0u64), (0u64, 0u64));
-            for va in registry.keys() {
+            for (va, _) in registry.iter() {
                 let Some(bytes) = bytes(va) else { continue };
                 let by = if book_known.contains(va) { &mut known } else { &mut unknown };
                 by.0 += 1;
@@ -6199,7 +6224,11 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
-    let left_out = mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out;
+    let left_out = if mgr.marks.is_some() {
+        mgr.named_blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out
+    } else {
+        mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner()).left_out
+    };
     let copy_src = COPY_SRC_MISSING.load(Ordering::Relaxed);
     let (out_of_order, wrong_source, stale_binds) = {
         let ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -6270,6 +6299,34 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("{line}");
     } else {
         tracing::info!("{line}");
+    }
+    let hits = REMAP_DIAG[0].load(Ordering::Relaxed);
+    let unmarked_uploads = REMAP_DIAG[1].load(Ordering::Relaxed);
+    let copied_bytes = REMAP_DIAG[2].load(Ordering::Relaxed);
+    let ooms = REMAP_DIAG[12].load(Ordering::Relaxed);
+    let prior_in_flight = REMAP_DIAG[11].load(Ordering::Relaxed);
+    if hits != 0 || copied_bytes != 0 || ooms != 0 || prior_in_flight != 0 {
+        let diag_line = format!(
+            "hardware RT remap table: {} snapshot hits, {} unmarked uploads ({} MB copied across both paths), {} upload allocations ({} pool reuses, {} OOMs), {:.1} MB retained (live+cached+spare+retired), {} arg writes ({} skipped, {} waited, {} same-sub conflicts, {} in-flight violations), {} ms in write_table",
+            hits,
+            unmarked_uploads,
+            copied_bytes >> 20,
+            REMAP_DIAG[3].load(Ordering::Relaxed),
+            REMAP_DIAG[5].load(Ordering::Relaxed),
+            ooms,
+            REMAP_DIAG[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+            REMAP_DIAG[7].load(Ordering::Relaxed),
+            REMAP_DIAG[8].load(Ordering::Relaxed),
+            REMAP_DIAG[9].load(Ordering::Relaxed),
+            REMAP_DIAG[10].load(Ordering::Relaxed),
+            prior_in_flight,
+            REMAP_DIAG[6].load(Ordering::Relaxed) / 1000,
+        );
+        if prior_in_flight > 0 || ooms > 0 {
+            tracing::error!("{diag_line}");
+        } else {
+            tracing::info!("{diag_line}");
+        }
     }
 }
 
@@ -6552,11 +6609,12 @@ impl HwRtManager {
             remap_sig,
             zero_table,
             tables: Mutex::new(LeasePool::aging(demote_on())),
-            registry: RwLock::new(HashMap::new()),
+            registry: RwLock::new(AddressMap::new(freed_index_on())),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
-            validated_ibs: RwLock::new(HashMap::new()),
+            named_blas_table: Mutex::new(NamedBlasTable::default()),
+            decoded_ibs: RwLock::new(AddressMap::new(freed_index_on())),
+            validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -7006,7 +7064,7 @@ impl HwRtManager {
             };
             count(2, 1);
             let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-            let inside = inside_build(map.keys().copied(), b.dest_va, size);
+            let inside = inside_build(&map, b.dest_va, size);
             if inside.is_empty() {
                 continue;
             }
@@ -7102,7 +7160,6 @@ impl HwRtManager {
                     let base_flags = blas_base_flags(flags, false);
                     return Planned { req, dest: None, refit: None, base_flags };
                 }
-                let layout = title_layout(&req.geometries);
                 let now = now_ms();
                 // The update's source, if it can be refit, and the history
                 // of updates of whatever BLAS stands there.
@@ -7128,14 +7185,19 @@ impl HwRtManager {
                     });
                     let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        refits(made, refit_flags, &layout).then(|| (e.host.clone(), made.clone()))
+                        refits(made, refit_flags, &req.geometries).then(|| {
+                            // In-place updates already retain the source's layout.
+                            // Only a new destination needs its own copy.
+                            let copy = (req.dest_va != req.source_va).then(|| made.clone());
+                            (e.host.clone(), made.base_flags, copy)
+                        })
                     });
                     (source, history)
                 } else {
                     (None, (0, 0, 0, false))
                 };
                 let (updates, src_updated, demotions, asleep) = history;
-                if let Some((src, made)) = source {
+                if let Some((src, source_flags, made)) = source {
                     // (Into another address: the source's content, the same
                     // layout and flags. In place: the source's own, which
                     // holds it.)
@@ -7149,7 +7211,7 @@ impl HwRtManager {
                         refit_in_place(registry.get_mut(&req.dest_va), &src, seq)
                     } else {
                         src.read.store(now, Ordering::Relaxed);
-                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), Some(made.clone()), Some(seq))
+                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), made, Some(seq))
                     };
                     if let Some(dest) = dest {
                         dest.set_origin(Origin::Updatable);
@@ -7159,7 +7221,7 @@ impl HwRtManager {
                         return Planned {
                             req,
                             dest: Some(dest),
-                            refit: Some((src, made.base_flags)),
+                            refit: Some((src, source_flags)),
                             base_flags: refit_flags,
                         };
                     }
@@ -7188,6 +7250,7 @@ impl HwRtManager {
                         COST[10].fetch_add(need, Ordering::Relaxed);
                     }
                 }
+                let layout = title_layout(&req.geometries);
                 let dest =
                     self.take(req.dest_va, AsKind::Blas, need, None, Some(TapMade { base_flags, layout }), Some(seq));
                 match &dest {
@@ -7251,6 +7314,7 @@ impl HwRtManager {
     /// here, allowing compaction and no update: at the ledger's generation
     /// of it now ([`arm_generation`]).
     fn apply_events(&self, seq: u64, events: &[Event<Arc<HostAs>>], tickets: &[(u64, Arc<Ticket>)]) {
+        let _rt = rt_activity();
         let armed: Vec<Option<u64>> = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.apply_with(seq, events, say_wrong_source);
@@ -7352,7 +7416,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7360,18 +7424,18 @@ impl HwRtManager {
         DEMOTE_SCANNED.store(now, Ordering::Relaxed);
         let mut left = [(0u64, 0u64); UNCAPTURED + 1];
         let mut idle = Vec::new();
-        for (&va, e) in registry.iter() {
+        registry.visit(|&va, e| {
             let host = &e.host;
             let updatable = e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0);
-            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { continue };
+            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { return };
             let used = host.used();
             if now.saturating_sub(used) < demote_after(host.demotions.load(Ordering::Relaxed)) {
-                continue;
+                return;
             }
             let i = match demote_verdict(host.serial, e.last_seq, ledger.map.get(&va)) {
                 Demote::Go => {
                     idle.push((va, mem.size, used));
-                    continue;
+                    return;
                 }
                 Demote::Postpone => 0,
                 Demote::NotThere => 1,
@@ -7379,7 +7443,7 @@ impl HwRtManager {
             };
             left[i].0 += 1;
             left[i].1 += mem.size;
-        }
+        });
         let (due, due_bytes) = (idle.len() as u64, idle.iter().map(|i| i.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
         for va in demote_pick(idle, DEMOTE_BYTES) {
@@ -7419,7 +7483,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
     ) -> Option<u64> {
@@ -7556,7 +7620,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7566,13 +7630,13 @@ impl HwRtManager {
         let mut left = [(0u64, 0u64); MOVE_LEFT];
         let mut due = Vec::new();
         if !marked.is_empty() {
-            for (&va, e) in registry.iter() {
+            registry.visit(|&va, e| {
                 let host = &e.host;
-                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { continue };
+                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { return };
                 let Some(piece) = mem.kept.piece.as_ref().filter(|p| p.lived() == crate::pool::Lived::Long) else {
-                    continue;
+                    return;
                 };
-                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { continue };
+                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { return };
                 // (Updatable as the tap knows its last build, or as the
                 // ledger holds it.)
                 let verdict = if e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0) {
@@ -7594,7 +7658,7 @@ impl HwRtManager {
                     left[verdict as usize - 1].0 += 1;
                     left[verdict as usize - 1].1 += mem.size;
                 }
-            }
+            });
         }
         let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
@@ -7628,7 +7692,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut AddressMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
         now: u64,
@@ -7684,6 +7748,7 @@ impl HwRtManager {
         src: &Arc<HostAs>,
         ticket: Option<&Arc<Ticket>>,
     ) {
+        let _rt = rt_activity();
         let (ok, armed) = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
@@ -7924,6 +7989,7 @@ impl HwRtManager {
         remap: Option<(ArgsAt, &RemapCell)>,
         instances: Option<u32>,
     ) {
+        let _rt = rt_activity();
         let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -7939,8 +8005,16 @@ impl HwRtManager {
             ledger.event(&Event::Set { va, placed });
             named
         };
-        let old = std::mem::replace(&mut *dest.refs.lock().unwrap_or_else(|e| e.into_inner()), named);
-        if let Some(old) = old {
+        let replace = {
+            let mut guard = dest.refs.lock().unwrap_or_else(|e| e.into_inner());
+            let same = match (&*guard, &named) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same { None } else { Some(std::mem::replace(&mut *guard, named)) }
+        };
+        if let Some(Some(old)) = replace {
             retire(old);
         }
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -7949,12 +8023,118 @@ impl HwRtManager {
     /// Writes the remap table of the ledger's BLASes (made again in cached
     /// memory only when they changed) into upload memory of its own, and its
     /// address and mask into the remap's indirect arguments at `args`. The
-    /// piece and the BLASes it names are kept in `cell` for this run of the
-    /// list (the last run's go past the submissions that may read them).
-    /// The BLASes it names; `None` if no memory (counted; the arguments keep
-    /// naming what they named, which is alive).
+    /// piece/snapshot and the BLASes it names are kept in `cell` for this run
+    /// of the list. An earlier run still in flight keeps its original arguments.
+    /// On upload allocation failure, retains `cell`'s existing `BlasRefs` so
+    /// whatever table `args` still names stays alive.
     fn write_table(&self, ledger: &Ledger<Arc<HostAs>>, args: ArgsAt, cell: &RemapCell) -> Option<Arc<BlasRefs>> {
-        let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
+        let reuse = remap_snapshots_on() && !named_on();
+        let use_table = if self.marks.is_some() {
+            self.write_named_table(ledger)
+        } else {
+            let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cached.try_reuse_snapshot(ledger.version, reuse) {
+                REMAP_DIAG[0].fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            } else {
+                let mut new_refs = None;
+                if cached.needs_cpu_rebuild(ledger.version) {
+                    let mut hosts = Vec::new();
+                    let named = cached.build_entries_from_live(|live| {
+                        let mut unmade = 0;
+                        ledger.map.visit(|&c_va, entry| {
+                            if entry.blas && c_va != 0 {
+                                match entry.host.mem() {
+                                    Some(mem) => {
+                                        live.push((c_va, mem.gpu_va));
+                                        hosts.push(&mem.kept);
+                                    }
+                                    None => unmade += 1,
+                                }
+                            }
+                        });
+                        unmade
+                    });
+                    let held = named.iter().map(|&i| hosts[i].clone()).collect();
+                    new_refs = Some(Arc::new(BlasRefs { held }));
+                }
+                let committed = cached.commit_table(
+                    ledger.version,
+                    reuse,
+                    new_refs,
+                    |entries| self.write_table_piece(entries),
+                    retire,
+                    retire,
+                );
+                if committed.is_some() {
+                    REMAP_DIAG[1].fetch_add(1, Ordering::Relaxed);
+                }
+                committed
+            }
+        };
+        let Some(use_table) = use_table else {
+            REMAP_DIAG[12].fetch_add(1, Ordering::Relaxed);
+            // Preserve `BlasRefs` for whatever table `args` still names after OOM,
+            // and extend its tracked submission lifetime to this submission.
+            let (number, _) = crate::host::submissions();
+            let preserved = cell.0.lock().unwrap_or_else(|e| e.into_inner()).preserve_on_oom(number);
+            REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return preserved;
+        };
+        // Ownership invariant: production title lists enter the card solely via
+        // `HostList::detach` into a single submission (`list.rs` / `queue/behind.rs`),
+        // own this `RemapCell` (`hwrt.rs`), and clear it in `HostList::reset` only after
+        // completion. Thus reusing `cell` while an earlier submission is still in flight
+        // should be unreachable; waiting here would hold submission + `deferred` +
+        // `ledger` + `cell` locks against the relay (`read_backs` takes `deferred` before
+        // advancing `FINISHED`). Inside the active submission, `number` is its own.
+        let (number, finished) = crate::host::submissions();
+        let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        let out = run.bind_no_wait(
+            use_table,
+            number,
+            finished,
+            |gpu_va, mask| unsafe {
+                // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload
+                // memory, kept while this list is active and not yet completed
+                // in a prior submission (`bind_no_wait` guards `self.number`).
+                args.0.cast::<u64>().write_unaligned(gpu_va);
+                args.0.add(8).cast::<u32>().write_unaligned(mask);
+            },
+            retire,
+            retire,
+            retire,
+        );
+        if out.args_written {
+            REMAP_DIAG[7].fetch_add(1, Ordering::Relaxed);
+        } else if !out.same_sub_conflict && !out.prior_in_flight {
+            REMAP_DIAG[8].fetch_add(1, Ordering::Relaxed);
+        }
+        if out.waited_prior {
+            REMAP_DIAG[9].fetch_add(1, Ordering::Relaxed);
+        }
+        if out.same_sub_conflict {
+            REMAP_DIAG[10].fetch_add(1, Ordering::Relaxed);
+            REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
+        }
+        if out.prior_in_flight {
+            REMAP_DIAG[11].fetch_add(1, Ordering::Relaxed);
+            NOT_DONE.fetch_add(1, Ordering::Relaxed);
+            static IN_FLIGHT_SAID: AtomicU64 = AtomicU64::new(0);
+            if IN_FLIGHT_SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::error!(
+                    "hwrt: remap list reused while earlier submission is still in flight (submission={number}, finished={finished}); preserved prior args/refs"
+                );
+            }
+        }
+        REMAP_DIAG[6].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Some(out.refs)
+    }
+
+    /// Use the validated marked payload with the existing exclusive uploader.
+    fn write_named_table(&self, ledger: &Ledger<Arc<HostAs>>) -> Option<remap::RemapUse<TablePiece, BlasRefs>> {
+        let mut cached = self.named_blas_table.lock().unwrap_or_else(|e| e.into_inner());
         // (`VICTORY_HW_RT_NAMED`: the stamp of this table as written here,
         // which its remap marks the structures it finds with.)
         let stamp = self.marks.as_ref().map(|_| mark_book().next_stamp(now_ms()));
@@ -8024,69 +8204,57 @@ impl HwRtManager {
                 retire(old);
             }
         }
+        let refs = cached.refs.clone()?;
         let cap = cached.cap;
-        // (With marks, the slots' indices and the stamp follow the slots.)
-        let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
-        let Some(piece) = self.table_piece(bytes) else {
-            NOT_DONE.fetch_add(1, Ordering::Relaxed);
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
-            }
-            return None;
-        };
-        // SAFETY: the piece holds `cap` slots; `args` is the remap's
-        // `REMAP_ARGS` bytes of upload memory, which the list keeps while
-        // its steps live.
-        unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
-            if let Some(stamp) = stamp {
-                // (The piece holds `cap * 20 + 4` bytes then; the indices
-                // are made with the slots, as many.)
-                assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
-                let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
-                std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
-                after.add(cap as usize).write_unaligned(stamp);
-            }
-            args.0.cast::<u64>().write_unaligned(piece.gpu_va);
-            args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
-        }
-        let refs = cached.refs.clone();
-        drop(cached);
-        // (Inside the submission: the newest number begun is its own.)
-        let (number, finished) = crate::host::submissions();
-        let mut run = cell.0.lock().unwrap_or_else(|e| e.into_inner());
-        if run.number != 0 && run.number > finished {
-            REMAP_REWRITTEN.fetch_add(1, Ordering::Relaxed);
-        }
-        run.number = number;
-        if let Some(old) = run.piece.replace(piece) {
-            retire(old);
-        }
-        if let Some(old) = std::mem::replace(&mut run.refs, refs.clone()) {
-            retire(old);
-        }
-        refs
+        let stamp = stamp?;
+        let NamedBlasTable { entries, indices, .. } = &mut *cached;
+        remap::append_marks(entries, indices, stamp);
+        let upload = self.write_table_piece(entries);
+        entries.truncate(cap as usize);
+        let (piece, gpu_va, _) = upload?;
+        Some(remap::RemapUse::Owned { piece, gpu_va, cap, refs })
     }
 
-    /// A piece of upload memory of at least `bytes` for a remap table.
-    fn table_piece(&self, bytes: u64) -> Option<TablePiece> {
-        let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
+    /// Allocates or reuses a piece of upload memory for `entries` and copies
+    /// them safely before handing `(piece, gpu_va, bucket)` to [`remap::TableCache`].
+    fn write_table_piece(&self, entries: &[[u64; 2]]) -> Option<(TablePiece, u64, u64)> {
+        let bytes = std::mem::size_of_val(entries) as u64;
+        let bucket = LeasePool::<RemapBuf>::bucket(bytes);
         let spare = self.tables.lock().unwrap_or_else(|e| e.into_inner()).take(bucket, now_ms());
-        let (buffer, gpu_va, ptr) = match spare {
-            Some(piece) => piece,
+        let (buf, gpu_va, ptr) = match spare {
+            Some(piece) => {
+                REMAP_DIAG[5].fetch_add(1, Ordering::Relaxed);
+                piece
+            }
             None => {
-                let (buffer, ptr) = host()?.upload_buffer(bucket)?;
-                // SAFETY: a live resource.
-                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-                (buffer, gpu_va, ptr as usize)
+                let Some((resource, ptr)) = host().and_then(|h| h.upload_buffer(bucket)) else {
+                    NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                        tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+                    }
+                    return None;
+                };
+                // SAFETY: a live resource just created by `upload_buffer`.
+                let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
+                REMAP_DIAG[3].fetch_add(1, Ordering::Relaxed);
+                REMAP_DIAG[4].fetch_add(bucket, Ordering::Relaxed);
+                (RemapBuf { _resource: resource, bucket }, gpu_va, ptr as usize)
             }
         };
-        Some(TablePiece { buffer: Some(buffer), gpu_va, ptr: ptr as *mut u8, bucket })
+        let ptr = ptr as *mut u8;
+        // SAFETY: `bucket >= bytes == entries.len() * 16`, and `ptr` points to a
+        // freshly taken or created write-combined upload buffer of `bucket` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), ptr.cast::<[u64; 2]>(), entries.len());
+        }
+        REMAP_DIAG[2].fetch_add(bytes, Ordering::Relaxed);
+        Some((TablePiece { buffer: Some(buf), gpu_va, ptr, bucket }, gpu_va, bucket))
     }
 
     /// A lifted dispatch's step: it was given `va`'s host TLAS `serial`.
     fn bound_step(&self, va: u64, serial: u64) {
+        let _rt = rt_activity();
         self.ledger.lock().unwrap_or_else(|e| e.into_inner()).bound(va, serial);
     }
 
@@ -9527,6 +9695,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
 /// on the title's thread ([`HwRtManager::plan`]), then recorded at this place
 /// of its list.
 fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     if named_on() {
         mgr.named_tap(&builds, slots);
@@ -9640,6 +9809,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
         }
         return;
     }
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     COMPACT[usize::from(mode == 1)].fetch_add(1, Ordering::Relaxed);
     let seq = next_seq();
@@ -9678,6 +9848,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// with thin lists: `crate::list::external`). Whether it bound a pipeline of
 /// its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return false };
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
@@ -9730,6 +9901,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// binding (program, slot, descriptor), for the line logged the first time
 /// an address is asked for unbuilt or with none.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl FnOnce() -> String) -> u64 {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
         let found = mgr
@@ -9816,6 +9988,7 @@ fn note_tlas_missed(mgr: &HwRtManager, console_tlas_va: u64, describe: impl FnOn
 /// keep: the empty one if there is none yet (made again when one is fixed,
 /// `crate::descriptor::refresh_tlas_views`).
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+    let _rt = rt_activity();
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
@@ -9829,6 +10002,56 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
 }
 
+fn gathered_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_GATHERED").as_deref()))
+}
+
+fn freed_index_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_INDEX").as_deref()))
+}
+
+fn remap_snapshots_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| requested() && remap::enabled(std::env::var_os("VICTORY_HW_RT_REMAP_SNAPSHOTS").as_deref()))
+}
+
+static FREES: freed::Gate = freed::Gate::new();
+thread_local! {
+    static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn flush_frees(spans: freed::Spans, original: &[freed::Span]) {
+    // A pending range can only have been added after the manager was made.
+    if let Some(mgr) = manager() {
+        invalidate_freed(mgr, spans, original);
+    }
+}
+
+/// Publish pending invalidations before any RT registry, cache or ledger
+/// operation can observe them. Hold no coordination lock while RT work runs.
+fn rt_activity() -> Option<freed::Activity<'static>> {
+    gathered_on().then(|| FREES.enter(flush_frees))
+}
+
+/// Only used around one serialized physical page-mapping group. RT work on
+/// any thread cuts the batch. Finish before dropping the mapping guard.
+pub fn freed_gathered<T>(f: impl FnOnce() -> T) -> T {
+    if !gathered_on() {
+        return f();
+    }
+    struct Finish(bool);
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            GATHERING_FREES.set(self.0);
+            FREES.flush(flush_frees);
+        }
+    }
+    let _finish = Finish(GATHERING_FREES.replace(true));
+    f()
+}
+
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
 /// there go (the title's own went with the memory): from the tap's map at
 /// once, from the ledger between the tapped calls this came between
@@ -9838,8 +10061,15 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         return;
     }
     let Some(mgr) = manager() else { return };
-    let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
-    let inside = |va: u64| lo <= va && va < hi;
+    let range = (at as u64, (at as u64).saturating_add(len as u64));
+    if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
+        return;
+    }
+    let _rt = rt_activity();
+    invalidate_freed(mgr, freed::Spans::One(range), &[]);
+}
+
+fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::Span]) {
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
     let removed = {
@@ -9847,27 +10077,33 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         // (Its place among the tapped calls, taken under the lock that
         // orders it with their host structures.)
         let seq = next_seq();
-        let before = map.len();
-        map.retain(|&va, e| {
-            let keep = !inside(va);
-            if !keep && e.host.kind == AsKind::Tlas {
-                tlases.push(va);
+        let removed = map.invalidate(&spans, |va, e, span| {
+            if e.host.kind == AsKind::Tlas {
+                tlases.push((va, span));
             }
-            keep
         });
         // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows the
         // map, here where the map is held.)
         if named_on() {
-            named_book().forget(lo, hi);
+            let mut named = named_book();
+            for &(lo, hi) in spans.as_slice() {
+                named.forget(lo, hi);
+            }
         }
-        mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, lo, hi);
+        // Earlier submissions still own their entries until the ledger
+        // reaches the batch's place in the tap order.
+        let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.free_spans(seq, spans.clone());
+        drop(ledger);
         if reuse_on() {
-            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+            let mut reuse = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
+            reuse.forget_spans(&spans);
         }
-        before - map.len()
+        removed
     };
-    for va in tlases {
+    for (va, span) in tlases {
         if TLAS_FREED.first(va) {
+            let (lo, hi) = freed::first_notice(va, original).unwrap_or(span);
             tracing::info!(
                 console = format_args!("{va:#x}"),
                 freed = format_args!("{lo:#x}..{hi:#x}"),
@@ -9875,8 +10111,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
-    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
+    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
+    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
@@ -9885,6 +10121,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 /// Whether a compaction waits for its card point ([`interlude`]): the list
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
+    let _rt = rt_activity();
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
@@ -9925,6 +10162,7 @@ fn pack_due(now: u64) -> bool {
 /// map; the clone or rehydrate retired past this submission. How many were
 /// recorded.
 pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
+    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     let Ok(l) = list.cast::<ID3D12GraphicsCommandList4>() else { return 0 };
     let started = std::time::Instant::now();
@@ -10227,6 +10465,20 @@ mod tests {
         assert_eq!(ledger.blases().count(), 0);
         assert!(ledger.version > before);
         assert!(ledger.frees.is_empty());
+    }
+
+    #[test]
+    fn a_rebuild_between_free_batches_survives_the_later_batch() {
+        let mut ledger = Ledger::new();
+        ledger.apply(1, &[built(0x1000, 1, 101, 0), built(0x2000, 2, 102, 0)]);
+        ledger.free_spans(2, freed::Spans::joined(vec![(0x1000, 0x1200), (0x1200, 0x1400)]));
+        ledger.catch_up(2);
+        assert_eq!(ledger.blases().count(), 2);
+        ledger.apply(3, &[built(0x1000, 3, 103, 0)]);
+        ledger.free_spans(4, freed::Spans::joined(vec![(0x2000, 0x2100), (0x3000, 0x3100)]));
+        ledger.catch_up(5);
+        assert_eq!(ledger.map.len(), 1);
+        assert_eq!(ledger.map[&0x1000].host, 103);
     }
 
     /// Writes at one address in another order than their identities were
@@ -10583,13 +10835,19 @@ mod tests {
     /// it, not its own address, nor what starts at its end or before it.
     #[test]
     fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
-        let live = [0x0f00u64, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000];
-        let mut inside = inside_build(live.iter().copied(), 0x1000, 0x1000);
-        inside.sort_unstable();
-        assert_eq!(inside, [0x1100, 0x1fff]);
-        assert!(inside_build(live.iter().copied(), 0x1000, 0x100).is_empty());
-        // A size past the end of the address space takes what is above.
-        assert_eq!(inside_build(live.iter().copied(), 0x2000, u64::MAX), [0x3000]);
+        for indexed in [false, true] {
+            let mut live = AddressMap::new(indexed);
+            for va in [0x0f00, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000, u64::MAX] {
+                live.insert(va, ());
+            }
+            let mut inside = inside_build(&live, 0x1000, 0x1000);
+            inside.sort_unstable();
+            assert_eq!(inside, [0x1100, 0x1fff]);
+            assert!(inside_build(&live, 0x1000, 0x100).is_empty());
+            // A size past the end of the address space takes what is above.
+            assert_eq!(inside_build(&live, 0x2000, u64::MAX), [0x3000]);
+            assert!(inside_build(&live, u64::MAX, u64::MAX).is_empty());
+        }
     }
 
     /// The size the title asked is found again for a build of the same
@@ -10808,13 +11066,13 @@ mod tests {
     fn every_live_blas_is_found_in_the_remap_table() {
         let live: Vec<(u64, u64)> = (1..=3000u64).map(|k| (k * 0x1_0000, 0xA000_0000 + k * 0x100)).collect();
         let cap = ((live.len() + 1024) * 2).next_power_of_two() as u32;
-        let (table, named) = table_entries(cap, &live);
+        let (table, named) = remap::table_entries(cap, &live);
         assert_eq!(named.len(), live.len(), "none left out");
         for &(k, h) in &live {
-            assert_eq!(remap_lookup(&table, k), Some(h));
+            assert_eq!(remap::remap_lookup(&table, k), Some(h));
         }
-        assert_eq!(remap_lookup(&table, 0x1234_5678), None);
-        assert_eq!(remap_lookup(&table, 0), None);
+        assert_eq!(remap::remap_lookup(&table, 0x1234_5678), None);
+        assert_eq!(remap::remap_lookup(&table, 0), None);
     }
 
     #[test]
@@ -10875,7 +11133,7 @@ mod tests {
 
     /// The tap's BLAS identity at `va` for a write of `need` bytes.
     fn take_blas(
-        registry: &RwLock<HashMap<u64, TapEntry>>,
+        registry: &RwLock<AddressMap<u64, TapEntry>>,
         va: u64,
         need: u64,
         avoid: Option<&Arc<HostAs>>,
@@ -10891,7 +11149,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(AddressMap::new(false));
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -10917,7 +11175,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(AddressMap::new(false));
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -11023,8 +11281,8 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(HashMap::new());
-        let last = |r: &RwLock<HashMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
+        let registry = RwLock::new(AddressMap::new(false));
+        let last = |r: &RwLock<AddressMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(9), &make).expect("the same one");
@@ -11234,6 +11492,141 @@ mod tests {
     /// updatable: the title's next update of it is not planned as a refit.
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
+    #[test]
+    fn refit_layout_reuses_immutable_keys_and_ignores_only_original_fields() {
+        let geometry = OwnedGeometry::Triangles {
+            flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+            index_count: 12, vertex_count: 8, index_buffer: 0x2000,
+            vertex_buffer: 0x3000, vertex_stride: 16,
+        };
+        let aabb = OwnedGeometry::Aabbs {
+            flags: 0, count: 4, start_address: 0x4000, stride: 24,
+        };
+        let original = vec![geometry.clone(), aabb.clone(), OwnedGeometry::Null];
+        let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+        let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+        let mut moved = original.clone();
+        if let OwnedGeometry::Triangles { transform3x4, vertex_buffer, vertex_stride, .. } = &mut moved[0] {
+            *transform3x4 = 0x8000;
+            *vertex_buffer = 0x9000;
+            *vertex_stride = 32;
+        }
+        if let OwnedGeometry::Aabbs { start_address, stride, .. } = &mut moved[1] {
+            *start_address = 0x5000;
+            *stride = 32;
+        }
+        assert!(refits(&made, flags, &moved));
+        let copy = made.clone();
+        assert_eq!(copy.layout, made.layout);
+        assert_eq!(title_layout(&original), made.layout);
+        for change in 0..8 {
+            let mut changed = moved.clone();
+            if let OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format, index_count, vertex_count, index_buffer, .. } = &mut changed[0] {
+                match change {
+                    0 => *flags ^= 1,
+                    1 => *transform3x4 = 0,
+                    2 => *index_format ^= 1,
+                    3 => *vertex_format ^= 1,
+                    4 => *index_count += 1,
+                    5 => *vertex_count += 1,
+                    6 => *index_buffer += 1,
+                    _ => {}
+                }
+            }
+            if change == 7 {
+                changed.swap(1, 2);
+            }
+            assert!(!refits(&made, flags, &changed));
+        }
+        assert!(!refits(&made, flags, &moved[..2]));
+    }
+
+    #[test]
+    #[ignore = "paired native CPU timing of title geometry layout comparisons"]
+    fn refit_layout_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for n in [1usize, 8, 64, 256] {
+            let original: Vec<_> = (0..n).map(|i| OwnedGeometry::Triangles {
+                flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                vertex_buffer: 0x3000, vertex_stride: 16,
+            }).collect();
+            let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+            let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+            for full_build in [false, true] {
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let times = order.map(|arm| {
+                        let start = Instant::now();
+                        for _ in 0..2048 {
+                            if arm == 0 {
+                                let layout: Vec<_> = black_box(&original).iter().map(title_geometry).collect();
+                                if !full_build {
+                                    assert_eq!(layout, baseline_layout);
+                                    black_box(baseline_layout.clone());
+                                } else {
+                                    black_box(layout);
+                                }
+                            } else if full_build {
+                                black_box(title_layout(black_box(&original)));
+                            } else {
+                                assert!(refits(black_box(&made), flags, black_box(&original)));
+                                black_box(made.base_flags);
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    });
+                    println!("REFIT_LAYOUT_BENCH n={n} full_build={full_build} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired native CPU timing of mixed geometry workloads"]
+    fn refit_layout_mixed_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for n in [8usize, 64, 256] {
+            let original: Vec<_> = (0..n).map(|i| OwnedGeometry::Triangles {
+                flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                vertex_buffer: 0x3000, vertex_stride: 16,
+            }).collect();
+            let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+            let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+            for refit_pct in [0usize, 25, 75, 100] {
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let times = order.map(|arm| {
+                        let start = Instant::now();
+                        for i in 0..4096 {
+                            let refit = i % 100 < refit_pct;
+                            // One in four refits creates a new destination and retains its own layout.
+                            if arm == 0 {
+                                let layout: Vec<_> = black_box(&original).iter().map(title_geometry).collect();
+                                if refit {
+                                    assert_eq!(layout, baseline_layout);
+                                    black_box(baseline_layout.clone());
+                                } else {
+                                    black_box(layout);
+                                }
+                            } else if refit {
+                                assert!(refits(black_box(&made), flags, black_box(&original)));
+                                if i % 4 == 0 { black_box(made.clone()); } else { black_box(made.base_flags); }
+                            } else {
+                                black_box(title_layout(black_box(&original)));
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    });
+                    println!("REFIT_LAYOUT_MIXED n={n} refit_pct={refit_pct} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_update_after_the_swap_is_not_a_refit() {
         let made = TapMade { base_flags: UPDATABLE, layout: Vec::new() };
@@ -12096,9 +12489,14 @@ mod tests {
         book.wrote(OLD, Some(0x400));
         // Both ways: the new one's range holds no kept address, the kept
         // one's bytes hold the new address.
-        assert!(inside_build([OLD].into_iter(), OLD + 0x200, 0x400).is_empty());
         assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
-        assert_eq!(inside_build([OLD + 0x200].into_iter(), OLD, 0x400), [OLD + 0x200]);
+        for indexed in [false, true] {
+            let mut live = AddressMap::new(indexed);
+            live.insert(OLD, ());
+            assert!(inside_build(&live, OLD + 0x200, 0x400).is_empty());
+            live.insert(OLD + 0x200, ());
+            assert_eq!(inside_build(&live, OLD, 0x400), [OLD + 0x200]);
+        }
         // Its last byte, the byte past it, its own address, one below it.
         assert_eq!(book.starts_inside(OLD + 0x3FF), Inside::Known(OLD));
         assert_eq!(book.starts_inside(OLD + 0x400), Inside::Clear);
