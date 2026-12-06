@@ -97,7 +97,11 @@ What the launcher's code needs from ReVictory's crates, rebuilt in the app: save
 
 Each is checked against larp first; port only where larp lacks it.
 
-- [ ] Tester fixes: 6-core CPUs, 1440p UI offset, F1 quality settings applying and persisting.
+- [x] Tester fixes (ReVictory `7e9c772`): "native" reads the display mode (EnumDisplaySettingsW), not
+      the DPI-scaled metrics (2048x1152 on a 1440p monitor at 125 %), in the launcher's `resolution.rs`.
+      Covered by larp: 6-core CPUs (larp's `LARP_CORES=fast` binds nothing where the cores are alike and
+      does not pass the title's console masks on) and the quality levels (larp's settings menu applies
+      them and keeps them in its `settings.ini`).
 - [=] AMD RX 9000: leave out the glass prepass program `cad3ecfdcdcf2a7d` (amdxc64 crash): larp does
       it on AMD cards (`LARP_AMD_GLASS_PREPASS=1` keeps it).
 - [ ] RDNA 3 tuning (`rx7000-settings.ps1`, launcher presets): re-measure on larp before porting.
