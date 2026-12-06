@@ -2015,6 +2015,9 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
+    // ReVictory's cheats and benchmark tools: their once-a-frame call-in on
+    // the game's update thread (`larp_hle::rv`).
+    larp_hle::rv::update_point();
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)

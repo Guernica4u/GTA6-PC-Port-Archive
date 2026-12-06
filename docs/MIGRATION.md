@@ -110,15 +110,22 @@ Each is checked against larp first; port only where larp lacks it.
       title memory (`shadow.rs`, the cache larp times by free memory) now go by the lesser of free memory
       and that. ReVictory's valve also let go of its other caches under a floor; larp's caches differ,
       so that part waits for a measured case.
-- [ ] F1 overlay additions: cheats tabs (relationship, criminal profiles), benchmark tools (teleport,
-      speed, fly, immunity, cash), live switches.
+- [x] F1 overlay (ReVictory's drawer, egui): `larp-gpu` `rv` (its painter, input, feed and drawer),
+      drawn in both of larp's presents; F1 opens it, the title then gets no input. Its Cheats tab
+      (`larp-hle` `rv/cheats.rs`: vehicles, cash, god mode, weather, clock, wardrobe, relationship and
+      criminal profiles, ...) and benchmark tools (`rv/bench.rs`: teleport, speed, fly, immunity,
+      cash, reset) run the game's own functions on its task queue (larp's `hook_entry` on the queue
+      function) and on its update thread (larp's `frame_settings_mgr_needs_update` hook); each is
+      checked against the game's code bytes first. Not carried: the drawer's other tabs (Display,
+      Graphics, Lighting, Overlay, Dev), which were ReVictory's engine's; larp has F10 and F9.
 - [x] Hide cursor (PR #66): `LARP_HIDE_CURSOR=1` in larp-hle `lifecycle.rs` (no cursor over the picture
       except while the settings menu is open), the launcher's Display tab switch.
 - [=] FSR exposure switches (PR #63): larp sets the upscaler's exposure itself (`larp-gpu` `dlss.rs`) and
       has `LARP_EXPOSURE`.
 - [-] Window haze fix (PR #67): a fix to ReVictory's own ambient-light pass, which larp does not have.
 - [ ] Page budgets by card memory (PR #72, if merged upstream of this).
-- [ ] Benchmark spots (`VICTORY_BENCH`, teleport and timed measurement).
+- [x] Benchmark spots: `LARP_BENCH=<file.toml>` or `builtin:smoke`/`builtin:cruise`, `LARP_BENCH_COORDS=1`
+      (`larp-hle` `rv/bench.rs`, with its scripted pad input in larp's `gameinput.rs`).
 
 ## 4. Not carried over
 

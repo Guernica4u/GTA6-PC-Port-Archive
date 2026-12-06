@@ -743,6 +743,20 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
+            // ReVictory's benchmark runner (`crate::rv::bench`, `LARP_BENCH`):
+            // the buttons and sticks a step holds, over the first pad's.
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bench) = crate::rv::bench::pad_state() {
+                let pad = pads[0].get_or_insert_with(PadState::default);
+                let over = |have: f32, held: f32| if held != 0.0 { held } else { have };
+                pad.buttons |= bench.buttons;
+                pad.left_trigger = over(pad.left_trigger, bench.left_trigger);
+                pad.right_trigger = over(pad.right_trigger, bench.right_trigger);
+                pad.left_x = over(pad.left_x, bench.left_x);
+                pad.left_y = over(pad.left_y, bench.left_y);
+                pad.right_x = over(pad.right_x, bench.right_x);
+                pad.right_y = over(pad.right_y, bench.right_y);
+            }
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());

@@ -241,6 +241,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // ReVictory's cheats and benchmark tools (`larp_hle::rv`): its task-queue
+    // hook goes in before the title runs. Only on the build larp has hooks
+    // for: the hook replaces the bytes at a fixed offset of that build.
+    if larp_game::hooks::hooks(&hash).is_some() {
+        larp_hle::rv::start(image.base());
+    }
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

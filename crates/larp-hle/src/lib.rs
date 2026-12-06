@@ -35,6 +35,8 @@ pub mod modules;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+// ReVictory's cheats and benchmark tools (the F1 drawer's game layer).
+pub mod rv;
 pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
