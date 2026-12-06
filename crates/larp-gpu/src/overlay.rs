@@ -164,7 +164,9 @@ struct Slot {
 /// Paints a picture for an output `width` x `height`: its size and its
 /// pixels (RGBA in display values, rows top to bottom; the alpha is how
 /// solid each pixel is over the frame), or none if it does not fit.
-pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+/// The pixels are shared, not copied: the present takes them as they are (a copy of a picture
+/// as wide as the screen costs the frame it is made in).
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, std::sync::Arc<Vec<[u8; 4]>>)> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
@@ -350,7 +352,8 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    /// (Without the rows of [`Picture::pixels`] then, made only where the picture is not blended.)
+    pub(crate) rgba: Option<std::sync::Arc<Vec<[u8; 4]>>>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -631,8 +634,7 @@ fn picture(
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            let picture = Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
     }
@@ -694,11 +696,8 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         }
         pixels
     }
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
-    let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-        None => resample(&picture.pixels, (w, h), (nw, nh)),
-    };
+    let rgba = picture.rgba.as_deref().map(|p| std::sync::Arc::new(resample(p, (w, h), (nw, nh))));
+    let pixels = if rgba.is_some() { Vec::new() } else { resample(&picture.pixels, (w, h), (nw, nh)) };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
 }
 
@@ -1014,7 +1013,7 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if let Some((number, mut picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1037,6 +1036,12 @@ mod copy {
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
+            // (A painted picture's rows without their alpha, only here where it is not blended.)
+            if picture.pixels.is_empty() {
+                if let Some(rgba) = &picture.rgba {
+                    picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+                }
+            }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;

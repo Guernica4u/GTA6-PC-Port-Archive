@@ -561,7 +561,7 @@ fn output() -> (u32, u32) {
 static LAST_PAINT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// A painted bar: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
+type Strip = Arc<(u32, u32, Arc<Vec<[u8; 4]>>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
 fn painter() -> Sender<Ask> {
@@ -667,7 +667,7 @@ fn paint_loop(from: Receiver<Ask>) {
             medium::paint(&s, &extra, s.height)
         };
         shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+        let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
         LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
