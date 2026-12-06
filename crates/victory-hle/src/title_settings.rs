@@ -38,7 +38,7 @@ use std::time::Duration;
 use victory_gpu::overlay::feed::TitleKnob;
 use victory_gpu::overlay::taa;
 use victory_loader::settings_hook;
-use victory_loader::title_quality::{KNOBS, TITLE};
+use victory_loader::title_quality::{KNOBS, TITLE, name_of};
 
 /// The manager's global and the virtual function the getter expects.
 const MANAGER: usize = 0xaad_3ce0;
@@ -122,6 +122,16 @@ fn run(base: usize) {
     // Consecutive 1-second polls where `listener_ready(base)` held true so
     // `Game Init` has finished populating all render-thread listener singletons.
     let mut ready_polls: u32 = 0;
+    // The levels of VICTORY_TITLE_QUALITY, asked of the title's settings the
+    // menu's way once the object is up AND the run has settled: the
+    // settings-changed listener exists but its parts are made later still —
+    // a request while the title still loads crashes it (`0xc0000005` inside
+    // the listener, so a settle beats `listener_ready`), and a request during
+    // the t=30-60s world stream-in collides with its render-target/commit
+    // spike (one `os error 1450` fast-fail seen). 90s lands the apply at the
+    // title menu, the proven-safe case. Ends when the levels read back as
+    // asked or after three tries.
+    let mut asked = victory_loader::title_quality::asked().map(|stores| (stores, 0u8, None));
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
@@ -140,6 +150,32 @@ fn run(base: usize) {
         }
         if !applied_perf_mode {
             apply_performance_mode(base, &now, start.is_some(), ready_polls, &mut applied_perf_mode);
+        }
+        if let Some((stores, tries, up)) = asked.as_mut() {
+            if up.is_none() && start.is_some() {
+                *up = Some(std::time::Instant::now());
+            }
+            let settled = up.is_some_and(|t| t.elapsed() >= Duration::from_secs(90));
+            if settled {
+                if stores
+                    .iter()
+                    .all(|s| KNOBS.iter().position(|k| k.offset == s.offset).is_some_and(|i| now[i] == s.value))
+                {
+                    tracing::info!("quality: the levels VICTORY_TITLE_QUALITY asked for are live");
+                    asked = None;
+                } else if *tries >= 3 {
+                    tracing::warn!("quality: the levels asked for did not take in three tries; the menu can set them (VICTORY_TITLE_QUALITY)");
+                    asked = None;
+                } else if listener_ready(base)
+                    && matches!(settings_hook::hooked(), Some(Ok(())))
+                    && !victory_gpu::overlay::feed::title_settings_pending()
+                {
+                    let changes: Vec<(&'static str, u32)> = stores.iter().map(|s| (name_of(s.offset), s.value)).collect();
+                    tracing::info!(?changes, try = *tries + 1, "quality: the levels of VICTORY_TITLE_QUALITY asked of the title's settings");
+                    victory_gpu::overlay::feed::request_title_settings_quiet(changes);
+                    *tries += 1;
+                }
+            }
         }
         let at_start = start.as_deref().unwrap_or(&now);
         let knobs = KNOBS

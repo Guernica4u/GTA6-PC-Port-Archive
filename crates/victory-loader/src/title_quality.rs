@@ -298,6 +298,17 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         return;
     };
     let what = stores.iter().map(|s| format!("{}={}", name_of(s.offset), s.value)).collect::<Vec<_>>().join(", ");
+    // The patch stored into whatever the getter returned, and early in the
+    // title's init that is not its settings object yet — the manager is made
+    // later — so the first calls wrote to a bad pointer: the frame-0 crash.
+    // Now the levels go in the title's own way once its settings exist
+    // (victory_hle::title_settings asks through the same settings request the
+    // overlay's menu uses). The patch stays for VICTORY_TITLE_QUALITY_PATCH=1.
+    if std::env::var_os("VICTORY_TITLE_QUALITY_PATCH").is_none_or(|v| v != "1") {
+        println!("quality: {what} go in place when the title's settings exist");
+        tracing::info!(levels = %what, "quality: the levels asked for go in place when the title's settings exist (VICTORY_TITLE_QUALITY; the getter/apply patch is off unless VICTORY_TITLE_QUALITY_PATCH=1)");
+        return;
+    }
     // SAFETY: as the caller says.
     let done = unsafe { apply(base, size, &TITLE, &stores) };
     let site = format_args!("{:#x}, {:#x}", TITLE.thunk_at, TITLE.apply_at);

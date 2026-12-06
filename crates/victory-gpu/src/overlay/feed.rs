@@ -1212,7 +1212,7 @@ pub(crate) fn title_settings() -> Option<TitleSettings> {
 
 /// The menu asks for these levels (name, value) and forces immediate apply on
 /// the title's next frame/input callback if the game's settings update is idle.
-pub(crate) fn request_title_settings(mut changes: Vec<(&'static str, u32)>) {
+pub fn request_title_settings(mut changes: Vec<(&'static str, u32)>) {
     // A `taa` level picked here is the user's own choice: from now on it
     // wins over the upscaler's bypass (`overlay::taa`).
     if let Some((_, level)) = changes.iter().find(|(name, _)| *name == super::taa::TAA) {
