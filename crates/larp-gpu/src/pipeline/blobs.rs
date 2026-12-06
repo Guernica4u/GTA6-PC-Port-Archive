@@ -448,6 +448,25 @@ fn note_in_play(from_blob: bool, driver: Duration) {
     counts.add(driver);
 }
 
+/// If this thread is warming a non-compute pipeline (`unless_on_disk`) and its
+/// blob is already on disk or queued for the writer, marks it passed over,
+/// increments [`PASSED_OVER`], and returns `true`.
+///
+/// Lets [`super::host::HostPipeline::new`] bail out before calling
+/// `ID3D12Device::CreateRootSignature` and building D3D12 PSO descriptors.
+pub(crate) fn skip_if_on_disk(name: &str) -> bool {
+    skip_if_on_disk_in(store(), name)
+}
+
+fn skip_if_on_disk_in(store: Option<&Store>, name: &str) -> bool {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((true, true));
+        PASSED_OVER.fetch_add(1, Relaxed);
+        return true;
+    }
+    false
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
@@ -603,9 +622,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
