@@ -1,3 +1,10 @@
+> **ReVictory on larp (branch `larp-base`).** This branch replaces ReVictory's engine with
+> [larp](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later, commit `0f03265`) and brings ReVictory's
+> features over on top of it; what moves and in what order is in [docs/MIGRATION.md](docs/MIGRATION.md).
+> The text below is larp's own README. ReVictory's releases until v2.1 are on `main`.
+> Replacement shaders (`shaders/replace/`) are translations of the game's programs and are not in this
+> repository ([docs/asset-policy.md](docs/asset-policy.md)); put them there to build them in.
+
 # larp (Community Enhanced Fork)
 
 A modified version of [VIctory](https://github.com/Marvisak/VIctory), a

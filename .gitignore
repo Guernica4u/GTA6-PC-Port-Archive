@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 
+
+# Replacement shaders are translations of the title's programs: kept out of the
+# repository (docs/asset-policy.md). The build compiles them when they are there.
+shaders/replace/
