@@ -789,6 +789,9 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        // Map close via controller never delivers WM_MOUSEMOVE; restore
+        // centre-lock capture without waiting for a mouse packet (#1407).
+        mouse::maybe_recapture_after_map();
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);

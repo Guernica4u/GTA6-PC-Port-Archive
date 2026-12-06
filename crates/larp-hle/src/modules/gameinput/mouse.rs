@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -135,6 +135,9 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Presentation HWND last seen by capture / Raw Input registration; used to
+/// re-hide the cursor when the map closes via controller with no mouse move (#1407).
+static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -144,6 +147,11 @@ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Whether map-close should restore centre-lock capture (pure decision for tests).
+fn should_recapture_after_map(map_open: bool, map_released: bool, settings_open: bool, hwnd_ok: bool) -> bool {
+    !map_open && map_released && !settings_open && hwnd_ok
+}
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
@@ -1974,8 +1982,43 @@ pub fn look_invert_y() -> bool {
 }
 
 #[cfg(windows)]
+fn remember_capture_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if !hwnd.is_null() {
+        CAPTURE_HWND.store(hwnd as usize, Ordering::Relaxed);
+    }
+}
+
+/// Re-capture after the world map closes even when no mouse message arrives
+/// (controller open/close with a physical mouse still attached — #1407).
+/// Cheap when `MAP_RELEASED` is clear; called from the input hub poll.
+pub(super) fn maybe_recapture_after_map() {
+    #[cfg(windows)]
+    {
+        if !MAP_RELEASED.load(Ordering::Relaxed) {
+            return;
+        }
+        let map_open = crate::mapmouse::is_map_active();
+        MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+        LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+        let hwnd = CAPTURE_HWND.load(Ordering::Relaxed);
+        if !should_recapture_after_map(
+            map_open,
+            true,
+            crate::settings::is_open(),
+            hwnd != 0,
+        ) {
+            return;
+        }
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        set_capture(hwnd as windows_sys::Win32::Foundation::HWND, true);
+        tracing::debug!("mouse: re-captured after map close (no mouse move required)");
+    }
+}
+
+#[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    remember_capture_hwnd(hwnd);
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -2026,6 +2069,7 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
+    remember_capture_hwnd(hwnd);
     let prev = CAPTURED.swap(capture, Ordering::Relaxed);
     if prev == capture {
         return;
@@ -2104,10 +2148,9 @@ pub fn handle_window_message(
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
-        && !crate::settings::is_open()
-    {
+    } else if MAP_RELEASED.load(Ordering::Relaxed) && !crate::settings::is_open() {
+        // Any message after map close is enough; controller-only close is
+        // handled by `maybe_recapture_after_map` on the input hub poll (#1407).
         MAP_RELEASED.store(false, Ordering::Relaxed);
         set_capture(hwnd, true);
     }
@@ -2976,6 +3019,17 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+    }
+
+    #[test]
+    fn map_close_recapture_needs_closed_map_prior_release_and_hwnd() {
+        // Controller closes the map with a mouse still attached: no WM_MOUSEMOVE,
+        // but hub poll should restore capture (#1407).
+        assert!(should_recapture_after_map(false, true, false, true));
+        assert!(!should_recapture_after_map(true, true, false, true));
+        assert!(!should_recapture_after_map(false, false, false, true));
+        assert!(!should_recapture_after_map(false, true, true, true));
+        assert!(!should_recapture_after_map(false, true, false, false));
     }
 
     #[test]
