@@ -35,6 +35,7 @@ pub mod input_gates;
 mod inputnames;
 pub mod inputrules;
 pub mod keymap;
+pub mod keymapscreen;
 pub mod lastinput;
 pub mod mousehook;
 pub mod mouselook;

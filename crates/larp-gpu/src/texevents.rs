@@ -917,7 +917,13 @@ fn read_late(late: &Late, by_drain: bool) {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        let detiled = crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts);
+        if detiled {
+            crate::texswap::detiled(&late.shape.layout, at, &f.parts, "placed view (texture events)", || {
+                Some(crate::texswap::Target::Hosted(late.hosted.clone()))
+            });
+        }
+        detiled
     });
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
@@ -3315,6 +3321,9 @@ fn feed_made(
                 }
                 continue;
             }
+            crate::texswap::detiled(&layout, data, &f.parts, "texture object (texture events)", || {
+                Some(crate::texswap::Target::Object(host.clone()))
+            });
             let copies = f
                 .parts
                 .iter()
@@ -3557,6 +3566,13 @@ fn fed_check(resource: crate::object::This) {
         }
     }
     add(CHECK_US, began.elapsed().as_micros() as u64);
+}
+
+/// An upload into a title texture object's host copy from outside the
+/// title's events (`crate::texswap`: a known texture's new bytes), queued
+/// behind those waiting.
+pub(crate) fn queue_object_upload(upload: ObjectUpload) {
+    with_queue(|q| q.objects.push(upload));
 }
 
 /// The uploads into title texture objects' host copies that wait (`Host::

@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod keyboard_art;
 pub mod mips;
 pub mod prompts;
 pub mod settings;

@@ -1740,13 +1740,11 @@ mod tests {
     /// without a prompt text; empty for a named one.
     #[test]
     fn label_column_is_read() {
-        let row = "InVehicle\t0x16C4FD80\t\t\t-\tPAD_R2\tInVehicle\t\t0\t\t\t\tRT action in the driver's seat\n";
-        let (bindings, bad) = parse_default(row);
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
         assert!(bad.is_empty(), "{bad:?}");
-        assert_eq!(bindings[0].label, "RT action in the driver's seat");
-        let (table, bad) = parse_default(DEFAULT_TSV);
-        assert!(bad.is_empty(), "{bad:?}");
-        let named = table.iter().find(|b| b.id == "INPUT_JUMP").expect("INPUT_JUMP");
+        let rt = bindings.iter().find(|b| b.id == "0x16C4FD80").expect("0x16C4FD80 in the table");
+        assert_eq!(rt.label, "Ação do RT no banco do motorista");
+        let named = bindings.iter().find(|b| b.id == "INPUT_JUMP").expect("INPUT_JUMP");
         assert!(named.label.is_empty());
     }
 

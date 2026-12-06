@@ -429,6 +429,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
+    // The key-mapping page of the title's settings (`crate::keymapscreen`,
+    // `LARP_KEYMAP_SCREEN`): while it captures a key the title gets no input
+    // from this poll.
+    if crate::keymapscreen::poll(keys.iter().map(|k| k.virtual_key)) {
+        return true;
+    }
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
     // the row, the tab).

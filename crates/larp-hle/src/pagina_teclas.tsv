@@ -1,0 +1,370 @@
+# The key-mapping page's table (`keymapscreen.rs`): id, section, the title's own
+# SETTINGS_CONTROLS_ key (its text is read in the game's language), pt-BR name, en name,
+# origin (title = the title's key; pcref:<key> = the PC reference layout's text; nosso = ours).
+INPUT_ACCURATE_AIM	combate	SETTINGS_CONTROLS_ACCURATE_AIM	Zoom/Rastro do arremesso	Zoom / Throw Path	title
+INPUT_AIM	combate	SETTINGS_CONTROLS_AIM	Mirar/Interagir	Aim / Interact	title
+INPUT_ATTACK	combate	SETTINGS_CONTROLS_ATTACK	Atirar	Shoot	title
+INPUT_CINEMATIC_CAM	camera		Câmera de Cinema	Cinematic Camera	pcref:KMS_INPUT_CINEMATIC_CAM
+INPUT_CINEMATIC_CAM_CHANGE_SHOT	camera		Alternar visão da câmera	Cinematic Shot Change	pcref:KMS_INPUT_CINEMATIC_CAM_CHANGE_SHOT
+INPUT_CINEMATIC_CAM_DOWN_ONLY	camera		Câmera de cinema (baixo)	Cinematic cam down only	nosso
+INPUT_CINEMATIC_CAM_HOLD	camera		Câmera de cinema (segurar)	Cinematic cam hold	nosso
+INPUT_CINEMATIC_CAM_LR:LEFT	camera		Câmera de cinema (esquerda)	Cinematic cam lr (left)	nosso
+INPUT_CINEMATIC_CAM_LR:RIGHT	camera		Câmera de cinema (direita)	Cinematic cam lr (right)	nosso
+INPUT_CINEMATIC_CAM_UD:DOWN	camera		Câmera de cinema (baixo)	Cinematic cam ud (down)	nosso
+INPUT_CINEMATIC_CAM_UD:UP	camera		Câmera de cinema (cima)	Cinematic cam ud (up)	nosso
+INPUT_CINEMATIC_CAM_UP_ONLY	camera		Câmera de cinema (cima)	Cinematic cam up only	nosso
+INPUT_CINEMATIC_SLOWMO:DOWN	camera		Câmera de cinema: câmera lenta (baixo)	Cinematic slowmo (down)	nosso
+INPUT_CINEMATIC_SLOWMO:UP	camera		Câmera de cinema: câmera lenta (cima)	Cinematic slowmo (up)	nosso
+INPUT_CONTEXT	a_pe		Ação de contexto	Context	nosso
+INPUT_CONTEXT_A	a_pe		Ação em contexto	Context Action	pcref:KMS_INPUT_CONTEXT_A
+INPUT_CONTEXT_ACTION	a_pe		Ação de contexto (2)	Context action	nosso
+INPUT_CONTEXT_B	a_pe		Ação em contexto (2)	Context Action 2	pcref:KMS_INPUT_CONTEXT_B
+INPUT_CONTEXT_LT	a_pe		Ação de contexto LT	Context lt	nosso
+INPUT_CONTEXT_RT	a_pe		Ação de contexto RT	Context rt	nosso
+INPUT_CONTEXT_SECONDARY	a_pe		Ação de contexto secundária	Context secondary	nosso
+INPUT_CONTEXT_X	a_pe		Pegar/Carregar	Take / Carry	pcref:KMS_INPUT_CONTEXT_X
+INPUT_CONTEXT_Y	geral		Interagir/Entrar no veículo	Interact / Enter Vehicle	pcref:KMS_INPUT_CONTEXT_Y (sem cavalo)
+INPUT_COVER	a_pe	SETTINGS_CONTROLS_COVER	Proteger-se	Cover	title
+INPUT_COVER_TRANSITION	a_pe		Trocar de cobertura	Cover transition	nosso
+INPUT_DETONATE	combate	SETTINGS_CONTROLS_DETONATE	Detonar explosivos	Detonate Explosives	title
+INPUT_DOCUMENT_PAGE_NEXT	menus		Próxima página do documento	Next Document Page	pcref:KMS_INPUT_DOCUMENT_PAGE_NEXT
+INPUT_DOCUMENT_PAGE_PREV	menus		Página anterior do documento	Previous Document Page	pcref:KMS_INPUT_DOCUMENT_PAGE_PREV
+INPUT_DROP	a_pe		Largar	Drop	nosso
+INPUT_DROP_AMMO	combate		Largar munição	Drop ammo	nosso
+INPUT_DROP_WEAPON	combate		Largar arma	Drop weapon	nosso
+INPUT_DUCK	a_pe	SETTINGS_CONTROLS_DUCK	Agachar-se	Crouch	title
+INPUT_DYNAMIC_SCENARIO	a_pe		Ação do cenário	Dynamic scenario	nosso
+INPUT_ENTER	a_pe	SETTINGS_CONTROLS_ENTER_INTERACT	Interagir	Interact	title
+INPUT_IGNITE	a_pe		Acender	Ignite	nosso
+INPUT_INSPECT_ZOOM	menus		Aproximar	Zoom	pcref:KMS_INPUT_INSPECT_ZOOM
+INPUT_INTERACT_HIT_CARRIABLE	combate		Golpear com objeto	Interact hit carriable	nosso
+INPUT_INTERACT_LOCKON	combate		Interagir com pessoa	Interact lockon	nosso
+INPUT_INTERACT_LOCKON_A	combate		Opção de foco extra (3)	Extra Lock-on Option 3	pcref:KMS_INPUT_INTERACT_LOCKON_A
+INPUT_INTERACT_LOCKON_NEG	combate		Provocar	Antagonize	nosso (title)
+INPUT_INTERACT_LOCKON_POS	combate		Cumprimentar	Greet	nosso (title)
+INPUT_INTERACT_LOCKON_ROB	combate		Roubar	Rob	nosso (title)
+INPUT_INTERACT_LOCKON_STUDY_BINOCULARS	combate		Observar com binóculo	Interact lockon study binoculars	nosso
+INPUT_INTERACT_LOCKON_TARGET_INFO	combate		Informações da pessoa	Interact lockon target info	nosso
+INPUT_INTERACT_LOCKON_TRACK_ANIMAL	combate		Rastrear animal	Interact lockon track animal	nosso
+INPUT_INTERACT_LOCKON_Y	combate		Interação: opção Y	Interact lockon y	nosso
+INPUT_INTERACT_NEG	combate		Interação negativa	Interact neg	nosso
+INPUT_INTERACT_OPTION1	combate		Opção de foco extra	Extra Lock-on Option	pcref:KMS_INPUT_INTERACT_OPTION1
+INPUT_INTERACT_OPTION2	combate		Opção de foco extra (2)	Extra Lock-on Option 2	pcref:KMS_INPUT_INTERACT_OPTION2
+INPUT_INTERACT_POS	combate		Interação positiva	Interact pos	nosso
+INPUT_JUMP	a_pe	SETTINGS_CONTROLS_JUMP	Pular/Escalar	Jump / Climb	title
+INPUT_LOOK_BEHIND	camera	SETTINGS_CONTROLS_LOOK_BEHIND	Olhar para trás	Look Behind	title
+INPUT_LOOK_DOWN_ONLY	camera		Olhar (baixo)	Look down only	nosso
+INPUT_LOOK_LEFT_ONLY	camera		Olhar (esquerda)	Look left only	nosso
+INPUT_LOOK_RIGHT_ONLY	camera		Olhar (direita)	Look right only	nosso
+INPUT_LOOK_UP_ONLY	camera		Olhar (cima)	Look up only	nosso
+INPUT_LOOT	a_pe		Saquear	Loot	nosso
+INPUT_LOOT2	a_pe		Saquear (2)	Loot2	nosso
+INPUT_LOOT3	a_pe		Saquear (3)	Loot3	nosso
+INPUT_MAP	geral	SETTINGS_CONTROLS_MAP	Mapa	Map	title
+INPUT_MAP_POI	a_pe		Marcar ponto no mapa	Map poi	nosso
+INPUT_MELEE_ATTACK	combate	SETTINGS_CONTROLS_MELEE	Corpo a corpo	Melee	title
+INPUT_MELEE_ATTACK_HEAVY	combate		Ataque corpo a corpo pesado	Melee attack heavy	nosso
+INPUT_MELEE_ATTACK_LIGHT	combate		Ataque corpo a corpo leve	Melee attack light	nosso
+INPUT_MELEE_BLOCK	combate	SETTINGS_CONTROLS_MELEE_DODGE	Bloquear/Esquivar-se	Block / Dodge	title
+INPUT_MELEE_GRAPPLE	combate	SETTINGS_CONTROLS_MELEE_GRAPPLE	Agarrar	Grapple	title
+INPUT_MELEE_GRAPPLE_AUTO_GRAB	combate		Melee grapple auto grab	Melee grapple auto grab	nosso
+INPUT_MINIGAME_QUIT	minijogos		Cancelar	Cancel	pcref:KMS_INPUT_MINIGAME_QUIT
+INPUT_MOVE_DOWN_ONLY	a_pe		Mover para trás	Move Backwards	pcref:KMS_INPUT_MOVE_DOWN_ONLY
+INPUT_MOVE_LEFT_ONLY	a_pe		Mover para a esquerda	Move Left	pcref:KMS_INPUT_MOVE_LEFT_ONLY
+INPUT_MOVE_LR:LEFT	a_pe		Mover para a esquerda	Move Left	pcref:KMS_INPUT_MOVE_LEFT_ONLY
+INPUT_MOVE_LR:RIGHT	a_pe		Mover para a direita	Move Right	pcref:KMS_INPUT_MOVE_RIGHT_ONLY
+INPUT_MOVE_RIGHT_ONLY	a_pe		Mover para a direita	Move Right	pcref:KMS_INPUT_MOVE_RIGHT_ONLY
+INPUT_MOVE_UD:DOWN	a_pe		Mover para trás	Move Backwards	pcref:KMS_INPUT_MOVE_DOWN_ONLY
+INPUT_MOVE_UD:UP	a_pe		Mover para frente	Move Forwards	pcref:KMS_INPUT_MOVE_UP_ONLY
+INPUT_MOVE_UP_ONLY	a_pe		Mover para frente	Move Forwards	pcref:KMS_INPUT_MOVE_UP_ONLY
+INPUT_MP_TEXT_CHAT_ALL	a_pe		Bate-papo	Mp text chat all	nosso
+INPUT_NEXT_CAMERA	camera	SETTINGS_CONTROLS_CAMERA_DISTANCE	Distância de câmera	Camera Distance	title
+INPUT_NEXT_WEAPON	combate		Selecionar próxima arma	Next Weapon	pcref:KMS_INPUT_NEXT_WEAPON
+INPUT_OPEN_WHEEL_MENU	inventario	SETTINGS_CONTROLS_LOADOUT	Inventário	Loadout	title
+INPUT_PARACHUTE_DEPLOY	paraquedas	SETTINGS_CONTROLS_PARACHUTE_OPEN	Abrir paraquedas	Open Parachute	title
+INPUT_PC_FREE_LOOK	minijogos		Visão livre	Free Look	pcref:KMS_INPUT_PC_FREE_LOOK
+INPUT_PHONE	geral	SETTINGS_CONTROLS_PHONE	Celular	Cellphone	title
+INPUT_PHOTO_MODE	modo_foto		Ativar Modo Foto	Activate Photo Mode	pcref:KMS_INPUT_PHOTO_MODE
+INPUT_PICKUP	a_pe		Pegar	Pickup	nosso
+INPUT_PICKUP_CARRIABLE	a_pe		Pegar objeto	Pickup carriable	nosso
+INPUT_PICKUP_CARRIABLE2	a_pe		Pegar objeto (2)	Pickup carriable2	nosso
+INPUT_PLAYER_MENU	inventario		Registro/Menu do Jogador	Log / Player Menu	pcref:KMS_INPUT_PLAYER_MENU
+INPUT_PREV_WEAPON	combate		Selecionar arma anterior	Previous Weapon	pcref:KMS_INPUT_PREV_WEAPON
+INPUT_PROMPT_PAGE_NEXT	inventario		Próxima página de mensagem	Next Prompt Page	pcref:KMS_INPUT_PROMPT_PAGE_NEXT
+INPUT_PUSH_TO_TALK	gestos		Pressionar para falar	Push to Talk	pcref:KMS_INPUT_PUSH_TO_TALK
+INPUT_QUICK_EQUIP_ITEM	a_pe		Equipar item rápido	Quick equip item	nosso
+INPUT_QUICK_USE_ITEM	inventario		Uso rápido de item	Quick Use Item	pcref:KMS_INPUT_QUICK_USE_ITEM
+INPUT_QUIT	a_pe		Sair	Quit	nosso
+INPUT_RADIAL_MENU_NAV_LR:LEFT	inventario		Roda: navegar (esquerda)	Radial menu nav lr (left)	nosso
+INPUT_RADIAL_MENU_NAV_LR:RIGHT	inventario		Roda: navegar (direita)	Radial menu nav lr (right)	nosso
+INPUT_RADIAL_MENU_NAV_UD:DOWN	inventario		Roda: navegar (baixo)	Radial menu nav ud (down)	nosso
+INPUT_RADIAL_MENU_NAV_UD:UP	inventario		Roda: navegar (cima)	Radial menu nav ud (up)	nosso
+INPUT_RELOAD	combate		Recarregar arma	Reload Weapon	pcref:KMS_INPUT_RELOAD
+INPUT_REVEAL_HUD	a_pe	SETTINGS_CONTROLS_HUD	Objetivo/Minimapa	Objective / Minimap	title
+INPUT_REVIVE	a_pe		Reanimar	Revive	nosso
+INPUT_SCRIPT_LEFT_AXIS_X:LEFT	a_pe		Ação de roteiro: analógico esquerdo (esquerda)	Script left axis x (left)	nosso
+INPUT_SCRIPT_LEFT_AXIS_X:RIGHT	a_pe		Ação de roteiro: analógico esquerdo (direita)	Script left axis x (right)	nosso
+INPUT_SCRIPT_LEFT_AXIS_Y:DOWN	a_pe		Ação de roteiro: analógico esquerdo (baixo)	Script left axis y (down)	nosso
+INPUT_SCRIPT_LEFT_AXIS_Y:UP	a_pe		Ação de roteiro: analógico esquerdo (cima)	Script left axis y (up)	nosso
+INPUT_SELECT_ITEM_WHEEL	inventario		Abrir Menu de Itens	Open Item Wheel	pcref:KMS_INPUT_SELECT_ITEM_WHEEL
+INPUT_SELECT_NEXT_WEAPON	combate	SETTINGS_CONTROLS_QUICK_SWAP	Troca rápida de arma	Quick Swap Weapon	title
+INPUT_SELECT_PREV_WEAPON	combate		Arma anterior	Select prev weapon	nosso
+INPUT_SELECT_RADAR_MODE	hud		Exibir informações (Apertar)/Modo radar (Segurar)	Show Info (Tap) / Change Radar Mode (Hold)	pcref:KMS_INPUT_SELECT_RADAR_MODE
+INPUT_SHOP_BUY	combate		Comprar em uma loja	Buy from Shop	pcref:KMS_INPUT_SHOP_BUY
+INPUT_SHOP_SELL	combate		Vender para uma loja	Sell to Shop	pcref:KMS_INPUT_SHOP_SELL
+INPUT_SHOP_SPECIAL	combate		Função de loja especial	Special Shop Function	pcref:KMS_INPUT_SHOP_SPECIAL
+INPUT_SKIP_CUTSCENE	a_pe		Pular cena	Skip cutscene	nosso
+INPUT_SNIPER_ZOOM:DOWN	combate		Zoom da mira (baixo)	Sniper zoom (down)	nosso
+INPUT_SNIPER_ZOOM:UP	combate		Zoom da mira (cima)	Sniper zoom (up)	nosso
+INPUT_SNIPER_ZOOM_IN_ONLY	combate	SETTINGS_CONTROLS_SCOPE_ZOOM_IN	Aumentar zoom da mira	Zoom Scope In	title
+INPUT_SNIPER_ZOOM_IN_SECONDARY	combate		Aproximar zoom (secundário)	Sniper zoom in secondary	nosso
+INPUT_SNIPER_ZOOM_OUT_ONLY	combate	SETTINGS_CONTROLS_SCOPE_ZOOM_OUT	Diminuir zoom da mira	Zoom Scope Out	title
+INPUT_SNIPER_ZOOM_OUT_SECONDARY	combate		Afastar zoom (secundário)	Sniper zoom out secondary	nosso
+INPUT_SPECIAL_ABILITY	combate		Habilidade especial	Special ability	nosso
+INPUT_SPECIAL_ABILITY_ACTION	combate		Ação da habilidade especial	Special ability action	nosso
+INPUT_SPRINT	a_pe	SETTINGS_CONTROLS_SPRINT	Correr	Run	title
+INPUT_SURRENDER	a_pe		Render-se	Surrender	nosso
+INPUT_SWITCH_FIRING_MODE	combate		Trocar modo de disparo de arma	Switch Weapon Firing Mode	pcref:KMS_INPUT_SWITCH_FIRING_MODE
+INPUT_SWITCH_SHOULDER	combate	SETTINGS_CONTROLS_SWITCH_SHOULDER	Alternar ombro	Switch Shoulder	title
+INPUT_TALK	a_pe		Falar	Talk	nosso
+INPUT_TOGGLE_HOLSTER	combate	SETTINGS_CONTROLS_HOLSTER	Sacar/Guardar arma	Holster	title
+INPUT_TOGGLE_WEAPON_SCOPE	combate		Alternar mira da arma	Toggle weapon scope	nosso
+INPUT_VEH_EXIT	veiculo	SETTINGS_CONTROLS_VEHICLE_EXIT	Sair do veículo	Exit Vehicle	title
+INPUT_VEH_TRAVERSAL	veiculo		Trocar de assento	Veh traversal	nosso
+INPUT_WEAPON_SPECIAL	combate		Ação especial da arma	Weapon special	nosso
+INPUT_WEAPON_SPECIAL_TWO	combate		Ação especial da arma (2)	Weapon special two	nosso
+INPUT_SCRIPTED_FLY_LR:LEFT	aeronaves		Voo (esquerda)	Scripted fly lr (left)	nosso
+INPUT_SCRIPTED_FLY_LR:RIGHT	aeronaves		Voo (direita)	Scripted fly lr (right)	nosso
+INPUT_SCRIPTED_FLY_UD:DOWN	aeronaves		Voo (baixo)	Scripted fly ud (down)	nosso
+INPUT_SCRIPTED_FLY_UD:UP	aeronaves		Voo (cima)	Scripted fly ud (up)	nosso
+INPUT_SCRIPTED_FLY_ZDOWN	aeronaves		Voo: descer	Scripted fly zdown	nosso
+INPUT_SCRIPTED_FLY_ZUP	aeronaves		Voo: subir	Scripted fly zup	nosso
+INPUT_VEH_ACCELERATE	veiculo	SETTINGS_CONTROLS_VEHICLE_ACCELERATE	Acelerar	Accelerate	title
+INPUT_VEH_AIM	veiculo		Veículo: mirar	Veh aim	nosso
+INPUT_VEH_ATTACK	veiculo		Veículo: atirar	Veh attack	nosso
+INPUT_VEH_BOAT_ACCELERATE	veiculo		Barco: acelerar	Veh boat accelerate	nosso
+INPUT_VEH_BOAT_AIM	veiculo		Barco: mirar	Veh boat aim	nosso
+INPUT_VEH_BOAT_ATTACK	veiculo		Barco: atacar	Veh boat attack	nosso
+INPUT_VEH_BOAT_BRAKE	veiculo		Barco: frear	Veh boat brake	nosso
+INPUT_VEH_BOAT_TURN_LEFT_ONLY	veiculo		Barco: virar (esquerda)	Veh boat turn left only	nosso
+INPUT_VEH_BOAT_TURN_LR:LEFT	veiculo		Barco: virar (esquerda)	Veh boat turn lr (left)	nosso
+INPUT_VEH_BOAT_TURN_LR:RIGHT	veiculo		Barco: virar (direita)	Veh boat turn lr (right)	nosso
+INPUT_VEH_BOAT_TURN_RIGHT_ONLY	veiculo		Barco: virar (direita)	Veh boat turn right only	nosso
+INPUT_VEH_BRAKE	veiculo	SETTINGS_CONTROLS_VEHICLE_BRAKE	Frear/Dar ré	Brake / Reverse	title
+INPUT_VEH_CAR_ACCELERATE	veiculo		Carro: acelerar	Veh car accelerate	nosso
+INPUT_VEH_CAR_AIM	veiculo		Carro: mirar	Veh car aim	nosso
+INPUT_VEH_CAR_ATTACK	veiculo		Carro: atacar	Veh car attack	nosso
+INPUT_VEH_CAR_BRAKE	veiculo		Carro: frear	Veh car brake	nosso
+INPUT_VEH_CAR_TURN_LEFT_ONLY	veiculo		Carro: virar (esquerda)	Veh car turn left only	nosso
+INPUT_VEH_CAR_TURN_LR:LEFT	veiculo		Carro: virar (esquerda)	Veh car turn lr (left)	nosso
+INPUT_VEH_CAR_TURN_LR:RIGHT	veiculo		Carro: virar (direita)	Veh car turn lr (right)	nosso
+INPUT_VEH_CAR_TURN_RIGHT_ONLY	veiculo		Carro: virar (direita)	Veh car turn right only	nosso
+INPUT_VEH_DROP_PROJECTILE	veiculo		Soltar projétil	Veh drop projectile	nosso
+INPUT_VEH_DUCK	veiculo	SETTINGS_CONTROLS_VEHICLE_DUCK	Abaixar-se	Duck	title
+INPUT_VEH_FLY_ATTACK	aeronaves		Aeronave: atirar	Veh fly attack	nosso
+INPUT_VEH_FLY_PITCH_DOWN_ONLY	aeronaves		Aeronave: inclinar (baixo)	Veh fly pitch down only	nosso
+INPUT_VEH_FLY_PITCH_UD:DOWN	aeronaves		Aeronave: inclinar (baixo)	Veh fly pitch ud (down)	nosso
+INPUT_VEH_FLY_PITCH_UD:UP	aeronaves		Aeronave: inclinar (cima)	Veh fly pitch ud (up)	nosso
+INPUT_VEH_FLY_PITCH_UP_ONLY	aeronaves		Aeronave: inclinar (cima)	Veh fly pitch up only	nosso
+INPUT_VEH_FLY_ROLL_LEFT_ONLY	aeronaves		Aeronave: girar (esquerda)	Veh fly roll left only	nosso
+INPUT_VEH_FLY_ROLL_LR:LEFT	aeronaves		Aeronave: girar (esquerda)	Veh fly roll lr (left)	nosso
+INPUT_VEH_FLY_ROLL_LR:RIGHT	aeronaves		Aeronave: girar (direita)	Veh fly roll lr (right)	nosso
+INPUT_VEH_FLY_ROLL_RIGHT_ONLY	aeronaves		Aeronave: girar (direita)	Veh fly roll right only	nosso
+INPUT_VEH_FLY_SELECT_NEXT_WEAPON	aeronaves		Aeronave: próxima arma	Veh fly select next weapon	nosso
+INPUT_VEH_FLY_SELECT_PREV_WEAPON	aeronaves		Aeronave: arma anterior	Veh fly select prev weapon	nosso
+INPUT_VEH_FLY_SELECT_TARGET_LEFT	aeronaves		Aeronave: alvo à esquerda	Veh fly select target left	nosso
+INPUT_VEH_FLY_SELECT_TARGET_RIGHT	aeronaves		Aeronave: alvo à direita	Veh fly select target right	nosso
+INPUT_VEH_FLY_THROTTLE_DOWN	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_THROTTLE_DOWN	Desacelerar	Throttle Down	title
+INPUT_VEH_FLY_THROTTLE_UP	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_THROTTLE_UP	Acelerar	Throttle Up	title
+INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE	aeronaves		Aeronave: modo de voo vertical	Veh fly vertical flight mode	nosso
+INPUT_VEH_FLY_YAW_LEFT	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_YAW_LEFT	Virar à esquerda	Yaw Left	title
+INPUT_VEH_FLY_YAW_RIGHT	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_YAW_RIGHT	Virar à direita	Yaw Right	title
+INPUT_VEH_GRAPPLING_HOOK	veiculo		Gancho do veículo	Veh grappling hook	nosso
+INPUT_VEH_GUN_LR:LEFT	veiculo		Veículo: arma (esquerda)	Veh gun lr (left)	nosso
+INPUT_VEH_GUN_LR:RIGHT	veiculo		Veículo: arma (direita)	Veh gun lr (right)	nosso
+INPUT_VEH_GUN_UD:DOWN	veiculo		Veículo: arma (baixo)	Veh gun ud (down)	nosso
+INPUT_VEH_GUN_UD:UP	veiculo		Veículo: arma (cima)	Veh gun ud (up)	nosso
+INPUT_VEH_HANDBRAKE	veiculo	SETTINGS_CONTROLS_VEHICLE_HANDBRAKE	Freio de mão	Handbrake	title
+INPUT_VEH_HEADLIGHT	veiculo	SETTINGS_CONTROLS_VEHICLE_HEADLIGHTS	Farol	Headlights	title
+INPUT_VEH_HORN	veiculo	SETTINGS_CONTROLS_VEHICLE_HORN	Buzina/Nitro	Horn / Nitrous	title
+INPUT_VEH_JUMP	veiculo	SETTINGS_CONTROLS_CYCLE_BUNNYHOP	Pulo	Bunnyhop	title
+INPUT_VEH_MOVE_DOWN_ONLY	veiculo		Mover para trás	Move Backwards	pcref:KMS_INPUT_VEH_MOVE_DOWN_ONLY
+INPUT_VEH_MOVE_LEFT_ONLY	veiculo		Virar à esquerda	Turn Left	pcref:KMS_INPUT_VEH_MOVE_LEFT_ONLY
+INPUT_VEH_MOVE_LR:LEFT	veiculo		Virar à esquerda	Turn Left	pcref:KMS_INPUT_VEH_MOVE_LEFT_ONLY
+INPUT_VEH_MOVE_LR:RIGHT	veiculo		Virar à direita	Turn Right	pcref:KMS_INPUT_VEH_MOVE_RIGHT_ONLY
+INPUT_VEH_MOVE_RIGHT_ONLY	veiculo		Virar à direita	Turn Right	pcref:KMS_INPUT_VEH_MOVE_RIGHT_ONLY
+INPUT_VEH_MOVE_UD:DOWN	veiculo		Mover para trás	Move Backwards	pcref:KMS_INPUT_VEH_MOVE_DOWN_ONLY
+INPUT_VEH_MOVE_UD:UP	veiculo		Mover para frente	Move Forwards	pcref:KMS_INPUT_VEH_MOVE_UP_ONLY
+INPUT_VEH_MOVE_UP_ONLY	veiculo		Mover para frente	Move Forwards	pcref:KMS_INPUT_VEH_MOVE_UP_ONLY
+INPUT_VEH_NEXT_RADIO_TRACK	veiculo		Próxima faixa do rádio	Veh next radio track	nosso
+INPUT_VEH_PASSENGER_AIM	veiculo		Passageiro: mirar	Veh passenger aim	nosso
+INPUT_VEH_PASSENGER_ATTACK	veiculo		Passageiro: atirar	Veh passenger attack	nosso
+INPUT_VEH_PREV_RADIO_TRACK	veiculo		Faixa anterior do rádio	Veh prev radio track	nosso
+INPUT_VEH_PUSHBIKE_FRONT_BRAKE	bicicletas	SETTINGS_CONTROLS_CYCLE_BRAKE_FRONT	Freio frontal	Front Brake	title
+INPUT_VEH_PUSHBIKE_PEDAL	bicicletas	SETTINGS_CONTROLS_CYCLE_PEDAL	Pedalar/Mover-se para frente	Pedal / Move Forward	title
+INPUT_VEH_PUSHBIKE_REAR_BRAKE	bicicletas	SETTINGS_CONTROLS_CYCLE_BRAKE	Frear/Dar ré	Brake / Reverse	title
+INPUT_VEH_PUSHBIKE_SPRINT	bicicletas	SETTINGS_CONTROLS_CYCLE_SPRINT	Acelerar	Sprint	title
+INPUT_VEH_ROOF	veiculo		Capota	Veh roof	nosso
+INPUT_VEH_SELECT_NEXT_WEAPON	veiculo	SETTINGS_CONTROLS_VEHICLE_MENU	Menu de veículo	Vehicle Menu	title
+INPUT_VEH_SELECT_PREV_WEAPON	veiculo		Veículo: arma anterior	Veh select prev weapon	nosso
+INPUT_VEH_SHUFFLE	veiculo		Mudar de assento no veículo	Change Vehicle Seat	pcref:KMS_INPUT_VEH_SHUFFLE
+INPUT_VEH_SLOWMO_DOWN_ONLY	veiculo		Veículo: câmera lenta (baixo)	Veh slowmo down only	nosso
+INPUT_VEH_SLOWMO_UD:DOWN	veiculo		Veículo: câmera lenta (baixo)	Veh slowmo ud (down)	nosso
+INPUT_VEH_SLOWMO_UD:UP	veiculo		Veículo: câmera lenta (cima)	Veh slowmo ud (up)	nosso
+INPUT_VEH_SLOWMO_UP_ONLY	veiculo		Veículo: câmera lenta (cima)	Veh slowmo up only	nosso
+INPUT_VEH_STUNT_UD:DOWN	veiculo		Veículo: manobra (baixo)	Veh stunt ud (down)	nosso
+INPUT_VEH_STUNT_UD:UP	veiculo		Veículo: manobra (cima)	Veh stunt ud (up)	nosso
+INPUT_FOCUS_CAM	camera		Focar a câmera	Focus Camera	pcref:KMS_INPUT_FOCUS_CAM
+INPUT_PARACHUTE_BRAKE_LEFT	paraquedas		Paraquedas: frear à esquerda	Parachute brake left	nosso
+INPUT_PARACHUTE_BRAKE_RIGHT	paraquedas		Paraquedas: frear à direita	Parachute brake right	nosso
+INPUT_PARACHUTE_DETACH	paraquedas		Soltar paraquedas	Parachute detach	nosso
+INPUT_PARACHUTE_PITCH_DOWN_ONLY	paraquedas		Paraquedas: inclinar (baixo)	Parachute pitch down only	nosso
+INPUT_PARACHUTE_PITCH_UD:DOWN	paraquedas		Paraquedas: inclinar (baixo)	Parachute pitch ud (down)	nosso
+INPUT_PARACHUTE_PITCH_UD:UP	paraquedas		Paraquedas: inclinar (cima)	Parachute pitch ud (up)	nosso
+INPUT_PARACHUTE_PITCH_UP_ONLY	paraquedas		Paraquedas: inclinar (cima)	Parachute pitch up only	nosso
+INPUT_PARACHUTE_SMOKE	paraquedas		Paraquedas: fumaça	Parachute smoke	nosso
+INPUT_PARACHUTE_TURN_LEFT_ONLY	paraquedas		Paraquedas: virar (esquerda)	Parachute turn left only	nosso
+INPUT_PARACHUTE_TURN_LR:LEFT	paraquedas		Paraquedas: virar (esquerda)	Parachute turn lr (left)	nosso
+INPUT_PARACHUTE_TURN_LR:RIGHT	paraquedas		Paraquedas: virar (direita)	Parachute turn lr (right)	nosso
+INPUT_PARACHUTE_TURN_RIGHT_ONLY	paraquedas		Paraquedas: virar (direita)	Parachute turn right only	nosso
+INPUT_DIVE	nadar	SETTINGS_CONTROLS_SWIM_DIVE	Mergulhar	Dive	title
+INPUT_EMOTE_ACTION	gestos		Gesto: ação	Emote action	nosso
+INPUT_EMOTE_COMM	gestos		Gesto de reação	Reaction Emote	pcref:KMS_INPUT_EMOTE_COMM
+INPUT_EMOTE_DANCE	gestos		Gesto de ação	Action Emote	pcref:KMS_INPUT_EMOTE_DANCE
+INPUT_EMOTE_GREET	gestos		Gesto de saudação	Greet Emote	pcref:KMS_INPUT_EMOTE_GREET
+INPUT_EMOTE_GROUP_LINK	gestos		Gesto em grupo	Emote group link	nosso
+INPUT_EMOTE_TAUNT	gestos		Gesto de provocação	Antagonize Emote	pcref:KMS_INPUT_EMOTE_TAUNT
+INPUT_OPEN_EMOTE_WHEEL	gestos		Abrir Menu de Gestos	Open Emote Wheel	pcref:KMS_INPUT_OPEN_EMOTE_WHEEL
+INPUT_SCRIPT_LB	a_pe		Ação de roteiro: LB	Script lb	nosso
+INPUT_SCRIPT_LS	a_pe		Ação de roteiro: analógico esquerdo	Script ls	nosso
+INPUT_SCRIPT_LT	a_pe		Ação de roteiro: LT	Script lt	nosso
+INPUT_SCRIPT_PAD_DOWN	a_pe		Ação de roteiro: direcional baixo	Script pad down	nosso
+INPUT_SCRIPT_PAD_LEFT	a_pe		Ação de roteiro: direcional esquerda	Script pad left	nosso
+INPUT_SCRIPT_PAD_RIGHT	a_pe		Ação de roteiro: direcional direita	Script pad right	nosso
+INPUT_SCRIPT_PAD_UP	a_pe		Ação de roteiro: direcional cima	Script pad up	nosso
+INPUT_SCRIPT_RB	a_pe		Ação de roteiro: RB	Script rb	nosso
+INPUT_SCRIPT_RDOWN	a_pe		Ação de roteiro: A	Script rdown	nosso
+INPUT_SCRIPT_RIGHT_AXIS_X:LEFT	a_pe		Ação de roteiro: analógico direito (esquerda)	Script right axis x (left)	nosso
+INPUT_SCRIPT_RIGHT_AXIS_X:RIGHT	a_pe		Ação de roteiro: analógico direito (direita)	Script right axis x (right)	nosso
+INPUT_SCRIPT_RIGHT_AXIS_Y:DOWN	a_pe		Ação de roteiro: analógico direito (baixo)	Script right axis y (down)	nosso
+INPUT_SCRIPT_RIGHT_AXIS_Y:UP	a_pe		Ação de roteiro: analógico direito (cima)	Script right axis y (up)	nosso
+INPUT_SCRIPT_RLEFT	a_pe		Ação de roteiro: X	Script rleft	nosso
+INPUT_SCRIPT_RRIGHT	a_pe		Ação de roteiro: B	Script rright	nosso
+INPUT_SCRIPT_RS	a_pe		Ação de roteiro: analógico direito	Script rs	nosso
+INPUT_SCRIPT_RT	a_pe		Ação de roteiro: RT	Script rt	nosso
+INPUT_SCRIPT_RUP	a_pe		Ação de roteiro: Y	Script rup	nosso
+INPUT_SCRIPT_SELECT	a_pe		Ação de roteiro: selecionar	Script select	nosso
+INPUT_SHOP_BOUNTY	combate		Loja: pagamento	Shop bounty	nosso
+INPUT_FRONTEND_ACCEPT	menus		Aceitar (Menu de Pausa)	Pause Menu Accept	pcref:KMS_INPUT_FRONTEND_ACCEPT
+INPUT_FRONTEND_AXIS_X:LEFT	menus		Menu: navegar (esquerda)	Frontend axis x (left)	nosso
+INPUT_FRONTEND_AXIS_X:RIGHT	menus		Menu: navegar (direita)	Frontend axis x (right)	nosso
+INPUT_FRONTEND_AXIS_Y:DOWN	menus		Menu: navegar (baixo)	Frontend axis y (down)	nosso
+INPUT_FRONTEND_AXIS_Y:UP	menus		Menu: navegar (cima)	Frontend axis y (up)	nosso
+INPUT_FRONTEND_CANCEL	menus		Cancelar (Menu de Pausa)	Pause Menu Cancel	pcref:KMS_INPUT_FRONTEND_CANCEL
+INPUT_FRONTEND_DELETE	menus		Apagar (menu)	Frontend delete	nosso
+INPUT_FRONTEND_DOWN	menus		Para baixo (Menu de Pausa)	Pause Menu Down	pcref:KMS_INPUT_FRONTEND_DOWN
+INPUT_FRONTEND_LB	menus		Aba esquerda (Menu de Pausa)	Pause Menu Tab Left	pcref:KMS_INPUT_FRONTEND_LB
+INPUT_FRONTEND_LEADERBOARD	menus		Placar	Frontend leaderboard	nosso
+INPUT_FRONTEND_LEFT	menus		Esquerda (Menu de Pausa)	Pause Menu Left	pcref:KMS_INPUT_FRONTEND_LEFT
+INPUT_FRONTEND_LS	menus		Marcar no Mapa (Menu de Pausa)	Pause Menu Map Add Marker	pcref:KMS_INPUT_FRONTEND_LS
+INPUT_FRONTEND_LT	menus		Afastar Mapa (Menu de Pausa)	Pause Menu Map Zoom Out	pcref:KMS_INPUT_FRONTEND_LT
+INPUT_FRONTEND_MAP_NAV_DOWN	menus		Mapa: navegar baixo	Frontend map nav down	nosso
+INPUT_FRONTEND_MAP_NAV_LEFT	menus		Mapa: navegar esquerda	Frontend map nav left	nosso
+INPUT_FRONTEND_MAP_NAV_RIGHT	menus		Mapa: navegar direita	Frontend map nav right	nosso
+INPUT_FRONTEND_MAP_NAV_UP	menus		Mapa: navegar cima	Frontend map nav up	nosso
+INPUT_FRONTEND_MAP_ZOOM	menus		Aproximar Mapa (Menu de Pausa)	Pause Menu Map Zoom	pcref:KMS_INPUT_FRONTEND_MAP_ZOOM
+INPUT_FRONTEND_NAV_DOWN	menus		Para baixo (Menu de Pausa)	Pause Menu Down	pcref:KMS_INPUT_FRONTEND_NAV_DOWN
+INPUT_FRONTEND_NAV_LEFT	menus		Esquerda (Menu de Pausa)	Pause Menu Left	pcref:KMS_INPUT_FRONTEND_NAV_LEFT
+INPUT_FRONTEND_NAV_RIGHT	menus		Direita (Menu de Pausa)	Pause Menu Right	pcref:KMS_INPUT_FRONTEND_NAV_RIGHT
+INPUT_FRONTEND_NAV_UP	menus		Para cima (Menu de Pausa)	Pause Menu Up	pcref:KMS_INPUT_FRONTEND_NAV_UP
+INPUT_FRONTEND_PAUSE	geral	SETTINGS_CONTROLS_PAUSE	Pausar	Pause	title
+INPUT_FRONTEND_PAUSE_ALTERNATE	menus		Alternar pausa	Alternate Pause	pcref:KMS_INPUT_FRONTEND_PAUSE_ALTERNATE
+INPUT_FRONTEND_PHOTO_MODE	menus		Modo foto	Frontend photo mode	nosso
+INPUT_FRONTEND_RB	menus		Aba direita (Menu de Pausa)	Pause Menu Tab Right	pcref:KMS_INPUT_FRONTEND_RB
+INPUT_FRONTEND_RDOWN	menus		Aceitar (Menu de Pausa)	Pause Menu Accept	pcref:KMS_INPUT_FRONTEND_RDOWN
+INPUT_FRONTEND_RIGHT	menus		Direita (Menu de Pausa)	Pause Menu Right	pcref:KMS_INPUT_FRONTEND_RIGHT
+INPUT_FRONTEND_RIGHT_AXIS_X:LEFT	menus		Menu: analógico direito (esquerda)	Frontend right axis x (left)	nosso
+INPUT_FRONTEND_RIGHT_AXIS_X:RIGHT	menus		Menu: analógico direito (direita)	Frontend right axis x (right)	nosso
+INPUT_FRONTEND_RIGHT_AXIS_Y:DOWN	menus		Menu: analógico direito (baixo)	Frontend right axis y (down)	nosso
+INPUT_FRONTEND_RIGHT_AXIS_Y:UP	menus		Menu: analógico direito (cima)	Frontend right axis y (up)	nosso
+INPUT_FRONTEND_RLEFT	menus		Restaurar padrão (Menu de Pausa)	Pause Menu Restore Default	pcref:KMS_INPUT_FRONTEND_RLEFT
+INPUT_FRONTEND_RRIGHT	menus		Cancelar (Menu de Pausa)	Pause Menu Cancel	pcref:KMS_INPUT_FRONTEND_RRIGHT
+INPUT_FRONTEND_RS	menus		Opção 1 (Menu de Pausa)	Pause Menu Option 1	pcref:KMS_INPUT_FRONTEND_RS
+INPUT_FRONTEND_RT	menus		Aproximar Mapa (Menu de Pausa)	Pause Menu Map Zoom In	pcref:KMS_INPUT_FRONTEND_RT
+INPUT_FRONTEND_RUP	menus		Restaurar todas (Menu de Pausa)	Pause menu Restore All	pcref:KMS_INPUT_FRONTEND_RUP
+INPUT_FRONTEND_SELECT	menus		Opção 2 (Menu de Pausa)	Pause Menu Option 2	pcref:KMS_INPUT_FRONTEND_SELECT
+INPUT_FRONTEND_SOCIAL_CLUB	menus		Abrir interface do Social Club	Open Social Club Overlay	pcref:KMS_INPUT_FRONTEND_SOCIAL_CLUB
+INPUT_FRONTEND_SOCIAL_CLUB_SECONDARY	menus		Social Club	Frontend social club secondary	nosso
+INPUT_FRONTEND_UP	menus		Para cima (Menu de Pausa)	Pause Menu Up	pcref:KMS_INPUT_FRONTEND_UP
+INPUT_FRONTEND_X	menus		Restaurar padrão (Menu de Pausa)	Pause Menu Restore Default	pcref:KMS_INPUT_FRONTEND_X
+INPUT_FRONTEND_Y	menus		Restaurar todas (Menu de Pausa)	Pause Menu Restore All	pcref:KMS_INPUT_FRONTEND_Y
+INPUT_FRONTEND_MAP_MOVE_LR:LEFT	menus		Mapa: mover (esquerda)	Frontend map move lr (left)	nosso
+INPUT_FRONTEND_MAP_MOVE_LR:RIGHT	menus		Mapa: mover (direita)	Frontend map move lr (right)	nosso
+INPUT_FRONTEND_MAP_MOVE_UD:DOWN	menus		Mapa: mover (baixo)	Frontend map move ud (down)	nosso
+INPUT_FRONTEND_MAP_MOVE_UD:UP	menus		Mapa: mover (cima)	Frontend map move ud (up)	nosso
+INPUT_GAME_MENU_ACCEPT	menus		Aceitar	Accept	pcref:KMS_INPUT_GAME_MENU_ACCEPT
+INPUT_GAME_MENU_DOWN	menus		Para baixo	Down	pcref:KMS_INPUT_GAME_MENU_DOWN
+INPUT_GAME_MENU_LEFT_AXIS_X:LEFT	menus		Menu do jogo: analógico esquerdo (esquerda)	Game menu left axis x (left)	nosso
+INPUT_GAME_MENU_LEFT_AXIS_X:RIGHT	menus		Menu do jogo: analógico esquerdo (direita)	Game menu left axis x (right)	nosso
+INPUT_GAME_MENU_LEFT_AXIS_Y:DOWN	menus		Menu do jogo: analógico esquerdo (baixo)	Game menu left axis y (down)	nosso
+INPUT_GAME_MENU_LEFT_AXIS_Y:UP	menus		Menu do jogo: analógico esquerdo (cima)	Game menu left axis y (up)	nosso
+INPUT_GAME_MENU_RIGHT_AXIS_X:LEFT	menus		Menu do jogo: analógico direito (esquerda)	Game menu right axis x (left)	nosso
+INPUT_GAME_MENU_RIGHT_AXIS_X:RIGHT	menus		Menu do jogo: analógico direito (direita)	Game menu right axis x (right)	nosso
+INPUT_GAME_MENU_RIGHT_AXIS_Y:DOWN	menus		Menu do jogo: analógico direito (baixo)	Game menu right axis y (down)	nosso
+INPUT_GAME_MENU_RIGHT_AXIS_Y:UP	menus		Menu do jogo: analógico direito (cima)	Game menu right axis y (up)	nosso
+INPUT_GAME_MENU_TAB_LEFT	menus		Opção anterior	Previous Tab	pcref:KMS_INPUT_GAME_MENU_TAB_LEFT
+INPUT_GAME_MENU_TAB_LEFT_SECONDARY	menus		Opção anterior (secundária)	Previous Secondary Tab	pcref:KMS_INPUT_GAME_MENU_TAB_LEFT_SECONDARY
+INPUT_GAME_MENU_TAB_RIGHT	menus		Próxima opção	Next Tab	pcref:KMS_INPUT_GAME_MENU_TAB_RIGHT
+INPUT_GAME_MENU_TAB_RIGHT_SECONDARY	menus		Próxima opção (secundária)	Next Secondary Tab	pcref:KMS_INPUT_GAME_MENU_TAB_RIGHT_SECONDARY
+INPUT_GAME_MENU_UP	menus		Para cima	Up	pcref:KMS_INPUT_GAME_MENU_UP
+INPUT_MAP_MENU_ACCEPT	menus		Menu do mapa: aceitar	Map menu accept	nosso
+INPUT_MAP_MENU_CANCEL	menus		Menu do mapa: cancelar	Map menu cancel	nosso
+INPUT_MAP_MENU_EXTRA_OPTION	menus		Menu do mapa: opção extra	Map menu extra option	nosso
+INPUT_MAP_MENU_LEFT	menus		Menu do mapa: esquerda	Map menu left	nosso
+INPUT_MAP_MENU_LS	menus		Menu do mapa: analógico esquerdo	Map menu ls	nosso
+INPUT_MAP_MENU_OPTION	menus		Menu do mapa: opção	Map menu option	nosso
+INPUT_MAP_MENU_RIGHT	menus		Menu do mapa: direita	Map menu right	nosso
+INPUT_MAP_MENU_RS	menus		Menu do mapa: analógico direito	Map menu rs	nosso
+INPUT_MAP_MENU_SELECT	menus		Menu do mapa: selecionar	Map menu select	nosso
+INPUT_GAME_MENU_CANCEL	menus		Cancelar	Cancel	pcref:KMS_INPUT_GAME_MENU_CANCEL
+INPUT_GAME_MENU_EXTRA_OPTION	menus		Opção extra (2)	Extra Option 2	pcref:KMS_INPUT_GAME_MENU_EXTRA_OPTION
+INPUT_GAME_MENU_LEFT	menus		Esquerda	Left	pcref:KMS_INPUT_GAME_MENU_LEFT
+INPUT_GAME_MENU_LS	menus		Opção extra (3)	Extra Option 3	pcref:KMS_INPUT_GAME_MENU_LS
+INPUT_GAME_MENU_OPTION	menus		Opção extra	Extra Option	pcref:KMS_INPUT_GAME_MENU_OPTION
+INPUT_GAME_MENU_RIGHT	menus		Direita	Right	pcref:KMS_INPUT_GAME_MENU_RIGHT
+INPUT_GAME_MENU_RS	menus		Opção extra (4)	Extra Option 4	pcref:KMS_INPUT_GAME_MENU_RS
+INPUT_GAME_MENU_SCROLL_BACKWARD	menus		Menu do jogo: rolar para trás	Game menu scroll backward	nosso
+INPUT_GAME_MENU_SCROLL_FORWARD	menus		Menu do jogo: rolar para frente	Game menu scroll forward	nosso
+INPUT_GAME_MENU_STICK_DOWN	menus		Menu do jogo: analógico baixo	Game menu stick down	nosso
+INPUT_GAME_MENU_STICK_LEFT	menus		Menu do jogo: analógico esquerda	Game menu stick left	nosso
+INPUT_GAME_MENU_STICK_RIGHT	menus		Menu do jogo: analógico direita	Game menu stick right	nosso
+INPUT_GAME_MENU_STICK_UP	menus		Menu do jogo: analógico cima	Game menu stick up	nosso
+INPUT_SHOP_CHANGE_CURRENCY	menus		Mudar tipo de moeda na loja (Segurar)	Change Shop Currency Type (Hold)	pcref:KMS_INPUT_SHOP_CHANGE_CURRENCY
+INPUT_INSPECT_LR:LEFT	menus		Examinar (esquerda)	Inspect lr (left)	nosso
+INPUT_INSPECT_LR:RIGHT	menus		Examinar (direita)	Inspect lr (right)	nosso
+INPUT_INSPECT_UD:DOWN	menus		Examinar (baixo)	Inspect ud (down)	nosso
+INPUT_INSPECT_UD:UP	menus		Examinar (cima)	Inspect ud (up)	nosso
+INPUT_DOCUMENT_SCROLL:DOWN	menus		Rolar documento para baixo	Scroll Document Down	pcref:KMS_INPUT_DOCUMENT_SCROLL_DOWN_ONLY
+INPUT_DOCUMENT_SCROLL:UP	menus		Rolar documento para cima	Scroll Document Up	pcref:KMS_INPUT_DOCUMENT_SCROLL_UP_ONLY
+INPUT_DOCUMENT_SCROLL_DOWN_ONLY	menus		Rolar documento para baixo	Scroll Document Down	pcref:KMS_INPUT_DOCUMENT_SCROLL_DOWN_ONLY
+INPUT_DOCUMENT_SCROLL_UP_ONLY	menus		Rolar documento para cima	Scroll Document Up	pcref:KMS_INPUT_DOCUMENT_SCROLL_UP_ONLY
+INPUT_MINIGAME_FISHING_HOOK	minijogos		Pesca: fisgar	Minigame fishing hook	nosso
+INPUT_MINIGAME_FISHING_KEEP_FISH	minijogos		Pesca: ficar com o peixe	Minigame fishing keep fish	nosso
+INPUT_MINIGAME_FISHING_LEAN_LEFT	minijogos		Pesca: inclinar esquerda	Minigame fishing lean left	nosso
+INPUT_MINIGAME_FISHING_LEAN_RIGHT	minijogos		Pesca: inclinar direita	Minigame fishing lean right	nosso
+INPUT_MINIGAME_FISHING_LEFT_AXIS_X:LEFT	minijogos		Pesca: analógico esquerdo (esquerda)	Minigame fishing left axis x (left)	nosso
+INPUT_MINIGAME_FISHING_LEFT_AXIS_X:RIGHT	minijogos		Pesca: analógico esquerdo (direita)	Minigame fishing left axis x (right)	nosso
+INPUT_MINIGAME_FISHING_LEFT_AXIS_Y:DOWN	minijogos		Pesca: analógico esquerdo (baixo)	Minigame fishing left axis y (down)	nosso
+INPUT_MINIGAME_FISHING_LEFT_AXIS_Y:UP	minijogos		Pesca: analógico esquerdo (cima)	Minigame fishing left axis y (up)	nosso
+INPUT_MINIGAME_FISHING_MANUAL_REEL_IN	minijogos		Puxar linha (Pescaria)	Fishing Reel In	pcref:KMS_INPUT_MINIGAME_FISHING_MANUAL_REEL_IN
+INPUT_MINIGAME_FISHING_MANUAL_REEL_OUT_MODIFER	minijogos		Soltar linha (Pescaria)	Fishing Reel Out	pcref:KMS_INPUT_MINIGAME_FISHING_MANUAL_REEL_OUT_MODIFER
+INPUT_MINIGAME_FISHING_QUICK_EQUIP	minijogos		Pesca: equipar rápido	Minigame fishing quick equip	nosso
+INPUT_MINIGAME_FISHING_REEL_SPEED_AXIS	minijogos		Alterar velocidade do molinete	Change Fishing Reel Speed	pcref:KMS_INPUT_MINIGAME_FISHING_REEL_SPEED_AXIS
+INPUT_MINIGAME_FISHING_REEL_SPEED_DOWN	minijogos		Diminuir velocidade do molinete (Pescaria)	Fishing Reel Speed Down	pcref:KMS_INPUT_MINIGAME_FISHING_REEL_SPEED_DOWN
+INPUT_MINIGAME_FISHING_REEL_SPEED_UP	minijogos		Aumentar velocidade do molinete (Pescaria)	Fishing Reel Speed Up	pcref:KMS_INPUT_MINIGAME_FISHING_REEL_SPEED_UP
+INPUT_MINIGAME_FISHING_RELEASE_FISH	minijogos		Pesca: soltar o peixe	Minigame fishing release fish	nosso
+INPUT_MINIGAME_FISHING_RESET_CAST	minijogos		Pesca: novo arremesso	Minigame fishing reset cast	nosso
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_X:LEFT	minijogos		Pesca: analógico direito (esquerda)	Minigame fishing right axis x (left)	nosso
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_X:RIGHT	minijogos		Pesca: analógico direito (direita)	Minigame fishing right axis x (right)	nosso
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y:DOWN	minijogos		Pesca: analógico direito (baixo)	Minigame fishing right axis y (down)	nosso
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y:UP	minijogos		Pesca: analógico direito (cima)	Minigame fishing right axis y (up)	nosso

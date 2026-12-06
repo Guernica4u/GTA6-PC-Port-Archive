@@ -1245,19 +1245,19 @@ const SCROLL_VIEWER_BY_CODE: [u8; 14] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x4
 const AS_SCROLL_VIEWER: usize = 0x0232_b3d0;
 const AS_SCROLL_VIEWER_CODE: [u8; 11] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x28];
 
-/// The key-mapping row (`keymap_page::row_of`, class and kind checked
+/// The key-mapping row (`crate::keymapscreen::row_of`, class and kind checked
 /// there with checked reads) behind a list item: the item itself, else a
 /// pointer held in its first 0x240 bytes (the row's data; the offset found is
 /// logged). (row value, offset; `u64::MAX` = the item itself.)
 fn keymap_row_of(widget: u64) -> Option<(u32, u64)> {
-    if let Some(row) = keymap_page::row_of(widget as usize) {
+    if let Some(row) = crate::keymapscreen::row_of(widget as usize) {
         return Some((row, u64::MAX));
     }
     (8..0x240u64).step_by(8).find_map(|off| {
         // SAFETY: a checked read (zero when unreadable).
         let p = unsafe { rd::<u64>(widget + off) };
         (p > 0x1_0000 && p >> 47 == 0 && p % 8 == 0)
-            .then(|| keymap_page::row_of(p as usize))
+            .then(|| crate::keymapscreen::row_of(p as usize))
             .flatten()
             .map(|row| (row, off))
     })
@@ -3802,8 +3802,8 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 // The row is known by its own value: `click(row, slot)` is what
                 // `click_focused(fraction)` does for the focused row, without
                 // waiting for the page's next look to see the new focus.
-                let capturing = keymap_page::capturing();
-                let started = !capturing && keymap_page::click(row, keymap_page::slot_at(fraction));
+                let capturing = crate::keymapscreen::capturing();
+                let started = !capturing && crate::keymapscreen::click(row, crate::keymapscreen::slot_at(fraction));
                 if started {
                     ACCEPTED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -3814,7 +3814,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                         row,
                         found_at = format_args!("{found_at:#x}"),
                         fraction,
-                        slot = keymap_page::slot_at(fraction) + 1,
+                        slot = crate::keymapscreen::slot_at(fraction) + 1,
                         capturing,
                         started,
                         "menu pointer: click on a key-mapping row: focus natively, then keymapscreen::click (left half = key 1, right half = key 2)"
@@ -3891,7 +3891,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
     }
     // Right click: on a key-mapping row (K4) that slot is cleared (left half =
     // key 1, right half = key 2); anywhere else nothing (Esc goes back).
-    if RCLICK_PENDING.swap(false, Ordering::Relaxed) && !keymap_page::capturing() {
+    if RCLICK_PENDING.swap(false, Ordering::Relaxed) && !crate::keymapscreen::capturing() {
         let pos = [f32::from_bits(RCLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(RCLICK_POS_Y.load(Ordering::Relaxed))];
         let p = ui_point(&r.canvas, pos);
         let item = p.and_then(|p| r.items.iter().filter(|i| ours(i)).find(|i| contains(&i.rect, p)).copied());
@@ -3903,8 +3903,8 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 unsafe { focus_native(base, st, r, &item, "right click on a mapping row") };
             }
             let fraction = if item.rect[2] > 0.0 { ((p[0] - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
-            let slot = keymap_page::slot_at(fraction);
-            let cleared = keymap_page::clear_click(row, slot);
+            let slot = crate::keymapscreen::slot_at(fraction);
+            let cleared = crate::keymapscreen::clear_click(row, slot);
             static RLINES: AtomicU32 = AtomicU32::new(0);
             if RLINES.fetch_add(1, Ordering::Relaxed) < 40 {
                 tracing::info!(
@@ -5444,7 +5444,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         wm::WM_LBUTTONDOWN => {
             // The key-remap page is capturing (a mouse button may be the new
             // key): the click belongs to it, not to the menu.
-            if keymap_page::capturing() {
+            if crate::keymapscreen::capturing() {
                 return;
             }
             // On the world map only a click on its tab bar or side bar is ours.
@@ -5466,7 +5466,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         wm::WM_LBUTTONUP => BUTTON_HELD.store(false, Ordering::Relaxed),
         wm::WM_RBUTTONDOWN => {
             // The key-remap page is capturing: the button may be the new key.
-            if keymap_page::capturing() {
+            if crate::keymapscreen::capturing() {
                 return;
             }
             if menu_on() {
@@ -5489,7 +5489,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         wm::WM_MOUSEWHEEL => {
             // On the world map the wheel zooms the map, except over its tab bar or side bar.
             let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
-            if !menu_on() || keymap_page::capturing() || (map_on() && !map_ui_at(pos)) {
+            if !menu_on() || crate::keymapscreen::capturing() || (map_on() && !map_ui_at(pos)) {
                 WHEEL_REST.store(0, Ordering::Relaxed);
                 return;
             }
@@ -6011,25 +6011,5 @@ mod tests {
         assert_eq!(std::mem::offset_of!(StepMessage, dx), 0x10);
         assert_eq!(std::mem::offset_of!(StepMessage, dy), 0x11);
         assert_eq!(std::mem::size_of::<StepMessage>(), 0x40);
-    }
-}
-
-/// The key-mapping page (a later change): none yet, so no list item is
-/// one of its rows and nothing is being captured.
-mod keymap_page {
-    pub fn row_of(_row: usize) -> Option<u32> {
-        None
-    }
-    pub fn capturing() -> bool {
-        false
-    }
-    pub fn click(_row: u32, _slot: usize) -> bool {
-        false
-    }
-    pub fn slot_at(_fraction: f32) -> usize {
-        0
-    }
-    pub fn clear_click(_row: u32, _slot: usize) -> bool {
-        false
     }
 }

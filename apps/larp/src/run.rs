@@ -316,6 +316,37 @@ pub fn run(
     // thunks stay underneath), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::menupointer::install(image.base()) };
+    // The keyboard picture of the Controls screen: drawn in place of the
+    // pad's texture `CONTROLLER` while the title's device in use is the
+    // keyboard+mouse, with the keys (`larp_hle::keymap`'s bindings) of the
+    // preview selected on the tab (build 1.0.2.1). Only with the keys by
+    // action (`LARP_NATIVE_KEYMAP=1`) or `LARP_KEYBOARD_ART=on`; before the
+    // title runs.
+    let keyboard_art = std::env::var("LARP_KEYBOARD_ART").map(|v| v.trim().to_ascii_lowercase());
+    if matches!(keyboard_art.as_deref(), Ok("on" | "1" | "keyboard"))
+        || (larp_hle::keymap::requested() && !matches!(keyboard_art.as_deref(), Ok("off" | "0" | "pad")))
+    {
+        larp_gpu::texswap::arm();
+        // SAFETY: the mapped title image, mapped for the process's life; no
+        // title thread runs yet.
+        unsafe {
+            larp_game::keyboard_art::watch(
+                image.base(),
+                || {
+                    larp_hle::keymap::bindings()
+                        .into_iter()
+                        .map(|b| (b.id, b.keys.map(|k| k.map(larp_hle::keymap::key_name))))
+                        .collect()
+                },
+                larp_gpu::texswap::set_controller_art,
+            )
+        };
+    }
+    // The keyboard in the title's settings: the Controls tab's cells with the
+    // keys and a key-mapping page (`LARP_KEYMAP_SCREEN=log|1`; off by default;
+    // experimental; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::keymapscreen::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

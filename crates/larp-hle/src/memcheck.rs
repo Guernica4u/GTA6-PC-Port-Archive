@@ -345,10 +345,11 @@ pub enum Hook {
     MenuPointer = 2,
     LastInput = 3,
     MouseSens = 4,
+    KeymapScreen = 5,
 }
 
-const HOOKS: usize = 5;
-const HOOK_NAMES: [&str; HOOKS] = ["prompticons", "mouselook", "menupointer", "lastinput", "mousesens"];
+const HOOKS: usize = 6;
+const HOOK_NAMES: [&str; HOOKS] = ["prompticons", "mouselook", "menupointer", "lastinput", "mousesens", "keymapscreen"];
 static HOOK_NS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 static HOOK_CALLS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 const SUMMARY_EVERY_US: u64 = 5_000_000;

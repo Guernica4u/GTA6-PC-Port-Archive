@@ -539,6 +539,13 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+/// An upload into `into` from outside the handles (`crate::texswap`: a
+/// known texture's new bytes), queued behind the ops waiting: the drain
+/// moves the texture to the copy state and back to its resting state.
+pub(crate) fn queue_upload(into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>) {
+    queue([Op::Upload { into, buffer, copies }]);
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1373,6 +1380,8 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
+        // (After the check's hashes, which are of the title's bytes.)
+        crate::texswap::detiled(&r, data, &detile_parts, "mip handle", || Some(crate::texswap::Target::Hosted(hosted.clone())));
         // The title's CPU reads level 0: a plain image of it, tight rows.
         if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
