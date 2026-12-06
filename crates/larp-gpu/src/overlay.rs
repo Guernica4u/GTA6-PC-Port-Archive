@@ -670,6 +670,10 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
     // The pixels of `N` channels, `w` x `h`, made `nw` x `nh`.
     fn resample<const N: usize>(from: &[[u8; N]], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<[u8; N]> {
         let (wx, wy) = (weights(w, nw), weights(h, nh));
+        // (Across only where the width changes: the window is mostly squeezed one way.)
+        if nw == w {
+            return down_whole(from, &wy, nw, nh);
+        }
         let mut across = vec![[0f32; N]; nw * h];
         for y in 0..h {
             for (x, taps) in wx.iter().enumerate() {
@@ -683,17 +687,45 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
                 across[y * nw + x] = sum;
             }
         }
+        down(&across, &wy, nw, nh)
+    }
+    // [`down`] for rows not squeezed across: from the bytes as they are, with weights in 65536ths
+    // (no picture of floats made first).
+    fn down_whole<const N: usize>(from: &[[u8; N]], wy: &[Vec<(usize, f32)>], nw: usize, nh: usize) -> Vec<[u8; N]> {
         let mut pixels = vec![[0u8; N]; nw * nh];
-        for (y, taps) in wy.iter().enumerate() {
-            for x in 0..nw {
-                let mut sum = [0f32; N];
-                for &(j, wt) in taps {
-                    let p = across[j * nw + x];
+        let mut sum = vec![[0u32; N]; nw];
+        for (out, taps) in pixels.chunks_exact_mut(nw.max(1)).zip(wy) {
+            sum.fill([1 << 15; N]);
+            for &(j, wt) in taps {
+                let wt = (wt * 65536.0).round() as u32;
+                for (s, p) in sum.iter_mut().zip(&from[j * nw..(j + 1) * nw]) {
                     for n in 0..N {
-                        sum[n] += p[n] * wt;
+                        s[n] += u32::from(p[n]) * wt;
                     }
                 }
-                pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+            }
+            for (o, s) in out.iter_mut().zip(&sum) {
+                *o = s.map(|v| (v >> 16).min(255) as u8);
+            }
+        }
+        pixels
+    }
+    // The rows of `across` (`nw` wide) taken down to `nh` by `wy`, a whole row at a time (each
+    // output row the sum of its source rows), rounded by adding a half.
+    fn down<const N: usize>(across: &[[f32; N]], wy: &[Vec<(usize, f32)>], nw: usize, nh: usize) -> Vec<[u8; N]> {
+        let mut pixels = vec![[0u8; N]; nw * nh];
+        let mut sum = vec![[0f32; N]; nw];
+        for (out, taps) in pixels.chunks_exact_mut(nw.max(1)).zip(wy) {
+            sum.fill([0.0; N]);
+            for &(j, wt) in taps {
+                for (s, p) in sum.iter_mut().zip(&across[j * nw..(j + 1) * nw]) {
+                    for n in 0..N {
+                        s[n] += p[n] * wt;
+                    }
+                }
+            }
+            for (o, s) in out.iter_mut().zip(&sum) {
+                *o = s.map(|v| (v + 0.5).clamp(0.0, 255.0) as u8);
             }
         }
         pixels
@@ -1217,6 +1249,18 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn a_squeezed_picture_takes_the_mean_of_what_it_covers() {
+        let rgba = |px: Vec<[u8; 4]>| super::Picture { width: 2, height: (px.len() / 2) as u32, pixels: Vec::new(), rgba: Some(std::sync::Arc::new(px)) };
+        // Four rows down to two (the width kept): each the mean of two.
+        let p = super::squeeze(rgba(vec![[0, 0, 0, 0], [10, 10, 10, 10], [100, 100, 100, 100], [30, 30, 30, 30], [200; 4], [50; 4], [0; 4], [51; 4]]), 1.0, 0.5);
+        assert_eq!((p.width, p.height), (2, 2));
+        assert_eq!(*p.rgba.unwrap(), vec![[50; 4], [20; 4], [100; 4], [51; 4]]);
+        // Both ways at once: the mean of the four.
+        let p = super::squeeze(rgba(vec![[0; 4], [10; 4], [100; 4], [30; 4]]), 0.5, 0.5);
+        assert_eq!(*p.rgba.unwrap(), vec![[35; 4]]);
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
