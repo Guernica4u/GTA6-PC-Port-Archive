@@ -1,6 +1,6 @@
 # ReVictory on larp: migration plan
 
-This branch (`revictory`) starts from larp (gamingwithhomie/larp, `0f03265`, GPL-3.0-or-later) and
+This branch (`larp-base`) starts from larp v1.1.6-amd (gamingwithhomie/larp, `b7ab1fd`, GPL-3.0-or-later) and
 brings over everything ReVictory-RDNA3 has that larp does not. larp's GPU layer, shader translator,
 streaming memory, textures, hardware ray tracing and replacement shaders are the base; ReVictory's own
 versions of those are not carried over.
