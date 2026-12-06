@@ -166,6 +166,10 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
+| `VICTORY_AMBIENT_NIGHT` | `1[,<floor>]` (`floor` clamped `0..=0.025`, default `0.02`): enables a night-gated indirect ambient lift in the ambient stand-in, leaving daytime scenes untouched. Off by default |
+| `VICTORY_AMBIENT_NIGHT_GATE` | `<hi>,<width>` (default `0.04,0.028`): slow-mean luma threshold and transition width for `VICTORY_AMBIENT_NIGHT` (gate is 1 at or below `hi - width`, 0 at or above `hi`) |
+| `VICTORY_SHADOW_LIFT` | `0.0..=1.0` (default `0`): night-gated exponential shadow toe applied in the display composer to the 3D scene plane before UI composition (`gain = 1 + lift * night_gate * exp(-l / 0.14)`). Preserves pure black and highlights; requires `VICTORY_AMBIENT_NIGHT=1` for the gate |
+| `VICTORY_SHARPEN` | `0.0..=1.0` (default `0`): dark-attenuated 5-tap Contrast Adaptive Sharpening (CAS) applied in the display composer to the 3D scene plane only, leaving the UI overlay untouched |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
