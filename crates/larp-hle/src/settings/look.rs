@@ -88,7 +88,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            (
+                "look.section.camera",
+                &["first_person", "first_person_fov", "first_person_vehicle_fov", "+vehicle_auto_center"],
+            ),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
@@ -1762,6 +1765,145 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn first_person_fov_settings_cycle_back_to_default_slot() {
+        use larp_game::settings::{SETTINGS, Target};
+
+        let find_def = |target: Target| {
+            SETTINGS
+                .iter()
+                .find(|s| s.target == target)
+                .expect("FOV setting exists")
+        };
+        let fp_def = find_def(Target::FirstPersonFov);
+        let veh_def = find_def(Target::FirstPersonVehicleFov);
+        let opt = |def| super::super::Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "larp_test_fp_fov_cycle_{}.ini",
+            std::process::id()
+        ));
+        let mut s = State {
+            path: path.clone(),
+            file: super::super::file::File::parse(""),
+            opts: vec![opt(fp_def), opt(veh_def)],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let select_opt = |s: &mut State, target_opt: usize| {
+            let all_tabs = tabs(s);
+            let (tab_idx, row_idx) = all_tabs
+                .iter()
+                .enumerate()
+                .find_map(|(ti, tab)| {
+                    rows(tab)
+                        .iter()
+                        .position(|item| matches!(*item, Item::Opt(o) if o == target_opt))
+                        .map(|ri| (ti, ri))
+                })
+                .expect("FOV option present in F10 layout");
+            s.menu.look.tab = tab_idx;
+            s.menu.look.row.resize(all_tabs.len(), 0);
+            s.menu.look.row[tab_idx] = row_idx;
+        };
+
+        // Main 1P FOV: slot 0 is default (title), followed by 70..=120.
+        select_opt(&mut s, 0);
+        assert_eq!(values_of(&s, &Item::Opt(0)), Some((fp_def.choices.len() + 1, 0)));
+        assert_eq!(s.opts[0].text(None), "default (title)");
+
+        // RIGHT selects 70, LEFT steps back to slot 0 and restores title FOV.
+        act_on(&mut s, RIGHT);
+        assert_eq!(crate::firstperson::fov(), Some(70.0));
+        act_on(&mut s, LEFT);
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(crate::firstperson::fov(), None);
+
+        // Full RIGHT cycle wraps back to slot 0; RESET also returns to slot 0.
+        for _ in 0..(fp_def.choices.len() + 1) {
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(crate::firstperson::fov(), None);
+
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert_eq!(crate::firstperson::fov(), Some(75.0));
+        act_on(&mut s, RESET);
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(crate::firstperson::fov(), None);
+
+        // Picker popup reaches slot 0 as well.
+        act_on(&mut s, RIGHT);
+        assert_eq!(crate::firstperson::fov(), Some(70.0));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.look.choosing, Some(1));
+        act_on(&mut s, UP);
+        assert_eq!(s.menu.look.choosing, Some(0));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(crate::firstperson::fov(), None);
+
+        // Vehicle 1P FOV: slot 0 is default (same as 1P FOV), slot 1 is title, then 70..=120.
+        select_opt(&mut s, 1);
+        assert_eq!(values_of(&s, &Item::Opt(1)), Some((veh_def.choices.len() + 1, 0)));
+        assert_eq!(s.opts[1].text(None), "default (same as 1P FOV)");
+
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            crate::firstperson::vehicle_fov(),
+            crate::firstperson::VehicleFov::Title
+        );
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            crate::firstperson::vehicle_fov(),
+            crate::firstperson::VehicleFov::Fixed(70.0)
+        );
+        act_on(&mut s, LEFT);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.opts[1].wanted, None);
+        assert_eq!(
+            crate::firstperson::vehicle_fov(),
+            crate::firstperson::VehicleFov::Follow
+        );
+
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert_eq!(
+            crate::firstperson::vehicle_fov(),
+            crate::firstperson::VehicleFov::Fixed(75.0)
+        );
+        act_on(&mut s, RESET);
+        assert_eq!(s.opts[1].wanted, None);
+        assert_eq!(
+            crate::firstperson::vehicle_fov(),
+            crate::firstperson::VehicleFov::Follow
+        );
+
+        // Saved settings file persists `default` and `parse()` reads both back as slot 0.
+        let saved = std::fs::read_to_string(&path).expect("saved settings file");
+        let parsed_file = super::super::file::File::parse(&saved);
+        let saved_val = |key: &str| parsed_file.entries().find(|e| e.key == key).map(|e| e.value);
+        assert_eq!(saved_val(fp_def.key), Some("default"));
+        assert_eq!(saved_val(veh_def.key), Some("default"));
+        assert_eq!(super::super::parse(fp_def, "default"), Some(None));
+        assert_eq!(super::super::parse(veh_def, "default"), Some(None));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("ini.new"));
     }
 
     fn sample(ask_reset: bool) -> View {
