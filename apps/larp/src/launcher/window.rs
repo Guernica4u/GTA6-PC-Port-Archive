@@ -79,6 +79,10 @@ const DOCK_Y: i32 = 572;
 const DOCK_H: i32 = HEIGHT - DOCK_Y;
 
 // Embedded waterfront background and ReVIctory emblem.
+/// Corner radii of the launcher's panels, rows and buttons, and of its large
+/// buttons (Play).
+const RADIUS: i32 = 10;
+const RADIUS_BIG: i32 = 14;
 const BACKGROUND_BYTES: &[u8] = include_bytes!("../../assets/background.jpg");
 const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
@@ -1489,10 +1493,74 @@ impl Canvas {
         }
     }
 
+    /// Draws `text` centred in `at` as a filled outline: a heavy rounded
+    /// stroke of `outline`, then the letters in `fill` (the old logo's look).
+    fn outlined_title(
+        &self,
+        text: &str,
+        at: [i32; 4],
+        em: f32,
+        fill: u32,
+        outline: u32,
+        outline_w: f32,
+    ) {
+        let [x, y, w, h] = at.map(|v| px(v) as f32);
+        let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
+        let text = wide(text);
+        // SAFETY: GDI+ objects of ours on a live canvas, released below.
+        unsafe {
+            let mut family = null_mut();
+            for name in ["Arial Black", "Segoe UI Black", "Segoe UI"] {
+                if GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut family) == Ok
+                    && !family.is_null()
+                {
+                    break;
+                }
+            }
+            if family.is_null() {
+                return;
+            }
+            let mut format = null_mut();
+            GdipCreateStringFormat(0, 0, &mut format);
+            GdipSetStringFormatAlign(format, StringAlignmentCenter);
+            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            let rect = RectF {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            };
+            GdipAddPathString(
+                path,
+                text.as_ptr(),
+                -1,
+                family,
+                FontStyleBold as i32,
+                em * scale,
+                &rect,
+                format,
+            );
+            let mut pen = null_mut();
+            GdipCreatePen1(outline, outline_w * scale, UnitPixel, &mut pen);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawPath(self.graphics, pen, path);
+            let mut brush = null_mut();
+            GdipCreateSolidFill(fill, &mut brush);
+            GdipFillPath(self.graphics, brush.cast(), path);
+            GdipDeleteBrush(brush.cast());
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+            GdipDeleteStringFormat(format);
+            GdipDeleteFontFamily(family);
+        }
+    }
+
     /// Draws a sharp matte Tactical Slate panel with `1px` architectural hairline border.
     fn slate_panel(&self, at: [i32; 4], fill: u32, border: u32) {
-        self.round_argb(at, 2, fill);
-        self.stroke_round_argb(at, 2, 1.0, border);
+        self.round_argb(at, RADIUS, fill);
+        self.stroke_round_argb(at, RADIUS, 1.0, border);
     }
 
     fn image(&self, bitmap: usize, at: [i32; 4]) {
@@ -1738,7 +1806,7 @@ fn draw_play_button(c: &Canvas, s: &State, idx: usize, w: &Widget) {
         c.text("LOCATE GAME", w.at, 13, 700, fg, LINE | DT_CENTER);
     } else if on && matches!(s.cache, CacheHealth::Warm(_)) {
         let fill = if hot { ACCENT_HOT } else { ACCENT };
-        c.round_argb(w.at, 2, 0xff00_0000 | fill);
+        c.round_argb(w.at, RADIUS_BIG, 0xff00_0000 | fill);
         let tx = w.at[0] as f32 + 64.0;
         let ty = w.at[1] as f32 + (w.at[3] as f32) * 0.5;
         c.triangle_argb(
@@ -1826,7 +1894,7 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
 
     let hot = s.hot == Some(idx);
     if hot {
-        c.round_argb(area, 2, 0xff12151c);
+        c.round_argb(area, RADIUS, 0xff12151c);
     }
 
     let exe_ok = Path::new(&s.choices.exe).is_file();
@@ -1964,19 +2032,22 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         );
     }
 
-    // Centered ReVIctory emblem (`assets/logo.png`) + crisp centered subtitle underneath.
-    let (draw_w, draw_h) = if a.logo_w > 0 && a.logo_h > 0 {
-        let w = 420i32;
-        let h = ((a.logo_h as f64 * w as f64) / a.logo_w as f64).round() as i32;
-        (w, h)
-    } else {
-        (420, 246)
-    };
+    // The repository's name as the emblem (in the old logo's look: white, a
+    // heavy dark outline) + crisp centered subtitle underneath.
+    let _ = a;
+    let (draw_w, draw_h) = (760, 120);
     let hero_top = if has_nv_banner { 98 } else { 64 };
     let hero_bot = strip_y - 44;
     let lx = (WIDTH - draw_w) / 2;
     let ly = hero_top + ((hero_bot - hero_top) - draw_h) / 2;
-    c.image(a.logo, [lx, ly, draw_w, draw_h]);
+    c.outlined_title(
+        "ReVictory-RDNA3",
+        [lx, ly, draw_w, draw_h],
+        76.0,
+        0xffffffff,
+        0xff2a0f3d,
+        9.0,
+    );
 
     let target_name = if s.choices.series_s {
         "XBOX SERIES S"
@@ -2358,7 +2429,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
 fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
     let [x, y, wide, h] = w.at;
     if hot && on {
-        c.fill_rect_argb([x - 8, y, wide + 16, h], PANEL_BG_ARGB);
+        c.round_argb([x - 8, y + 2, wide + 16, h - 4], RADIUS, PANEL_BG_ARGB);
     }
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
@@ -2452,7 +2523,7 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
 fn draw_row_dropdown(c: &Canvas, w: &Widget, value: &str, on: bool, hot: bool, open: bool) {
     let [x, y, wide, h] = w.at;
     if (hot || open) && on {
-        c.fill_rect_argb([x - 8, y, wide + 16, h], PANEL_BG_ARGB);
+        c.round_argb([x - 8, y + 2, wide + 16, h - 4], RADIUS, PANEL_BG_ARGB);
     }
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
@@ -2590,7 +2661,7 @@ fn draw_button(c: &Canvas, w: &Widget, s: &State, on: bool, hot: bool) {
 
     if is_primary && on {
         let fill = if hot { ACCENT_HOT } else { ACCENT };
-        c.round_argb(w.at, 2, 0xff00_0000 | fill);
+        c.round_argb(w.at, RADIUS_BIG, 0xff00_0000 | fill);
         c.text(w.label, w.at, 11, 700, INK_DARK, LINE | DT_CENTER);
         return;
     }
@@ -3509,7 +3580,7 @@ fn draw_dropdown_popup(c: &Canvas, d: &OpenDropdown) {
         d.popup_rect[2] + 2,
         d.popup_rect[3] + 3,
     ];
-    c.round_argb(shadow, 2, 0x80050608);
+    c.round_argb(shadow, RADIUS, 0x80050608);
     c.slate_panel(d.popup_rect, DROPDOWN_BG_ARGB, 0xff00_0000 | ACCENT);
 
     let vis = d.visible_count();
@@ -3784,7 +3855,7 @@ pub(super) fn say(window: HWND, text: &str) {
         MessageBoxW(
             window,
             wide(text).as_ptr(),
-            wide("ReVIctory").as_ptr(),
+            wide("ReVictory-RDNA3").as_ptr(),
             MB_OK | MB_ICONWARNING,
         )
     };
@@ -4531,7 +4602,7 @@ fn act(window: HWND, what: What) {
                 MessageBoxW(
                     window,
                     wide("Delete the translated shaders, compiled pipelines and cached images?\n\nSaves, settings and profiles are kept. Shaders are translated and pipelines compiled again on the next launch, which can take minutes.").as_ptr(),
-                    wide("ReVIctory - Clear caches").as_ptr(),
+                    wide("ReVictory-RDNA3 - Clear caches").as_ptr(),
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                 )
             } == IDYES;
@@ -5108,7 +5179,7 @@ pub(super) fn run() -> Result<()> {
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        let name = wide("ReVIctory");
+        let name = wide("ReVictory-RDNA3");
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
