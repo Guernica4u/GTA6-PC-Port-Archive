@@ -5,6 +5,17 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+pub(crate) mod empty_view;
+pub(crate) mod handoff;
+
+fn keep_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_KEEP_BUFFERS") {
+        Some(v) => v != "0",
+        None => handoff::enabled(),
+    })
+}
+
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -321,6 +332,7 @@ pub(crate) fn moved(starts: Vec<u64>) {
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
+#[derive(Clone, Copy)]
 struct Flip {
     /// The submission to wait for.
     after: u64,
@@ -335,6 +347,7 @@ struct Flip {
     late: Option<u64>,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
+    empty: Option<empty_view::Identity>,
 }
 
 /// Slots held back now, until the lists sent before their texture was made
@@ -1032,6 +1045,7 @@ fn index_waiting(
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
     writes: u64,
+    empty_repairs: std::collections::HashMap<u32, empty_view::Identity>,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
@@ -1112,6 +1126,7 @@ impl TextureQueue {
     }
 
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        self.empty_repairs.remove(&index);
         self.forget_hold(index);
         if let Some(old) = self.slots.get(&index) {
             index_waiting(&mut self.by_due, &mut self.kinds, index, old, false);
@@ -1123,6 +1138,11 @@ impl TextureQueue {
     }
 
     fn take_out(&mut self, index: u32) -> bool {
+        self.empty_repairs.remove(&index);
+        self.remove_waiting(index)
+    }
+
+    fn remove_waiting(&mut self, index: u32) -> bool {
         self.forget_hold(index);
         let old = self.slots.remove(&index);
         let was = old.is_some();
@@ -1231,7 +1251,9 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.take_out(index);
+            // Consuming work is not another write or unbind. The upload
+            // can still be waiting for the native fence.
+            self.remove_waiting(index);
         }
     }
 
@@ -2506,6 +2528,7 @@ impl HostHeap {
         if self.sampler {
             return 0;
         }
+        let mut remade = handoff::remake(self);
         {
             let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
             if !after.is_empty() {
@@ -2521,7 +2544,7 @@ impl HostHeap {
         }
         let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
         if starts.is_empty() {
-            return 0;
+            return remade;
         }
         let slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -2530,7 +2553,6 @@ impl HostHeap {
                 .flat_map(|&start| placed.slots_at(start))
                 .collect()
         };
-        let mut remade = 0;
         for slot in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
@@ -2747,6 +2769,7 @@ impl HostHeap {
                 key,
                 late,
                 asked,
+                empty: None,
             };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
@@ -2765,6 +2788,7 @@ impl HostHeap {
                 key,
                 late,
                 asked,
+                empty: None,
             };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
@@ -2796,8 +2820,18 @@ impl HostHeap {
             }
         }
         let mut flipped = 0;
+        let native = std::cell::OnceCell::new();
+        let mut waiting = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
+            if let Some(identity) = f.empty {
+                match self.commit_empty(&f, identity, &native) {
+                    empty_view::Commit::Waiting => waiting.push(f),
+                    empty_view::Commit::Recovered => flipped += 1,
+                    empty_view::Commit::Discarded => {}
+                }
+                continue;
+            }
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
@@ -2872,6 +2906,9 @@ impl HostHeap {
                     flipped += 1;
                 }
             }
+        }
+        if !waiting.is_empty() {
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).extend(waiting);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped
@@ -2965,7 +3002,9 @@ impl HostHeap {
             stamp.store(now | TABLED_READ, Relaxed);
             if self.queued.may(index) {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take_out(index) {
+                // A table read may consume the stream visit without
+                // replacing its descriptor or its pending completed upload.
+                if textures.remove_waiting(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -3282,6 +3321,23 @@ impl HostHeap {
             .map_or(0, |key| key.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// Seeds a newly allocated canonical texture slot with the neutral 1x1
+    /// stand-in before the slot is published to GPU shaders, leaving `made`
+    /// unset (`0`) so `stand_in` can still upgrade it to a completed donor and
+    /// `heap_textures` will still upload and flip the real texture.
+    pub(crate) fn seed_neutral(&self, index: u32, view: &View) {
+        if !handoff::enabled() || index >= self.count || self.sampler || !is_texture_view(view) {
+            return;
+        }
+        let _made = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) != 0 {
+            return;
+        }
+        let kept = neutral_for(view, self.at(index));
+        self.put(index);
+        self.keep(index, kept);
+    }
+
     pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
         if to >= self.count || from >= self.count || self.sampler {
             return false;
@@ -3298,10 +3354,11 @@ impl HostHeap {
             return false;
         };
         let kin = kin(&old, &new);
-        if !is_texture_view(&old)
-            || !(kin == Kin::Same || kin.kept(KEEP_SHOWN))
-        {
+        if !is_texture_view(&old) || !(kin == Kin::Same || kin.kept(KEEP_SHOWN)) {
             return false;
+        }
+        if handoff::enabled() && empty_view::placed(&old).is_some() {
+            return handoff::stand_in(self, to, from, key, shown, &old);
         }
         let _made = self.made.lock(to);
         if self.made.get(to).unwrap_or(0) != 0 {
@@ -3627,6 +3684,31 @@ impl HostHeap {
                     }
                 }
             }
+            // A buffer view written over a buffer view: keep the old view
+            // until a draw or the heap buffer pass makes the new one
+            // (`VICTORY_KEEP_BUFFERS`, on with `VICTORY_FENCED_TEXTURE_HANDOFF`
+            // unless `0`). Wiping the live slot to null meanwhile causes
+            // shaders indexing the slot to read zeroes for a frame.
+            if later
+                && !self.sampler
+                && view.is_buffer()
+                && keep_buffers()
+                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| old.is_buffer())
+            {
+                static KEPT_BUFFERS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = KEPT_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() && n >= 1024 {
+                    tracing::info!(
+                        n,
+                        slot = index,
+                        "buffer descriptor handoff kept previous buffer view until new view is mirrored (VICTORY_KEEP_BUFFERS)"
+                    );
+                }
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it.
             // The slot shows what it showed (or the neutral texture), and the
@@ -3672,6 +3754,7 @@ impl HostHeap {
                     key,
                     late,
                     asked: crate::host::now_ms(),
+                    empty: None,
                 };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

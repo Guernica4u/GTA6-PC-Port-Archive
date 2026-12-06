@@ -9,12 +9,12 @@
 //! when the world loads in each of its 250 ms turns, some forty seconds of a
 //! world without its textures.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
-//! was told before that is still running: Windows resets a card that takes
-//! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
-//! texture's piece comes back when the last reference to the host texture
-//! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset.
+//! A piece given back normally waits five seconds. With fence reuse enabled,
+//! an existing texture block that cannot fit a request can first reclaim
+//! returned pieces with verified queue completion and the same extra
+//! submission margin as host retirement. This does not change staging: a
+//! texture's piece comes back after the last host texture reference goes,
+//! and a staging buffer's when the last list that recorded its copy is reset.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -103,6 +103,7 @@ struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
+    reuse_finished: Option<u64>,
 }
 
 impl Ripe {
@@ -110,6 +111,7 @@ impl Ripe {
         started: 0,
         finished: 0,
         ahead: 0,
+        reuse_finished: None,
     };
 
     fn now() -> Ripe {
@@ -119,6 +121,7 @@ impl Ripe {
             started,
             finished,
             ahead: AHEAD.min(SPARES.load(Ordering::Relaxed)),
+            reuse_finished: crate::host::texture_reuse_finished(),
         }
     }
 
@@ -227,11 +230,21 @@ struct Block<B> {
     draining: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Resting {
+    piece: Piece,
+    until_ms: u64,
+    after_submission: Option<u64>,
+}
+
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    resting: VecDeque<Resting>,
+    // Minimum early deadline. A stale low watermark after timed reclamation
+    // costs at most one corrective scan on a miss.
+    next_fenced: Option<u64>,
     /// Bytes of those pieces: free in their blocks only once rested.
     resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -247,6 +260,7 @@ impl<B: Clone> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
+            next_fenced: None,
             resting_bytes: 0,
             spare: 0,
             most,
@@ -298,25 +312,15 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         dropped.extend(self.rested(now));
-        let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
-        let mut found = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
-            let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
-            Some((i, block.free.take(len, align)?))
-        });
-        if found.is_none() {
-            let mut draining: Vec<(std::cmp::Reverse<u64>, usize)> = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| {
-                    let b = b.as_ref().filter(|b| b.draining && ready(b))?;
-                    Some((std::cmp::Reverse(b.out.saturating_sub(b.leaving)), i))
-                })
-                .collect();
-            draining.sort_unstable();
-            found = draining
-                .into_iter()
-                .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        let mut found = self.find_ready(len, align, ripe, grow);
+        if found.is_none() && let Some(finished) = ripe.reuse_finished {
+            let (pieces, bytes) = self.reclaim_fenced(finished);
+            if pieces != 0 {
+                // Search the same ready blocks first. Don't retire a block
+                // that just became whole before it can fit this request.
+                found = self.find_ready(len, align, ripe, grow);
+                report_fenced_reuse(pieces, bytes, found.is_some(), grow);
+            }
         }
         if grow && found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -379,6 +383,28 @@ impl<B: Clone> Pool<B> {
         ))
     }
 
+    fn find_ready(&mut self, len: u64, align: u64, ripe: Ripe, grow: bool) -> Option<(usize, u64)> {
+        let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
+        self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+            let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
+            Some((i, block.free.take(len, align)?))
+        }).or_else(|| {
+            let mut draining: Vec<(std::cmp::Reverse<u64>, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref().filter(|b| b.draining && ready(b))?;
+                    Some((std::cmp::Reverse(b.out.saturating_sub(b.leaving)), i))
+                })
+                .collect();
+            draining.sort_unstable();
+            draining
+                .into_iter()
+                .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))
+        })
+    }
+
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
@@ -415,11 +441,52 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.give_when(piece, now, None);
+    }
+
+    fn give_when(&mut self, piece: Piece, now: u64, after_submission: Option<u64>) {
         if let Some(block) = self.blocks[piece.block].as_mut() {
             block.out = block.out.saturating_sub(piece.len);
         }
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        if let Some(after) = after_submission {
+            self.next_fenced = Some(self.next_fenced.map_or(after, |old| old.min(after)));
+        }
+        self.resting.push_back(Resting {
+            piece,
+            until_ms: now.saturating_add(REST),
+            after_submission,
+        });
+    }
+
+    /// Only eligible texture ranges are removed. Staging and failed
+    /// placements have no fence stamp. The timed queue remains in order.
+    fn reclaim_fenced(&mut self, finished: u64) -> (u64, u64) {
+        if self.next_fenced.is_none_or(|next| next > finished) {
+            return (0, 0);
+        }
+        let mut next: Option<u64> = None;
+        let mut count = 0;
+        let mut bytes = 0;
+        self.resting.retain(|resting| {
+            let Some(after) = resting.after_submission else {
+                return true;
+            };
+            if after > finished {
+                next = Some(next.map_or(after, |old| old.min(after)));
+                return true;
+            }
+            let piece = resting.piece;
+            let block = self.blocks[piece.block].as_mut()
+                .expect("resting texture piece holds its pool block");
+            block.free.give(piece.start, piece.len);
+            count += 1;
+            bytes += piece.len;
+            false
+        });
+        self.next_fenced = next;
+        self.resting_bytes -= bytes;
+        (count, bytes)
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -433,8 +500,8 @@ impl<B: Clone> Pool<B> {
     /// blocks so GPU heaps are retired asynchronously rather than unmapped live.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        while let Some(Resting { piece, until_ms, .. }) = self.resting.front().copied()
+            && until_ms <= now
         {
             self.resting.pop_front();
             self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
@@ -442,6 +509,9 @@ impl<B: Clone> Pool<B> {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
             }
+        }
+        if self.resting.is_empty() {
+            self.next_fenced = None;
         }
         let mut dropped = Vec::new();
         // (Without a piece given back too, once there is less room.)
@@ -469,6 +539,32 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().count()
     }
 }
+
+#[cfg(feature = "diagnostics")]
+fn report_fenced_reuse(pieces: u64, bytes: u64, fit: bool, grow: bool) {
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static PIECES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static EXISTING: AtomicU64 = AtomicU64::new(0);
+    static ALLOWED_GROWTH: AtomicU64 = AtomicU64::new(0);
+    let checks = CHECKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let pieces = PIECES.fetch_add(pieces, Ordering::Relaxed) + pieces;
+    let bytes = BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if fit {
+        (if grow { &ALLOWED_GROWTH } else { &EXISTING }).fetch_add(1, Ordering::Relaxed);
+    }
+    if checks <= 4 || checks.is_power_of_two() {
+        tracing::info!(
+            checks, pieces, bytes,
+            no_growth_fits = EXISTING.load(Ordering::Relaxed),
+            growth_allowed_fits = ALLOWED_GROWTH.load(Ordering::Relaxed),
+            "pool: reused verified texture ranges before cooldown",
+        );
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn report_fenced_reuse(_: u64, _: u64, _: bool, _: bool) {}
 
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
@@ -697,7 +793,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             {
                 block.leaving = block.leaving.saturating_sub(gone.piece.len);
             }
-            pool.give(gone.piece, now);
+            // Take the stamp while holding the pool lock, as the allocator
+            // does for its completion watermark. A queue failure is noted
+            // before its worker drops the reference that can give this back.
+            pool.give_when(gone.piece, now, crate::host::texture_reuse_after());
         }
         left
     }
@@ -1080,6 +1179,11 @@ pub(crate) unsafe fn texture_with_growth(
         }
     }
 }
+
+#[cfg(test)]
+mod fence_reuse_tests;
+#[cfg(test)]
+mod fence_reuse_native_test;
 
 #[cfg(test)]
 mod tests {

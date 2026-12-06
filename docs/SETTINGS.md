@@ -62,6 +62,8 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_BVH_LOOKAHEAD` | `0` | 0, 1 | After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against `0` |
 | `VICTORY_UNIFORM_GUEST_LOADS` | `0` | 0, 1 | Opt in to uniform descriptor selection for scalar guest loads with a proven dispatch-uniform address |
 | `VICTORY_AMBIENT_ALPHA` | `1` | 0, 0.5, 1, 2, 4 | Holds the light volume of indoor dust and particles to this multiple of the surrounding light. `0`: the title's own |
+| `VICTORY_AMBIENT_GPU_READY` | `0` | 0, 1 | Tracks ambient lighting buffer readiness on the GPU instead of a CPU-recorded flag, preventing uninitialized lighting reads under thin-list translation |
+| `VICTORY_AMBIENT_HOLD` | `0.0` | 0.0 to 0.9 | Holds ambient room-light mean share and slows downward adaptation (`0.25x` rate when darkening) to dampen indoor light pumping. `0.0`: disabled |
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
@@ -69,6 +71,7 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_REUSE_GUEST_PAGES` | `0` | 0, 1 | Opt in to reusing immutable guest page-directory lookups across provably in-page offsets. Fault reporting and payload accesses keep their original ordering. |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
+| `VICTORY_TEXTURE_REUSE_FENCE` | `0` | 0, 1 | Reclaims returned texture pool pieces once verified graphics and copy-queue fences pass the retirement margin instead of waiting the full 5 s cooldown |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
@@ -133,6 +136,12 @@ takes precedence over `VICTORY_WARM_JOBS`.
 |---|---|---|---|
 | `VICTORY_PLACED_COPIED` | unset | 0, 1 | Shares GPU-written mips with compatible placed views, including views made after a copy |
 | `VICTORY_KEEP_GPU_WRITTEN` | unset | 0, 1 | Keeps GPU-written mips through deferred uploads. `VICTORY_PLACED_COPIED=1` enables it unless this is set to `0` |
+| `VICTORY_REPAIR_EMPTY_TEXTURE_VIEW` | `0` | 0, 1 | Keeps newly placed sampled texture slots on the neutral stand-in until their native graphics or copy-queue upload fence proves their mips are filled |
+| `VICTORY_FENCED_TEXTURE_HANDOFF` | `0` | 0, 1 | Gates texture descriptor handoffs, donor stand-in copies, and mip-upgrade remakes on native GPU upload proof, and seeds new canonical texture slots with the neutral stand-in |
+| `VICTORY_KEEP_BUFFERS` | unset | 0, 1 | Keeps a buffer slot's previous host view until a draw or heap pass mirrors the new view instead of writing null in between. Enabled when `VICTORY_FENCED_TEXTURE_HANDOFF=1` unless set to `0` |
+| `VICTORY_THIN_UPLOAD_ORDER` | `1` | 0, 1 | With thin lists, claims texture-pass uploads ahead of the next submission (rotating in 8 ms chunks) so lists submitted ahead of the pass do not sample un-uploaded host copies |
+| `VICTORY_THIN_UPLOAD_WAIT_US` | `50000` | microseconds | Maximum wait per submission for open thin-list texture and heap buffer passes under `VICTORY_THIN_UPLOAD_ORDER` and `VICTORY_THIN_HEAP_ORDER` |
+| `VICTORY_THIN_HEAP_ORDER` | `1` | 0, 1 | With thin lists, claims completed heap buffer pass refreshes ahead of the next submission so lists submitted ahead of the pass do not read stale buffer mirrors |
 | `VICTORY_GLASS_DITHER_OFF` | unset | 0, 1 | Stops blinking stripes on house window glass |
 | `VICTORY_GLASS_DIRT_OPACITY` | unset | 0.2 to 0.6 | Removes grey vertical drips on house window glass; 0.4 keeps average brightness |
 | `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |

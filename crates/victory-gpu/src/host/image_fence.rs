@@ -94,6 +94,24 @@ pub(crate) fn before(texture: &ID3D12Resource) {
     STATS[3].fetch_max(us, Relaxed);
 }
 
+/// A separate copy queue can finish while an older graphics submission was
+/// still running at image creation. This nonblocking check retains the same
+/// publication hold as `before` for a caller with a native completed value.
+pub(crate) fn ready_by(texture: &ID3D12Resource, completed: u64) -> bool {
+    if completed == u64::MAX {
+        return false;
+    }
+    if LATEST.load(Acquire) <= completed {
+        return true;
+    }
+    let raw = texture.as_raw() as usize;
+    shard(raw)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .is_none_or(|&cut| cut <= completed)
+}
+
 pub(crate) fn published(resource: Option<&ID3D12Resource>) {
     if !*AUDIT {
         return;

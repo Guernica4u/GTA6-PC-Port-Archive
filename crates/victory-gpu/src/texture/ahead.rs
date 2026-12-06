@@ -46,6 +46,10 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn copy_serial(&self) -> u64 {
+        self.copy.serial
+    }
+
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,6 +268,10 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
+                // A job owns its placed resource until this worker finishes
+                // it. Do not accept graphics-only early reuse if its separate
+                // copy-queue completion could not be verified.
+                crate::host::stop_early_texture_reuse("background texture copy failed");
                 tracing::warn!(error = %e, "uploads ahead did not run");
             }
             finish(jobs);
@@ -289,6 +297,35 @@ impl Worker {
             // (Without an event: this waits.)
             self.fence
                 .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            use crate::descriptor::host::{empty_view, handoff};
+            let track_views = empty_view::enabled() || handoff::enabled();
+            if track_views || crate::host::texture_reuse_enabled() {
+                let done = super::graphics_upload::reached(value, self.fence.GetCompletedValue());
+                if !done {
+                    crate::host::stop_early_texture_reuse("background texture copy not proven complete");
+                } else if track_views {
+                    for job in jobs {
+                        if let Some(proof) = &job.copy.mip_copies {
+                            let stage = &job.staging;
+                            let mut proved = false;
+                            for i in 0..stage.footprints.len() {
+                                if stage.part_proven(i) {
+                                    proved |= proof.copied_ahead(stage.first - stage.level0 + i as u32, 1);
+                                }
+                            }
+                            if proved {
+                                handoff::remember(&job.copy);
+                                if job.copy.grown.load(Relaxed)
+                                    && handoff::enabled()
+                                    && job.copy.gpu_written.recorded.load(Relaxed) == 0
+                                {
+                                    handoff::remember_upgrade(stage.memory as u64, &job.copy);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if super::ledger::on() {
                 super::ledger::batch(sent.elapsed().as_micros() as u64);
                 for job in jobs {

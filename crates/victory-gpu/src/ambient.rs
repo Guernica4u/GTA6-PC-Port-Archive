@@ -47,6 +47,8 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+mod ready;
+
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Role {
@@ -97,6 +99,28 @@ fn reflect_in() -> &'static [String] {
 fn blue_filter() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_BLUE_FILTER").is_none_or(|v| v != "0"))
+}
+
+fn room_hold_share() -> f32 {
+    static HOLD: OnceLock<f32> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let share = std::env::var("VICTORY_AMBIENT_HOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let share = if share.is_finite() {
+            share.clamp(0.0, 0.9)
+        } else {
+            0.0
+        };
+        if share > 0.0 {
+            tracing::info!(
+                share,
+                "the stand-in holds the room's light (VICTORY_AMBIENT_HOLD)"
+            );
+        }
+        share
+    })
 }
 
 /// The program's part in this, by its name in the container.
@@ -460,6 +484,7 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define POINTS_READY (PX * PY * 3)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -477,6 +502,10 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+#ifndef ROOM_HOLD
+#define ROOM_HOLD 0.0
+#endif
+static const float MEAN_SHARE = ROOM_HOLD > 0.0 ? ROOM_HOLD : 0.2;
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -517,7 +546,10 @@ void mean() {
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    float rate = (!jumped && ROOM_HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA))
+        ? follow * 0.25
+        : (jumped ? 1.0 : follow);
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, age);
 }
 #endif
 
@@ -525,6 +557,9 @@ void mean() {
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
+#if GPU_READY
+    if (!(cells[CELLS].a > 0.0)) return;
+#endif
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
@@ -535,6 +570,10 @@ void place(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+#if GPU_READY
+    // A translating CPU thread can record KEEP first even when this runs first.
+    if (!(cells[CELLS].a > 0.0)) return;
+#endif
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -561,6 +600,10 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+#if GPU_READY
+    // The UAV barrier after the dispatch publishes the entire grid.
+    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
+#endif
 }
 #endif
 
@@ -575,11 +618,24 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+#if GPU_READY
+    float4 room = cells[CELLS];
+    if (!(room.a > 0.0)) return;
+#endif
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
+#if GPU_READY
+    float3 seen_there = room.rgb;
+    if (points[POINTS_READY].x > 0.0) {
+        seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    float3 room_light = room.rgb;
+#else
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 room_light = cells[CELLS].rgb;
+#endif
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(dot(room_light, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -620,7 +676,11 @@ void hold(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     light.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float4 room = cells[CELLS];
+#if GPU_READY
+    if (!(room.a > 0.0)) return;
+#endif
+    float cap = max(air * dot(room.rgb, LUMA), 1e-6);
     float3 c = unpack(light[at.xy]);
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
     if (is_garbage_probe(c)) c = 0.0;
@@ -640,7 +700,11 @@ void hold_f(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected_f.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float4 room = cells[CELLS];
+#if GPU_READY
+    if (!(room.a > 0.0)) return;
+#endif
+    float cap = max(air * dot(room.rgb, LUMA), 1e-6);
     float3 c = reflected_f[at.xy];
     c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
     if (is_garbage_probe(c)) c = 0.0;
@@ -660,6 +724,14 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    float3 room_light;
+#if GPU_READY
+    float4 room = cells[CELLS];
+    if (!(room.a > 0.0 && points[POINTS_READY].x > 0.0)) return;
+    room_light = room.rgb;
+#else
+    room_light = cells[CELLS].rgb;
+#endif
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -691,7 +763,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, room_light, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     // Cap specular firefly bursts from bright sun/lamp glints.
     float f_luma = dot(found, LUMA);
@@ -743,6 +815,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
+    float4 room = cells[CELLS];
+#if GPU_READY
+    // Constant ambient does not depend on any estimate.
+    if (!(room.a > 0.0 && points[POINTS_READY].x > 0.0)) return;
+#endif
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -764,7 +841,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, room.rgb, MEAN_SHARE) * level * open;
     float3 was = unpack(light[p]);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
@@ -774,7 +851,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(room.a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
@@ -811,6 +888,8 @@ struct Pass {
     reflection: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// Byte address of the optional float4 following the point grid.
+    points_ready_at: Option<u64>,
     stats: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -821,6 +900,7 @@ unsafe impl Sync for Pass {}
 fn make(
     device: &ID3D12Device,
     buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    gpu_ready: bool,
 ) -> windows::core::Result<Pass> {
     let filter_blue = u32::from(blue_filter());
     if filter_blue != 0 {
@@ -828,10 +908,12 @@ fn make(
             "diffuse & reflection probe blue filter enabled (VICTORY_AMBIENT_BLUE_FILTER=1)"
         );
     }
+    let ready_guard = u32::from(gpu_ready);
+    let room_hold = room_hold_share();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n{SOURCE}"),
+            &format!("#define {part}\n#define FILTER_BLUE {filter_blue}\n#define GPU_READY {ready_guard}\n#define ROOM_HOLD {room_hold:?}\n{SOURCE}"),
             entry,
             s!("cs_5_1"),
         )?;
@@ -877,7 +959,8 @@ fn make(
         hold_f,
         reflection,
         cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        points: made(POINT_BYTES + 16 * u64::from(gpu_ready))?,
+        points_ready_at: gpu_ready.then_some(POINT_BYTES),
         stats: made(256)?,
     })
 }
@@ -886,7 +969,27 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        let build = |gpu_ready| make(&host.device, |bytes| host.uav_buffer(bytes), gpu_ready);
+        let result = if crate::switch::on("VICTORY_AMBIENT_GPU_READY") {
+            match build(true).and_then(|pass| {
+                let began = std::time::Instant::now();
+                ready::initialize(&host.device, &pass)?;
+                tracing::info!(
+                    init_us = began.elapsed().as_micros() as u64,
+                    "ambient GPU readiness initialized (VICTORY_AMBIENT_GPU_READY)"
+                );
+                Ok(pass)
+            }) {
+                Ok(pass) => Ok(pass),
+                Err(error) => {
+                    tracing::warn!(%error, "ambient GPU readiness unavailable, keeping the original passes");
+                    build(false)
+                }
+            }
+        } else {
+            build(false)
+        };
+        result
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -911,8 +1014,8 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-/// Whether the light of a frame has been kept: the estimate has something
-/// to begin with.
+/// Whether the CPU has recorded KEEP. Only the legacy path uses this
+/// heuristic. The guarded path checks the values on the GPU instead.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the passes read and write, as views in the heap the list has set.
@@ -945,7 +1048,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Set::Constant(level) => (0.0, level),
         }
     };
-    if role != Role::Radiance
+    if pass.points_ready_at.is_none()
+        && role != Role::Radiance
         && (constant == 0.0 || role == Role::Miss)
         && !KEPT.load(Ordering::Relaxed)
     {
@@ -1033,7 +1137,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
-                KEPT.store(true, Ordering::Relaxed);
+                if pass.points_ready_at.is_none() {
+                    KEPT.store(true, Ordering::Relaxed);
+                }
             }
             Role::Miss => {
                 run(&pass.place, 8, 9, 1);
@@ -1074,6 +1180,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod ready_test;
 
 #[cfg(test)]
 mod tests {
@@ -1179,6 +1288,6 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        make(&host.device, |bytes| host.uav_buffer(bytes), false).expect("the passes");
     }
 }

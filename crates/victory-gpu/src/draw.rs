@@ -532,11 +532,13 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     reflection_miss: Option<ID3D12Resource>,
-    /// What the host list has: pipeline, root signature, heaps.
+    /// What the host list has: list identity/epoch, pipeline, root signature, heaps.
+    host_list: (usize, u64),
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
+    host_heaps_set: bool,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1321,6 +1323,20 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
+        self.host_heaps_set = false;
+    }
+
+    /// Clears host binding tracking whenever recording moves to another host
+    /// list or a new recording epoch of the same list.
+    fn follow_host_list(&mut self, list: &HostList) {
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1558,6 +1574,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -1869,6 +1886,7 @@ impl State {
     }
 
     fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.follow_host_list(list);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2009,6 +2027,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.follow_host_list(list);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2032,7 +2051,7 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
-        if self.host_heaps != self.heaps {
+        if !self.host_heaps_set || self.host_heaps != self.heaps {
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             for &h in &self.heaps {
                 if h == 0 {
@@ -2056,6 +2075,7 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
+            self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
         // The depth target a draw only tests, for the views of it that the
@@ -3160,6 +3180,9 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
+        // (`VICTORY_THIN_HEAP_ORDER`: opened before the frame's pass is marked
+        // done, held until what it finds is queued for the next submission.)
+        let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
         let last = &FRAME;
         if last.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
@@ -3169,13 +3192,17 @@ impl State {
         {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().map(|h| heap_buffer_pass(heap, h, frame))
                 })
                 .flatten()
-                .unwrap_or_default()
+                .unwrap_or_default();
+                if let Some(open) = ordered {
+                    crate::host::heap_order::push(open, &found);
+                }
+                found
             });
         }
         #[cfg(feature = "diagnostics")]
@@ -3688,9 +3715,18 @@ impl State {
         if !baking {
             host.wake_texture_stream(frame, room, &wanted);
         }
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: open from before
+        // slots are taken out of the queue until the pass ends, so a submission
+        // claims uploads it records ahead of any list reading those slots.
+        let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
+        let _in_pass =
+            (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::TexturePassScope::enter);
         let (mut due, census) = phase(&mut measure, 0, || {
             host.texture_slots_wanted(frame, if baking { 1 << 16 } else { 4096 }, &wanted)
         });
+        if due.is_empty() {
+            drop(hoisting.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if let Some(m) = &mut measure {
@@ -3778,9 +3814,20 @@ impl State {
             )
         };
         let began = crate::clock::Instant::now();
+        let mut hoist_chunk = crate::clock::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
+            // Release completed slots' hoisted uploads to the submitting thread
+            // every 8 ms so long texture passes never stall submissions until
+            // `VICTORY_THIN_UPLOAD_WAIT_US` (50 ms) times out.
+            if hoisting.is_some()
+                && hoist_chunk.elapsed() >= std::time::Duration::from_millis(8)
+            {
+                drop(hoisting.take());
+                hoisting = Some(crate::texture::hoist::open());
+                hoist_chunk = crate::clock::Instant::now();
+            }
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -4107,6 +4154,12 @@ impl State {
                 host.texture_slot_done(index, write, None);
                 continue;
             }
+            let empty = if late && !is_alias && crate::descriptor::host::empty_view::enabled() {
+                view.as_ref()
+                    .and_then(|view| host.empty_upload(index, heap.handle(index)?, write, view))
+            } else {
+                None
+            };
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
@@ -4125,13 +4178,26 @@ impl State {
                     crate::texture::action_memory::add(3, 1);
                 }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                let gpu_ready = crate::texture::ahead::there(resource)
+                    || !crate::descriptor::host::handoff::enabled()
+                    || view.as_ref().is_some_and(|v| {
+                        crate::descriptor::host::handoff::view_ready(v, resource)
+                    });
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    if gpu_ready {
+                        let _ = host.mirror(index, handle, true);
+                    } else {
+                        phase(&mut measure, 7, || {
+                            host.texture_slot_flip(list, index, handle)
+                        });
+                    }
                 }
                 // Its bytes are in, or on the way there in a list before.
-                if late
-                    && texture.is_some_and(crate::pool::fresh)
+                if let Some(empty) = empty {
+                    host.empty_after(list, empty);
+                } else if late
                     && !crate::texture::ahead::there(resource)
+                    && (texture.is_some_and(crate::pool::fresh) || !gpu_ready)
                 {
                     if let Some(handle) = heap.handle(index) {
                         host.texture_slot_show_after(list, index, handle);
@@ -4204,7 +4270,9 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
+                if let Some(empty) = empty {
+                    host.empty_ahead(job, empty);
+                } else if let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
                 if changed.is_some() {
@@ -4247,8 +4315,12 @@ impl State {
                     host.texture_slot_flip(list, index, handle)
                 });
             }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if late {
+                if let Some(empty) = empty {
+                    host.empty_after(list, empty);
+                } else if let Some(handle) = heap.handle(index) {
+                    host.texture_slot_show_after(list, index, handle);
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

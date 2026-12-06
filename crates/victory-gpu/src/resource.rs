@@ -1178,6 +1178,8 @@ pub(crate) struct HostTexture {
     /// The subresources lists' copies and resolves write on the host:
     /// uploads from title memory leave them as they are.
     pub(crate) gpu_written: crate::texture::GpuWritten,
+    /// Initial upload proof belongs to this native allocation only.
+    pub(crate) mip_copies: Option<Box<crate::texture::graphics_upload::MipCopies>>,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
 }
@@ -2638,9 +2640,10 @@ pub(crate) fn let_go_idle() {
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) = replaced
-            .drain(..)
-            .partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, (host, _))| {
+            crate::host::long_ago(*at, 1000, IDLE_FRAMES)
+                && crate::host::references(&host.texture) == 1
+        });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -3039,6 +3042,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
+            mip_copies: crate::descriptor::host::empty_view::tracked_mips(&desc),
             piece,
             leaving_alone: Default::default(),
         }

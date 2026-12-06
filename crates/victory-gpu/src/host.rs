@@ -93,6 +93,44 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, 
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A stricter completion clock for early heap reuse. The synchronous legacy
+/// path can advance FINISHED even when its wait failed. A failed proof
+/// disables early reuse for this process, without changing ordinary retirement.
+static TEXTURE_REUSE_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn texture_reuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_REUSE_FENCE"))
+}
+
+pub(crate) fn texture_reuse_finished() -> Option<u64> {
+    let done = TEXTURE_REUSE_DONE.load(Ordering::Acquire);
+    (texture_reuse_enabled() && done != u64::MAX).then_some(done)
+}
+
+pub(crate) fn texture_reuse_after() -> Option<u64> {
+    texture_reuse_finished()?;
+    newest_submission().checked_add(BURY_LAG)
+}
+
+fn texture_reuse_landed(submission: u64) {
+    if texture_reuse_enabled() {
+        // MAX is sticky if a copy worker has lost its completion proof.
+        TEXTURE_REUSE_DONE.fetch_max(submission, Ordering::Release);
+    }
+}
+
+pub(crate) fn stop_early_texture_reuse(reason: &'static str) {
+    if texture_reuse_enabled()
+        && TEXTURE_REUSE_DONE.swap(u64::MAX, Ordering::AcqRel) != u64::MAX
+    {
+        tracing::warn!(
+            reason,
+            "pool: disabled early texture reuse after a fence failure"
+        );
+    }
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
@@ -456,6 +494,14 @@ pub(crate) fn submissions() -> (u64, u64) {
         STARTED.load(Ordering::Acquire),
         FINISHED.load(Ordering::Acquire),
     )
+}
+
+/// A native graphics receipt, separate from the CPU submission counter.
+pub(crate) fn graphics_completed() -> Option<u64> {
+    let host = host()?;
+    // SAFETY: a plain query of the host's live fence. MAX is device removal.
+    let done = unsafe { host.fence.GetCompletedValue() };
+    (done != u64::MAX).then_some(done)
 }
 
 /// Drops `object` once every submission begun by now, or in the line, has
@@ -2415,6 +2461,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Uploads other lists' texture passes recorded, claimed by this list's
+    /// prelude ahead of its own (`crate::texture::hoist`): held until reset.
+    hoisted_uploads: Vec<crate::texture::PreludeUpload>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3731,6 +3780,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod heap_order;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod awake;
 pub(crate) mod image_fence;
@@ -4271,6 +4321,9 @@ impl Host {
             };
         }
         if last > 0 {
+            // The relay selected these flights by their actual graphics
+            // fence and checked device removal before landing them.
+            texture_reuse_landed(last);
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
                 crate::framegen::landed(last, at);
@@ -4632,6 +4685,14 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let settled = std::time::Duration::ZERO;
+        // With thin lists and `VICTORY_THIN_HEAP_ORDER`: claim refreshes from
+        // completed heap buffer passes ahead of this submission's first list,
+        // before write-watch span collection and front refreshes.
+        if let Some(first) = runs.first()
+            && heap_order::on()
+        {
+            heap_order::take_into(first);
+        }
         // One write-watch asking for everything the submission refreshes:
         // per copy, the span of its refreshed ranges.
         {
@@ -4664,10 +4725,26 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        for list in runs {
-            let uploads = list.run_deferred(&mut batch, &air);
+        let native_fence = submitted.saturating_add(1);
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: claim uploads from
+        // texture passes ahead of this submission's first list.
+        let mut hoisted = if crate::texture::hoist::on() {
+            crate::texture::hoist::take()
+        } else {
+            Vec::new()
+        };
+        for (run_idx, list) in runs.iter().enumerate() {
+            let mut claimed = Vec::new();
+            if run_idx == 0 && !hoisted.is_empty() {
+                claimed = list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted));
+            }
+            let mut uploads = list.run_deferred(&mut batch, &air);
+            if !claimed.is_empty() {
+                claimed.append(&mut uploads);
+                uploads = claimed;
+            }
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
+            if let Some(prelude) = list.prelude(&uploads, &mut pooled, native_fence) {
                 lists.push(Some(prelude));
             }
             // These writes run in the body, after this list's uploads and
@@ -4838,9 +4915,14 @@ impl Host {
             }
         }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        // SAFETY: a plain query. MAX is the removed-device sentinel.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        preludes_sent(pooled, *submitted, completed);
+        if completed >= *submitted && completed != u64::MAX {
+            texture_reuse_landed(this_submission);
+        } else {
+            stop_early_texture_reuse("graphics submission not proven complete");
+        }
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -5648,6 +5730,7 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
         pooled: &mut Vec<Pooled>,
+        native_fence: u64,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -5806,7 +5889,7 @@ impl HostList {
                         .then(|| rtstamps::port(|| list, "port: texture uploads"))
                         .flatten();
                     for (upload, (_, levels)) in uploads {
-                        upload.record(list, *levels);
+                        upload.record(list, *levels, native_fence);
                     }
                 }
                 for ((_, view), [from, to]) in placed_views.iter().zip(&placed_view_states) {
@@ -6688,11 +6771,45 @@ impl HostList {
         batch.refresh_textures();
         let mut uploads = Vec::new();
         for mut upload in textures {
-            if let Some(first_upload) = upload.finish_refresh() {
+            let first_upload = upload.finish_refresh();
+            if upload.was_hoisted() {
+                crate::texture::hoist::own_list(first_upload.is_some());
+            }
+            if let Some(first_upload) = first_upload {
                 uploads.push((upload, first_upload));
             }
         }
         uploads
+    }
+
+    /// At submission, before the list's steps: claim uploads recorded by other
+    /// lists' texture passes (`crate::texture::hoist::take`), refreshing their
+    /// staging buffers and holding them alive until this list is reset.
+    fn claim_hoisted(
+        &self,
+        batch: &mut Batch,
+        hoisted: Vec<crate::texture::PreludeUpload>,
+    ) -> Vec<(crate::texture::PreludeUpload, (bool, u32))> {
+        for upload in &hoisted {
+            if batch.texture_due(&upload.staging) {
+                batch.due.push(upload.staging.clone());
+            }
+        }
+        batch.refresh_textures();
+        let total = hoisted.len();
+        let mut claimed = Vec::new();
+        for mut upload in hoisted {
+            if let Some(first_upload) = upload.finish_refresh() {
+                claimed.push((upload, first_upload));
+            }
+        }
+        crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
+        let mut deferred = self.deferred();
+        for (upload, _) in &claimed {
+            upload.note_hoisted();
+            deferred.hoisted_uploads.push(upload.clone());
+        }
+        claimed
     }
 }
 
@@ -8085,6 +8202,8 @@ impl Meter {
                 crate::descriptor::host::UNMADE_NEUTRAL.load(Ordering::Relaxed),
                 crate::descriptor::host::NULL_NEUTRAL.load(Ordering::Relaxed)
             );
+            crate::texture::hoist::line();
+            heap_order::line();
             image_fence::status();
             {
                 let [queued, due, away, partly, oldest, rechecks, overdue] =

@@ -554,6 +554,9 @@ impl Canon {
             self.keys[slot as usize].store(key, Release);
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
+            if !now {
+                self.host.seed_neutral(slot, view);
+            }
             if !places().is_some_and(|p| p.insert(&self.keys, key, slot))
                 && STATS[UNPLACED].fetch_add(1, Relaxed) == 0
             {
@@ -826,9 +829,6 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
     if old != 0 {
         c.release(old);
     }
-    if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
-        c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
-    }
     let stood = u64::from(
         slot != 0
             && old != 0
@@ -836,6 +836,9 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
             && words[3] & BUFFER == 0
             && c.host.stand_in(slot, old),
     );
+    if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
+        c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+    }
     (1, stood)
 }
 

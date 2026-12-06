@@ -17,6 +17,8 @@
 
 pub(crate) mod action_memory;
 pub(crate) mod ahead;
+pub(crate) mod graphics_upload;
+pub(crate) mod hoist;
 pub(crate) mod ledger;
 
 use std::collections::HashMap;
@@ -51,6 +53,7 @@ pub(crate) struct Staging {
     from_recheck: std::sync::atomic::AtomicBool,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
+    written_parts: Option<graphics_upload::WrittenParts>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
@@ -1463,12 +1466,19 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // record `CopyTextureRegion`. This guarantees zero frames of latency when
     // title memory changes (including 3-buffer Bink video rings) and eliminates
     // the race with submissions joined and lists translated on our threads.
-    list.defer_texture(PreludeUpload {
+    let hoisted = (hoist::on() && hoist::in_texture_pass())
+        .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let upload = PreludeUpload {
         staging,
         copy,
         _placed: crate::resource::Placed::for_upload(resource),
         spared: 0,
-    });
+        hoisted,
+    };
+    if upload.hoisted.is_some() {
+        hoist::push(upload.clone());
+    }
+    list.defer_texture(upload);
 }
 
 /// `VICTORY_KEEP_GPU_WRITTEN=1`: an upload from title
@@ -1681,12 +1691,40 @@ pub(crate) struct PreludeUpload {
     /// lists submitted before its own copied into
     /// ([`PreludeUpload::finish_refresh`], which sets it).
     spared: u64,
+    /// Recorded by a texture pass and queued for the next submission
+    /// ([`hoist`]): set once a submission claimed it through there.
+    hoisted: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PreludeUpload {
+    /// Claimed by a submission through [`hoist`], ahead of its own list.
+    pub(crate) fn note_hoisted(&self) {
+        if let Some(hoisted) = &self.hoisted {
+            hoisted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a submission claimed it through [`hoist`].
+    pub(crate) fn was_hoisted(&self) -> bool {
+        self.hoisted
+            .as_ref()
+            .is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
+    }
+
+    fn fenced_growth(&self) -> bool {
+        crate::descriptor::host::handoff::enabled()
+            && self.copy.mip_copies.is_some()
+            && self
+                .copy
+                .gpu_written
+                .recorded
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
     }
 
     /// Called on the submitting thread after `self.staging.refresh()` has
@@ -1728,9 +1766,13 @@ impl PreludeUpload {
         if ledger::on() {
             ledger::filled(&self.staging);
         }
-        // A host copy that took the place of one with fewer levels: the slots
-        // that show that one are made again once this upload has run.
-        if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
+        // The remaining growth paths still use the submission's address
+        // notice. CPU-uploaded sampled textures publish an allocation-specific
+        // notice only when their copies have actually been recorded.
+        if self.staging.first == self.staging.level0
+            && !self.fenced_growth()
+            && self.copy.grown.swap(false, Relaxed)
+        {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
         self.staging.note_held();
@@ -1767,7 +1809,7 @@ impl PreludeUpload {
     /// Records `CopyTextureRegion` onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
-    pub(crate) fn record(&self, cmd_list: &ID3D12GraphicsCommandList, levels: u32) {
+    pub(crate) fn record(&self, cmd_list: &ID3D12GraphicsCommandList, levels: u32, fence: u64) {
         let texture = &self.copy.texture;
         if self
             .staging
@@ -1794,6 +1836,7 @@ impl PreludeUpload {
             ledger::recorded(ledger::STAGED, bytes, copies);
         }
         let (buffer, base) = (&self.staging.buffer, self.staging.base);
+        let mut proved = false;
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             if !self.sent(i, levels) {
                 continue;
@@ -1819,6 +1862,21 @@ impl PreludeUpload {
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            if let Some(proof) = &self.copy.mip_copies
+                && self.staging.part_proven(i)
+            {
+                proved |=
+                    proof.recorded(self.staging.first - self.staging.level0 + i as u32, fence);
+            }
+        }
+        if proved {
+            crate::descriptor::host::handoff::remember(&self.copy);
+        }
+        if self.copy.grown.load(std::sync::atomic::Ordering::Relaxed) && self.fenced_growth() {
+            crate::descriptor::host::handoff::remember_upgrade(
+                self.staging.memory as u64,
+                &self.copy,
+            );
         }
     }
 }
@@ -2215,6 +2273,9 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        if let Some(parts) = &self.written_parts {
+            parts.clear();
+        }
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -2253,14 +2314,28 @@ impl Staging {
         let linear = unsafe {
             std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
         };
-        if let Err(e) = self
+        let result = self
             .layout
-            .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-        {
+            .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize);
+        if let Some(parts) = &self.written_parts {
+            // Detiling a partial source can fill missing pages with zeroes.
+            // A confirmed upload of that stage is not a usable full view.
+            parts.mark(i, result.is_ok() && self.full_source());
+        }
+        if let Err(e) = result {
             tracing::warn!(?e, mip, slice, "texture not detiled");
             return false;
         }
         true
+    }
+
+    fn full_source(&self) -> bool {
+        let expected = self.expected.load(std::sync::atomic::Ordering::Relaxed);
+        expected != u64::MAX && expected >= self.read as u64
+    }
+
+    fn part_proven(&self, part: usize) -> bool {
+        self.written_parts.as_ref().is_some_and(|p| p.has(part)) && self.full_source()
     }
 }
 
@@ -2752,6 +2827,10 @@ fn staging(
         data,
         footprints,
         rows,
+        written_parts: copy
+            .mip_copies
+            .is_some()
+            .then(graphics_upload::WrittenParts::default),
         layout,
         mips,
         first,
