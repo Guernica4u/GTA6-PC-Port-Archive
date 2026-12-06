@@ -130,6 +130,11 @@ param(
     [switch]$Compare,
     [switch]$SelfTest,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    # Run this victory.exe instead of ..\target\<build>\victory.exe (play.ps1 -Victory).
+    # Needed when the build has to live outside the source tree, or to compare two builds.
+    [string]$Victory,
+    [switch]$FrameGen,
+    [switch]$DlssFrameGen,
     [string]$Recomp = '2',
     [Alias('Adapter')][string]$Gpu,
     [switch]$ListGpus,
@@ -743,6 +748,10 @@ function New-BenchChildScript {
         if ($PlayArgs.ContainsKey($name) -and $PlayArgs[$name]) { $invoke.Add('-' + $name) }
     }
     $pairs = @()
+    if ($PlayArgs.ContainsKey('Victory') -and $PlayArgs['Victory']) { $invoke.Add('-Victory ' + (ConvertTo-BenchPsString ([string]$PlayArgs['Victory']))) }
+    foreach ($name in @('FrameGen', 'DlssFrameGen')) {
+        if ($PlayArgs.ContainsKey($name) -and $PlayArgs[$name]) { $invoke.Add('-' + $name) }
+    }
     if ($PlayArgs.ContainsKey('More') -and $PlayArgs.More) {
         foreach ($k in ($PlayArgs.More.Keys | Sort-Object)) {
             $pairs += ((ConvertTo-BenchPsString $k) + ' = ' + (ConvertTo-BenchPsString ([string]$PlayArgs.More[$k])))
@@ -1190,6 +1199,9 @@ $playArgs = @{
     Log       = $true
     More      = $envOverrides
 }
+if ($Victory) { $playArgs['Victory'] = $Victory }
+if ($FrameGen) { $playArgs['FrameGen'] = $true }
+if ($DlssFrameGen) { $playArgs['DlssFrameGen'] = $true }
 if ($RayTracing) { $playArgs['RayTracing'] = $true }
 if ($Safe) { $playArgs['Safe'] = $true }
 if ($Nvidia) { $playArgs['Nvidia'] = $true }
@@ -1206,6 +1218,9 @@ if ($RayTracing) { $warmPre['RayTracing'] = $true }
 if ($Safe) { $warmPre['Safe'] = $true }
 if ($Nvidia) { $warmPre['Nvidia'] = $true }
 if ($NoNvidia) { $warmPre['NoNvidia'] = $true }
+if ($Victory) { $warmPre['Victory'] = $Victory }
+if ($FrameGen) { $warmPre['FrameGen'] = $true }
+if ($DlssFrameGen) { $warmPre['DlssFrameGen'] = $true }
 
 $prevAdapter = $env:VICTORY_D3D12_ADAPTER
 $hadPrevAdapter = Test-Path Env:VICTORY_D3D12_ADAPTER
