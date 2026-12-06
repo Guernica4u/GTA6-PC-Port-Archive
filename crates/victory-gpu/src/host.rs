@@ -7448,16 +7448,6 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     ok
 }
 
-/// Reads title memory directly into an existing mapped allocation.
-///
-/// # Safety
-/// Destination must be writable for len bytes and not alias source; it
-/// must remain mapped and unavailable to GPU readers until this returns.
-#[track_caller]
-pub(crate) unsafe fn read_into_mapped(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    read(src, dst, len)
-}
-
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
