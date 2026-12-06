@@ -60,8 +60,8 @@ pub(super) struct Extra {
     /// Shaders being made now (the second is unused).
     pub making: (u64, u64),
     /// Of a frame, ms: preparing submissions, of that copying title memory, waiting for the card,
-    /// copying back.
-    pub submit: [f32; 4],
+    /// copying back, sleeping for Reflex, and in the swap chain's `Present`.
+    pub submit: [f32; 6],
     /// The last 30 s of the frame rate against 60 (100: 60 fps).
     pub fps_history: Vec<f32>,
 }
@@ -447,14 +447,16 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         // The frame's time on one bar against the frame: preparing (title memory copies apart),
         // waiting for the card, copying back, and the rest outside the submissions.
         group(&mut c, &mut y);
-        let [cpu, copy, wait, back] = e.submit;
+        let [cpu, copy, wait, back, sleep, present] = e.submit;
         let frame = (s.frame_ms as f32).max(0.001);
         let parts = [
             ("Copies", copy, [255u8, 146, 72]),
             ("Preparing", (cpu - copy).max(0.0), O_CYAN),
             ("Waiting GPU", wait, [184, 124, 255]),
             ("Copy back", back, [96, 206, 124]),
-            ("Outside", (frame - cpu - wait - back).max(0.0), [136, 140, 150]),
+            ("Reflex sleep", sleep, [86, 156, 255]),
+            ("Present", present, [236, 206, 76]),
+            ("Outside", (frame - cpu - wait - back - sleep - present).max(0.0), [136, 140, 150]),
         ];
         heading(&mut c, y, "Submit");
         text(&mut c, right, y, 15.0, 400, O_LABEL, Align::Right, &format!("of {frame:.1} ms"));

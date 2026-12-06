@@ -153,14 +153,28 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 }
 
 /// The host's per-frame times of its last second (the large panel's).
-pub(crate) fn times(cpu_ms: f64, gpu_ms: f64, copy_ms: f64, back_ms: f64) {
-    super::large::times(cpu_ms, gpu_ms, copy_ms, back_ms);
+pub(crate) fn times(cpu_ms: f64, gpu_ms: f64, copy_ms: f64, back_ms: f64, sleep_ms: f64, present_ms: f64) {
+    super::large::times(cpu_ms, gpu_ms, copy_ms, back_ms, sleep_ms, present_ms);
 }
 
 /// Megabytes of title memory a frame copied in the frame line's last second (0 before it).
 pub(super) fn copied() -> f32 {
     let v = f32::from_bits(COPIED.load(Ordering::Relaxed));
     if v.is_finite() { v } else { 0.0 }
+}
+
+/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
+/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
+/// then count only the title's).
+pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::slfg::live() {
+        let n = crate::slfg::shown_per_frame();
+        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+    }
+    match crate::dlssfg::running() {
+        Some(g) => (crate::dlssfg::generated_each() + 1, g.name(), matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto), false),
+        None => (0, "", false, false),
+    }
 }
 
 pub(crate) use sampler::{frame, pools};
@@ -469,6 +483,12 @@ mod sampler {
 
         /// The rate frame generation shows at, over the last second.
         fn shown(&self) -> Option<f64> {
+            let (times, _, _, streamline) = super::generation();
+            if streamline {
+                // (Streamline presents the generated frames itself: the title's rate times them.)
+                let (n, sum) = self.second();
+                return (times > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(times));
+            }
             match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if crate::dlssfg::generated_each() > 0 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())

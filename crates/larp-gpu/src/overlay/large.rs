@@ -42,9 +42,14 @@ static GPU_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Of the preparing, the milliseconds copying title memory, and those copying back.
 static COPY_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BACK_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The milliseconds a frame slept for Reflex, and spent in the swap chain's `Present`.
+static SLEEP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The host's per-frame times of the second just counted.
-pub(crate) fn times(cpu_ms: f64, gpu_ms: f64, copy_ms: f64, back_ms: f64) {
+pub(crate) fn times(cpu_ms: f64, gpu_ms: f64, copy_ms: f64, back_ms: f64, sleep_ms: f64, present_ms: f64) {
+    SLEEP_MS.store((sleep_ms as f32).to_bits(), Ordering::Relaxed);
+    PRESENT_MS.store((present_ms as f32).to_bits(), Ordering::Relaxed);
     COPY_MS.store((copy_ms as f32).to_bits(), Ordering::Relaxed);
     BACK_MS.store((back_ms as f32).to_bits(), Ordering::Relaxed);
     CPU_MS.store((cpu_ms as f32).to_bits(), Ordering::Relaxed);
@@ -189,14 +194,14 @@ impl Recorder {
             let (sw, sh) = crate::dlss::render_size(w as i32, h as i32);
             e.scene = Some((sw.max(0) as u32, sh.max(0) as u32));
         }
-        e.generator = crate::dlssfg::running().map(|g| g.name().to_owned()).unwrap_or_default();
+        e.generator = super::perf::generation().1.to_owned();
         e.reflex = Some(crate::reflex::active());
         e.hdr_nits = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         e.gpu_wait_ms = figure(&GPU_MS);
         e.build = env!("LARP_BUILD").to_owned();
         e.rays = crate::rt::pool().is_some();
         e.making = (crate::pipeline::making() as u64, 0);
-        e.submit = [figure(&CPU_MS), figure(&COPY_MS), figure(&GPU_MS), figure(&BACK_MS)];
+        e.submit = [figure(&CPU_MS), figure(&COPY_MS), figure(&GPU_MS), figure(&BACK_MS), figure(&SLEEP_MS), figure(&PRESENT_MS)];
         let [made, loaded, making, waiting] = crate::pipeline::host_counts();
         e.pipelines = (made + loaded) as u64;
         if waiting > 0 {
@@ -246,16 +251,7 @@ impl Recorder {
         let pacing = (counted.iter().map(|t| (t - mean) * (t - mean)).sum::<f32>()
             / counted.len().max(1) as f32)
             .sqrt();
-        let generator = crate::dlssfg::running();
-        let amd = matches!(
-            generator,
-            Some(crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto)
-        );
-        let times = if generator.is_some() {
-            crate::dlssfg::generated_each() + 1
-        } else {
-            0
-        };
+        let (times, _, amd, streamline) = super::perf::generation();
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
             crate::dlss::FSR => "FSR".to_owned(),
@@ -297,7 +293,8 @@ impl Recorder {
             vram_local: vram,
             vram_dedicated: dedicated,
             generation: (times, amd),
-            screen_fps: if times > 1 { screen } else { title },
+            // (Through Streamline our presents are the title's: the generated ones are its own.)
+            screen_fps: if times > 1 && streamline { title * f64::from(times) } else if times > 1 { screen } else { title },
             cpu_name: String::new(),
             cpu_pct: 0.0,
             cores_pct: Vec::new(),
@@ -632,7 +629,7 @@ pub(crate) mod tests {
             build: "2026.12.05 582bb7b".into(),
             rays: false,
             making: (0, 0),
-            submit: [6.1, 1.8, 3.2, 0.6],
+            submit: [6.1, 1.8, 3.2, 0.6, 4.0, 1.1],
             fps_history: (0..60).map(|i| 100.0 - if i % 13 == 5 { 60.0 } else { (i as f32 * 0.7).sin().abs() * 6.0 }).collect(),
         };
         let (top, bottom) = strips(&s, &extra);
@@ -765,7 +762,7 @@ pub(crate) mod tests {
                 build: "2026.12.05 582bb7b".into(),
                 rays: false,
                 making: (0, 0),
-                submit: [6.1, 1.8, 3.2, 0.6],
+                submit: [6.1, 1.8, 3.2, 0.6, 4.0, 1.1],
                 fps_history: (0..60).map(|i| 100.0 - if i % 13 == 5 { 60.0 } else { (i as f32 * 0.7).sin().abs() * 6.0 }).collect(),
             };
             let grey = vec![[70u8, 80, 90]; (w * h) as usize];
