@@ -302,9 +302,9 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
         add(REFUSED, 1);
     }
     made
-}
 
-fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+
+fn make_kept(resource: usize, case: Case) -> Result<usize, 'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
         return Err("the texture's resource object is not one of the layer's");
@@ -318,12 +318,19 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     // A host copy made before the ask may hold a write sent before it.
     let before = crate::resource::host_copy_made(this);
-    let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
+    let copy = before.clone().or_else(|| crate::resource::host_copy(this));
+    let host = crate::host::host().ok_or("no host")?;
+    let d = if let Some(copy) = copy {
+        // SAFETY: a live texture.
+        unsafe { copy.texture.GetDesc() }
+    } else if matches!(case, Case::WaterTarget | Case::QueryTarget | Case::RegionMap) && crate::host::on_wine() {
+        // On Wine, WaterTarget textures may not have host copies.
+        // Create a dummy buffer with the texture's own description.
+        // SAFETY: the title's texture.
+        unsafe { (*this).desc }
+    } else {
         return Err("no host copy of the texture");
     };
-    let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -352,217 +359,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             Some(&raw mut total),
         )
     };
-    if total == 0 || total == u64::MAX {
-        return Err("no copyable footprint");
-    }
-    // Every row whole, the last's padding included: a reader may read the
-    // last row at the row pitch.
-    let total = total.max(
-        u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
-    );
-    // The readers find texels in the console's plain layout, rows at its
-    // pitch of level 0: the buffer's rows must be at the same.
-    let console = crate::resource::texture_layout(&desc).and_then(|texture| {
-        let plane = texture.planes.first()?;
-        let mip = plane.layout.mips.first()?;
-        Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
-    });
-    if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
-        add(PITCH_DIFFERS + case as usize, 1);
-        once_by!(
-            case,
-            ?case,
-            ?desc,
-            ?console,
-            buffer = footprint.Footprint.RowPitch,
-            "a texture the card writes and the CPU reads is not in the plain layout with rows at its buffer's pitch \
-             (console: plain, row pitch): its readers find texels elsewhere than the console's"
-        );
-    }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
-    let k = Arc::new(Kept {
-        case,
-        buffer: block.buffer,
-        data: block.data,
-        size: block.size,
-        footprint,
-        in_air: Mutex::default(),
-        ran_sent: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        checked: AtomicU64::new(0),
-    });
-    let data = k.data;
-    {
-        let mut kepts = kept_mut();
-        if let Some(other) = kepts.by_resource.get(&resource) {
-            // Asked for on two threads at once: the first made stands.
-            let data = other.data;
-            drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
-            return Ok(data);
-        }
-        kepts.by_resource.insert(resource, k.clone());
-        #[cfg(feature = "diagnostics")]
-        kepts.by_data.insert(data, k.clone());
-        if before.is_some() {
-            kepts.first.push((k.clone(), copy));
-        }
-    }
-    add(MADE_BY + case as usize, 1);
-    add(MADE_BYTES_BY + case as usize, total);
-    tracing::debug!(
-        resource,
-        ?case,
-        ?desc,
-        bytes = total,
-        row_pitch = footprint.Footprint.RowPitch,
-        "readback buffers: made for a texture the card writes and the CPU reads"
-    );
-    Ok(data)
-}
-
-/// The title released `resource`: its buffer goes ([`release`]).
-pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
-        return;
-    }
-    let k = {
-        let mut kepts = kept_mut();
-        let Some(k) = kepts.by_resource.remove(&resource) else {
-            return;
-        };
-        #[cfg(feature = "diagnostics")]
-        kepts.by_data.remove(&k.data);
-        kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
-        k
-    };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
-}
-
-/// The buffers to copy behind a submission of `runs`: of each texture the
-/// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
-    let any_first = {
-        let kepts = kept();
-        if kepts.by_resource.is_empty() {
-            return work;
-        }
-        for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
-            }
-        }
-        !kepts.first.is_empty()
-    };
-    if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
-    }
-    work
-}
-
-/// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
-        // SAFETY: an open list; the buffer and the texture are live (the
-        // map and the work hold them; a released buffer is retired past
-        // this submission).
-        unsafe {
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
-            };
-            let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&copy.texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-        }
-    }
-}
-
-/// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
-        add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-    }
-}
-
-/// The copies of `work` were not recorded (no list behind): each is owed
-/// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    add(NOT_RECORDED, work.len() as u64);
-    let mut kepts = kept_mut();
-    for (k, copy) in work {
-        if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
-            kepts.first.push((k.clone(), copy.clone()));
-        }
-    }
-}
-
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
-    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    k.ran_sent.store(frame + 1, Relaxed);
-    let waited = crate::frame::current().saturating_sub(frame);
-    add(RAN, 1);
-    add(LATENCY_FRAMES, waited);
-    EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
-}
-
-// ----- An item's block -----
-
-/// Whether texture `resource` is one the card writes, as an item's block
-/// needs it: a resource object of ours with console memory (not at a
-/// handle), neither depth nor multisampled, that the host renders to or
-/// writes (a target or unordered access flag), or wrote by a copy or
-/// resolve, and has a host copy. Any other (the title's loaded and mip
-/// textures, at handles, which the layer's replacements of rows 32 and 35
-/// give their images; the title's own fallback textures) is the title's.
-pub fn card_written(resource: usize) -> bool {
-    let this = resource as crate::object::This;
-    if !crate::resource::is_resource(this) {
-        return false;
-    }
-    let Some((_, desc)) = crate::resource::texture_memory(this) else {
-        return false;
-    };
-    const DEPTH: u32 = 0x2;
-    desc.flags() & DEPTH == 0
-        && desc.samples() <= 1
-        && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
-        && crate::resource::host_copy(this).is_some()
-}
-
-/// A block for an item over card-written texture `resource`
-/// ([`card_written`]) of the title's level `level` and slice `slice`,
-/// rows at the item's pitch `pitch`, at least `size` bytes: its address.
-/// `Err` says why there is none.
-pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
-    let this = resource as crate::object::This;
-    let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
-    let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
-    let mips = u32::from(d.MipLevels).max(1);
-    let subresource =
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
     unsafe {
