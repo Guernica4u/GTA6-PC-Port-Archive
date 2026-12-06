@@ -134,6 +134,8 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+/// What this build is (the commit, and an order over builds).
+pub mod version;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

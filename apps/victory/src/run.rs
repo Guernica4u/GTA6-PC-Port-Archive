@@ -293,11 +293,37 @@ pub fn run(
     );
     // Last run's saves kept before this one touches them: a launch is the
     // only moment the layer knows a session is about to start.
-    if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
-        match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
-            Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+    if execute {
+        let backup = if std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() == Some("0") {
+            None
+        } else {
+            match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
+                Ok(Some(backup)) => {
+                    println!("saves backup   {}", backup.display());
+                    Some(backup)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch");
+                    None
+                }
+            }
+        };
+        // Saves stamped by a newer build are not loaded: the title would
+        // read what that build wrote. This build's stamp follows the
+        // backup, so the backup keeps the build that wrote the saves.
+        let guard = victory_hle::profiles::save_guard_on();
+        if guard
+            && let Err(why) =
+                victory_hle::profiles::check_save_compatibility(&title_data_dir, &raw_profile, backup.as_deref())
+        {
+            tracing::error!(profile = %save_profile, "{why}");
+            return Err(anyhow::Error::msg(why));
+        }
+        if guard
+            && let Err(error) = victory_hle::profiles::stamp_saves(&title_data_dir, &raw_profile)
+        {
+            tracing::warn!(%error, profile = %save_profile, "could not write the save version stamp");
         }
     }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.

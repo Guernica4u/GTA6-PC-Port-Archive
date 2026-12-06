@@ -5,6 +5,11 @@
 //! Custom profiles live under `<data>/<TitleId>/save-profiles/<Name>/` and
 //! keep the exact same inner `0009000000000001/<scid>` layout as `saves/`,
 //! making profile duplication a lossless folder copy.
+//!
+//! Beside each profile's saves is a small sidecar ([`SAVE_STAMP`]) naming the
+//! build that last ran them: an older build refuses saves stamped by a newer
+//! one ([`check_save_compatibility`]), while older saves and profiles without
+//! the sidecar load as before.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -26,6 +31,14 @@ pub const SAVE_BACKUPS_SUBDIR: &str = "saves-backup";
 
 /// How many backups of one profile's saves are kept; older ones go first.
 pub const SAVE_BACKUPS_KEPT: usize = 10;
+
+/// The sidecar beside a profile's saves: it says which build last wrote
+/// them (see [`SaveStamp`] and [`check_save_compatibility`]).
+pub const SAVE_STAMP: &str = "save.json";
+
+/// The format of the save data this build writes. A build that changes the
+/// layout raises it; one that meets a higher number refuses the saves.
+pub const SAVE_FORMAT: u32 = 1;
 
 /// Maximum allowed profile name length (fits cleanly on GTA VI's title bar).
 pub const MAX_NAME_LEN: usize = 24;
@@ -183,8 +196,9 @@ fn backup_folder(profile: &str) -> String {
 }
 
 /// Whether `dir` holds at least one regular file, at any depth (without
-/// following symlinks or directory junctions).
-fn has_files(dir: &Path) -> bool {
+/// following symlinks or directory junctions). `skip` (the profile's version
+/// sidecar) is ours, not save data, and does not count.
+fn has_files(dir: &Path, skip: Option<&Path>) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(at) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -196,7 +210,7 @@ fn has_files(dir: &Path) -> bool {
             };
             if ty.is_dir() {
                 stack.push(entry.path());
-            } else if ty.is_file() {
+            } else if ty.is_file() && skip != Some(entry.path().as_path()) {
                 return true;
             }
         }
@@ -239,7 +253,7 @@ pub fn backup_saves_at(
     stamp_ms: u64,
 ) -> std::io::Result<Option<PathBuf>> {
     let saves = saves_dir_for(title_data_dir, profile);
-    if !has_files(&saves) {
+    if !has_files(&saves, Some(&saves.join(SAVE_STAMP))) {
         return Ok(None);
     }
     let root = title_data_dir
@@ -269,6 +283,202 @@ pub fn backup_saves(title_data_dir: &Path, profile: &str) -> std::io::Result<Opt
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
     backup_saves_at(title_data_dir, profile, stamp)
+}
+
+/// Which build last wrote a profile's saves, as the sidecar beside them
+/// ([`SAVE_STAMP`]) says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveStamp {
+    /// [`SAVE_FORMAT`] when they were last written.
+    pub format: u32,
+    /// [`victory_gpu::version::BUILD`] when they were last written.
+    pub build: String,
+    /// [`victory_gpu::version::serial`] when they were last written: the
+    /// order of builds.
+    pub serial: u64,
+}
+
+impl SaveStamp {
+    /// This build's stamp.
+    pub fn current() -> SaveStamp {
+        SaveStamp {
+            format: SAVE_FORMAT,
+            build: victory_gpu::version::BUILD.to_owned(),
+            serial: victory_gpu::version::serial(),
+        }
+    }
+
+    /// Whether saves stamped this were written by a later build than `ours`:
+    /// a later save format, or the same format from a later commit.
+    pub fn is_newer_than(&self, ours: &SaveStamp) -> bool {
+        self.format > ours.format || (self.format == ours.format && self.serial > ours.serial)
+    }
+
+    /// The sidecar's text: one JSON object of ours.
+    fn render(&self) -> String {
+        format!(
+            "{{\"format\":{},\"build\":\"{}\",\"serial\":{}}}\n",
+            self.format,
+            self.build.replace('"', ""),
+            self.serial
+        )
+    }
+
+    /// The stamp in `text`, or `None` when it is not one (a half write, a
+    /// file of something else). The keys may come in any order and other
+    /// keys are left alone.
+    fn parse(text: &str) -> Option<SaveStamp> {
+        let format = field(text, "format")?.parse().ok()?;
+        let build = field(text, "build")?.to_owned();
+        let serial = field(text, "serial")?.parse().ok()?;
+        (!build.is_empty()).then_some(SaveStamp { format, build, serial })
+    }
+}
+
+/// The value of `"name"` in the JSON object `text`: a string without its
+/// quotes, or a number's digits.
+fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("\"{name}\"");
+    let at = text.find(key.as_str())? + key.len();
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
+    match rest.strip_prefix('"') {
+        Some(quoted) => Some(&quoted[..quoted.find('"')?]),
+        None => {
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            (end > 0).then(|| &rest[..end])
+        }
+    }
+}
+
+/// What the sidecar beside a profile's saves says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stamp {
+    /// No sidecar: saves from before the guard (or put there by hand).
+    Absent,
+    /// A sidecar that cannot be read as one (an interrupted write).
+    Corrupt,
+    /// The stamp in it.
+    Read(SaveStamp),
+}
+
+/// What to do with a profile's saves, given what its sidecar says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judge {
+    Load,
+    Refuse,
+}
+
+/// Whether `ours` may load saves stamped `stamp`: only a newer build's are
+/// refused. Older ones, a corrupt sidecar and none at all load as before.
+fn judge(stamp: &Stamp, ours: &SaveStamp) -> Judge {
+    match stamp {
+        Stamp::Read(stamp) if stamp.is_newer_than(ours) => Judge::Refuse,
+        _ => Judge::Load,
+    }
+}
+
+/// The message (and the log line) that says a profile's saves come from a
+/// newer build: both builds, and where the backup is.
+fn refusal_message(newer: &SaveStamp, ours: &SaveStamp, backup: &Path) -> String {
+    format!(
+        "These saves were written by a newer build of ReVIctory (build {}, save format {}); this build is {} \
+         (save format {}) and cannot load them. They are untouched: backups are in {}. Run the newer build to \
+         play them.",
+        newer.build,
+        newer.format,
+        ours.build,
+        ours.format,
+        backup.display()
+    )
+}
+
+/// What the sidecar beside `dir`'s saves says now.
+fn read_stamp(dir: &Path) -> Stamp {
+    let path = dir.join(SAVE_STAMP);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Stamp::Absent;
+    };
+    match SaveStamp::parse(&text) {
+        Some(stamp) => Stamp::Read(stamp),
+        None => {
+            tracing::warn!(path = %path.display(), "the save version stamp is not readable; loading the saves as before");
+            Stamp::Corrupt
+        }
+    }
+}
+
+/// The folder a profile's backups live in.
+fn backups_root(title_data_dir: &Path, profile: &str) -> PathBuf {
+    title_data_dir.join(SAVE_BACKUPS_SUBDIR).join(backup_folder(profile))
+}
+
+/// The backup to name when saves are refused: the one just made, else the
+/// newest, else the folder they are kept in.
+fn backup_to_name(title_data_dir: &Path, profile: &str, made: Option<&Path>) -> PathBuf {
+    if let Some(made) = made {
+        return made.to_path_buf();
+    }
+    let root = backups_root(title_data_dir, profile);
+    let newest = std::fs::read_dir(&root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (entry.file_type().is_ok_and(|ty| ty.is_dir())
+                && !entry.file_name().to_string_lossy().starts_with('.'))
+            .then_some(path)
+        })
+        .max();
+    newest.unwrap_or(root)
+}
+
+/// Whether the save compatibility guard is on: `VICTORY_SAVE_GUARD=0` turns
+/// it off (the old behaviour, and no stamp written).
+fn guard_on_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// [`guard_on_value`] with the environment as it is.
+pub fn save_guard_on() -> bool {
+    guard_on_value(std::env::var_os("VICTORY_SAVE_GUARD").as_deref())
+}
+
+/// Checks a profile's saves before a run: refuses, with a message naming
+/// both builds and where the backup is, saves stamped by a newer build.
+/// Older saves, a corrupt stamp and none at all load as before. `backup` is
+/// the backup just made of these saves, if one was.
+pub fn check_save_compatibility(
+    title_data_dir: &Path,
+    profile: &str,
+    backup: Option<&Path>,
+) -> Result<(), String> {
+    let stamp = read_stamp(&saves_dir_for(title_data_dir, profile));
+    let ours = SaveStamp::current();
+    if judge(&stamp, &ours) == Judge::Refuse
+        && let Stamp::Read(newer) = &stamp
+    {
+        let backup = backup_to_name(title_data_dir, profile, backup);
+        return Err(refusal_message(newer, &ours, &backup));
+    }
+    Ok(())
+}
+
+/// Writes this build's stamp beside a profile's saves (after their backup,
+/// so the backup keeps the stamp of the build that wrote them).
+pub fn stamp_saves(title_data_dir: &Path, profile: &str) -> std::io::Result<()> {
+    let dir = saves_dir_for(title_data_dir, profile);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(SAVE_STAMP);
+    // Written beside and renamed over, so a half write is never read.
+    let staging = path.with_extension("tmp");
+    std::fs::write(&staging, SaveStamp::current().render())?;
+    if let Err(error) = std::fs::rename(&staging, &path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Lists all save profiles under `title_data_dir`, with `"Default"` always
@@ -433,7 +643,7 @@ pub fn persist_active_to_launcher(name: &str) {
 }
 
 fn inspect(name: &str, is_default: bool, saves_dir: PathBuf) -> ProfileInfo {
-    let (bytes, files, modified_secs) = scan_dir(&saves_dir);
+    let (bytes, files, modified_secs) = scan_dir(&saves_dir, Some(&saves_dir.join(SAVE_STAMP)));
     ProfileInfo {
         name: name.to_owned(),
         gamertag: gamertag_for(name),
@@ -445,7 +655,7 @@ fn inspect(name: &str, is_default: bool, saves_dir: PathBuf) -> ProfileInfo {
     }
 }
 
-fn scan_dir(dir: &Path) -> (u64, usize, Option<u64>) {
+fn scan_dir(dir: &Path, skip: Option<&Path>) -> (u64, usize, Option<u64>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0, None);
     };
@@ -456,7 +666,7 @@ fn scan_dir(dir: &Path) -> (u64, usize, Option<u64>) {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            let (b, f, m) = scan_dir(&path);
+            let (b, f, m) = scan_dir(&path, None);
             bytes = bytes.saturating_add(b);
             files += f;
             latest = match (latest, m) {
@@ -464,6 +674,10 @@ fn scan_dir(dir: &Path) -> (u64, usize, Option<u64>) {
                 (a, b) => a.or(b),
             };
         } else if meta.is_file() {
+            // The version sidecar is ours, not a save file.
+            if skip == Some(path.as_path()) {
+                continue;
+            }
             bytes = bytes.saturating_add(meta.len());
             files += 1;
             if let Ok(m) = meta.modified()
@@ -726,5 +940,160 @@ mod save_backup_tests {
         assert_eq!(completed.len(), SAVE_BACKUPS_KEPT);
         assert_eq!(completed.first().unwrap(), &format!("{:013}", 1));
         assert!(root.join(".tmp-stale").is_dir());
+    }
+}
+
+#[cfg(test)]
+mod save_compat_tests {
+    use super::*;
+
+    fn ours() -> SaveStamp {
+        SaveStamp { format: SAVE_FORMAT, build: "1.0.0+aaaa".to_owned(), serial: 1_700_000_000 }
+    }
+
+    /// A title folder holding one save file.
+    fn title_dir_with_save(tmp: &Path) -> PathBuf {
+        let title = tmp.join("7952987A");
+        let save = title.join("saves/0009000000000001/scid/slot1/save.dat");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::write(&save, b"progress").unwrap();
+        title
+    }
+
+    /// The comparison: the format first, then the build's order.
+    #[test]
+    fn the_comparison_is_about_the_format_then_the_build() {
+        let ours = ours();
+        // The same build, older ones: loadable.
+        for older in [
+            SaveStamp { ..ours.clone() },
+            SaveStamp { format: SAVE_FORMAT - 1, build: "0.9.0+bbbb".to_owned(), serial: 1 },
+            SaveStamp { serial: ours.serial - 1, ..ours.clone() },
+        ] {
+            assert!(!older.is_newer_than(&ours), "{older:?}");
+            assert_eq!(judge(&Stamp::Read(older), &ours), Judge::Load);
+        }
+        // A later commit of the same format: refused.
+        let newer = SaveStamp { serial: ours.serial + 1, ..ours.clone() };
+        assert!(newer.is_newer_than(&ours));
+        assert_eq!(judge(&Stamp::Read(newer), &ours), Judge::Refuse);
+        // A later save format, even from an older commit: refused.
+        let newer = SaveStamp { format: SAVE_FORMAT + 1, serial: 1, ..ours.clone() };
+        assert!(newer.is_newer_than(&ours));
+        assert_eq!(judge(&Stamp::Read(newer), &ours), Judge::Refuse);
+    }
+
+    /// No sidecar, or one that cannot be read, is today's behaviour: load.
+    #[test]
+    fn no_stamp_or_an_unreadable_one_loads() {
+        let ours = ours();
+        assert_eq!(judge(&Stamp::Absent, &ours), Judge::Load);
+        assert_eq!(judge(&Stamp::Corrupt, &ours), Judge::Load);
+    }
+
+    /// The sidecar is our own small JSON: it reads back, keys in any order.
+    #[test]
+    fn the_stamp_round_trips_through_its_json() {
+        let stamp = SaveStamp { format: 3, build: "0.1.0+cfd60a5893c6".to_owned(), serial: 1_765_000_000 };
+        let text = stamp.render();
+        assert!(text.starts_with('{') && text.trim_end().ends_with('}'));
+        assert_eq!(SaveStamp::parse(&text), Some(stamp.clone()));
+        let reordered = "{\"note\":\"x\",\"serial\":1765000000,\"format\":3,\"build\":\"0.1.0+cfd60a5893c6\"}";
+        assert_eq!(SaveStamp::parse(reordered), Some(stamp));
+        for text in [
+            "",
+            "{}",
+            "{\"format\":3}",
+            "{\"format\":x,\"build\":\"b\",\"serial\":1}",
+            "{\"format\":3,\"build\":\"\",\"serial\":1}",
+            "not json",
+        ] {
+            assert_eq!(SaveStamp::parse(text), None, "{text:?}");
+        }
+    }
+
+    /// The refusal says which builds both sides are and where the backup is.
+    #[test]
+    fn the_message_names_both_builds_and_the_backup() {
+        let ours = SaveStamp { format: 1, build: "0.1.0+aaaa".to_owned(), serial: 1_700_000_000 };
+        let newer = SaveStamp { format: 2, build: "0.2.0+bbbb".to_owned(), serial: 1_800_000_000 };
+        let backup = Path::new("D:/data/7952987A/saves-backup/Default/001");
+        let message = refusal_message(&newer, &ours, backup);
+        for part in [
+            "newer build",
+            "0.2.0+bbbb",
+            "0.1.0+aaaa",
+            "save format 2",
+            "save format 1",
+            "D:/data/7952987A/saves-backup/Default/001",
+        ] {
+            assert!(message.contains(part), "{part:?} not in {message:?}");
+        }
+        assert_eq!(message.lines().count(), 1);
+    }
+
+    /// The switch that turns the guard off reads only `0` as off.
+    #[test]
+    fn the_guard_switch_is_off_only_for_zero() {
+        use std::ffi::OsStr;
+        assert!(guard_on_value(None));
+        assert!(!guard_on_value(Some(OsStr::new("0"))));
+        for on in ["1", "", "true", " 0"] {
+            assert!(guard_on_value(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    /// On disk: absent and older stamps load, a newer one is refused with
+    /// the backup named, and the stamp is rewritten beside the saves.
+    #[test]
+    fn a_newer_stamp_on_disk_is_refused_and_an_older_one_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = tmp.path().join("7952987A");
+        let saves = title.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        assert!(check_save_compatibility(&title, "", None).is_ok());
+
+        stamp_saves(&title, "").unwrap();
+        assert!(check_save_compatibility(&title, "", None).is_ok());
+        let text = std::fs::read_to_string(saves.join(SAVE_STAMP)).unwrap();
+        assert_eq!(SaveStamp::parse(&text), Some(SaveStamp::current()));
+
+        let ours = SaveStamp::current();
+        let newer = SaveStamp { serial: ours.serial + 1, build: "9.9.9+newer".to_owned(), ..ours };
+        std::fs::write(saves.join(SAVE_STAMP), newer.render()).unwrap();
+        let backup = title.join("saves-backup/Default/001");
+        let error = check_save_compatibility(&title, "", Some(&backup)).unwrap_err();
+        assert!(error.contains("9.9.9+newer"), "{error}");
+        assert!(error.contains(&SaveStamp::current().build), "{error}");
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+
+        // A half write is no stamp: load as before.
+        std::fs::write(saves.join(SAVE_STAMP), "half a write").unwrap();
+        assert!(check_save_compatibility(&title, "", None).is_ok());
+    }
+
+    /// The sidecar is ours, not save data: it is not counted in a profile's
+    /// files and bytes, and a profile with nothing but the sidecar has
+    /// nothing to back up.
+    #[test]
+    fn the_stamp_is_not_counted_as_save_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let title = title_dir_with_save(tmp.path());
+        stamp_saves(&title, "").unwrap();
+        let listed = list(&title);
+        assert_eq!(listed[0].files, 1);
+        assert_eq!(listed[0].bytes, 8);
+
+        let empty = create(&title, "Empty", None).unwrap();
+        stamp_saves(&title, &empty.name).unwrap();
+        assert!(backup_saves_at(&title, &empty.name, 1).unwrap().is_none());
+
+        // Only the sidecar at the profile's root is ours: a save file that
+        // happens to have that name deeper in the profile is save data.
+        let blob = title.join("saves/0009000000000001/scid/slot1/save.json");
+        std::fs::write(&blob, b"blob").unwrap();
+        let listed = list(&title);
+        assert_eq!(listed[0].files, 2);
+        assert_eq!(listed[0].bytes, 8 + 4);
     }
 }
