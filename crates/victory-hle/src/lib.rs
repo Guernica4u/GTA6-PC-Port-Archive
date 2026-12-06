@@ -95,6 +95,11 @@ pub mod bvh_probe;
 pub mod modules;
 mod registry;
 pub mod runtime;
+/// Keyboard driving and the free vehicle camera
+/// (`VICTORY_KEYBOARD_DRIVING`, `VICTORY_VEHICLE_AUTO_CENTER`; both off by
+/// default). The hook install is Windows-only; the seat and pad decisions are
+/// portable and tested without the title.
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -618,6 +618,12 @@ pub fn run(
         // checked; a different build is left on the right stick.
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
+        // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
+        // read from the title's entity state, and the auto-center call site's
+        // bytes and the build hash are checked before anything is written.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::vehicle::install_if_asked(image.base(), size, &hash) };
     }
     // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
     // not already patching the upscaler) render scale / upscaler picker

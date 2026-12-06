@@ -41,9 +41,10 @@ const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
+/// The four bits `vehicle` composes at the wheel are `pub(crate)`.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
+pub(crate) const A: u32 = 0x4;
 const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
@@ -51,9 +52,9 @@ const UP: u32 = 0x40;
 const DOWN: u32 = 0x80;
 const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
+pub(crate) const LEFT_SHOULDER: u32 = 0x400;
+pub(crate) const RIGHT_SHOULDER: u32 = 0x800;
+pub(crate) const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
@@ -386,26 +387,27 @@ impl MouseButtons {
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
+/// `vehicle` builds the driving one from this.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
-    scan_code: u32,
-    code_point: u32,
-    virtual_key: u8,
-    dead_key: bool,
+pub(crate) struct KeyState {
+    pub(crate) scan_code: u32,
+    pub(crate) code_point: u32,
+    pub(crate) virtual_key: u8,
+    pub(crate) dead_key: bool,
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
@@ -845,7 +847,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        // At the wheel (`VICTORY_KEYBOARD_DRIVING=1`): W / S gas / brake,
+        // Shift / Ctrl lean, and the mouse buttons the shoulders. One call;
+        // with the switch off it is one atomic load and the pad is unchanged.
+        let stand_in = crate::vehicle::seated(merged(fallback(&keys), mouse), &keys, mouse);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1803,6 +1808,11 @@ mod host {
                 };
                 if self.mouse_locked {
                     raw = (dx, dy);
+                    if dx != 0 || dy != 0 {
+                        // The vehicle camera's `auto` mode holds it free for
+                        // 1.5 s after the mouse moved (`crate::vehicle`).
+                        crate::vehicle::note_mouse_motion();
+                    }
                     self.mouse_look
                         .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
                 } else {
