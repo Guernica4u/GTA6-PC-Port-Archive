@@ -395,3 +395,110 @@ larp_reexec_in_nix() {
   export LARP_IN_NIX_SHELL=1
   exec nix develop "path:$(larp_url_encode_path "$flake_dir")" -c "$script_path" "$@"
 }
+
+# Keeping the screen awake while the game runs. The game reads gamepads
+# through Wine, which the display server does not count as user activity, and
+# Wine's power-request calls (SetThreadExecutionState, PowerSetRequest) are
+# stubs, so nothing else stops the screensaver or DPMS from blanking the
+# screen mid-game. LARP_LINUX_INHIBIT_IDLE=0 turns this off.
+#
+# Two independent mechanisms, each one a no-op where it does not apply:
+#   * GNOME and KDE sessions (Wayland or X11): a session-bus inhibitor, held
+#     by gnome-session-inhibit / kde-inhibit. Such an inhibitor lasts only as
+#     long as the D-Bus connection that asked for it, so a one-shot `gdbus
+#     call` would release it at once; the tool stays up around a watchdog
+#     command that ends when this script does.
+#   * X11 sessions: the X server's own screensaver and DPMS are switched off
+#     and put back to what `xset q` reported, for desktops without an
+#     inhibitor service (tiling window managers).
+LARP_IDLE_HOLDER_PID=""
+LARP_IDLE_XSET_TIMEOUT=""
+LARP_IDLE_XSET_CYCLE=""
+LARP_IDLE_XSET_DPMS=0
+
+larp_inhibit_idle_enabled() {
+  local value="${LARP_LINUX_INHIBIT_IDLE:-1}"
+  value="${value,,}"
+  [[ "$value" != "0" && "$value" != "off" && "$value" != "false" && "$value" != "no" ]]
+}
+
+# Prints "<screensaver timeout> <cycle> <dpms: on|off|none>" from `xset q`;
+# fails when the X server does not answer.
+larp_xset_idle_state() {
+  local line timeout="" cycle="" dpms="none"
+  while IFS= read -r line; do
+    if [[ "$line" =~ timeout:[[:space:]]*([0-9]+)[[:space:]]+cycle:[[:space:]]*([0-9]+) ]]; then
+      timeout="${BASH_REMATCH[1]}"
+      cycle="${BASH_REMATCH[2]}"
+    elif [[ "$line" == *"DPMS is Enabled"* ]]; then
+      dpms="on"
+    elif [[ "$line" == *"DPMS is Disabled"* ]]; then
+      dpms="off"
+    fi
+  done < <(xset q 2>/dev/null)
+  [[ -n "$timeout" ]] || return 1
+  printf '%s %s %s\n' "$timeout" "$cycle" "$dpms"
+}
+
+larp_inhibit_idle_start() {
+  larp_inhibit_idle_enabled || return 0
+
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
+  desktop="${desktop^^}"
+  local -a inhibitor=()
+  case "$desktop" in
+    *:GNOME:*)
+      tool="gnome-session-inhibit"
+      inhibitor=(gnome-session-inhibit --inhibit idle --reason "larp is running")
+      ;;
+    *:KDE:*)
+      tool="kde-inhibit"
+      inhibitor=(kde-inhibit --power --screenSaver)
+      ;;
+  esac
+  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
+      >/dev/null 2>&1 &
+    LARP_IDLE_HOLDER_PID=$!
+    printf 'info: keeping the screen awake while the game runs (%s).\n' "$tool" >&2
+  fi
+
+  if [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-x11}" != "wayland" ]] \
+    && command -v xset >/dev/null 2>&1; then
+    local state timeout cycle dpms
+    if state="$(larp_xset_idle_state)"; then
+      read -r timeout cycle dpms <<< "$state"
+      if [[ "$timeout" -gt 0 ]] && xset s off 2>/dev/null; then
+        LARP_IDLE_XSET_TIMEOUT="$timeout"
+        LARP_IDLE_XSET_CYCLE="$cycle"
+      fi
+      if [[ "$dpms" == "on" ]] && xset -dpms 2>/dev/null; then
+        LARP_IDLE_XSET_DPMS=1
+      fi
+      if [[ -n "$LARP_IDLE_XSET_TIMEOUT" || "$LARP_IDLE_XSET_DPMS" -eq 1 ]]; then
+        printf 'info: keeping the screen awake while the game runs (xset; restored on exit).\n' >&2
+      fi
+    fi
+  fi
+  return 0
+}
+
+# Undoes larp_inhibit_idle_start; safe to call more than once.
+larp_inhibit_idle_stop() {
+  if [[ -n "$LARP_IDLE_HOLDER_PID" ]]; then
+    # Not waited for: an inhibitor that ignored SIGTERM must not keep the
+    # launcher from exiting; its watchdog ends within a second of that.
+    kill "$LARP_IDLE_HOLDER_PID" 2>/dev/null || true
+    LARP_IDLE_HOLDER_PID=""
+  fi
+  if [[ -n "$LARP_IDLE_XSET_TIMEOUT" ]]; then
+    xset s "$LARP_IDLE_XSET_TIMEOUT" "$LARP_IDLE_XSET_CYCLE" 2>/dev/null || true
+    LARP_IDLE_XSET_TIMEOUT=""
+  fi
+  if [[ "$LARP_IDLE_XSET_DPMS" -eq 1 ]]; then
+    xset +dpms 2>/dev/null || true
+    LARP_IDLE_XSET_DPMS=0
+  fi
+  return 0
+}

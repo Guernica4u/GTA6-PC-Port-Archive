@@ -329,6 +329,7 @@ EOF
 
 TAIL_PID=""
 cleanup() {
+  larp_inhibit_idle_stop
   if [[ -n "$TAIL_PID" ]]; then
     kill "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
@@ -340,6 +341,10 @@ trap cleanup EXIT
 if [[ "$NO_TAIL" -eq 0 ]]; then
   tail -n +1 -f "$LARP_LINUX_LOG" &
   TAIL_PID=$!
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  larp_inhibit_idle_start
 fi
 
 set +e
