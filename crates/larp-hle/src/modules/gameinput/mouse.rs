@@ -154,24 +154,33 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 #[cfg(windows)]
 const WM_APP_MOUSE_RECAPTURE: u32 = 0x8000 + 0x4F;
 
+/// Drop pending map-close re-capture (focus loss, M/K disabled, etc.).
+fn clear_map_recapture_pending() {
+    MAP_RELEASED.store(false, Ordering::Relaxed);
+    RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+}
+
 /// Whether the poll thread should ask the window thread to restore capture.
 fn should_request_recapture_after_map(
     map_open: bool,
     map_released: bool,
     settings_open: bool,
     hwnd_ok: bool,
+    mnk_on: bool,
 ) -> bool {
-    !map_open && map_released && !settings_open && hwnd_ok
+    mnk_on && !map_open && map_released && !settings_open && hwnd_ok
 }
 
-/// Whether the window thread should honour a posted re-capture (focus loss wins).
+/// Whether the window thread should honour a posted re-capture.
+/// Focus loss and disabling Mouse & Keyboard between post and dispatch win.
 fn should_apply_posted_recapture(
     map_open: bool,
     map_released: bool,
     settings_open: bool,
     focused: bool,
+    mnk_on: bool,
 ) -> bool {
-    !map_open && map_released && !settings_open && focused
+    mnk_on && !map_open && map_released && !settings_open && focused
 }
 
 pub fn right_stick_mouse_active() -> bool {
@@ -1264,12 +1273,18 @@ pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
     if controls_mode() == ControlsMode::Pad {
         return Err("fixed by LARP_CONTROLS=pad".to_owned());
     }
-    mutate_and_save(|s| {
+    let path = mutate_and_save(|s| {
         s.enabled = on;
         let val = if on { "1" } else { "0" };
         s.entries.insert("enabled".to_owned(), val.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
-    })
+    })?;
+    if !on {
+        // A posted map-close recapture must not restore capture after M/K is
+        // turned off from F10 before the HWND message is dispatched (#1407).
+        clear_map_recapture_pending();
+    }
+    Ok(path)
 }
 
 pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
@@ -2030,6 +2045,7 @@ pub(super) fn maybe_recapture_after_map() {
             true,
             crate::settings::is_open(),
             hwnd != 0,
+            mnk_enabled(),
         ) {
             return;
         }
@@ -2061,6 +2077,7 @@ fn apply_posted_map_recapture(hwnd: windows_sys::Win32::Foundation::HWND) {
         MAP_RELEASED.load(Ordering::Relaxed),
         crate::settings::is_open(),
         focused,
+        mnk_enabled(),
     ) {
         return;
     }
@@ -2157,11 +2174,13 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if message == WM_APP_MOUSE_RECAPTURE {
+        // Final gate (incl. mnk_enabled) runs on the HWND thread inside apply.
         apply_posted_map_recapture(hwnd);
         return false;
     }
 
     if !mnk_enabled() {
+        clear_map_recapture_pending();
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
@@ -2222,16 +2241,14 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KILLFOCUS => {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+            clear_map_recapture_pending();
             crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
-                MAP_RELEASED.store(false, Ordering::Relaxed);
-                RECAPTURE_POSTED.store(false, Ordering::Relaxed);
+                clear_map_recapture_pending();
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
@@ -3085,21 +3102,29 @@ mod tests {
     #[test]
     fn map_close_recapture_request_needs_closed_map_prior_release_and_hwnd() {
         // Poll thread only posts; ShowCursor runs on the HWND thread (#1407).
-        assert!(should_request_recapture_after_map(false, true, false, true));
-        assert!(!should_request_recapture_after_map(true, true, false, true));
-        assert!(!should_request_recapture_after_map(false, false, false, true));
-        assert!(!should_request_recapture_after_map(false, true, true, true));
-        assert!(!should_request_recapture_after_map(false, true, false, false));
+        assert!(should_request_recapture_after_map(false, true, false, true, true));
+        assert!(!should_request_recapture_after_map(true, true, false, true, true));
+        assert!(!should_request_recapture_after_map(false, false, false, true, true));
+        assert!(!should_request_recapture_after_map(false, true, true, true, true));
+        assert!(!should_request_recapture_after_map(false, true, false, false, true));
+        assert!(!should_request_recapture_after_map(false, true, false, true, false));
     }
 
     #[test]
     fn posted_map_recapture_requires_focus_so_killfocus_wins_the_race() {
-        assert!(should_apply_posted_recapture(false, true, false, true));
+        assert!(should_apply_posted_recapture(false, true, false, true, true));
         // Focus loss cleared MAP_RELEASED (or window not focused): do not re-capture.
-        assert!(!should_apply_posted_recapture(false, false, false, true));
-        assert!(!should_apply_posted_recapture(false, true, false, false));
-        assert!(!should_apply_posted_recapture(true, true, false, true));
-        assert!(!should_apply_posted_recapture(false, true, true, true));
+        assert!(!should_apply_posted_recapture(false, false, false, true, true));
+        assert!(!should_apply_posted_recapture(false, true, false, false, true));
+        assert!(!should_apply_posted_recapture(true, true, false, true, true));
+        assert!(!should_apply_posted_recapture(false, true, true, true, true));
+    }
+
+    #[test]
+    fn posted_map_recapture_skips_when_mnk_disabled_between_post_and_dispatch() {
+        // Poll posted while M/K on; F10 disables M/K before HWND dispatch (#1407).
+        assert!(!should_apply_posted_recapture(false, true, false, true, false));
+        assert!(should_apply_posted_recapture(false, true, false, true, true));
     }
 
     #[test]
