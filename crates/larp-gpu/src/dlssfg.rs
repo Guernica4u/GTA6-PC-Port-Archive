@@ -1060,6 +1060,8 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        // ReVictory's F1 drawer's buffers (`crate::rv`).
+        let mut drawer = None;
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1086,6 +1088,10 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
+                if crate::rv::panel::shown() {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    drawer = crate::rv::panel::draw(host, list, &back, (size[0], size[1]), format, D3D12_RESOURCE_STATE_COPY_DEST);
+                }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -1096,6 +1102,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(drawer) = drawer {
+            self.retire(Box::new(drawer));
         }
         if ran {
             self.present();

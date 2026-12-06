@@ -13260,6 +13260,15 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
+            // ReVictory's F1 drawer, if open (`crate::rv`).
+            if crate::rv::panel::shown()
+                && let Some(kept) =
+                    crate::rv::panel::draw(self, list, &back, (width, height), format, D3D12_RESOURCE_STATE_COPY_DEST)
+            {
+                for resource in &kept {
+                    copy.keep(resource);
+                }
+            }
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };

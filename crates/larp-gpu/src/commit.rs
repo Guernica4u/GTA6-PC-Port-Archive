@@ -42,7 +42,11 @@ pub(crate) fn commit_left() -> Option<u64> {
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
         return None;
     }
-    let grow = if growth_on() { page_file_growth(m.ullTotalPhys, m.ullTotalPageFile) } else { 0 };
+    let grow = if growth_on() {
+        page_file_growth(m.ullTotalPhys, m.ullTotalPageFile)
+    } else {
+        0
+    };
     Some(m.ullAvailPageFile.saturating_add(grow))
 }
 
@@ -101,7 +105,9 @@ fn page_file_growth(phys: u64, total_commit: u64) -> u64 {
         return grow;
     }
     let files = parse_page_files(read_paging_files().iter().map(String::as_str));
-    let grow = growth(&files, phys, total_commit, |letter| drive_free(letter).unwrap_or(0));
+    let grow = growth(&files, phys, total_commit, |letter| {
+        drive_free(letter).unwrap_or(0)
+    });
     *cache = Some((Instant::now(), grow));
     grow
 }
@@ -130,7 +136,9 @@ fn growth(files: &[PageFile], phys: u64, total_commit: u64, free: impl Fn(char) 
 
 /// The `PagingFiles` value of the memory manager's key.
 fn read_paging_files() -> Vec<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW,
+    };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
     let name = wide("PagingFiles");
@@ -162,11 +170,19 @@ fn read_paging_files() -> Vec<String> {
 /// Free bytes on drive `letter`.
 fn drive_free(letter: char) -> Option<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(Some(0)).collect();
+    let root: Vec<u16> = format!("{letter}:\\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     let mut free = 0u64;
     // SAFETY: a NUL-terminated root and a live output.
     let ok = unsafe {
-        GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
     };
     (ok != 0).then_some(free)
 }
@@ -188,10 +204,22 @@ mod tests {
         assert_eq!(
             files,
             [
-                PageFile { drive: Some('C'), max_mib: Some(49152) },
-                PageFile { drive: None, max_mib: None },
-                PageFile { drive: Some('D'), max_mib: None },
-                PageFile { drive: Some('E'), max_mib: Some(4096) },
+                PageFile {
+                    drive: Some('C'),
+                    max_mib: Some(49152)
+                },
+                PageFile {
+                    drive: None,
+                    max_mib: None
+                },
+                PageFile {
+                    drive: Some('D'),
+                    max_mib: None
+                },
+                PageFile {
+                    drive: Some('E'),
+                    max_mib: Some(4096)
+                },
             ]
         );
     }
@@ -199,16 +227,25 @@ mod tests {
     #[test]
     fn growth_is_up_to_the_maximum_within_the_free_space() {
         // 32 GiB of memory, a 16 GiB page file that may grow to 48 GiB.
-        let files = [PageFile { drive: Some('C'), max_mib: Some(48 * 1024) }];
+        let files = [PageFile {
+            drive: Some('C'),
+            max_mib: Some(48 * 1024),
+        }];
         let total = 48 * GIB;
         assert_eq!(growth(&files, 32 * GIB, total, |_| 500 * GIB), 32 * GIB);
         // Less room on the drive (1 GiB is left free).
         assert_eq!(growth(&files, 32 * GIB, total, |_| 11 * GIB), 10 * GIB);
         // System-managed: up to three times the memory.
-        let managed = [PageFile { drive: Some('C'), max_mib: None }];
+        let managed = [PageFile {
+            drive: Some('C'),
+            max_mib: None,
+        }];
         assert_eq!(growth(&managed, 32 * GIB, total, |_| 500 * GIB), 80 * GIB);
         // At its maximum, or no page file: nothing.
-        let full = [PageFile { drive: Some('C'), max_mib: Some(16 * 1024) }];
+        let full = [PageFile {
+            drive: Some('C'),
+            max_mib: Some(16 * 1024),
+        }];
         assert_eq!(growth(&full, 32 * GIB, total, |_| 500 * GIB), 0);
         assert_eq!(growth(&[], 32 * GIB, total, |_| 500 * GIB), 0);
     }

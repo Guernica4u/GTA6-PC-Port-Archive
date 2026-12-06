@@ -38,6 +38,9 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Immediate-mode UI for ReVictory's overlay (MIT OR Apache-2.0, pure Rust; drawn by
+# larp-gpu's own painter, `rv/paint.rs`).
+egui = { version = "=0.33.3", default-features = false, features = ["default_fonts"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

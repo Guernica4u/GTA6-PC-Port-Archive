@@ -753,7 +753,9 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // (And while ReVictory's F1 drawer has them, `larp_gpu::rv`.)
+        let blocked =
+            menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input() || larp_gpu::rv::captured();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
