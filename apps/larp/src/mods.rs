@@ -22,11 +22,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 path.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
     if handle.is_null() {
@@ -82,10 +78,7 @@ pub fn load_mfg() {
         Ok(()) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!(
-                "MFG Unlocker loaded ({}). Backspace opens its menu.",
-                dll.display()
-            );
+            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -131,10 +124,7 @@ pub fn load_mods() {
             .collect();
         found.sort();
         for path in found {
-            if let Some(file_name) = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            {
+            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
                 if seen_names.insert(file_name) {
                     dlls.push(path);
                 }
