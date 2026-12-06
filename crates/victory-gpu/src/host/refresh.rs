@@ -12,21 +12,26 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 pub(crate) struct AddressHash(u64);
 
 impl std::hash::Hasher for AddressHash {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.write_usize(usize::from(b));
         }
     }
+    #[inline]
     fn write_usize(&mut self, n: usize) {
         let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 32);
     }
+    #[inline]
     fn write_u64(&mut self, n: u64) {
         self.write_usize(n as usize);
     }
+    #[inline]
     fn write_u32(&mut self, n: u32) {
         self.write_usize(n as usize);
     }
@@ -785,6 +790,9 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        if spans.len() > 8 {
+            self.ahead.reserve(spans.len());
+        }
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -821,9 +829,13 @@ impl Batch {
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1 && !crate::watch::once_kept();
+        let mut asked_ahead = false;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            if !ranges.is_empty() {
+                crate::watch::ask_ahead(&ranges);
+                asked_ahead = true;
+            }
         }
         let _soft_preguarded = if spans.len() > 1 {
             let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
@@ -848,14 +860,15 @@ impl Batch {
             }
             Self::update(shadow, *from, *to);
         });
-        if ahead {
+        if asked_ahead {
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let summed1 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(summed1, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

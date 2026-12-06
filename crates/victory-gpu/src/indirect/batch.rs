@@ -441,10 +441,14 @@ pub struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; MOST_SOURCES],
+    /// Number of valid entries in `sources` (<= `MOST_SOURCES`).
+    source_count: usize,
+    /// 1-entry cache `(id, source_idx)` for consecutive calls on the same copy.
+    last_source: (u64, u32),
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind) packed into a `u64` key.
+    known: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Table {
@@ -469,10 +473,22 @@ impl Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         let mut named = [0; MOST_SOURCES];
+        let mut source_count = 0usize;
         for (to, from) in named.iter_mut().zip(sources) {
             *to = *from;
+            source_count += 1;
         }
-        Table { at: at as usize, base, jobs, sources: named, ..Table::default() }
+        let reserve = 64.min(jobs as usize);
+        Table {
+            at: at as usize,
+            base,
+            jobs,
+            sources: named,
+            source_count,
+            last_source: (0, 0),
+            times: Vec::with_capacity(reserve),
+            known: std::collections::HashMap::with_capacity_and_hasher(reserve, Default::default()),
+        }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -480,10 +496,19 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
-        let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
+        if id == 0 {
+            return None;
+        }
+        let source = if self.last_source.0 == id {
+            self.last_source.1
+        } else {
+            let idx = self.sources[..self.source_count].iter().position(|&s| s == id)? as u32;
+            self.last_source = (id, idx);
+            idx
+        };
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (u64::from(offset) << 16) | (u64::from(source) << 8) | u64::from(kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -500,13 +525,10 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
-        // SAFETY: inside the table: fewer than `jobs` jobs before it.
+        // SAFETY: inside the table: fewer than `jobs` jobs before it, 4-byte aligned.
         unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            let to = table.add(4 + 4 * i as usize).cast::<[u32; 4]>();
+            to.write_volatile([job(source, kind, 1), offset, self.base + i * SLOT, 0]);
             table.write_volatile(i + 1);
         }
         Some(place(i))

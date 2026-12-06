@@ -96,7 +96,7 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                    h.mirror_unit(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
@@ -159,7 +159,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_unit(index, handle, false);
             }
         }
     }
@@ -444,7 +444,7 @@ pub(crate) fn sync_heaps() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    host.mirror_unit(index, start + u64::from(index) * step, false);
                 }
             }
         });
@@ -649,7 +649,7 @@ pub(crate) fn sync_heaps() {
         let phase = crate::timeline::span("the heaps' records: made");
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+                host.mirror_unit(index, start + u64::from(index) * step, false);
             }
         });
         phase.end();
@@ -2209,7 +2209,7 @@ pub(crate) fn make_waiting_of(made: Vec<usize>) {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_unit(index, handle, true);
             }
         }
     }
@@ -2278,14 +2278,26 @@ pub(crate) fn forget(resource: usize) {
 /// generations only grow, so that is the very test the lock's reading makes.
 /// The shapes of placed views never change once made: kept without a test.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    view_at_with(i, generation, View::clone)
+}
+
+/// As [`view_at`], lending `&View` to `f` without cloning the 136-byte `View`
+/// when found in thread-local [`KEPT`].
+fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
+    if generation == 0 {
+        return None;
+    }
     match generation >> KIND_SHIFT {
         0 => {
             let key = u64::from(i) << 32 | u64::from(generation);
             let current = || generation_of(i) == Some(generation);
-            if let Some(view) = kept_view(key, current)
-                && !view.is_evictable()
+            let mut f = Some(f);
+            if let Some(out) = kept_view_with(key, current, |view| {
+                (!view.is_evictable()).then(|| f.take().map(|cb| cb(view))).flatten()
+            })
+            .flatten()
             {
-                return Some(view);
+                return Some(out);
             }
             // An evictable view is never taken from the cache: a cached hit
             // would not refresh its entry's `last_used`, so idle eviction
@@ -2294,9 +2306,12 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             if !view.is_evictable() {
                 keep_view(key, &view);
             }
-            Some(view)
+            f.take().map(|cb| cb(&view))
         }
-        CONSTANT => Some(constant_of(i, generation)),
+        CONSTANT => {
+            let view = constant_of(i, generation);
+            Some(f(&view))
+        }
         PLACED => {
             let n = shape_number(i, generation);
             let shape = match kept_shape(n) {
@@ -2307,7 +2322,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                     shape
                 }
             };
-            Some(placed_view(i, generation, shape))
+            let view = placed_view(i, generation, shape);
+            Some(f(&view))
         }
         _ => None,
     }
@@ -2379,15 +2395,18 @@ fn publish_generation(i: u32, generation: u32) {
     unsafe { &*chunk.add(i as usize % GENERATION_CHUNK) }.store(generation, Release);
 }
 
-/// Views a thread looked up, by record words, a slot for each hash of them
-/// (one replaces another of the same hash).
-const KEPT_VIEWS: usize = 4096;
+/// Views a thread looked up, by record words, 2-way associative per hash
+/// bucket (`KEPT_BUCKETS * 2 = 4096` entries) to cut direct-mapped conflict
+/// misses against [`VIEWS`].
+const KEPT_BUCKETS: usize = 2048;
 /// Shapes of placed views a thread looked up, by number, likewise.
 const KEPT_SHAPES: usize = 1024;
 
+type KeptViews = Vec<[Option<(u64, View)>; 2]>;
+
 thread_local! {
-    static KEPT: std::cell::RefCell<(Vec<Option<(u64, View)>>, Vec<Option<(usize, Shape)>>)> =
-        std::cell::RefCell::new((vec![None; KEPT_VIEWS], vec![None; KEPT_SHAPES]));
+    static KEPT: std::cell::RefCell<(KeptViews, Vec<Option<(usize, Shape)>>)> =
+        std::cell::RefCell::new((vec![[const { None }; 2]; KEPT_BUCKETS], vec![None; KEPT_SHAPES]));
 }
 
 #[inline]
@@ -2397,15 +2416,20 @@ fn kept_slot<const SLOTS: usize>(key: u64) -> usize {
 }
 
 /// The view this thread kept under `key`, if `current` says its entry still
-/// has the record's generation. Checks the thread-local slot first so cache
+/// has the record's generation. Checks the thread-local bucket first so cache
 /// misses avoid two cross-cacheline atomic loads in `generation_of`.
-fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
+fn kept_view_with<R>(key: u64, current: impl FnOnce() -> bool, f: impl FnOnce(&View) -> R) -> Option<R> {
     KEPT.try_with(|kept| {
         let kept = kept.try_borrow().ok()?;
-        match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
-            Some((k, view)) if *k == key && current() => Some(view.clone()),
-            _ => None,
+        let bucket = &kept.0[kept_slot::<KEPT_BUCKETS>(key)];
+        for way in bucket {
+            if let Some((k, view)) = way
+                && *k == key
+            {
+                return current().then(|| f(view));
+            }
         }
+        None
     })
     .ok()
     .flatten()
@@ -2414,7 +2438,14 @@ fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
 fn keep_view(key: u64, view: &View) {
     let _ = KEPT.try_with(|kept| {
         if let Ok(mut kept) = kept.try_borrow_mut() {
-            kept.0[kept_slot::<KEPT_VIEWS>(key)] = Some((key, view.clone()));
+            let bucket = &mut kept.0[kept_slot::<KEPT_BUCKETS>(key)];
+            if bucket[0].as_ref().is_some_and(|(k, _)| *k == key) {
+                bucket[0] = Some((key, view.clone()));
+            } else {
+                // Shift old way 0 to way 1 (evicting oldest) and place new entry at way 0.
+                bucket[1] = bucket[0].take();
+                bucket[0] = Some((key, view.clone()));
+            }
         }
     });
 }

@@ -130,6 +130,16 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Result of a fused [`HostHeap::make_listed_step`] call.
+pub(crate) struct ListedStep {
+    pub(crate) texture: bool,
+    pub(crate) kind: Option<victory_shader::native::ResourceType>,
+    pub(crate) ready_hit: bool,
+    pub(crate) ready_depth: bool,
+    pub(crate) view: Option<View>,
+    pub(crate) need_tabled: Option<(u32, bool)>,
+}
+
 /// Stack-buffered batch of single-descriptor CBV/SRV/UAV copies flushed in one
 /// `ID3D12Device::CopyDescriptors` call per fresh table or template.
 pub(crate) struct PendingCopies {
@@ -211,12 +221,17 @@ pub(super) struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+#[inline]
+pub(super) fn list_view_key(words: [u32; 3]) -> u64 {
+    u64::from(words[2]) << 32 | u64::from(words[1])
+}
+
 pub(super) struct ListViews {
     pub(super) recording: u64,
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) step: usize,
     pub(super) start: usize,
-    pub(super) made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    pub(super) made: std::collections::HashMap<u64, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
@@ -367,22 +382,17 @@ pub(crate) fn list_views_done(recording: u64) {
     }
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
-}
-
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+/// Notes the `ready` epoch/depth tuple for `words` in `recording`.
+pub(crate) fn note_listed_ready(recording: u64, words: [u32; 3], ready: (u64, usize, bool)) {
+    if words[0] != super::VIEW_TAG {
+        return;
+    }
+    let key = list_view_key(words);
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.get_mut(&key)
         {
-            made.listed = listed;
+            made.listed.ready = ready;
         }
     });
 }
@@ -424,13 +434,8 @@ pub(super) struct BufferMeta {
 
 impl BufferMeta {
     pub(super) fn from_view(view: &View, stamp_range: (u64, u64)) -> Self {
-        Self {
-            stride: view_stride(view),
-            kind: view_kind(view),
-            address: view_address(view).unwrap_or(0),
-            size: view_size(view),
-            stamp_range,
-        }
+        let (stride, kind, address, size) = super::view_buffer_fields(view);
+        Self { stride, kind, address, size, stamp_range }
     }
 }
 
