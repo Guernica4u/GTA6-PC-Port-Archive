@@ -154,6 +154,8 @@ struct Recorder {
     minute: VecDeque<(f64, f32)>,
     session: Vec<u32>,
     worst: f32,
+    /// The session's stutters (the frames the graph marks).
+    stalls: usize,
     /// The draws' and the presents' counts at the last paint, and when.
     counts: (u64, u64, f64, u32),
     /// The presents' count at the last frame.
@@ -186,6 +188,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             minute: VecDeque::new(),
             session: vec![0; SESS_BINS],
             worst: 0.0,
+            stalls: 0,
             counts: (crate::draw::drawn(), presents, 0.0, 0),
             last_presents: presents,
             draws_sum: (0, 0),
@@ -226,6 +229,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
             }
             r.session[bin_of(ms)] += 1;
             r.worst = r.worst.max(ms);
+            r.stalls += usize::from(red);
         }
     }
     // (Not at the first frames: a rate over a few milliseconds is not one.)
@@ -268,6 +272,7 @@ impl Recorder {
             minute: self.minute.clone(),
             session: self.session.clone(),
             worst: self.worst,
+            stalls: self.stalls,
             counts: self.counts,
             last_presents: self.last_presents,
             draws_sum: self.draws_sum,
@@ -534,8 +539,8 @@ impl Recorder {
             p999_ms: mean_over(0.001),
             p9999_ms: self.session_over(0.0001),
             // (The graph's own rule, the frames it marks: more than twice the usual time and over
-            // 25 ms, in the graph's last 30 s.)
-            stalls: self.frames.iter().filter(|f| f.2).count(),
+            // 25 ms, over the session, as the part's heading says.)
+            stalls: self.stalls,
             dlss: String::new(),
             upscaler,
             hw: sensors::Reading::default(),
@@ -894,6 +899,7 @@ pub(crate) mod tests {
             minute: VecDeque::new(),
             session: vec![0; SESS_BINS],
             worst: 0.0,
+            stalls: 0,
             counts: (0, 0, 0.0, 0),
             last_presents: 0,
             draws_sum: (0, 0),
@@ -1011,6 +1017,7 @@ pub(crate) mod tests {
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             session: vec![0; SESS_BINS],
             worst: 0.0,
+            stalls: 0,
             counts: (0, 0, 0.0, 0),
             last_presents: 0,
             draws_sum: (0, 0),
