@@ -735,7 +735,25 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let began = Instant::now();
+    let [loaded, made] = [&super::blobs::LOADED, &super::blobs::MADE].map(|c| c.load(Ordering::Relaxed));
     p.make();
+    // ReVictory: a draw's own make is a hitch of its frame; say what it was.
+    let took = began.elapsed();
+    if took >= Duration::from_millis(20) {
+        let [loaded, made] =
+            [(&super::blobs::LOADED, loaded), (&super::blobs::MADE, made)].map(|(c, was)| c.load(Ordering::Relaxed) - was);
+        tracing::info!(
+            ms = took.as_millis() as u64,
+            pipeline = %p.key,
+            shaders = ?p.shaders,
+            graphics = p.graphics.is_some(),
+            variant = p.base.is_some(),
+            loaded_with_blob = loaded,
+            made_without_blob = made,
+            "pipeline: made on the drawing thread (a hitch)"
+        );
+    }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1001,6 +1019,93 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    resident();
+}
+
+/// ReVictory: once the world is built, every pipeline the start passed over
+/// (its blob on disk, nothing drawn with it in an earlier run) is made from
+/// its blob on a few threads of the lowest priority and kept, so a first
+/// draw with it in play finds it made. Measured (RX 7900 XTX): such a draw
+/// made it on the drawing thread from its blob in 120 to 300 ms, the only
+/// frames over 100 ms in two-minute runs. Off unless `LARP_KEEP_RESIDENT=1`:
+/// measured, it lost. AMD's driver makes one from its blob in 70 to 300 ms
+/// (the blob, some 4 KB, names its code in the driver's own cache); four
+/// threads of it took fps from 45 to 39 and made the draws' own makes
+/// slower, and under 10,000 of 79,700 were made in three minutes.
+/// `LARP_RESIDENT_THREADS=<n>` sets the threads (default 4).
+fn resident() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !std::env::var_os("LARP_KEEP_RESIDENT").is_some_and(|v| v == "1") {
+        return;
+    }
+    ONCE.call_once(|| {
+        let threads = std::env::var("LARP_RESIDENT_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let all: Vec<Arc<Pending>> = SHARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| m.values().filter(|p| p.made.get().is_none()).cloned().collect())
+            .unwrap_or_default();
+        let all = Arc::new(all);
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let made = Arc::new(AtomicU64::new(0));
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(threads));
+        let began = Instant::now();
+        tracing::info!(released = all.len(), threads, "pipelines: the released ones are made and kept in the background");
+        for i in 0..threads {
+            let (all, next, made, left) = (all.clone(), next.clone(), made.clone(), left.clone());
+            let _ = std::thread::Builder::new().name(format!("larp-pipelines-resident-{i}")).spawn(move || {
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = all.get(at) else { break };
+                    // Taken as a title thread takes one ([`claim`]): only one
+                    // not queued, not being made and not made; a draw asking
+                    // meanwhile waits for this make.
+                    let mine = {
+                        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        let free = p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none();
+                        if free {
+                            p.keep.store(true, Ordering::Relaxed);
+                            p.queue_state.store(MAKING, Ordering::Relaxed);
+                        }
+                        free
+                    };
+                    if !mine {
+                        continue;
+                    }
+                    p.make();
+                    let n = made.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % 10_000 == 0 {
+                        tracing::info!(
+                            made = n,
+                            of = all.len(),
+                            s = began.elapsed().as_secs(),
+                            resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
+                            "pipelines: made and kept in the background"
+                        );
+                    }
+                }
+                if left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    tracing::info!(
+                        made = made.load(Ordering::Relaxed),
+                        of = all.len(),
+                        s = began.elapsed().as_secs(),
+                        resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
+                        "pipelines: every released one is made and kept"
+                    );
+                }
+            });
+        }
+    });
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).

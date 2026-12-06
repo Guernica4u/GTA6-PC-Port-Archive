@@ -335,6 +335,13 @@ fn translate(
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
+    // `LARP_SHADER_SAVE=<dir>`, as the layer's: the container as `<hash>.<stage>.cdxil` and its
+    // translation, before any replacement, as `<hash>.<stage>.dxil`. `LARP_SHADER_SAVE_ONLY=<hash,..>`
+    // limits it to those programs (translated even where the same code was seen before).
+    let saved = save_wanted(&hash);
+    if !saved && save_only().is_some() {
+        return;
+    }
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
@@ -346,7 +353,7 @@ fn translate(
     let code = blake3::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
-    if !lock(seen).insert(code) {
+    if !lock(seen).insert(code) && !(saved && save_only().is_some()) {
         t.duplicates += 1;
         if t.list {
             t.lines.push(format!("{}  duplicate", example()));
@@ -357,6 +364,11 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    if saved && let Some(dir) = save_dir() {
+        for stage in programs.iter().filter_map(|p| shader_replace::stage_name(p.stage)) {
+            let _ = std::fs::write(dir.join(format!("{hash}.{stage}.cdxil")), &bytes);
+        }
+    }
     translate_programs(&container, &hash, programs, &example, t, checks);
 }
 
@@ -500,6 +512,12 @@ fn translate_program(
                             if t.list {
                                 t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
                             }
+                        }
+                        if save_wanted(hash)
+                            && let Some(dir) = save_dir()
+                            && let Some(stage) = shader_replace::stage_name(shader.stage)
+                        {
+                            let _ = std::fs::write(dir.join(format!("{hash}.{stage}.dxil")), &shader.dxil);
                         }
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
@@ -815,6 +833,25 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             }
         }
     }
+}
+
+/// `LARP_SHADER_SAVE`, created.
+fn save_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LARP_SHADER_SAVE")?);
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// `LARP_SHADER_SAVE_ONLY`: the hashes to save.
+fn save_only() -> Option<Vec<String>> {
+    let v = std::env::var("LARP_SHADER_SAVE_ONLY").ok()?;
+    Some(v.split([',', ' ', ';']).filter(|h| !h.is_empty()).map(str::to_ascii_lowercase).collect())
+}
+
+/// Whether the program of `hash` is to be saved.
+fn save_wanted(hash: &str) -> bool {
+    std::env::var_os("LARP_SHADER_SAVE").is_some()
+        && save_only().is_none_or(|only| only.iter().any(|h| h == hash))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
