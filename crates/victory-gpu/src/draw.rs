@@ -2059,15 +2059,13 @@ impl State {
                 } else {u.dword};
                 let address=table.checked_add(u64::from(word)*4)?;
                 let position=(u.root,u.slot,u.dword);
-                if positions.contains(&position)||bindings.iter().any(|&(r,s,w,_)| (r,s,w)==position){continue;}
+                if positions.contains(&position)||textures.iter().any(|&(p,_)|p==position){continue;}
                 let kind=t.used.iter().find(|v|v.root==RootType::Table
                     &&v.slot==u.slot&&v.table_offset_dwords==word)?.kind;
                 if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
                 if matches!(u.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
                     if kind != ResourceType::Srv { return None; }
-                    let lease = crate::records::native_texture_snapshot(address)?;
-                    bindings.push((u.root,u.slot,u.dword,lease.index()));
-                    textures.push(lease);
+                    textures.push((position,address));
                 } else {
                     pending.push((address, kind));
                     positions.push(position);
@@ -2079,7 +2077,11 @@ impl State {
             bindings.extend(positions.into_iter().zip(indices).map(|((root,slot,word),index)|
                 (root,slot,word,index)));
         }
-        list.keep_native_textures(textures);
+        if !textures.is_empty() {
+            let slots = list.prepare_native_textures(textures.iter().map(|&(_,at)|at))?;
+            bindings.extend(textures.into_iter().zip(slots).map(|(((root,slot,word),_),index)|
+                (root,slot,word,index)));
+        }
         Some(bindings)
     }
 

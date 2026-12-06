@@ -4672,6 +4672,47 @@ mod tests {
     /// then read back from the host GPU.
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn native_texture_lease_rejects_recycled_generation() {
+        let _host = crate::host::host().expect("D3D12 host");
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let mut old = null;
+        let mut replacement = null;
+        let rgba = texture(4, 4, 28, 1);
+        for out in [&mut old, &mut replacement] {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &rgba, 0,
+                null.cast(), iid, out), S_OK);
+        }
+        let mut record = [0u64; 4];
+        let mut stale = [0u64; 4];
+        let handle = record.as_mut_ptr() as u64;
+        let stale_handle = stale.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(null, old, null.cast(), handle);
+        stale.copy_from_slice(&record);
+        let before = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let mut retained = std::collections::HashMap::new();
+        let first = crate::records::native_texture_binding(handle, &mut retained, true)
+            .expect("object texture lease");
+        assert_eq!(crate::records::native_texture_binding(stale_handle, &mut retained, true), Some(first));
+        assert_eq!(slot::<Release>(old, 0x10)(old), 0);
+        assert!(crate::descriptor::view_of(before[1], before[2]).is_none());
+        assert!(crate::records::native_texture_binding(stale_handle, &mut retained, true).is_none());
+        crate::descriptor::create_srv(null, replacement, null.cast(), handle);
+        let after = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        assert_eq!(before[1], after[1]);
+        assert_ne!(before[2], after[2]);
+        let second = crate::records::native_texture_binding(handle, &mut retained, true)
+            .expect("replacement generation");
+        assert_ne!(first, second);
+        assert!(crate::records::native_texture_binding(stale_handle, &mut retained, true).is_none());
+        drop(retained);
+        assert_eq!(slot::<Release>(replacement, 0x10)(replacement), 0);
+        println!("PRC_TEXTURE_RECYCLED_GENERATION_EXACT");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {

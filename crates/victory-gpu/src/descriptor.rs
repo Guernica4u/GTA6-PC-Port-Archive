@@ -1237,6 +1237,13 @@ fn carry_ranges() -> bool {
     victory_shader::emit::records_carry_ranges()
 }
 
+/// The encoded placed shape is append-only, unlike recycled view entries.
+/// A previously validated lease may rely on the same exact placed key.
+#[cfg(windows)]
+pub(crate) fn native_placed_record(generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+}
+
 /// Candidate extent of an immutable descriptor encoding, not an admission
 /// proof. CONSTANT is inline; PLACED names an append-only shape (never
 /// recycled). Only an exact retained native key may use this extent without
