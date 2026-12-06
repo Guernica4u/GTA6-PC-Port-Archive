@@ -51,7 +51,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Leave **`stream_budget`** unset in `Larp\options.ini` on 8 GB cards: on cards under 10 GiB the layer auto-picks about a third of the smaller of the process budget and physical VRAM (roughly 2400–2730 MB on 8 GiB), and a manual value only lowers that further — so do not set 2000 on 8 GB. (A manual lower value may still be needed on cards under 8 GiB.)
+  2. Leave **`stream_budget`** unset in `Larp\options.ini` on 8 GB cards: on cards under 10 GiB the layer auto-picks about a third of the smaller of the process budget and physical VRAM (roughly 2400–2730 MB on 8 GiB), and a manual value only lowers that further — so do not set 2000 on 8 GB. That automatic value is the sane default on 8 GB, but it is not yet measured there; if you see trouble with it unset, report it rather than assuming your config is wrong. (A manual lower value may still be needed on cards under 8 GiB.)
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**

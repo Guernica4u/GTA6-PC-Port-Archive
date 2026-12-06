@@ -45,7 +45,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - In `options.ini`, leave `stream_budget` unset on 8 GB cards (automatic there, roughly 2400-2730 MB - about a third of the smaller of the process budget and physical VRAM) to prevent VRAM eviction hangs during world entry; on 10-12 GB cards `stream_budget = 2500` remains the manual starting point. A manual value only ever lowers the budget. That automatic value is the sane default on 8 GB, not yet measured there - if you see trouble with it unset, report it rather than assuming your config is wrong.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
