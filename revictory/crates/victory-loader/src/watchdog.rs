@@ -1,13 +1,21 @@
-//! The title's own hang watchdog, disarmed when asked.
+//! The title's own hang watchdog, disarmed by default.
 //!
 //! The title runs a watchdog thread that ends the process on purpose when
 //! its main thread has not advanced for about 30 one-second ticks: a handler
 //! it calls, and a fallback right after the call (`mov dword ptr [0], 0;
-//! int3`). A long shader compile or load can look like that hang. With
-//! `VICTORY_NO_WATCHDOG=1` the call and its fallback are jumped over, and the
-//! handler's deliberate fault is made a NOP, so the loop takes its normal
-//! path instead. Offsets are the retail build's (`game_scarlett_master.exe`
-//! 1.0.2.1, build `b99f876b74d4a77f`); another build's bytes are left alone.
+//! int3`). On the console the main thread always ticks; on a PC the first run
+//! translates shaders and builds the pipeline set for minutes, and the thread
+//! that would tick is the one waiting for it, so the game ends itself a few
+//! minutes into its first start. That is the failure LARP's "tap the
+//! heartbeat" exists for (see the read-through of it), and the reason the
+//! disarm is now the default: the call and its fallback are jumped over and
+//! the handler's deliberate fault is made a NOP, so the loop takes its normal
+//! path instead.
+//!
+//! `VICTORY_NO_WATCHDOG=0` (or `off`) keeps the title's own watchdog for a
+//! session that wants it; every other value, and unset, disarms it. Offsets are
+//! the retail build's (`game_scarlett_master.exe` 1.0.2.1, build
+//! `b99f876b74d4a77f`); another build's bytes are left alone.
 
 use crate::frame_rate::Patched;
 
@@ -41,10 +49,16 @@ const WATCHDOG: &[Site] = &[
     },
 ];
 
-/// Whether `VICTORY_NO_WATCHDOG` asks for the patches (`1`; unset or `0`
-/// leaves the watchdog alone). Takes the value so a test can say it.
+/// Whether the patches go in: everything but `0`/`off`/`false`/`no`, and
+/// unset. Takes the value so a test can say it.
+///
+/// The default is on because a first run's shader translation and pipeline
+/// build take longer than the title's ~30 s hang limit, and the run would die
+/// at the loading screen with no useful message.
 pub(crate) fn requested(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|value| value != "0")
+    !value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Whether this run asks for the patches.
@@ -142,12 +156,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_flag_is_opt_in_and_reads_zero_as_off() {
+    fn the_patch_is_on_unless_the_title_watchdog_is_asked_for() {
         use std::ffi::OsStr;
-        assert!(!requested(None));
-        assert!(!requested(Some(OsStr::new("0"))));
+        assert!(requested(None), "a first run's build takes longer than the title's 30 s");
         assert!(requested(Some(OsStr::new("1"))));
         assert!(requested(Some(OsStr::new("yes"))));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!requested(Some(OsStr::new(off))), "{off:?} keeps the title's watchdog");
+        }
     }
 
     #[test]

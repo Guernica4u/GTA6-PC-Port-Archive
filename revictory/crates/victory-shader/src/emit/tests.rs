@@ -8,6 +8,19 @@ mod tests {
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
+    /// `VICTORY_DARK_EDGES` keeps the title's gradient unless it is one of
+    /// the off words (anything else, like the other switches, keeps it).
+    #[test]
+    fn the_dark_edges_switch_is_off_only_when_asked() {
+        assert!(!super::switch_off(None));
+        for off in ["0", "off", "OFF", "false", "no", " off "] {
+            assert!(super::switch_off(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", "", " "] {
+            assert!(!super::switch_off(Some(on)), "{on:?}");
+        }
+    }
+
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]

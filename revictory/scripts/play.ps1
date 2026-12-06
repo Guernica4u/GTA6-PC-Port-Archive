@@ -124,6 +124,14 @@
 #               (2,000 in 3 s), the rest is what the runs would have compiled.
 #               Do not play while a warm runs: with 10 victory.exe processes or more, the run
 #               neither finds nor keeps what the driver compiled before.
+# -NoAutoWarm   do not warm before playing. By default a play whose pipeline book (what runs with
+#               -Fast/-Cbv created and drew with) is not in the driver's cache for these settings
+#               first runs "victory warm --used" with them, before the title starts, so the title
+#               does not compile pipelines while you play: the switches are part of the translation
+#               key, so a new one (-More @{VICTORY_SHADER_OPT='447'}), a new build or a new driver
+#               warms once, then the plays after it skip it (the book is warm). Nothing is warmed
+#               when no run has drawn yet. -Warm/-WarmAll/-Shaders (their own step) and
+#               VICTORY_BENCH runs (the bench warms its own laps) skip it too.
 # -Shaders      instead of playing, translate every shader into the cache ("victory shaders") with
 #               the very settings the same switches play with: needed before -Warm with -Cbv.
 #               -Exe is not needed with it.
@@ -176,6 +184,7 @@ param(
     [switch]$Log,
     [switch]$StreamLog,
     [switch]$Warm,
+    [switch]$NoAutoWarm,
     [switch]$WarmAll,
     [switch]$Shaders,
     [int]$Jobs = 0,
@@ -387,6 +396,89 @@ try {
     } elseif ($Warm) {
         & $victory warm --used @jobsArg
     } else {
+        # Warm before play: the pipeline book earlier runs wrote (VICTORY_PIPELINE_BOOK=1, -Fast/-Cbv)
+        # names the pipelines they drew with, and "victory warm --used" makes their host pipelines
+        # before the title starts, from the driver's cache, instead of the title compiling them while
+        # you play. There is nothing to ask when no run has drawn anything yet (two files, no
+        # process, as before); otherwise "victory warm --check" says how many of them these settings
+        # have not made, and only then does a warm run. VICTORY_BENCH laps are left alone: the bench
+        # warms its own warm-up laps, and a warm before every lap would only add to that.
+        if (-not $NoAutoWarm -and -not $env:VICTORY_BENCH) {
+            # victory's cache folder (victory-core's Config::load): VICTORY_CACHE_DIR, else
+            # victory.toml's [paths].cache_dir (looked for here), else the user's default.
+            $cache = $env:VICTORY_CACHE_DIR
+            if (-not $cache -and (Test-Path $config)) {
+                # A TOML literal (single-quoted) or basic (double-quoted) string.
+                $named = Select-String -Path $config -Pattern '^\s*cache_dir\s*=\s*(?:"([^"]+)"|''([^'']+)'')' | Select-Object -Last 1
+                if ($named) { $cache = if ($named.Matches[0].Groups[1].Success) { $named.Matches[0].Groups[1].Value } else { $named.Matches[0].Groups[2].Value } }
+            }
+            if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA 'revictory\cache' }
+            if (-not [System.IO.Path]::IsPathRooted($cache)) { $cache = Join-Path (Get-Location) $cache }
+            $pipes = Join-Path $cache 'pipelines'
+            $book = Join-Path $pipes 'known-pipelines.bin'
+            $early = Join-Path $pipes 'early-pipelines.txt'
+            # Both must hold something: the book is what the title ever created, the early list what
+            # some run drew with ("warm --used" makes nothing without it).
+            if ((Test-Path $book) -and (Get-Item $book).Length -gt 0 -and (Test-Path $early) -and (Get-Item $early).Length -gt 0) {
+                # Only victory can tell whether these settings are warm: the fingerprint hashes the
+                # translator's switches and the driver. Ask it, quietly, and leave the run's logs to
+                # the run (the check would empty VICTORY_LOG_FILE before the title writes it).
+                $savedLog = $env:VICTORY_LOG_FILE
+                $savedStream = $env:VICTORY_DSTORAGE_LOG
+                Remove-Item Env:VICTORY_LOG_FILE, Env:VICTORY_DSTORAGE_LOG -ErrorAction SilentlyContinue
+                try { $answer = @(& $victory warm --check 2>$null) } finally {
+                    if ($savedLog) { $env:VICTORY_LOG_FILE = $savedLog }
+                    if ($savedStream) { $env:VICTORY_DSTORAGE_LOG = $savedStream }
+                }
+                $line = $answer | Where-Object { $_ -like 'CACHE_STATUS *' } | Select-Object -Last 1
+                $missing = $null
+                $fp = $null
+                if ($line) {
+                    $fields = @{}
+                    foreach ($pair in ($line.Substring('CACHE_STATUS '.Length) -split ' +')) {
+                        $at = $pair.IndexOf('=')
+                        if ($at -gt 0) { $fields[$pair.Substring(0, $at)] = $pair.Substring($at + 1) }
+                    }
+                    if ($fields.ContainsKey('used_missing')) { $missing = [int]$fields['used_missing'] }
+                    if ($fields.ContainsKey('fp')) { $fp = $fields['fp'] }
+                }
+                if ($null -eq $missing) {
+                    # No used_missing (an older victory.exe, or no check at all): compare the
+                    # fingerprint the warm writes to warm-done.txt instead. Its lines are
+                    # "<fingerprint>/kept <pipeline>" (older warms wrote "<fingerprint> <pipeline>"):
+                    # count the pipelines the earlier runs drew with that no line under the
+                    # fingerprint has; without a fingerprint, any recorded warm is a warm.
+                    $done = @{}
+                    $recorded = $false
+                    $records = Join-Path $pipes 'warm-done.txt'
+                    if (Test-Path $records) {
+                        foreach ($record in Get-Content -Path $records) {
+                            if ($record -match '^([0-9a-f]{16})(/kept)? ([0-9a-f]{32})$') {
+                                $recorded = $true
+                                if ($fp -and $Matches[1] -eq $fp) { $done[$Matches[3]] = $true }
+                            }
+                        }
+                    }
+                    if ($fp) {
+                        $missing = @(Get-Content -Path $early | Where-Object { $_ -and -not $done.ContainsKey($_) }).Count
+                    } elseif ($recorded) {
+                        $missing = 0
+                    } else {
+                        $missing = 1
+                    }
+                }
+                if ($missing -gt 0) {
+                    Write-Host ("Auto-warm: {0:N0} of the pipelines earlier runs drew with are not made for these settings; warming them before the title starts (scripts\play.ps1 -NoAutoWarm skips this)." -f $missing)
+                    & $victory warm --used @jobsArg
+                    $warmed = $LASTEXITCODE
+                    if ($null -eq $warmed -or $warmed -eq 0) {
+                        Write-Host 'Auto-warm: done; the title starts with them in the driver''s cache.'
+                    } else {
+                        Write-Host ("Auto-warm: failed (exit 0x{0:X8}); the title starts anyway and makes what it needs while playing, and the next play warms again." -f $warmed)
+                    }
+                }
+            }
+        }
         $Exe = (Resolve-Path $Exe).Path
         $consoleArg = @(if ($Console) { '--console', $Console })
         & $victory run $Exe --execute @consoleArg

@@ -480,6 +480,79 @@ fn age_step(idle: u64) -> u8 {
     }
 }
 
+/// Whether the sweep asks what the title has of the copies nothing holds in
+/// rounds (`VICTORY_SWEEP_ROUND`, on; `0`: from the first of them each time
+/// and for three milliseconds, as before; A/B-able): [`ask_order`],
+/// [`ask_us`].
+///
+/// The asking is bounded in time, and it began with the same copy every
+/// time: the first thousand or so by address were asked again each second,
+/// and a copy behind them only once those before it had gone by their age.
+/// At the end of play-20261206-152141 (the card at 100 % of 12,202 MB for 70
+/// seconds, 1,689 slots on the stand-in as no new texture was made) the
+/// title had let go of the memory of 1,601 MB of the 4,672 MB of copies,
+/// 27 MB of it held by a slot or a list, while the sweep let go of 4 to 89
+/// MB in five seconds; of 21,555 MB it let go in fourteen minutes 15,726 MB
+/// were copies of what the title still had, and 8,339 MB were made again.
+pub(crate) fn round_on() -> bool {
+    crate::toggled!("VICTORY_SWEEP_ROUND")
+}
+
+/// For how long a sweep asks what the title has of its candidates, in
+/// microseconds: three milliseconds as before; eight with [`round_on`] when
+/// the sweep runs beside the submitting thread (`aside`, `host::later`), which
+/// the bound was for.
+pub(crate) fn ask_us(aside: bool) -> u128 {
+    if aside && round_on() { 8_000 } else { 3_000 }
+}
+
+/// Where the last asking of each kind stopped ([`ask_order`], [`ask_next`]):
+/// the address after the last copy asked, of those with pages of their own
+/// and of the smaller ones (0: the next begins anew).
+pub(crate) static ASK_FROM: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Since the start: sweeps that asked, the copies they could ask about
+/// (nothing held them), those asked, those of them the title had let go of
+/// ([`Backing`] other than held), the microseconds of asking, and the rounds
+/// completed of the copies with pages of their own.
+pub(crate) static ASKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The order in which a sweep asks what the title has of its candidates
+/// (`copies`: each one's title texture and its bytes), as indexes into
+/// `copies`: those of [`OWN_PAGES`] or more (a change is told of them alone,
+/// and they are most of the bytes) and the smaller ones apart, each kind
+/// from the address its last asking stopped at (`from`, [`ASK_FROM`]) on,
+/// then those before it. The first kind is asked for three quarters of the
+/// time, the second for the rest ([`ask_us`]): every copy is asked about
+/// within a few sweeps, and none waits behind copies that stay.
+pub(crate) fn ask_order(copies: &[(usize, u64)], from: [usize; 2]) -> [Vec<usize>; 2] {
+    let kind = |small: bool| {
+        let mut order: Vec<usize> = (0..copies.len()).filter(|&i| (copies[i].1 < OWN_PAGES) == small).collect();
+        order.sort_unstable_by_key(|&i| (copies[i].0 < from[usize::from(small)], copies[i].0));
+        order
+    };
+    [kind(false), kind(true)]
+}
+
+/// Where a kind's next asking begins ([`ASK_FROM`]) after the first `asked`
+/// of its `order` ([`ask_order`] of `copies`, begun at `from`) were asked:
+/// the address after the last one asked; 0 when all were (or none is
+/// there): anew. None asked: `from`, as it was. And whether this asking
+/// ended a round: it came past the last copy and began with the first again,
+/// or asked all.
+pub(crate) fn ask_next(copies: &[(usize, u64)], order: &[usize], asked: usize, from: usize) -> (usize, bool) {
+    let n = asked.min(order.len());
+    // (Those from `from` on come first in the order.)
+    let ahead = order.iter().take_while(|&&i| copies[i].0 >= from).count();
+    let round = n > 0 && (n == order.len() || n > ahead);
+    let next = match n {
+        n if n == order.len() => 0,
+        0 => from,
+        n => copies[order[n - 1]].0 + 1,
+    };
+    (next, round)
+}
+
 /// The order in which `candidates` go over the line, and what each gives
 /// back as counted against [`Plan::most`]: `live` is each block's bytes of
 /// live textures (`pool::live_by_block`), `block` a block's size.
@@ -925,6 +998,27 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         KEPT_FIRST[0].load(Relaxed),
         KEPT_FIRST[1].load(Relaxed),
     );
+    let asked = ASKED.each_ref().map(|a| a.load(Relaxed));
+    let let_go_as = LET_GO_AS.each_ref().map(|s| s.each_ref().map(|v| v.load(Relaxed)));
+    tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
+        "what the title has of the copies nothing holds, as the sweep over the line asks it (VICTORY_SWEEP_ROUND={}), since the start: {} sweeps asked, {} copies they could ask about, {} asked in {} ms, {} of those let go of by the title, {} rounds of the copies of 64 KiB or more; let go by the sweep: gone {} {} MB, changed {} {} MB, partly there {} {} MB, what the title still had {} {} MB",
+        u8::from(round_on()),
+        asked[0],
+        asked[1],
+        asked[2],
+        asked[4] / 1000,
+        asked[3],
+        asked[5],
+        let_go_as[0][0],
+        mb(let_go_as[0][1]),
+        let_go_as[1][0],
+        mb(let_go_as[1][1]),
+        let_go_as[2][0],
+        mb(let_go_as[2][1]),
+        let_go_as[3][0],
+        mb(let_go_as[3][1]),
+    );
     let again = crate::descriptor::AGAIN_KINDS.each_ref().map(|a| a.load(Relaxed));
     let small = crate::draw::HEAP_TEXTURES_SMALL.each_ref().map(|a| a.load(Relaxed));
     let pressed = crate::resource::PRESSED.each_ref().map(|a| a.load(Relaxed));
@@ -1228,6 +1322,53 @@ mod tests {
         // Emptying sparse blocks takes those of blocks that empty alone.
         let order = drain_order(&candidates, &live, BLOCK, true, true);
         assert_eq!(order.iter().map(|o| o.0).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    /// The asking goes round: each kind from where its last asking stopped,
+    /// and every copy is reached.
+    #[test]
+    fn the_asking_goes_round_the_copies() {
+        const BIG: u64 = 256 << 10;
+        const TINY: u64 = 8 << 10;
+        let copies = [(10, BIG), (20, TINY), (30, BIG), (40, BIG), (50, TINY), (60, BIG)];
+        let ats = |order: &[usize]| order.iter().map(|&i| copies[i].0).collect::<Vec<_>>();
+        // Anew: each kind by address.
+        let [big, small] = ask_order(&copies, [0, 0]);
+        assert_eq!(ats(&big), [10, 30, 40, 60]);
+        assert_eq!(ats(&small), [20, 50]);
+        // Two of the big ones were asked, none of the small: the next asking
+        // begins behind them, and the small ones' where it was.
+        assert_eq!(ask_next(&copies, &big, 2, 0), (31, false));
+        assert_eq!(ask_next(&copies, &small, 0, 0), (0, false));
+        let from = [31, 0];
+        let [big, small] = ask_order(&copies, from);
+        assert_eq!(ats(&big), [40, 60, 10, 30]);
+        // To the last one: the round ends with the asking that begins with
+        // the first again, not here.
+        assert_eq!(ask_next(&copies, &big, 2, 31), (61, false));
+        assert_eq!(ats(&ask_order(&copies, [61, 0])[0]), [10, 30, 40, 60]);
+        assert_eq!(ask_next(&copies, &ask_order(&copies, [61, 0])[0], 1, 61), (11, true));
+        // Three more, past the end and on from the first: a round. One small.
+        assert_eq!(ask_next(&copies, &big, 3, 31), (11, true));
+        assert_eq!(ask_next(&copies, &small, 1, 0), (21, false));
+        let [big, small] = ask_order(&copies, [11, 21]);
+        assert_eq!(ats(&big), [30, 40, 60, 10]);
+        assert_eq!(ats(&small), [50, 20]);
+        // All of a kind (or more than there are): anew, a round. None
+        // there: anew.
+        assert_eq!(ask_next(&copies, &big, 4, 11), (0, true));
+        assert_eq!(ask_next(&copies, &small, 9, 21), (0, true));
+        assert_eq!(ask_next(&[], &[], 0, 7), (0, false));
+        // Every copy is asked within two askings of half of each kind,
+        // wherever they began: the same copies are not asked again first.
+        let (mut from, mut seen) = ([35, 45], std::collections::BTreeSet::new());
+        for _ in 0..2 {
+            let [big, small] = ask_order(&copies, from);
+            seen.extend(ats(&big[..2]));
+            seen.extend(ats(&small[..1]));
+            from = [ask_next(&copies, &big, 2, from[0]).0, ask_next(&copies, &small, 1, from[1]).0];
+        }
+        assert_eq!(seen.len(), 6);
     }
 
     #[test]

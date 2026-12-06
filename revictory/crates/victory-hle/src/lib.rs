@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+#[cfg(windows)]
+mod exit_game;
 mod host;
 mod image_watch;
 #[cfg(windows)]
@@ -34,7 +36,9 @@ pub use title_settings::update_hook as title_settings_update_hook;
 
 /// Installs the live Vignette and Depth of Field PostFX hooks on the title
 /// image and wires them to the overlay's live switches (`VICTORY_VIGNETTE`,
-/// `VICTORY_DOF`, persisted in `overlay.txt`).
+/// `VICTORY_DOF`, persisted in `overlay.txt`), and leaves the title's aim and
+/// speed vignette out when `VICTORY_AIM_VIGNETTE=0` asks (no live switch: the
+/// code is patched once, before it runs).
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
@@ -46,6 +50,22 @@ pub unsafe fn install_postfx(base: usize, size: usize) {
     });
     // SAFETY: forwarded from caller.
     unsafe { victory_loader::postfx::apply_asked(base, size, vignette, dof) };
+    // SAFETY: forwarded from caller.
+    unsafe { victory_loader::postfx::apply_aim_vignette_asked(base, size) };
+}
+
+/// Makes the pause menu's **Exit Game** item end the title as its window's
+/// close button does, rather than the scripts loading the last save
+/// (`victory_loader::graphics_menu` shows the item; build 1.0.2.1;
+/// `VICTORY_EXIT_GAME=0` leaves it to the title). Ported from
+/// gamingwithhomie/larp #613 (GPL-3.0-or-later).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn install_exit_game(base: usize, size: usize) {
+    // SAFETY: forwarded from caller.
+    unsafe { exit_game::install(base, size) };
 }
 
 /// What the title's task-queue function calls first

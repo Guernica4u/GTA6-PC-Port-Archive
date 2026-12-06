@@ -39,6 +39,14 @@
 //!      `*(DAT_147b943c8 + 0x17a)` for focus-plane DoF. Returns `0` immediately
 //!      when off.
 //!
+//! The title's **aim and speed vignette** (`VICTORY_AIM_VIGNETTE=0`,
+//! [`apply_aim_vignette_asked`]) is not a hook: the exposure spot meter at
+//! `title+0x49_6970` applies two blocks by the camera's state (aiming,
+//! moving fast), each bringing a black vignette and moving the exact spot the
+//! exposure is metered on. Both are skipped by turning the `jne rel8` ahead of
+//! each into a `jmp rel8` with the same displacement, so the exposure stays as
+//! it is too.
+//!
 //! Every site's instruction prefix is verified against expected bytes before
 //! patching; another build of the title is left alone and logged.
 
@@ -167,6 +175,41 @@ pub const TITLE: Layout = Layout {
 
 fn rel(end: usize, to: usize) -> Option<[u8; 4]> {
     Some(i32::try_from(to as i64 - end as i64).ok()?.to_le_bytes())
+}
+
+/// The two blocks the exposure spot meter enters when aiming
+/// (`SPOTMETER_aiming`) and moving fast (`SPOTMETER_fast` / `_vignettefix`):
+/// each guard's offset in the image and its bytes, ending in the `jne rel8`
+/// (`75 xx`) that skips its block. `game_scarlett_master.exe` 1.0.2.1.
+pub const AIM_VIGNETTE_GUARDS: [(usize, &[u8]); 2] = [(0x49_6aaf, &AIM_GUARD_AIM), (0x49_6b47, &AIM_GUARD_FAST)];
+
+/// First 9 bytes of `+0x49_6aaf`: `cmp byte ptr [rip+7700FF6h], 1 ; jne +27h`.
+const AIM_GUARD_AIM: [u8; 9] = [0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27];
+
+/// First 12 bytes of `+0x49_6b47`:
+/// `test al, 40h ; sete cl ; or cl, bl ; test cl, 1 ; jne +43h`.
+const AIM_GUARD_FAST: [u8; 12] = [0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43];
+
+/// The offsets in the image of the two guards' `jne rel8`.
+pub const AIM_VIGNETTE_JUMPS: [usize; 2] = [0x49_6ab6, 0x49_6b51];
+
+/// The `jmp rel8` a guard's `jne rel8` becomes: the same displacement, over
+/// the block either way. `None` if the bytes do not end in a short forward
+/// `jne` (then they are not the guard looked for).
+fn aim_vignette_jump(bytes: &[u8]) -> Option<[u8; 2]> {
+    let tail = bytes.get(bytes.len().checked_sub(2)?..)?;
+    let &[jne, displacement] = tail else { return None };
+    (jne == 0x75 && displacement < 0x80).then_some([0xeb, displacement])
+}
+
+/// Whether `VICTORY_AIM_VIGNETTE` asks to leave the aim/speed vignette out:
+/// `0`, `off`, `false` or `no`; anything else (or unset) keeps the title's
+/// own look.
+fn aim_vignette_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// Trampoline for `Vignette::UploadCbv` (`+0x67e110`, `(slot_info, out_cbv, in)`):
@@ -501,6 +544,74 @@ pub unsafe fn install(base: usize, size: usize, layout: &Layout, vignette: bool,
     (v, d)
 }
 
+/// Leaves the title's aim and speed vignette out when `VICTORY_AIM_VIGNETTE`
+/// asks (`0`/`off`/`false`/`no`): both guards in [`AIM_VIGNETTE_GUARDS`] are
+/// compared before either is written, then each `jne rel8` becomes a
+/// `jmp rel8` with the same displacement, and a failed second write puts the
+/// first back. `None` when the switch keeps the title's own look.
+///
+/// Ported from gamingwithhomie/larp PR #591 `5a48d3c`
+/// (`apps/larp/src/hooks.rs` `aim_vignette`; the guards are its table's for
+/// build 1.0.2.1, GPL-3.0-or-later). The patches come from Darner (TrustNo1)
+/// and ZiZc3's VI-Patch, per its notes.
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn apply_aim_vignette_asked(base: usize, size: usize) -> Option<Patched> {
+    use crate::constant_ring::{matches, write_code};
+    let value = std::env::var("VICTORY_AIM_VIGNETTE").ok();
+    if !aim_vignette_off(value.as_deref()) {
+        return None;
+    }
+    for &(at, bytes) in &AIM_VIGNETTE_GUARDS {
+        // SAFETY: as the caller says.
+        match unsafe { matches(base, size, at, bytes) } {
+            Err(why) => {
+                tracing::warn!(site = format_args!("{at:#x}"), why, "postfx: aim/speed vignette not left out");
+                return Some(Patched::Failed(why));
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    site = format_args!("{at:#x}"),
+                    "postfx: aim/speed vignette not left out, bytes differ (another build?)"
+                );
+                return Some(Patched::Differs);
+            }
+            Ok(true) => {}
+        }
+    }
+    let sites: Option<Vec<(usize, [u8; 2], [u8; 2])>> = AIM_VIGNETTE_GUARDS
+        .iter()
+        .map(|&(at, bytes)| {
+            let jmp = aim_vignette_jump(bytes)?;
+            let jne = [bytes[bytes.len() - 2], bytes[bytes.len() - 1]];
+            Some((base + at + bytes.len() - 2, jne, jmp))
+        })
+        .collect();
+    let Some(sites) = sites else {
+        return Some(Patched::Failed("the aim vignette's guard does not end in a short jne"));
+    };
+    for (n, &(at, _jne, jmp)) in sites.iter().enumerate() {
+        // SAFETY: the guard's already-compared bytes, inside the mapped image;
+        // no thread runs it yet.
+        if let Err(why) = unsafe { write_code(at, &jmp) } {
+            for &(at, jne, _) in &sites[..n] {
+                // SAFETY: as above, putting back what this function wrote.
+                let _ = unsafe { write_code(at, &jne) };
+            }
+            tracing::warn!(why, "postfx: aim/speed vignette not left out");
+            return Some(Patched::Failed(why));
+        }
+    }
+    tracing::info!(
+        aim = format_args!("{:#x}", AIM_VIGNETTE_JUMPS[0]),
+        fast = format_args!("{:#x}", AIM_VIGNETTE_JUMPS[1]),
+        "postfx: aim and speed vignette left out (VICTORY_AIM_VIGNETTE)"
+    );
+    Some(Patched::Done)
+}
+
 /// Installs the Vignette and Depth of Field hooks on the title image and logs
 /// the result.
 ///
@@ -535,6 +646,32 @@ pub unsafe fn apply_asked(base: usize, size: usize, vignette: bool, dof: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_aim_vignette_guards_end_in_a_short_forward_jne() {
+        assert_eq!(AIM_VIGNETTE_JUMPS, [0x49_6ab6, 0x49_6b51]);
+        for ((offset, bytes), jump) in AIM_VIGNETTE_GUARDS.into_iter().zip(AIM_VIGNETTE_JUMPS) {
+            assert_eq!(aim_vignette_jump(bytes), Some([0xeb, bytes[bytes.len() - 1]]));
+            assert_eq!(bytes[bytes.len() - 2], 0x75, "a jne rel8");
+            assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
+            assert_eq!(offset + bytes.len() - 2, jump);
+        }
+        // (anything not a short forward `jne` is not a guard)
+        assert_eq!(aim_vignette_jump(&[0x75, 0x80]), None);
+        assert_eq!(aim_vignette_jump(&[0x74, 0x20]), None);
+        assert_eq!(aim_vignette_jump(&[0x75]), None);
+    }
+
+    #[test]
+    fn the_aim_vignette_switch_keeps_the_titles_look_by_default() {
+        assert!(!aim_vignette_off(None));
+        for on in ["1", "on", "true", "yes", "", " "] {
+            assert!(!aim_vignette_off(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " no "] {
+            assert!(aim_vignette_off(Some(off)), "{off:?}");
+        }
+    }
 
     #[test]
     fn title_layout_matches_prologues() {

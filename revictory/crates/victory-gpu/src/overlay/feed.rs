@@ -8,7 +8,10 @@
 //!   the menu's changes wait here ([`request_title_settings`]) until the
 //!   title's own settings update takes them on its thread
 //!   ([`take_title_settings_request`]), and what came of it is said back
-//!   ([`title_settings_outcome`]).
+//!   ([`title_settings_outcome`]). The layer's own change (the TAA bypass,
+//!   `victory_hle::title_settings`) waits the same way and what comes of it
+//!   is said back the same way, but it is logged as the layer's and not
+//!   recorded as the user's choice ([`request_title_settings_quiet`]).
 //! - The Cheats tab (`VICTORY_CHEATS`, `victory_hle::title_cheats`): which
 //!   cheats the game's code allows ([`publish_cheats`]); a click waits here
 //!   ([`request_cheat`]) until one of the title's threads takes it
@@ -35,6 +38,30 @@ pub fn publish(name: &'static str, rows: Vec<(String, String)>) {
         Some(s) => (s.at, s.rows) = (at, rows),
         None => sections.push(Section { name, at, rows }),
     }
+}
+
+/// The runtime's DirectStorage requests and file reads, for the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileReads {
+    /// Nanoseconds workers spent running requests (read and decode) since
+    /// the start.
+    pub busy_ns: u64,
+    /// Submitted requests not started yet.
+    pub queued: usize,
+    /// Bytes read from files since the start.
+    pub bytes: u64,
+}
+
+static FILE_READS: std::sync::OnceLock<fn() -> FileReads> = std::sync::OnceLock::new();
+
+/// Sets what the overlay asks for [`FileReads`], a few times a second.
+pub fn set_file_reads(f: fn() -> FileReads) {
+    let _ = FILE_READS.set(f);
+}
+
+/// The runtime's [`FileReads`] now; `None` before it has any.
+pub(crate) fn file_reads() -> Option<FileReads> {
+    FILE_READS.get().map(|f| f())
 }
 
 /// Each section's name, seconds since it was given, and rows.
@@ -1178,7 +1205,27 @@ pub(crate) fn title_settings() -> Option<TitleSettings> {
 
 /// The menu asks for these levels (name, value) and forces immediate apply on
 /// the title's next frame/input callback if the game's settings update is idle.
-pub(crate) fn request_title_settings(changes: Vec<(&'static str, u32)>) {
+pub(crate) fn request_title_settings(mut changes: Vec<(&'static str, u32)>) {
+    // A `taa` level picked here is the user's own choice: from now on it
+    // wins over the upscaler's bypass (`overlay::taa`).
+    if let Some((_, level)) = changes.iter().find(|(name, _)| *name == super::taa::TAA) {
+        super::taa::choose(*level);
+    }
+    // A change of the layer's (the TAA bypass) still waiting rides along
+    // with the menu's rather than being lost to it: the probe asks at most
+    // once per level it sees, so a lost one would leave the title's TAA on.
+    let waiting = if QUIET.swap(false, Relaxed) {
+        REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+    } else {
+        None
+    };
+    if let Some(waiting) = waiting {
+        for (name, value) in waiting {
+            if !changes.iter().any(|(n, _)| *n == name) {
+                changes.push((name, value));
+            }
+        }
+    }
     tracing::info!(?changes, "menu: the title's quality levels asked for (force apply enabled)");
     *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1186,6 +1233,25 @@ pub(crate) fn request_title_settings(changes: Vec<(&'static str, u32)>) {
     PENDING.store(true, Relaxed);
     title_settings_outcome(Outcome::Waiting, "Applying on the game's next frame...".to_owned());
 }
+
+/// The layer's own change of the title's levels, not the menu's (the TAA
+/// bypass): it waits and is forced as the menu's does and what comes of it is
+/// said back the same way, but it is logged as the layer's and it is not
+/// recorded as the user's choice (`overlay::taa::choose` is not told). A
+/// menu change asked while it waits takes it along
+/// ([`request_title_settings`]).
+pub fn request_title_settings_quiet(changes: Vec<(&'static str, u32)>) {
+    tracing::info!(?changes, "layer: the title's quality levels asked for by the layer itself");
+    *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(changes);
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    QUIET.store(true, Relaxed);
+    FORCE.store(true, Relaxed);
+    PENDING.store(true, Relaxed);
+}
+
+/// Whether the waiting request is the layer's own, not the menu's
+/// ([`request_title_settings_quiet`]).
+static QUIET: AtomicBool = AtomicBool::new(false);
 
 /// The menu's "Force apply": the waiting change may be made at the next
 /// call of the title's into our layer on any of its threads (its frame
@@ -1242,6 +1308,7 @@ pub fn take_title_settings_request() -> Option<Vec<(&'static str, u32)>> {
         return None;
     }
     FORCE.store(false, Relaxed);
+    QUIET.store(false, Relaxed);
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
@@ -1391,6 +1458,16 @@ mod tests {
         assert!(title_settings_forced());
         assert_eq!(take_title_settings_request(), Some(vec![("hairQuality", 1)]));
         assert!(!title_settings_forced());
+        // A change of the layer's (the TAA bypass) waiting rides along with
+        // the menu's instead of being lost to it...
+        request_title_settings_quiet(vec![("taa", 0)]);
+        request_title_settings(vec![("localShadowQuality", 2)]);
+        assert_eq!(take_title_settings_request(), Some(vec![("localShadowQuality", 2), ("taa", 0)]));
+        // ...unless the menu picks a `taa` level of its own: that wins (and
+        // is recorded as the user's choice for `overlay::taa`).
+        request_title_settings_quiet(vec![("taa", 0)]);
+        request_title_settings(vec![("taa", 2)]);
+        assert_eq!(take_title_settings_request(), Some(vec![("taa", 2)]));
     }
 
     use super::last_cheat_outcome as last_outcome;

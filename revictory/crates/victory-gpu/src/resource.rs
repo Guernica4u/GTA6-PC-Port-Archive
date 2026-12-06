@@ -3572,19 +3572,58 @@ pub(crate) fn let_go_idle() {
             }
             true
         });
-        // What the title has of each is asked for at most so long (the sweep
-        // runs on the submitting thread); those past it count as held.
-        const ASK_US: u128 = 3_000;
+        // What the title has of each is asked for at most so long (the bound
+        // is from when the sweep ran on the submitting thread); those past
+        // it count as held.
+        // (`VICTORY_SWEEP_ROUND`: in rounds, each asking from where the last
+        // one stopped, and for longer beside the submitting thread:
+        // `crate::vram::ask_order`. From the first each time, the copies
+        // behind those a look has time for were never asked about.)
+        let ask_us = crate::vram::ask_us(crate::toggled!("VICTORY_LATER"));
         let asking = std::time::Instant::now();
         let mut backed: Vec<(usize, crate::vram::Backing)> = Vec::new();
-        in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &ask_of, |&(_, at)| at, |&(i, at)| {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
-                backed.push((i, title_backing(r, host)));
+        if crate::vram::round_on() {
+            let copies: Vec<(usize, u64)> = ask_of.iter().map(|&(i, at)| (at, idle[i].bytes)).collect();
+            let from = crate::vram::ASK_FROM.each_ref().map(|f| f.load(Relaxed));
+            let kinds = crate::vram::ask_order(&copies, from);
+            for (kind, order) in kinds.iter().enumerate() {
+                // (Each with its place in the order: one that left the table
+                // since is passed over.)
+                let members: Vec<(usize, usize)> = order.iter().copied().enumerate().collect();
+                let until = if kind == 0 && !kinds[1].is_empty() { ask_us * 3 / 4 } else { ask_us };
+                let mut reached = 0;
+                in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &members, |&(_, j)| copies[j].0, |&(place, j)| {
+                    let (i, at) = ask_of[j];
+                    // SAFETY: as below.
+                    let r = unsafe { &*(at as *const Resource) };
+                    if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                        backed.push((i, title_backing(r, host)));
+                    }
+                    reached = place + 1;
+                    reached % 16 != 0 || asking.elapsed().as_micros() < until
+                });
+                let (next, round) = crate::vram::ask_next(&copies, order, reached, from[kind]);
+                crate::vram::ASK_FROM[kind].store(next, Relaxed);
+                if kind == 0 && round {
+                    crate::vram::ASKED[5].fetch_add(1, Relaxed);
+                }
             }
-            backed.len() % 16 != 15 || asking.elapsed().as_micros() < ASK_US
-        });
+        } else {
+            in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &ask_of, |&(_, at)| at, |&(i, at)| {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                    backed.push((i, title_backing(r, host)));
+                }
+                backed.len() % 16 != 15 || asking.elapsed().as_micros() < ask_us
+            });
+        }
+        if !ask_of.is_empty() {
+            let let_go = backed.iter().filter(|b| b.1 != crate::vram::Backing::Held).count();
+            for (sum, add) in crate::vram::ASKED.iter().zip([1, ask_of.len(), backed.len(), let_go, asking.elapsed().as_micros() as usize]) {
+                sum.fetch_add(add as u64, Relaxed);
+            }
+        }
         for (i, backing) in backed {
             idle[i].backing = backing;
         }

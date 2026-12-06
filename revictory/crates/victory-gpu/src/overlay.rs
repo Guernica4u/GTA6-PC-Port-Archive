@@ -24,6 +24,7 @@ pub(crate) mod paint;
 pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
+pub mod taa;
 pub(crate) mod ui;
 
 use std::sync::OnceLock;
@@ -216,7 +217,7 @@ fn pipeline_banner_initial_state(env_val: Option<&std::ffi::OsStr>, saved_val: O
     if let Some(v) = env_val {
         return !matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false");
     }
-    saved_val.map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    saved_val.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
 }
 
 fn pipeline_banner_at_start() {
@@ -257,9 +258,20 @@ pub(crate) fn set_menu(open: bool) {
 /// (`victory_hle::modules::fidelityfx`); `None`: the title's own.
 static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Whether [`set_upscaler`] named one at all: read where the name itself is
+/// not needed (`overlay::taa`), without the lock.
+static UPSCALER_NAMED: AtomicBool = AtomicBool::new(false);
+
 /// Names the upscaler for the Stats tab (read-only there).
 pub fn set_upscaler(line: String) {
     *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+    UPSCALER_NAMED.store(true, Relaxed);
+}
+
+/// Whether an upscaler of ours answers in place of the title's own: one was
+/// named ([`set_upscaler`]).
+pub(crate) fn upscaler_named() -> bool {
+    UPSCALER_NAMED.load(Relaxed)
 }
 
 /// The FSR version the menu chose while playing (3 or 4; 0: none chosen).
@@ -355,3 +367,4 @@ mod tests {
         feed::set_menu_open(overlay_active());
     }
 }
+

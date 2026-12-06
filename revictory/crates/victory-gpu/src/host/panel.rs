@@ -384,6 +384,8 @@ pub(super) struct Panel {
     mark: Option<String>,
     /// Live top-center pipeline compilation progress banner state.
     compile_banner: CompileBannerState,
+    /// The runtime's file reads at the last sample.
+    file_reads: Option<crate::overlay::feed::FileReads>,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -452,6 +454,7 @@ impl Panel {
             generation: None,
             mark: None,
             compile_banner: CompileBannerState::new(now),
+            file_reads: None,
         }
     }
 
@@ -563,8 +566,18 @@ impl Panel {
         let made = [counts[0], counts[1], counts[2]];
         let (interval, title_interval) = crate::frame::intervals();
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let file_io = crate::overlay::feed::file_reads().map(|r| {
+            let last = self.file_reads.replace(r).unwrap_or(r);
+            let seconds = elapsed.as_secs_f64().max(1e-3);
+            ui::FileIo {
+                active: r.busy_ns.saturating_sub(last.busy_ns) as f64 / 1e9 / seconds,
+                queued: r.queued,
+                mb_per_s: r.bytes.saturating_sub(last.bytes) as f64 / seconds / 1e6,
+            }
+        });
 
         let s = &mut self.stats;
+        s.file_io = file_io;
         s.fps = 1e3 / ms.max(0.001);
         s.frame_ms = ms;
         s.p90_ms = p90;

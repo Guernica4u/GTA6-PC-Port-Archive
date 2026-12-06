@@ -494,6 +494,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::hdr_clamp_on() {
             bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
         }
+        // The composite's dark screen edges left out (`VICTORY_DARK_EDGES=0`),
+        // only when asked so existing caches keep their key.
+        if !victory_shader::emit::dark_edges_on() {
+            bytes.extend_from_slice(b"VICTORY_DARK_EDGES=0");
+        }
         // LDS bounds checking (`VICTORY_LDS_BOUNDS=0`), only when disabled so
         // default cache keys stay unchanged while `=0` never collides.
         if !victory_shader::emit::lds_bounds_on() {

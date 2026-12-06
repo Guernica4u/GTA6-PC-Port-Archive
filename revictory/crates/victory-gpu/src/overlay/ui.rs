@@ -261,6 +261,16 @@ pub(crate) struct Generation {
     pub(crate) hudless: f64,
 }
 
+/// The runtime's DirectStorage requests and file reads
+/// (`crate::overlay::feed::FileReads`), with the bytes read as a rate.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct FileIo {
+    /// Requests running at the same time, on average.
+    pub(crate) active: f64,
+    pub(crate) queued: usize,
+    pub(crate) mb_per_s: f64,
+}
+
 /// What the overlay shows, taken a few times a second.
 #[derive(Clone, Default)]
 pub(crate) struct Stats {
@@ -307,6 +317,7 @@ pub(crate) struct Stats {
     pub(crate) commit_used: u64,
     pub(crate) commit_total: u64,
     pub(crate) translators: Option<Translators>,
+    pub(crate) file_io: Option<FileIo>,
     /// Slots, due, waiting for memory, partly uploaded, oldest due (frames);
     /// uploads and bytes since the start.
     pub(crate) texture_queue: [u64; 5],
@@ -2282,7 +2293,7 @@ fn knob_description(name: &str) -> &'static str {
         "globalIlluminationQuality" => "Bounce-lighting fidelity across interiors and streets. High GPU cost in dense urban scenes.",
         "ambientLightingQuality" => "Ambient sky and bounce fill quality across world geometry.",
         "reflectionQuality" => "Reflection resolution and update fidelity on glass, water, and vehicles.",
-        "taa" => "Built-in Temporal Anti-Aliasing and subpixel jitter. When DLSS or FSR is active, the upscaler handles temporal anti-aliasing.",
+        "taa" => "Built-in Temporal Anti-Aliasing and subpixel jitter. When DLSS or FSR is active, the upscaler handles temporal anti-aliasing and this is turned off (0) unless you pick a level here or set VICTORY_KEEP_GAME_TAA=1.",
         "textureQuality" => "Streaming mip bias and surface detail resolution. Directly impacts VRAM usage.",
         "volumetricsQuality" => "Volumetric fog, clouds, and atmospheric light shafts.",
         "treeQuality" => "Near-field foliage density, branches, and leaf geometry detail.",
@@ -2441,12 +2452,20 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                 for k in group {
                     let chosen = state.title_edits.iter().find(|(n, _)| *n == k.name).map_or(k.value, |e| e.1);
                     let edited = chosen != k.value;
+                    // While an external upscaler answers, the title's TAA is
+                    // held at 0 unless the user picks a level (`super::taa`):
+                    // the row shows that 0, not a live value read before the
+                    // change reached the title, so it does not read as the
+                    // title's default (larp #518).
+                    let staged = state.title_edits.iter().any(|(n, _)| *n == k.name);
+                    let forced_off = k.name == super::taa::TAA && editable && !staged && super::taa::bypassing();
+                    let shown = if forced_off { 0 } else { chosen };
                     let nice = knob_label(k.name);
                     let display = if nice.is_empty() { k.name } else { nice };
                     let choices: Vec<u32> = knob_choices(k).collect();
-                    let pos = choices.iter().position(|&v| v == chosen).unwrap_or(0);
-                    let short = knob_short_value(k.name, chosen);
-                    let mut next_pick = chosen;
+                    let pos = choices.iter().position(|&v| v == shown).unwrap_or(0);
+                    let short = knob_short_value(k.name, shown);
+                    let mut next_pick = shown;
 
                     let active = glass_row(
                         ui,
@@ -2454,8 +2473,14 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                         k.name,
                         display,
                         None,
-                        if edited { Some(("PENDING", ROSE_SOFT, ROSE_TEXT)) } else { None },
-                        edited || k.value != k.start,
+                        if edited {
+                            Some(("PENDING", ROSE_SOFT, ROSE_TEXT))
+                        } else if forced_off {
+                            Some(("UPSCALER", TEAL_SOFT, TEAL))
+                        } else {
+                            None
+                        },
+                        edited || k.value != k.start || forced_off,
                         |ui| {
                             let delta = vice_stepper(ui, &short, edited, editable);
                             if delta != 0 && !choices.is_empty() {
@@ -2464,14 +2489,22 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
                             }
                         },
                     );
-                    if next_pick != chosen {
+                    if next_pick != shown {
                         state.title_edits.retain(|(n, _)| *n != k.name);
-                        if next_pick != k.value {
+                        // A level picked over the bypass is the user's choice
+                        // even when it equals the live one: it must be sent so
+                        // it wins from then on.
+                        if next_pick != k.value || forced_off {
                             state.title_edits.push((k.name, next_pick));
                         }
                     }
                     if active {
-                        let extra = if edited {
+                        let extra = if forced_off {
+                            format!(
+                                " Forced off while an external upscaler answers (the title's own would be {}); VICTORY_KEEP_GAME_TAA=1 keeps it.",
+                                knob_value(k.name, k.value)
+                            )
+                        } else if edited {
                             format!(" Pending: {} (live: {}).", knob_value(k.name, chosen), knob_value(k.name, k.value))
                         } else {
                             format!(" Current: {}.", knob_value(k.name, k.value))
@@ -5581,6 +5614,9 @@ fn dev_tab(
                     kv(ui, "Shader cache", format!("{} hits · {} misses", stats.shader_cache.0, stats.shader_cache.1), DIM);
                     let q = stats.texture_queue;
                     kv(ui, "Tex queue", format!("{} due · {} wait · {} partial", q[1], q[2], q[3]), if q[2] > 0 { AMBER } else { DIM });
+                    if let Some(io) = stats.file_io {
+                        kv(ui, "I/O", format!("{:.1} active · {} queued · {:.0} MB/s", io.active, io.queued, io.mb_per_s), DIM);
+                    }
                     if !stats.cores_pct.is_empty() {
                         ui.add_space(2.0);
                         kv(ui, "CPU load", format!("{:.0}%", stats.cpu_pct), share_color(f64::from(stats.cpu_pct), 80.0, 95.0));
@@ -6325,7 +6361,21 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             let changes = if !state.title_edits.is_empty() {
                                 std::mem::take(&mut state.title_edits)
                             } else {
-                                settings.as_ref().map(|s| s.knobs.iter().map(|k| (k.name, k.value)).collect()).unwrap_or_default()
+                                // "Apply Live" with nothing staged sends what
+                                // the title holds. The forced TAA 0 is the
+                                // layer's, not the user's choice, so it is
+                                // left out: a level sent from here would win
+                                // over the bypass from then on.
+                                settings
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.knobs
+                                            .iter()
+                                            .filter(|k| !(k.name == super::taa::TAA && super::taa::bypassing()))
+                                            .map(|k| (k.name, k.value))
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
                             };
                             super::feed::request_title_settings(changes);
                             super::feed::force_title_settings();
@@ -6629,6 +6679,7 @@ pub(crate) mod tests {
             commit_used: 52 << 30,
             commit_total: 80 << 30,
             translators: Some(Translators { calls: 61_000.0, ms: 14.2, lists: 23.0, abandoned: 0.1, late_lists: 0.4, late_ms: 1.3, latest_ms: 2.8 }),
+            file_io: Some(FileIo { active: 11.6, queued: 40, mb_per_s: 850.0 }),
             texture_queue: [4096, 12, 0, 3, 2],
             texture_uploads: (182_000, 31 << 30),
             pipelines_making: 2,

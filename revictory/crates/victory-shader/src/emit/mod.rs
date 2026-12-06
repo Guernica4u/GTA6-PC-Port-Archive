@@ -130,6 +130,7 @@ mod water_tile_append;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+pub mod postfx;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -191,6 +192,25 @@ pub fn loop_limit() -> u32 {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Dark screen edges (`VICTORY_DARK_EDGES`): the title's own look is kept
+/// unless the variable is `0`, `off`, `false` or `no`; then the PostFX
+/// composite's screen gradient and the local-exposure grid's copy of it are
+/// made multiplies by 1.0 before the program is lowered ([`postfx`]). Part of
+/// the translation: the shader cache keys on it.
+pub fn dark_edges_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !switch_off(std::env::var("VICTORY_DARK_EDGES").ok().as_deref()))
+}
+
+/// Whether a switch's value turns its feature off: `0`, `off`, `false` or
+/// `no`, case and outer spaces ignored. Pure, for testing.
+fn switch_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -585,6 +605,10 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && lower::nvidia_mode() && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    // Dark screen edges (`VICTORY_DARK_EDGES=0`): the composite's screen
+    // gradient and the local-exposure grid's copy of it are made multiplies
+    // by 1.0, before the program is lowered.
+    postfx::apply(&mut native, container, !dark_edges_on());
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

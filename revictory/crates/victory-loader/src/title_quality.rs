@@ -127,6 +127,16 @@ pub fn asked() -> Option<Vec<Store>> {
     }
 }
 
+/// The `taa` level `VICTORY_TITLE_QUALITY` asks for, if it asks for one: the
+/// user's explicit choice of the title's TAA, over which the automatic bypass
+/// while an external upscaler answers does not write
+/// (`victory_gpu::overlay::taa`, gamingwithhomie/larp #518).
+pub fn asked_taa() -> Option<u32> {
+    let stores = asked()?;
+    let offset = KNOBS.iter().find(|k| k.name == "taa")?.offset;
+    stores.iter().find(|s| s.offset == offset).map(|s| s.value)
+}
+
 /// Where the pieces are.
 pub struct Layout {
     /// The getter's thunk (`jmp rel32` to the getter) and its bytes.
