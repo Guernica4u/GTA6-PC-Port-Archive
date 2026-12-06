@@ -1118,6 +1118,9 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                // Dropping retired objects is background work too: on a
+                // hybrid host this thread runs on the lesser cores.
+                larp_core::placement::pin_current_thread_to_lesser_cores();
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -4125,25 +4128,6 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// in the air.
 type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
 
-/// A submission's [`Closed`] ranges, from its lists' notes, each once.
-fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
-    let mut out: Vec<Closed> = Vec::new();
-    for list in runs {
-        for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
-                    if !ranges.contains(&range) {
-                        ranges.push(range);
-                    }
-                }
-                None => out.push((copy.clone(), vec![range], from.clone())),
-            }
-        }
-    }
-    out
-}
-
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
 fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
@@ -4422,13 +4406,40 @@ impl Touch {
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
-    fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+    ///
+    /// Also collects, in this same pass over the lists (one `deferred` lock
+    /// and one `card_declared`/`card_closed` lock per list, as here),
+    /// what the caller used to rebuild after the lists were sent
+    /// (the declared and closed ranges and the read-back `backs` and
+    /// bottom-of-pipe `writes` of [`Sent`]): the lists are closed and
+    /// nothing between here and the send records into them, so the notes
+    /// read here are the ones read there. The writes carry their group
+    /// (`groups_of` per list) instead of the fence mark behind the group,
+    /// which the send has not made yet; the caller maps it there.
+    #[allow(clippy::type_complexity)]
+    fn of(
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        groups_of: &[usize],
+        from: u64,
+    ) -> (
+        Touch,
+        Vec<Declared>,
+        Vec<Closed>,
+        Vec<(usize, usize)>,
+        Vec<(usize, crate::queue::Written, usize, usize)>,
+    ) {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
+        let mut back: Vec<Declared> = Vec::new();
+        let mut closed: Vec<Closed> = Vec::new();
+        let mut backs: Vec<(usize, usize)> = Vec::new();
+        let mut grouped_writes: Vec<(usize, crate::queue::Written, usize, usize)> = Vec::new();
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
-        for list in runs {
+        for (i, list) in runs.iter().enumerate() {
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -4440,7 +4451,17 @@ impl Touch {
                             add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
                         }
                         Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                            // As [`declared_writes`] collected it after the send.
+                            let range = (*address, *address + *len);
+                            match back.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                                Some((_, ranges)) => {
+                                    if !ranges.contains(&range) {
+                                        ranges.push(range);
+                                    }
+                                }
+                                None => back.push((shadow.clone(), vec![range])),
+                            }
                         }
                         _ => {}
                     }
@@ -4448,13 +4469,43 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                if let Some(&group) = groups_of.get(i) {
+                    for &(at, what, bytes) in &deferred.writes {
+                        grouped_writes.push((at, what, bytes, group));
+                    }
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                let range = (*address, *address + *len);
+                match back.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                    Some((_, ranges)) => {
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
+                        }
+                    }
+                    None => back.push((shadow.clone(), vec![range])),
+                }
             }
             for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                // As the closed ranges were collected after the send.
+                let range = (*address, *address + *len);
+                match closed.iter_mut().find(|(c, _, f)| Arc::ptr_eq(c, shadow) && Arc::ptr_eq(f, from)) {
+                    Some((_, ranges, _)) => {
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
+                        }
+                    }
+                    None => closed.push((shadow.clone(), vec![range], from.clone())),
+                }
             }
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
@@ -4471,7 +4522,7 @@ impl Touch {
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
             *ranges = crate::shadow::joined(std::mem::take(ranges));
         }
-        t
+        (t, back, closed, backs, grouped_writes)
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -9848,7 +9899,18 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        // With the touch: the declared/closed ranges and the read-back and
+        // bottom-of-pipe ranges [`Sent`] carries, collected in the same
+        // pass ([`Touch::of`]) instead of rebuilt from the lists after the
+        // send below (a `deferred`/`card_declared`/`card_closed` lock and a
+        // scan of `copies` per list, and a temporary per list, saved).
+        let (touch, back, closed, backs, grouped_writes) = if late {
+            let (t, back, closed, backs, grouped) =
+                Touch::of(runs, card.as_ref(), &noted, &groups_of, submitted[queue]);
+            (Some(Box::new(t)), back, closed, backs, grouped)
+        } else {
+            (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -9881,30 +9943,11 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
-            let back = declared_writes(runs);
-            let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
+            // `back`, `closed` and `backs` came with the touch above; each
+            // write counts from the signal behind its list's group.
+            let writes: Vec<(usize, crate::queue::Written, usize, u64)> = grouped_writes
+                .into_iter()
+                .map(|(at, what, bytes, group)| (at, what, bytes, marks.get(group).copied().unwrap_or(fence)))
                 .collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
