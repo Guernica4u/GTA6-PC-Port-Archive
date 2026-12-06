@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::pipeline::start_hold;
+
 pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -82,6 +84,9 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// `VICTORY_START_HOLD_MS`: the title's first presents show the compile
+    /// banner while host pipelines are still being made ([`start_hold`]).
+    pub(super) hold: start_hold::Hold,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -856,6 +861,50 @@ impl Host {
                 }
             }
         }
+        // `VICTORY_START_HOLD_MS`: the title's first presents show the compile
+        // banner while host pipelines are still being made, instead of a frame
+        // whose draws dropped for want of them. The title itself runs on (a
+        // held present returns at once: no worker thread is blocked and no
+        // lock a worker needs is held), so its pipeline workers drain the
+        // queue; the hold lasts until the queue is empty or the switch's cap
+        // passed since the title's first present.
+        #[cfg(feature = "diagnostics")]
+        let (save, read_now) = crate::capture::present_plan(frame);
+        #[cfg(not(feature = "diagnostics"))]
+        let read_now = false;
+        let mut veto = None;
+        if p.panel.broken() {
+            veto = Some(start_hold::Reason::NoPainter);
+        } else if !crate::overlay::pipeline_banner_enabled() {
+            veto = Some(start_hold::Reason::NoBanner);
+        } else if p.framegen.is_some() || p.dlss_fg.is_some() {
+            veto = Some(start_hold::Reason::FrameGeneration);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            if save {
+                veto = Some(start_hold::Reason::Capture);
+            }
+            if crate::replay::record::on() {
+                veto = Some(start_hold::Reason::Recording);
+            }
+        }
+        match p
+            .hold
+            .step(std::time::Instant::now(), crate::pipeline::startup_work(), veto)
+        {
+            start_hold::Step::Hold(line) => {
+                if let Some(line) = line {
+                    tracing::info!("{line}");
+                }
+                return self.present_hold_frame(p, texture, state_u32, planes, frame);
+            }
+            start_hold::Step::Pass(line) => {
+                if let Some(line) = line {
+                    tracing::info!("{line}");
+                }
+            }
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -866,10 +915,6 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            #[cfg(feature = "diagnostics")]
-            let (save, read_now) = crate::capture::present_plan(frame);
-            #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -1254,6 +1299,134 @@ impl Host {
         }
     }
 
+    /// Shows the compile banner frame instead of the title's (the start hold,
+    /// `VICTORY_START_HOLD_MS`): the swap chain's back buffer cleared to black
+    /// with the overlay's banner drawn over it. The title's texture (and the
+    /// overlay plane, if any) is only transitioned through the copy source's
+    /// state and back, so the state its lists expect is kept, but nothing of it
+    /// is copied. The frame is presented whole (one list, executed, then
+    /// `Present`), never left half-presented.
+    fn present_hold_frame(
+        &self,
+        p: &mut Presenter,
+        texture: &ID3D12Resource,
+        state: u32,
+        planes: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT, DXGI_FORMAT)>,
+        frame: u64,
+    ) -> Option<bool> {
+        let state = D3D12_RESOURCE_STATES(state as i32);
+        // SAFETY: our swap chain, list, and live source texture(s).
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return None;
+            };
+            // The same list a present of the title's picture would use (sent
+            // ahead or waited for), so the following presents keep their order.
+            let slot = if late_free_present() {
+                let finished = FINISHED.load(Ordering::Acquire);
+                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    let list = self.new_list().ok()?;
+                    list.close();
+                    p.ahead.push((list, 0));
+                    Some(p.ahead.len() - 1)
+                })
+            } else {
+                None
+            };
+            let copy = match slot {
+                Some(i) => &p.ahead[i].0,
+                None => &p.copy,
+            };
+            copy.reset();
+            // Kept until the list is done, as the copy of the picture would
+            // keep them: the title may let go of them right after `Present`
+            // returns.
+            copy.keep(texture);
+            if let Some((over, _, _, _)) = planes {
+                copy.keep(over);
+            }
+            let list = &copy.list;
+            // What the frame's copy would have done to the title's textures
+            // (only if they are not in the copy source's state already), and
+            // the buffer's own way to the banner's black.
+            let mut pre = Vec::with_capacity(3);
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
+            if let Some((over, over_state, _, _)) = planes
+                && over_state != D3D12_RESOURCE_STATE_COPY_SOURCE
+            {
+                pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            }
+            pre.push(transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            ));
+            list.ResourceBarrier(&pre);
+            // A flip model's back buffer is undefined after `Present`: black
+            // under the banner every hold, even when only its fade is left.
+            list.ClearRenderTargetView(
+                self.rtv(Some(&back), None),
+                &[0.0, 0.0, 0.0, 1.0],
+                None,
+            );
+            list.ResourceBarrier(&[transition(
+                &back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            let panel_slot = slot.map_or(0, |i| i + 1);
+            // The overlay records its own barriers from and back to the copy
+            // destination state; nothing of the title's is named here.
+            p.panel.draw(self, panel_slot, copy, &back, (p.width, p.height), p.format);
+            let mut post = Vec::with_capacity(3);
+            post.push(transition(
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            ));
+            if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                post.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+            }
+            if let Some((over, over_state, _, _)) = planes
+                && over_state != D3D12_RESOURCE_STATE_COPY_SOURCE
+            {
+                post.push(transition(over, D3D12_RESOURCE_STATE_COPY_SOURCE, over_state));
+            }
+            list.ResourceBarrier(&post);
+            copy.close();
+            match slot {
+                Some(i) => p.ahead[i].1 = self.execute_own(copy),
+                None => self.execute(&[copy]),
+            }
+            let mut showing = crate::timeline::span("the host's Present");
+            let present_began = std::time::Instant::now();
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let mut status = p.swap_chain.Present(0, present_flags);
+            if p.allow_tearing && status == DXGI_ERROR_INVALID_CALL {
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+            PRESENT_US.fetch_add(present_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            showing.next("the frame meter");
+            if status == windows::Win32::Foundation::S_OK {
+                p.panel.frame(p.meter.line_due());
+            }
+            let presented = p.meter.record_present(p.hwnd, status);
+            showing.end();
+            if !presented {
+                return None;
+            }
+            let _ = frame;
+            Some(false)
+        }
+    }
+
     pub(super) fn presenter(
         &self,
         width: u32,
@@ -1346,6 +1519,12 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                // The switch is read with the swap chain, and its cap counts
+                // from the title's first present (this one).
+                hold: start_hold::Hold::new(
+                    std::time::Instant::now(),
+                    start_hold::cap_from(std::env::var("VICTORY_START_HOLD_MS").ok().as_deref()),
+                ),
             })
         }
     }

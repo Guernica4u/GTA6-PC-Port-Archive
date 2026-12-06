@@ -607,6 +607,15 @@ pub(crate) fn compile_progress() -> (u64, u64, u64) {
     make::progress()
 }
 
+/// The host pipelines still to make right now, for the start hold
+/// (`VICTORY_START_HOLD_MS`, [`start_hold`]): those queued for a worker, and
+/// those being made on the title's own thread (which the queue does not
+/// count).
+#[cfg(windows)]
+pub(crate) fn startup_work() -> u64 {
+    make::startup_work()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -918,6 +927,8 @@ mod library;
 mod make;
 #[cfg(windows)]
 pub(crate) mod samplers;
+#[cfg(windows)]
+pub(crate) mod start_hold;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

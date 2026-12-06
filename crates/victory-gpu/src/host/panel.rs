@@ -406,6 +406,12 @@ impl Panel {
         }
     }
 
+    /// Whether the overlay's painter could not be made (or draw): nothing of
+    /// ours can be drawn this run.
+    pub(super) fn broken(&self) -> bool {
+        self.failed
+    }
+
     /// Whether anything of the overlay is to be drawn this frame (nothing
     /// shown, the last meshes go).
     pub(super) fn showing(&mut self) -> bool {

@@ -138,6 +138,13 @@ no book yet (no `-Fast`/`-Cbv` run before) nothing is asked. `-NoAutoWarm` plays
 `-Warm`/`-WarmAll`/`-Shaders` never recurse into it, and `VICTORY_BENCH` runs leave warming to
 the benchmark.
 
+What auto-warm could not put in the driver's cache is left to the in-engine hold:
+`VICTORY_START_HOLD_MS` (milliseconds; 0, the default, is off) shows the compile banner over
+black for the title's first presents while host pipelines are still being made, instead of
+frames whose draws were dropped for want of them. The title itself runs on (nothing waits), so
+its pipeline workers drain the queue; the hold ends as soon as the queue is empty or the time
+is up. It logs when it starts, once a second while it lasts, and when it ends (with the reason).
+
 **Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
 screen recorders) before playing, and ensure no previous `victory.exe` instance is still
 running.

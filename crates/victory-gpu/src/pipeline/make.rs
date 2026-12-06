@@ -604,16 +604,44 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 static TOTAL_QUEUED: AtomicU64 = AtomicU64::new(0);
 /// Monotonic count of background pipeline compiles completed (succeeded, skipped, or lost).
 static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
+/// Pipelines being made on the thread that asked for them instead of on a
+/// worker ([`now`], and [`start`] when no worker could be started): work the
+/// queue's [`WAITING`] does not count. For the start hold.
+static MAKING_ON_CALLER: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline made on the calling (title) thread, counted while it is made.
+struct OnCaller;
+
+impl OnCaller {
+    fn new() -> OnCaller {
+        MAKING_ON_CALLER.fetch_add(1, Ordering::Relaxed);
+        OnCaller
+    }
+}
+
+impl Drop for OnCaller {
+    fn drop(&mut self) {
+        MAKING_ON_CALLER.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Host pipelines still to make, whether a worker has them or the thread that
+/// asked for them is making them (for the start hold).
+pub(crate) fn startup_work() -> u64 {
+    waiting() + MAKING_ON_CALLER.load(Ordering::Relaxed)
+}
+
 /// Live background compile progress counters: `(waiting, total_queued, total_done)`.
+/// `waiting` counts the pipelines made on the thread that asked for them too,
+/// so the compile banner is shown while one is made as well.
 pub(crate) fn progress() -> (u64, u64, u64) {
     (
-        WAITING.load(Ordering::Relaxed),
+        startup_work(),
         TOTAL_QUEUED.load(Ordering::Relaxed),
         TOTAL_DONE.load(Ordering::Relaxed),
     )
@@ -672,6 +700,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.used.store(true, Ordering::Release);
+    // Counted while it lasts: the start hold may see this thread at a present
+    // and must know a pipeline is being made here, not only in the queue.
+    let _on_caller = OnCaller::new();
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -1107,6 +1138,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
             super::library::note_used(&p.key);
         }
         if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
+            // No worker: the asking (title) thread makes it, counted so the
+            // start hold sees it as work left.
+            let _on_caller = OnCaller::new();
             p.make();
         }
         return;
@@ -1446,6 +1480,28 @@ mod tests {
         p.make();
         assert!(matches!(p.made.get(), Some(None)));
         assert!(SKIPPED_BAD.load(Ordering::Relaxed) > before);
+    }
+
+    /// A pipeline made on the asking (title) thread is counted while it is
+    /// made, so the start hold sees it as work left even though the workers'
+    /// queue does not count it.
+    #[test]
+    fn a_pipeline_made_on_the_asking_thread_is_counted() {
+        assert_eq!(
+            startup_work(),
+            waiting() + MAKING_ON_CALLER.load(Ordering::Relaxed)
+        );
+        let before = MAKING_ON_CALLER.load(Ordering::Relaxed);
+        let on_caller = OnCaller::new();
+        assert!(MAKING_ON_CALLER.load(Ordering::Relaxed) > before);
+        assert!(startup_work() > before);
+        assert_eq!(
+            startup_work(),
+            waiting() + MAKING_ON_CALLER.load(Ordering::Relaxed)
+        );
+        drop(on_caller);
+        // Back where it was (no other test makes pipelines on a title thread).
+        assert!(MAKING_ON_CALLER.load(Ordering::Relaxed) < before + 1);
     }
 
     #[test]
