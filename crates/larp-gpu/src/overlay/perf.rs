@@ -14,6 +14,7 @@
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
+//! Once a second, those figures are also a line of the run log (`LARP_PERF_LOG=0` stops it).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -227,6 +228,44 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// The last time the panel's figures were written to the run log
+        /// ([`Sampler::log_sample`]).
+        logged: Instant,
+    }
+
+    /// Whether the panel writes its figures to the run log once a second
+    /// while it shows: `LARP_PERF_LOG`, on unless `0` or `off`; read once.
+    fn logs() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::perf_flags::env_bool(&ON, "LARP_PERF_LOG", "performance panel in the run log")
+    }
+
+    /// The last second's frames ([`RATE_OVER_MS`]) of `times`, newest
+    /// last: their count and their times' sum, in ms.
+    fn last_second(times: &VecDeque<f32>) -> (u32, f32) {
+        let (mut n, mut sum) = (0u32, 0.0f32);
+        for &ms in times.iter().rev() {
+            if sum >= RATE_OVER_MS {
+                break;
+            }
+            (n, sum) = (n + 1, sum + ms);
+        }
+        (n, sum)
+    }
+
+    /// The last minute's frames as the panel gives them, in ms: the mean
+    /// time of the slowest hundredth and of the slowest thousandth (at
+    /// least one frame each), from [`LOWS_LEAST`] frames on; and the
+    /// longest (0 with none).
+    fn lows(minute: &VecDeque<f32>) -> (Option<[f32; 2]>, f32) {
+        let mut slowest: Vec<f32> = minute.iter().copied().collect();
+        slowest.sort_by(|a, b| b.total_cmp(a));
+        let low = |share: f32| {
+            let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+            slowest[..k].iter().sum::<f32>() / k as f32
+        };
+        let lows = (slowest.len() >= LOWS_LEAST).then(|| [low(0.01), low(0.001)]);
+        (lows, slowest.first().copied().unwrap_or(0.0))
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -264,6 +303,7 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                logged: now,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -287,6 +327,10 @@ mod sampler {
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        if logs() && now.duration_since(s.logged) >= Duration::from_secs(1) {
+            s.logged = now;
+            s.log_sample();
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
@@ -411,17 +455,72 @@ mod sampler {
     }
 
     impl Sampler {
+        /// The panel's figures as one line of the run log, so that runs
+        /// compare from the log alone. The names are stable: a pool by its
+        /// name in the code, not its translated one.
+        fn log_sample(&self) {
+            let (n, sum) = last_second(&self.times);
+            if n == 0 || sum <= 0.0 {
+                return;
+            }
+            let fps_base = n as f32 * 1000.0 / sum;
+            let frame_ms = sum / n as f32;
+            // What the swap chain was given (frame generation's frames with
+            // the title's).
+            let fps_presented = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64(),
+                _ => f64::from(fps_base),
+            };
+            let (low_ms, longest_ms) = lows(&self.minute);
+            let [fps_1pct_low, fps_01pct_low] = low_ms.map_or([0.0; 2], |l| l.map(|ms| 1000.0 / ms.max(0.001)));
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let gpu_metrics_ready = !busy.is_nan();
+            let figure = |v: f32| if v.is_nan() { 0.0 } else { v };
+            // The Commit row's figure (`crate::host::private_bytes`): the
+            // resident one walks the working set, on the frame's path here.
+            let ram_private_gb = gb(crate::host::private_bytes());
+            let mut vram = [0.0; 5];
+            let mut vram_pools = String::new();
+            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            if let Some(g) = groups {
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                vram = [gb(g[0][1]), gb(target), gb(g[0][0]), gb(g[1][1]), gb(g[1][0])];
+                vram_pools = crate::hostmem::now()
+                    .largest(Place::Card)
+                    .into_iter()
+                    .map(|(pool, bytes)| format!("{pool:?}={:.2}GB", gb(bytes)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+            let [vram_used_gb, vram_target_gb, vram_budget_gb, vram_shared_used_gb, vram_shared_budget_gb] = vram;
+            tracing::info!(
+                fps_base,
+                fps_presented,
+                frame_ms,
+                fps_1pct_low,
+                fps_01pct_low,
+                lows_ready = low_ms.is_some(),
+                longest_ms,
+                gpu_metrics_ready,
+                gpu_busy_pct = figure(busy),
+                copied_mb_per_frame = figure(copied),
+                ram_private_gb,
+                vram_metrics_ready = groups.is_some(),
+                vram_used_gb,
+                vram_target_gb,
+                vram_budget_gb,
+                vram_shared_used_gb,
+                vram_shared_budget_gb,
+                vram_pools = %vram_pools,
+                "performance panel sample"
+            );
+        }
+
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
-                }
-                (n, sum) = (n + 1, sum + ms);
-            }
+            let (n, sum) = last_second(&self.times);
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
@@ -475,16 +574,10 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+            if let (Some([hundredth, thousandth]), longest) = lows(&self.minute) {
+                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(hundredth), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(thousandth), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
@@ -542,6 +635,31 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The rate is of the frames that fill the last second, the newest.
+        #[test]
+        fn last_second_counts_the_newest_frames() {
+            assert_eq!(last_second(&VecDeque::new()), (0, 0.0));
+            let times: VecDeque<f32> = [50.0].into_iter().chain([10.0; 200]).collect();
+            assert_eq!(last_second(&times), (100, 1000.0));
+        }
+
+        /// The lows are the mean of the slowest frames, from `LOWS_LEAST`
+        /// frames on; the longest is there before.
+        #[test]
+        fn lows_of_the_slowest_frames() {
+            let few: VecDeque<f32> = [30.0, 10.0, 50.0].into_iter().collect();
+            assert_eq!(lows(&few), (None, 50.0));
+            assert_eq!(lows(&VecDeque::new()), (None, 0.0));
+            // 150 frames: the hundredth is 2 frames, the thousandth 1.
+            let minute: VecDeque<f32> = [30.0, 50.0].into_iter().chain([10.0; 148]).collect();
+            assert_eq!(lows(&minute), (Some([40.0, 50.0]), 50.0));
         }
     }
 }
