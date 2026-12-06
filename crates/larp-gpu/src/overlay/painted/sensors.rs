@@ -134,15 +134,17 @@ fn nvml() -> Option<&'static Nvml> {
             if init() != 0 {
                 return None;
             }
-            // The card the host draws on, by its name (the first, with only one NVIDIA card or no
-            // match).
+            // The card the host draws on, by its name; none where it is not one of NVIDIA's (the
+            // figures of another card beside the drawing card's name would mislead), save with a
+            // driver that cannot tell the names, where the drawing card being NVIDIA's is enough.
             let wanted = crate::host::host()
                 .and_then(|h| h.adapter_name())
                 .map(|(n, _)| n.to_ascii_lowercase());
             let mut cards = 0u32;
             let mut at = 0u32;
             let mut best = 0usize;
-            if let (Some(count), Some(name), Some(wanted)) = (count, name, wanted) {
+            let mut matched = false;
+            if let (Some(count), Some(name), Some(wanted)) = (count, name, wanted.as_ref()) {
                 if count(&mut cards) == 0 {
                     for i in 0..cards.min(16) {
                         let mut d = 0usize;
@@ -154,17 +156,24 @@ fn nvml() -> Option<&'static Nvml> {
                             let found = String::from_utf8_lossy(&text[..end]).to_ascii_lowercase();
                             // The same name; or, failing that, the longest of the names that
                             // `wanted` holds ("RTX 4070" is in "RTX 4070 Ti": not the card).
-                            if found == wanted {
+                            if found == *wanted {
                                 at = i;
+                                matched = true;
                                 break;
                             }
                             if !found.is_empty() && wanted.contains(&found) && found.len() > best {
                                 best = found.len();
                                 at = i;
+                                matched = true;
                             }
                         }
                     }
                 }
+            }
+            let unnamed = (count.is_none() || name.is_none())
+                && wanted.as_ref().is_some_and(|w| w.contains("nvidia"));
+            if !matched && !unnamed {
+                return None;
             }
             let mut device = 0usize;
             (handle(at, &mut device) == 0).then_some(Nvml {
