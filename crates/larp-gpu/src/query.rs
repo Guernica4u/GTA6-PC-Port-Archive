@@ -409,6 +409,8 @@ fn chunk() -> Option<Chunk> {
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    // Its answers come from the list's run: the list runs.
+    list.must_run();
     count(C_BEGINS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -450,6 +452,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
+    list.must_run();
     count(C_ENDS + type_place(kind), 1);
     if kind != OCCLUSION {
         return;
@@ -537,6 +540,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     if open.is_empty() {
         return;
     }
+    list.must_run();
     let mut q = list.queries().state();
     for o in &open {
         q.hold(&o.answers);
