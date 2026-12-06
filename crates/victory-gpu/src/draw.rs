@@ -3757,6 +3757,11 @@ impl State {
         } else {
             (per_frame, span)
         };
+        // `VICTORY_SLOT_PASS_MS=n`: at most n ms a pass, backlog or not. While
+        // the world streams in, passes of 60-136 ms on a thread that records
+        // the frame were the 80-130 ms hitches (4,096 slots due, 18,000 looks
+        // of 48 KiB in one); what is left waits for the next frames.
+        let span = slot_pass_span(span, slot_pass_ms());
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -6600,4 +6605,43 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// A pass's time `span`, held to `ms` milliseconds if a cap is set
+/// ([`slot_pass_ms`]).
+fn slot_pass_span(span: std::time::Duration, ms: Option<u64>) -> std::time::Duration {
+    match ms {
+        Some(ms) => span.min(std::time::Duration::from_millis(ms)),
+        None => span,
+    }
+}
+
+/// `VICTORY_SLOT_PASS_MS`: the most milliseconds one pass over the textures
+/// picked by index may take (unset: 250, three times that in a backlog).
+fn slot_pass_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SLOT_PASS_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&ms| ms > 0)
+    })
+}
+
+#[cfg(test)]
+mod slot_pass_tests {
+    use super::slot_pass_span;
+    use std::time::Duration;
+
+    /// The cap holds a pass to it, backlog or not, and never lengthens one;
+    /// without it the budget is what it was.
+    #[test]
+    fn slot_pass_cap_only_shortens() {
+        let (normal, backlog) = (Duration::from_millis(250), Duration::from_millis(750));
+        assert_eq!(slot_pass_span(normal, None), normal);
+        assert_eq!(slot_pass_span(backlog, None), backlog);
+        assert_eq!(slot_pass_span(normal, Some(12)), Duration::from_millis(12));
+        assert_eq!(slot_pass_span(backlog, Some(12)), Duration::from_millis(12));
+        assert_eq!(slot_pass_span(normal, Some(1000)), normal);
+    }
 }
