@@ -1,7 +1,8 @@
 //! The engine's own keyboard+mouse device, attached to the input mapper
 //! (build 1.0.2.1, RVAs
 //! from the preferred base `0x140000000`). Off by default:
-//! `LARP_NATIVE_KBM=1`. Also the per-frame "tick" in the mapper's update.
+//! `LARP_NATIVE_KBM=1`. Also the per-frame "tick" in the mapper's update that
+//! `crate::promptprobe` (`LARP_PROMPT_PROBE=1`) uses.
 //!
 //! Read from the 1.0.2.1 binary for this module:
 //! - The device (static object `0x9ab1bc0`, vtable `0x65f2100`, made on first
@@ -262,6 +263,14 @@ pub(crate) fn keyboard_mouse_in_use() -> bool {
     }
     let kbm = KBM_INDEX.load(Ordering::Relaxed);
     kbm != 0xff && read_u32(LAST_INPUT_FRAME) & 0xff == kbm
+}
+
+/// The real keyboard holds this key now (the half in use of the device's
+/// key table, what the device's update compares): `crate::keyautotest`'s
+/// trigger and its check that nobody types during a test.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn real_key_down(vk: u8) -> bool {
+    base() != 0 && read_u8(KEY_TABLE + (read_u32(KEY_HALF) & 1) as usize * 0x100 + usize::from(vk)) != 0
 }
 
 /// The mapper's updates so far (the tick's count).
@@ -558,6 +567,19 @@ unsafe extern "C" fn tick_hook() {
     if crate::playerstate::active() {
         crate::playerstate::tick();
     }
+    // The probes and the key autotest (`diagnostics` builds only).
+    #[cfg(feature = "diagnostics")]
+    {
+        if crate::promptprobe::active() {
+            crate::promptprobe::tick();
+        }
+        if crate::actionprobe::active() {
+            crate::actionprobe::tick();
+        }
+        if crate::keyautotest::requested() {
+            crate::keyautotest::tick();
+        }
+    }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
     if crate::menumappings::recompile_pending() {
         // `keymap::apply`: compiled before the title's update, the mapper's
@@ -578,7 +600,7 @@ unsafe extern "C" fn tick_hook() {
     unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
 }
 
-/// Places the tick once.
+/// Places the tick once (for this module and `crate::promptprobe`).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
@@ -1551,6 +1573,13 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
         let original = ORIGINAL_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
         unsafe { std::mem::transmute::<usize, UpdateFn>(original)(device, arg) };
+        #[cfg(feature = "diagnostics")]
+        if crate::keyautotest::requested() && ATTACHED.load(Ordering::Relaxed) && device == base() + KBM_DEVICE {
+            // SAFETY: the title's key sender (bytes compared at install).
+            let key_event = unsafe { std::mem::transmute::<usize, KeyEventFn>(base() + KEY_EVENT) };
+            // SAFETY: the title's sender with its device, in the device's update.
+            crate::keyautotest::device_update(&|param, down| unsafe { key_event(device, param, u32::from(down)) });
+        }
         return;
     }
     UPDATE_OURS.store(true, Ordering::Relaxed);
@@ -1578,6 +1607,12 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
             // SAFETY: the title's sender with its device.
             unsafe { key_event(device, key as u32, u32::from(now != 0)) };
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::keyautotest::requested() {
+        // The autotest's keys, by the same sender as the loop above.
+        // SAFETY: the title's sender with its device.
+        crate::keyautotest::device_update(&|param, down| unsafe { key_event(device, param, u32::from(down)) });
     }
     // The mouse.
     let mouse = menucursor::mouse_now();

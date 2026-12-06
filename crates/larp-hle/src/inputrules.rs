@@ -89,6 +89,12 @@ pub(crate) fn count() -> usize {
     TABLE.len()
 }
 
+/// The context has `action` as its own.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn owns(context_hash: u32, action: u32) -> bool {
+    context(context_hash).is_some_and(|c| c.actions.contains(&action))
+}
+
 const GROUP_GAME_MENU: u32 = joaat("GameMenu");
 const GROUP_MAIN: u32 = joaat("MAIN");
 const GROUP_GAME_MODE: u32 = joaat("GameMode");

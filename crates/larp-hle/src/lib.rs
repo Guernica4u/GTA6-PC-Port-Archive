@@ -28,12 +28,16 @@ macro_rules! assert_layout {
     }};
 }
 
+#[cfg(feature = "diagnostics")]
+pub mod actionprobe;
 pub mod contextprobe;
 pub mod firstperson;
 mod host;
 pub mod input_gates;
 mod inputnames;
 pub mod inputrules;
+#[cfg(feature = "diagnostics")]
+pub mod keyautotest;
 pub mod keymap;
 pub mod keymapscreen;
 pub mod lastinput;
@@ -52,9 +56,15 @@ pub mod menupointer;
 pub mod nativekbm;
 pub mod playerstate;
 pub mod prompticons;
+#[cfg(feature = "diagnostics")]
+pub mod promptprobe;
 pub mod promptroute;
+#[cfg(feature = "diagnostics")]
+pub mod rowprobe;
 pub mod settings;
 pub mod uicursorprobe;
+#[cfg(feature = "diagnostics")]
+pub mod uitrace;
 pub mod vehicle;
 
 pub use host::HostPolicy;

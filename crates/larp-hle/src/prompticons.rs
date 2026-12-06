@@ -1444,6 +1444,9 @@ fn check_route(action: u32, param: u32) {
     }
     drop(st);
     let name = action_by_hash(action).map_or_else(|| format!("{action:#010x}"), str::to_owned);
+    #[cfg(feature = "diagnostics")]
+    let text = crate::promptprobe::text_of(action).unwrap_or_default();
+    #[cfg(not(feature = "diagnostics"))]
     let text = String::new();
     let contexts = crate::contextprobe::active_contexts().map_or_else(
         || "not read".to_owned(),
@@ -1467,8 +1470,8 @@ fn check_route(action: u32, param: u32) {
 }
 
 /// The (action, key) pairs drawn in prompts in the last `max_age_us`
-/// (the key autotest of the diagnostics change, group `avisos`).
-#[allow(dead_code)]
+/// (`crate::keyautotest`, group `avisos`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn recent_prompt_keys(max_age_us: u64) -> Vec<(u32, u32)> {
     let now = now_us();
     let st = ROUTE.lock().unwrap_or_else(|e| e.into_inner());

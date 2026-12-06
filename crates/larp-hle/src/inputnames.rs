@@ -969,6 +969,9 @@ static BY_HASH: LazyLock<HashMap<u32, &'static str>> = LazyLock::new(|| {
         .flat_map(|&(_, lower, case, name)| [(lower, name), (case, name)])
         .collect()
 });
+#[cfg(feature = "diagnostics")]
+static BY_INDEX: LazyLock<HashMap<u16, &'static str>> =
+    LazyLock::new(|| ACTIONS.iter().map(|&(i, _, _, name)| (i, name)).collect());
 static PARAM_NAMES: LazyLock<HashMap<u32, &'static str>> =
     LazyLock::new(|| PARAMS.iter().copied().collect());
 
@@ -976,6 +979,12 @@ static PARAM_NAMES: LazyLock<HashMap<u32, &'static str>> =
 /// written) is `hash` (`None`: not among the resolved names).
 pub(crate) fn action_by_hash(hash: u32) -> Option<&'static str> {
     BY_HASH.get(&hash).copied()
+}
+
+/// The action at `index` of the title's action enum.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn action_by_index(index: u16) -> Option<&'static str> {
+    BY_INDEX.get(&index).copied()
 }
 
 /// The source parameter's name (`KEY_W`, `MOUSE_LEFT`, `PAD_RDOWN`...).

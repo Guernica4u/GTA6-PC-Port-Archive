@@ -294,6 +294,17 @@ pub fn run(
     // before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::promptroute::install(image.base()) };
+    // The prompt probe (`LARP_PROMPT_PROBE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only), before the prompt icons and the title run.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptprobe::install(image.base()) };
+    // The action probe (`LARP_ACTION_PROBE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only): per watched action, its value and
+    // bindings when they change, read in the mapper's tick.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::actionprobe::install(image.base()) };
     // The prompts show the key of their action with the keyboard in use
     // (`LARP_PROMPT_ICONS=native`; off by default; build 1.0.2.1 only), after
     // the native kbm, before the last input and the title run (the same
@@ -347,6 +358,19 @@ pub fn run(
     // experimental; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::keymapscreen::install(image.base()) };
+    // The key-mapping row probe (`LARP_KEYMAP_ROW_PROBE=1`, log only;
+    // `diagnostics` builds; build 1.0.2.1 only): the list's type -> prefab
+    // lookup `0x230eaa0` and the prefab registry `0x18e4f70`.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::rowprobe::install(image.base()) };
+    // The live UI tracer (`LARP_UI_TRACE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only): entry hooks on the menus' message
+    // dispatch, focus, scroll and script events, F11 records. After the
+    // modules that compare or detour the same functions.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::uitrace::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
