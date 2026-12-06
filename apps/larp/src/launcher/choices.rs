@@ -32,6 +32,10 @@ pub(super) struct Choices {
     /// An index of [`PROFILES`].
     pub fsr: usize,
     pub fsr4: bool,
+    /// The upscaler engine was picked in the launcher. Otherwise FSR 3.1 on AMD
+    /// cards: launchers before this one saved FSR 4, their default, though it
+    /// never reached the game there.
+    pub fsr_chosen: bool,
     /// Use NVIDIA DLSS Super Resolution (via Streamline) in place of AMD FSR.
     pub dlss: bool,
     pub framegen: bool,
@@ -166,7 +170,8 @@ impl Default for Choices {
         Choices {
             exe: String::new(),
             fsr: 0,
-            fsr4: true,
+            fsr4: false,
+            fsr_chosen: false,
             dlss: false,
             framegen: false,
             framegen_3: false,
@@ -267,7 +272,9 @@ impl Choices {
             self.inplace = 0;
         } else {
             self.nvidia = false;
-            self.fsr4 = true;
+            // FSR 3.1: FSR 4 costs about 11% of the frames on an RX 7900 XTX,
+            // FSR 4 Lite about 3% (run route, FSR Balanced). FSR 4 stays a choice.
+            self.fsr4 = false;
             self.dlss = false;
             self.framegen_3 = false;
             self.dlss_fg = 0;
@@ -368,7 +375,10 @@ impl Choices {
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
-        c.fsr4 = menu.get("fsr_version").map_or(c.fsr4, |v| v == "4");
+        c.fsr_chosen = on("fsr_chosen", false);
+        if c.fsr_chosen {
+            c.fsr4 = menu.get("fsr_version").map_or(c.fsr4, |v| v == "4");
+        }
         c.framegen = menu.get("fsr_framegen").map_or(c.framegen, |v| v == "1");
         if let Some(cap) = menu
             .get("frame_interval_ms")
@@ -449,6 +459,7 @@ impl Choices {
         let all = [
             ("exe", self.exe.as_str()),
             ("dlss", bit(self.dlss)),
+            ("fsr_chosen", bit(self.fsr_chosen)),
             ("framegen_3", bit(self.framegen_3)),
             ("dlss_fg", dlss_fg.as_str()),
             ("output", self.output.as_str()),
@@ -670,7 +681,8 @@ mod tests {
         let c = Choices {
             exe: r"C:\a b\game.exe".into(),
             fsr: 2,
-            fsr4: false,
+            fsr4: true,
+            fsr_chosen: true,
             dlss: true,
             framegen: true,
             framegen_3: true,
@@ -752,7 +764,16 @@ mod tests {
             ),
             ("2", "fsr")
         );
+        // FSR 3.1 by default on AMD; FSR 4 when picked; an FSR 4 that earlier
+        // launchers saved as their default, not picked, is not kept.
+        assert_eq!(s["LARP_FSR_VERSION"], "3");
+        let s = Choices { fsr4: true, ..amd.clone() }.settings(false);
         assert_eq!(s["LARP_FSR_VERSION"], "4");
+        let old = Choices::read_for("exe=x\n", "fsr_version=4\n", Some(GpuVendor::Amd));
+        assert!(!old.fsr4);
+        let picked = Choices::read_for("exe=x\nfsr_chosen=1\n", "fsr_version=4\n", Some(GpuVendor::Amd));
+        assert!(picked.fsr4);
+        let s = amd.settings(false);
         assert_eq!(s["LARP_ENV_START_ONLY"], "1");
         // What the game's menus saved comes back to the launcher.
         let mut back = amd.clone();

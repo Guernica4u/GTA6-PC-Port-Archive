@@ -174,7 +174,7 @@ All measured on the same route; none helped on this card:
    | Output | Your monitor's resolution (4K, 1440p, 3440×1440, ...) |
    | Frame cap | 60 |
    | Upscaler | Quality or Balanced |
-   | Upscaler engine | FSR 3.1 (lighter on RX 7000) or FSR 4 (sharper) |
+   | Upscaler engine | FSR 3.1 (the default, fastest) or FSR 4 (sharper, about 11% slower on RX 7000) |
    | Frame generation | Off for the lowest input delay; on (FSR 2x) for a smoother picture above ~40 fps |
 
 9. **Press Play.** The first start compiles the game's shaders and pipelines. This can take 20
@@ -183,13 +183,15 @@ All measured on the same route; none helped on this card:
 
 ### FSR 3, FSR 4 or FSR 4 Lite?
 
-Measured on the RX 7900 XTX with ReVictory v2 (FSR Balanced with frame generation, the same spot):
+**FSR 3.1 is the default** on AMD cards; FSR 4 is a choice in the launcher (Upscaler engine).
 
-| Upscaler | Frames rendered | Frame time |
-|---|---|---|
-| **FSR 3.1** (lighter) | **31.7 fps** | 31.5 ms |
-| **FSR 4 Lite** (a third-party beta, not included) | **31.3 fps** | 31.9 ms |
-| **FSR 4** (AMD's 4.1.2) | 28.3 fps | 35.3 ms |
+Measured on the RX 7900 XTX: FSR Balanced, frame generation off, run route, 2 runs each.
+
+| Upscaler | Avg fps | 1% low | Median frame | vs FSR 3.1 |
+|---|---|---|---|---|
+| **FSR 3.1** (default) | **44.8** | **34.2** | 22.4 ms | — |
+| **FSR 4 Lite** (a third-party beta, not included) | **43.6** | 33.7 | 23.0 ms | −2.6% |
+| **FSR 4** (AMD's 4.1.2) | 39.9 | 26.2 | 25.2 ms | −11% |
 
 - **FSR 4** looks better but costs about 11% of your frames on RX 7000, which have no FP8 units.
 - **FSR 4 Lite** looks close to FSR 4 at about FSR 3's cost.

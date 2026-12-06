@@ -1284,6 +1284,11 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
         }
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => match at {
+            _ if {
+                // Picked by hand: kept over the default (FSR 3.1).
+                c.fsr_chosen = true;
+                false
+            } => {}
             0 => {
                 c.dlss = false;
                 c.fsr4 = true;
