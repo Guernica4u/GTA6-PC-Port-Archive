@@ -81,7 +81,11 @@ impl Placed {
     /// source or destination), title memory at the destination does. Gives
     /// the bytes if it took them.
     pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+        // A GPU-only destination or a flight-blocked title landing does
+        // not consume a CPU snapshot. Fill the recording-owned upload
+        // directly, using the same sparse-safe path as Step::Fill.
+        if !free || self.card_only {
+            prepare_upload_only(self.src, self.len, self.from);
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -91,15 +95,82 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free || self.card_only {
-            return None;
-        }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
+}
+
+// The scratch pointer belongs to this recording's mapped upload buffer;
+// no title mapping is used as the destination.
+fn prepare_upload_only(src: usize, len: usize, upload: Option<usize>) {
+    if let Some(to) = upload {
+        copy_mapped(to as *mut u8, src as *const u8, len, false);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn placed_upload_only_exact() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE,
+    };
+    let host = host().expect("D3D12 host");
+    let list = host.new_list().expect("recording");
+    let len = 128 << 10;
+    let (_buffer, _, upload) = list.scratch_at(len as u64).expect("recording scratch");
+    // Reserve a source with one readable 64 KiB region and one hole.
+    // The direct destination starts nonzero, proving holes are zeroed
+    // without relying on the old zero-initialized Vec.
+    let src = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+    assert!(!src.is_null());
+    let committed = unsafe { VirtualAlloc(src.cast(), len / 2, MEM_COMMIT, PAGE_READWRITE) };
+    assert_eq!(committed.cast::<u8>(), src);
+    for n in 0..len / 2 {
+        unsafe { src.add(n).write((n.wrapping_mul(17) ^ (n >> 5)) as u8) };
+    }
+    for bytes in [len / 2, len] {
+        let mut old = vec![0u8; bytes];
+        copy_mapped(old.as_mut_ptr(), src, bytes, false);
+        unsafe { upload.write_bytes(0xa5, bytes) };
+        prepare_upload_only(src as usize, bytes, Some(upload as usize));
+        let actual = unsafe { std::slice::from_raw_parts(upload, bytes) };
+        assert_eq!(actual, old.as_slice());
+        if bytes == len { assert!(actual[len / 2..].iter().all(|&b| b == 0)); }
+        println!("DR14_PLACED_UPLOAD_EXACT bytes={bytes} removed_snapshot_bytes={bytes}");
+    }
+    // Paired preparation-only timings, with identical mapped destinations.
+    for bytes in [len / 2, len] {
+        let measure = |direct: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..64 {
+                if direct {
+                    prepare_upload_only(src as usize, bytes, Some(upload as usize));
+                } else {
+                    let mut old = vec![0u8; bytes];
+                    copy_mapped(old.as_mut_ptr(), src, bytes, false);
+                    unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), upload, bytes) };
+                }
+                std::hint::black_box(unsafe { std::ptr::read_volatile(upload) });
+            }
+            start.elapsed().as_nanos() as f64 / 64.0
+        };
+        let _ = (measure(false), measure(true));
+        for pair in 0..8 {
+            let (baseline, candidate) = if pair % 2 == 0 {
+                (measure(false), measure(true))
+            } else {
+                let candidate = measure(true);
+                (measure(false), candidate)
+            };
+            println!("PRC_PLACED_PREP bytes={bytes} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+        }
+    }
+    prepare_upload_only(usize::MAX, len, None);
+    assert_ne!(unsafe { VirtualFree(src.cast(), 0, MEM_RELEASE) }, 0);
 }
 
 /// Whether a copy waits for flights before its submission is prepared: not;
