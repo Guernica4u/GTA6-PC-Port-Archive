@@ -689,13 +689,14 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 enum NvidiaShadowPolicy {
     UseO3,
     UseOd,
-    Skip,
+    SkipByOverride,
+    SkipMissingOd,
 }
 
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
 /// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
 ///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
-///   `Skip` if `nvidia-od/` is absent).
+///   `SkipMissingOd` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
 /// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
@@ -718,14 +719,14 @@ fn nvidia_shadow_policy(
                 NvidiaShadowPolicy::UseO3
             };
         }
-        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::Skip,
+        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
-            NvidiaShadowPolicy::Skip
+            NvidiaShadowPolicy::SkipMissingOd
         };
     }
     NvidiaShadowPolicy::UseO3
@@ -744,7 +745,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
-            NvidiaShadowPolicy::Skip => {
+            NvidiaShadowPolicy::SkipByOverride => {
+                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                return None;
+            }
+            NvidiaShadowPolicy::SkipMissingOd => {
                 if let Some(version) = ver {
                     tracing::warn!(
                         hash,
@@ -752,7 +757,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
-                    tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
+                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
                 }
                 return None;
             }
@@ -1025,7 +1030,10 @@ mod tests {
 
         for drv in [61656, 61664, 61692, 61714] {
             assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false), NvidiaShadowPolicy::Skip);
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
+                NvidiaShadowPolicy::SkipMissingOd
+            );
         }
 
         assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
@@ -1035,8 +1043,9 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
     }
 }
