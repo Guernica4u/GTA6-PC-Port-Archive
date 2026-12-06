@@ -922,25 +922,46 @@ impl Waiting {
     }
 }
 
-// Compact covering record. Only (due, slot) identifies a queued entry;
-// payload is replaced under the same queue lock using BTreeSet::replace.
+// Compact covering record. Only (due, slot) identifies a queued entry.
+// Full-width write generations and due frames are never truncated.
+// Large written frames escape to the authoritative slot record.
 #[derive(Clone, Copy, Debug)]
 struct DueEntry {
     due: u64,
-    written: u64,
     write: u64,
     slot: u32,
-    fresh: bool,
+    written_and_fresh: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<DueEntry>() == 24);
+
 impl DueEntry {
+    const FRESH: u32 = 1 << 31;
+    const WIDE: u32 = Self::FRESH - 1;
+
     fn new(slot: u32, w: &Waiting) -> Self {
-        Self { due: w.due, written: w.written, write: w.write, slot,
-            fresh: w.looks == 0 && w.mapped == 0 }
+        let written = w.written.min(u64::from(Self::WIDE)) as u32;
+        let fresh = if w.looks == 0 && w.mapped == 0 { Self::FRESH } else { 0 };
+        Self { due: w.due, write: w.write, slot, written_and_fresh: written | fresh }
     }
 
     fn key(due: u64, slot: u32) -> Self {
-        Self { due, slot, written: 0, write: 0, fresh: false }
+        Self { due, slot, write: 0, written_and_fresh: 0 }
+    }
+
+    #[inline]
+    fn fresh(&self) -> bool {
+        self.written_and_fresh & Self::FRESH != 0
+    }
+
+    #[inline]
+    fn written(&self, slots: &std::collections::BTreeMap<u32, Waiting>) -> u64 {
+        let written = self.written_and_fresh & Self::WIDE;
+        if written == Self::WIDE {
+            slots.get(&self.slot).expect("indexed slot").written
+        } else {
+            u64::from(written)
+        }
     }
 }
 
@@ -1350,29 +1371,29 @@ impl TextureQueue {
     /// already has a complete upload. A subsequent later() increments
     /// looks again even if the old fingerprint is still present.
     fn scan(&self, frame: u64, collect: bool) -> (Due, [u64; 7]) {
-        if self.by_due.is_empty() { return (Due::default(), [0; 7]); }
+        let [_, partly, rechecks, away] = self.kinds;
+        let slots = self.slots.len() as u64;
+        let mut entries = self.by_due.iter();
+        let Some(mut w) = entries.next().filter(|w| w.due <= frame) else {
+            return (Due::default(), [slots, 0, away, partly, 0, rechecks, 0]);
+        };
         let mut due = Due::default();
         let (mut count, mut oldest, mut overdue) = (0, 0, 0);
-        // The set is ordered by due frame. Stop at the first future record.
-        // This avoids a second tree descent to construct a bounded range.
-        for w in &self.by_due {
-            if w.due > frame { break; }
+        loop {
+            let written = w.written(&self.slots);
             count += 1;
-            oldest = oldest.max(frame.saturating_sub(w.written));
-            // A write due immediately uses zero. Its wait only starts
-            // when the current view was written.
-            overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
+            oldest = oldest.max(frame.saturating_sub(written));
+            overdue = overdue.max(frame.saturating_sub(w.due.max(written)));
             if collect {
-                let fresh = usize::from(w.fresh);
-                due[fresh].push((w.written, w.slot, w.write));
+                due[usize::from(w.fresh())].push((written, w.slot, w.write));
             }
+            let Some(next) = entries.next().filter(|w| w.due <= frame) else { break; };
+            w = next;
         }
-        // In slot order, as a walk of `slots` gives them.
+        // In slot order, as a walk of slots gives them.
         for d in &mut due {
             d.sort_unstable_by_key(|v| v.1);
         }
-        let [_, partly, rechecks, away] = self.kinds;
-        let slots = self.slots.len() as u64;
         (due, [slots, count, away, partly, oldest, rechecks, overdue])
     }
 
@@ -1416,7 +1437,7 @@ fn stream_covering_index_mutations_match_slot_oracle() {
         let (mut count,mut oldest,mut overdue)=(0,0,0);
         for (&slot,w) in &q.slots {
             let actual=q.by_due.get(&DueEntry::key(w.due,slot)).expect("indexed slot");
-            assert_eq!((actual.written,actual.write,actual.fresh),(w.written,w.write,w.looks==0&&w.mapped==0));
+            assert_eq!((actual.written(&q.slots),actual.write,actual.fresh()),(w.written,w.write,w.looks==0&&w.mapped==0));
             kinds[w.kind()]+=1;
             if w.due<=frame {
                 count+=1;
@@ -1427,6 +1448,41 @@ fn stream_covering_index_mutations_match_slot_oracle() {
         }
         assert_eq!(q.kinds,kinds);
         let [_,partly,rechecks,away]=kinds;
+        let census=[q.slots.len() as u64,count,away,partly,oldest,rechecks,overdue];
+        assert_eq!(q.scan(frame,true),(expected,census));
+        assert_eq!(q.scan(frame,false),(Due::default(),census));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_covering_index_full_width_frames_and_generations() {
+    let mut q = TextureQueue::default();
+    q.writes = u64::MAX - 128;
+    let frames = [0, 1, (1<<31)-2, (1<<31)-1, 1<<31, 1<<32, u64::MAX-1, u64::MAX];
+    for (i,&written) in frames.iter().enumerate() {
+        let slot = (i as u32).wrapping_mul(123456789);
+        q.written(slot, written, written, false);
+        if i%2==0 { q.partly(slot,q.writes,written,4096); }
+    }
+    q.written(u32::MAX, u64::MAX, 0, false);
+    q.written(17, 0, u64::MAX, false);
+    q.hold(17,q.writes);
+    let stale = q.writes;
+    q.changed(17, (1<<31)+17, 1<<31);
+    q.done(17,stale);
+    for frame in frames {
+        let mut expected = Due::default();
+        let (mut count,mut oldest,mut overdue)=(0,0,0);
+        for (&slot,w) in &q.slots {
+            if w.due<=frame {
+                count+=1;
+                oldest=oldest.max(frame.saturating_sub(w.written));
+                overdue=overdue.max(frame.saturating_sub(w.due.max(w.written)));
+                expected[usize::from(w.looks==0&&w.mapped==0)].push((w.written,slot,w.write));
+            }
+        }
+        let [_,partly,rechecks,away]=q.kinds;
         let census=[q.slots.len() as u64,count,away,partly,oldest,rechecks,overdue];
         assert_eq!(q.scan(frame,true),(expected,census));
         assert_eq!(q.scan(frame,false),(Due::default(),census));
