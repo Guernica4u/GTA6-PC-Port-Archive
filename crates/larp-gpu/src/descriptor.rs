@@ -1229,21 +1229,57 @@ pub(crate) fn ended_count() -> u64 {
 }
 
 /// Periodic sweeper: clears static shader-visible descriptor slots whose
-/// view-table entry was forgotten by [`forget`], writing a valid null SRV and
-/// retiring the pinned `ID3D12Resource` COM reference via `host::retire`.
+/// view-table entry was forgotten by [`forget`], writing a type-matched null
+/// descriptor and retiring the pinned `ID3D12Resource` COM reference via
+/// `host::retire`.
+///
+/// The descriptor-heap overwrite itself is deferred via `stage::Order` until
+/// every command list that was live when the `VIEWS` generations snapshot was
+/// taken has finished and been reset (`stage::order_passed(stamp)`), so no
+/// pre-forget command list can observe a null descriptor where it expected the
+/// forgotten resource.
 pub(crate) fn sweep_stale_kept() -> usize {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    static PENDING: Mutex<Option<(u64, Vec<u32>)>> = Mutex::new(None);
 
-    let ended = ENDED_COUNT.load(Ordering::Acquire);
-    if ended == LAST_ENDED.load(Ordering::Relaxed) {
-        return 0;
-    }
-    LAST_ENDED.store(ended, Ordering::Relaxed);
+    let ready_generations = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stamp, _)) = pending.as_ref() {
+            if stage::order_passed(*stamp) {
+                pending.take().map(|(_, gens)| gens)
+            } else {
+                return 0;
+            }
+        } else {
+            None
+        }
+    };
 
-    let generations: Vec<u32> = {
-        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        views.list.iter().map(|(_, g)| *g).collect()
+    let generations = match ready_generations {
+        Some(gens) => gens,
+        None => {
+            let ended = ENDED_COUNT.load(Ordering::Acquire);
+            if ended == LAST_ENDED.load(Ordering::Relaxed) {
+                return 0;
+            }
+            LAST_ENDED.store(ended, Ordering::Relaxed);
+
+            let generations: Vec<u32> = {
+                let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                views.list.iter().map(|(_, g)| *g).collect()
+            };
+            // Take the list-order stamp *after* snapshotting generations so any
+            // entry already forgotten in `generations` was forgotten strictly
+            // before `stamp`.
+            let stamp = stage::order_serial();
+            if !stage::order_passed(stamp) {
+                *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, generations));
+                return 0;
+            }
+            generations
+        }
     };
 
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());

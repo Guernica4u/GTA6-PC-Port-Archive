@@ -69,6 +69,10 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Last non-null view's null-descriptor kind (`null_kind_for(&view)`), so
+    /// [`HostHeap::sweep_stale_kept`] preserves CBV / buffer SRV / buffer UAV
+    /// descriptor types when replacing a stale static slot with a null view.
+    view_null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -533,6 +537,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
@@ -1498,9 +1505,14 @@ impl HostHeap {
             if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
                 continue;
             }
+            let kind = self.view_null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let written_kind = write_null_kind(kind, self.cpu(index));
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
             self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-            self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
-            self.make_null(index);
+            self.null_kind[index as usize].store(written_kind, std::sync::atomic::Ordering::Relaxed);
+            self.keep(index, None);
             self.note_buffer(index, None);
             crate::texevents::not_shown(heap_start + u64::from(index) * step);
             cleared += 1;
@@ -1992,6 +2004,10 @@ impl HostHeap {
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                self.view_null_kind[index as usize].store(
+                    normalized_null_kind(null_kind_for(&view)),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -3671,6 +3687,48 @@ pub(crate) mod texture_check {
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
+fn normalized_null_kind(kind: u8) -> u8 {
+    match kind {
+        NULL_KIND_CBV | NULL_KIND_BUF_SRV | NULL_KIND_BUF_UAV => kind,
+        _ => NULL_KIND_DEFAULT_SRV,
+    }
+}
+
+/// Writes a null descriptor matching `kind` (CBV, buffer SRV, buffer UAV, or
+/// default 2D SRV) at `at` and returns the normalized `NULL_KIND_*` written.
+fn write_null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
+    let kind = normalized_null_kind(kind);
+    let Some(host) = host() else { return kind };
+    match kind {
+        NULL_KIND_CBV => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+            crate::shows::wrote(at, None, "null");
+        }
+        NULL_KIND_BUF_SRV => null_buffer_view(at),
+        NULL_KIND_BUF_UAV => {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+        }
+        _ => null_view(at),
+    }
+    kind
+}
+
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -3870,6 +3928,15 @@ mod tests {
         assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
         let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
         assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
+
+    #[test]
+    fn normalized_null_kind_preserves_cbv_and_buffer_view_types() {
+        assert_eq!(normalized_null_kind(NULL_KIND_CBV), NULL_KIND_CBV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_SRV), NULL_KIND_BUF_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_BUF_UAV), NULL_KIND_BUF_UAV);
+        assert_eq!(normalized_null_kind(NULL_KIND_DEFAULT_SRV), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(normalized_null_kind(NULL_KIND_OTHER), NULL_KIND_DEFAULT_SRV);
     }
 
     /// Typed buffer views of integer formats are marked in the table of
