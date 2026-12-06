@@ -186,6 +186,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_HW_RT_FREED_GATHERED=0` | Disables batched address invalidation during physical page-mapping copies. Batching defaults to on with hardware RT. An intervening RT operation publishes pending frees first. |
 | `VICTORY_HW_RT_FREED_INDEX=0` | Disables automatic RT table partition selection. Hardware RT defaults to partitioning clustered tables and uses flat hash tables for dispersed addresses. |
+| `VICTORY_HW_RT_REMAP_SNAPSHOTS=1` | Enables immutable GPU-readable BLAS remap snapshot reuse across unmarked TLAS remaps with an unchanged ledger version. Off by default. `VICTORY_HW_RT_NAMED=1` keeps each remap's own table and stamp. |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
