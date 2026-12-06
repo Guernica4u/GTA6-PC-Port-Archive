@@ -116,6 +116,61 @@ impl FinalsTable {
         }
     }
 
+    /// Incrementally updates per-class bounds after removing `gone` from
+    /// `self.map`. Uses range-limited `BTreeMap` searches anchored at the
+    /// removed boundary so updating one class never walks past entries of the
+    /// other class sitting outside its address span, for both single- and
+    /// multi-range removals.
+    fn note_removed(&mut self, gone: &[Arc<Final>]) {
+        let mut removed_count = [0usize; 2];
+        let mut min_removed_start = [None::<usize>; 2];
+        let mut max_removed_start = [None::<usize>; 2];
+
+        for f in gone {
+            let idx = f.class as usize;
+            let c = self.classes[idx];
+            removed_count[idx] += 1;
+            if f.start == c.min {
+                min_removed_start[idx] = Some(f.start);
+            }
+            if f.end == c.max {
+                max_removed_start[idx] = Some(f.start);
+            }
+        }
+
+        for class in [Class::Streamed, Class::WcHeap] {
+            let idx = class as usize;
+            let n = removed_count[idx];
+            if n == 0 {
+                continue;
+            }
+            let c = &mut self.classes[idx];
+            c.count -= n;
+            if c.count == 0 {
+                *c = ClassBounds::EMPTY;
+                continue;
+            }
+            // Ranges do not overlap, so starts and ends are monotonically
+            // non-decreasing in key order: nothing of `class` lies below
+            // `old_min` or above `old_max_start`.
+            if let Some(old_min) = min_removed_start[idx] {
+                c.min = self
+                    .map
+                    .range(old_min..)
+                    .find(|(_, r)| r.class == class)
+                    .map_or(usize::MAX, |(_, r)| r.start);
+            }
+            if let Some(old_max_start) = max_removed_start[idx] {
+                c.max = self
+                    .map
+                    .range(..old_max_start)
+                    .rev()
+                    .find(|(_, r)| r.class == class)
+                    .map_or(0, |(_, r)| r.end);
+            }
+        }
+    }
+
     /// Removes all final ranges overlapping `[from, to)` and updates bounds.
     fn remove_overlapping(&mut self, from: usize, to: usize) -> Vec<Arc<Final>> {
         let gone = overlapping(&self.map, from, to);
@@ -125,35 +180,7 @@ impl FinalsTable {
         for f in &gone {
             self.map.remove(&f.start);
         }
-        if gone.len() == 1 {
-            let f = &gone[0];
-            let class = f.class;
-            let c = &mut self.classes[class as usize];
-            c.count -= 1;
-            if c.count == 0 {
-                *c = ClassBounds::EMPTY;
-            } else {
-                // Ranges do not overlap, so starts and ends are monotonically
-                // non-decreasing in key order.
-                if f.start == c.min {
-                    c.min = self
-                        .map
-                        .values()
-                        .find(|r| r.class == class)
-                        .map_or(usize::MAX, |r| r.start);
-                }
-                if f.end == c.max {
-                    c.max = self
-                        .map
-                        .values()
-                        .rev()
-                        .find(|r| r.class == class)
-                        .map_or(0, |r| r.end);
-                }
-            }
-        } else {
-            self.recompute_bounds();
-        }
+        self.note_removed(&gone);
         gone
     }
 
@@ -186,31 +213,8 @@ impl FinalsTable {
             return Vec::new();
         }
         let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| self.map.remove(s)).collect();
-        if gone.len() == 1 {
-            let f = &gone[0];
-            let c = &mut self.classes[class as usize];
-            c.count -= 1;
-            if c.count == 0 {
-                *c = ClassBounds::EMPTY;
-            } else {
-                if f.start == c.min {
-                    c.min = self
-                        .map
-                        .values()
-                        .find(|r| r.class == class)
-                        .map_or(usize::MAX, |r| r.start);
-                }
-                if f.end == c.max {
-                    c.max = self
-                        .map
-                        .values()
-                        .rev()
-                        .find(|r| r.class == class)
-                        .map_or(0, |r| r.end);
-                }
-            }
-        } else if !gone.is_empty() {
-            self.recompute_bounds();
+        if !gone.is_empty() {
+            self.note_removed(&gone);
         }
         gone
     }
