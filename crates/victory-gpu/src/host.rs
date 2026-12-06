@@ -2316,7 +2316,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: std::sync::Arc<Mutex<front_plan::DeferredSteps<Step>>>,
-    /// The refresh front at close, keyed by the steps' mutation generation.
+    /// Last generation observed in a wide submission, before caching.
+    refresh_front_seen: Option<usize>,
+    /// A reused refresh front, keyed by the steps' mutation generation.
     refresh_front: front_plan::CachedFront<
         std::sync::Arc<crate::shadow::Shadow>,
         std::sync::Arc<crate::texture::Staging>,
@@ -5078,10 +5080,6 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
-        if record_refresh_front() {
-            let _front = crate::timeline::span("refreshes in front: at list close");
-            self.deferred().prepare_refresh_front();
-        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6939,6 +6937,19 @@ impl Deferred {
             .prepare(generation, front, empty_list_front());
     }
 
+    fn admit_refresh_front(&mut self) -> Option<std::sync::Arc<ListFront>> {
+        let generation = self.copies().generation();
+        if let Some(front) = self.refresh_front.get(generation) {
+            return Some(front);
+        }
+        if self.refresh_front_seen != Some(generation) {
+            self.refresh_front_seen = Some(generation);
+            return None;
+        }
+        self.prepare_refresh_front();
+        self.cached_refresh_front()
+    }
+
     fn cached_refresh_front(&self) -> Option<std::sync::Arc<ListFront>> {
         self.refresh_front.get(self.copies().generation())
     }
@@ -6965,6 +6976,20 @@ mod front_spans_tests {
         let found =
             front_spans([(1, 10, 20), (1, 12, 25), (2, 0, 5), (1, 30, 40), (3, 7, 7)].into_iter());
         assert_eq!(found, [(1, 10, 40), (2, 0, 5)]);
+    }
+
+    #[test]
+    fn refresh_front_admission_requires_repeated_generation() {
+        let mut deferred = Deferred::default();
+        deferred.copies().push(Step::Copy(1, 2, 3));
+        assert!(deferred.admit_refresh_front().is_none());
+        let first = deferred.admit_refresh_front().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &deferred.admit_refresh_front().unwrap()));
+        deferred.copies().push(Step::Copy(7, 8, 9));
+        assert!(deferred.admit_refresh_front().is_none());
+        assert!(deferred.admit_refresh_front().is_some());
+        deferred = Deferred::default();
+        assert!(deferred.admit_refresh_front().is_none());
     }
 
     #[test]
@@ -7070,7 +7095,16 @@ impl Batch {
         let steps: usize = runs.iter().map(|list| list.deferred().copies().len()).sum();
         let wide = runs.len() >= 2 && steps >= WIDE_PLAN_STEPS;
         let record = record_refresh_front();
-        if wide && !record {
+        let cached: Vec<_> = if record {
+            runs.iter().map(|list| {
+                let mut deferred = list.deferred();
+                if wide { deferred.admit_refresh_front() } else { deferred.cached_refresh_front() }
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let use_cached = cached.iter().any(Option::is_some);
+        if wide && !use_cached {
             let lists = runs.iter().map(|list| list.deferred().copies.clone()).collect();
             let fronts = Self::plan_wide_fronts(lists, uncached_list_front);
             planning.next("refreshes in front: the spans");
@@ -7086,10 +7120,7 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        if record {
-            let cached = runs.iter()
-                .map(|list| list.deferred().cached_refresh_front())
-                .collect();
+        if use_cached {
             if let Some(fronts) = front_plan::resolve_fronts(cached, wide, |missing| {
                 if missing.len() == 1 {
                     return vec![list_front(&runs[missing[0]].deferred().copies())];

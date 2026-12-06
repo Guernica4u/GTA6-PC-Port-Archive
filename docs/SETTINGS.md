@@ -32,7 +32,7 @@ choices or the accepted range.
 | `VICTORY_UI_PLANE` | unset | 3840x2160 | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_PRESENT_TIMING` | unset | 0, 1 | Logs Present time, successful render presents, generated frames and display timestamps where available |
 | `VICTORY_LATE_FENCE` | unset | 0, 1 | Submits behind in-flight cross-queue fences instead of draining on the CPU. Helps some 1% lows (empirical) |
-| `VICTORY_RECORD_REFRESH_FRONT` | unset | 0, 1 | `1`: prepare each list's wide refresh summary when recording ends and reuse it at submission. Experimental; trades recorder time and memory for less submit-time work |
+| `VICTORY_RECORD_REFRESH_FRONT` | unset | 0, 1 | `1`: cache wide refresh summaries only after a repeated submission of the same list generation. Experimental; single-use lists keep uncached planning |
 | `VICTORY_BAKE_SOURCES_ONLY` | unset | 0, 1 | Prepare a decoration bake's named textures and skip the broad pre-bake queue pass only for a complete recognized binding layout with successful preparation. Experimental. Missing inputs or failed preparation retain the broad pass |
 
 ### Offline user
