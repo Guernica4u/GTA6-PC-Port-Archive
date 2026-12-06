@@ -76,6 +76,8 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, #3080) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+**16 GB RAM + 8 GB VRAM (e.g. RTX 5060 Ti 8 GB):** copy [`settings-16gb-8gb.example.ini`](settings-16gb-8gb.example.ini) to `Larp\data\<title id>\settings.ini` and [`options-16gb-8gb.example.ini`](options-16gb-8gb.example.ini) to `Larp\options.ini` (or set the same values in F10/options): Series S, `frame_rate = 30`, `stream_budget = 2000`, DLSS Performance at 1280×720, texture detail 2 levels down, frame generation **off** to start, Reflex on (not Boost), RT shadows/BVH on Low. Leave `LARP_PRELOAD_THREADS` unset (it is RAM-capped automatically). Expect the first compile to take tens of minutes on 16 GB; after it, input is released and a grey idle screen waits for Enter/Start (see Step 5). Raise one knob at a time only if the F9 VRAM row stays well under target.
+
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
