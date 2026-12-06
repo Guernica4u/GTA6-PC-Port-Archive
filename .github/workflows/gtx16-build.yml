@@ -1,0 +1,36 @@
+name: GTX 16 build
+
+on:
+  push:
+    branches: [gtx16-ray-miss]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader replacement tests
+        run: cargo test -p larp-gpu --lib shader_replace
+      - name: Build
+        run: cargo build --release -p larp
+      - name: Package (copy its contents into Larp\bin)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem target -Recurse -Filter larp.exe | Where-Object FullName -match '\\release\\larp\.exe$' | Select-Object -First 1
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item $exe.FullName package
+          Copy-Item target/shader-replace package/shader-replace -Recurse
+          $n = (Get-ChildItem package/shader-replace/ray-miss -Filter *.dxil).Count
+          $want = (Get-ChildItem shaders/replace -Filter *.views).Count
+          if ($n -ne $want) { throw "ray-miss has $n shaders, expected $want" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-gtx16-${{ github.sha }}
+          path: package
+          if-no-files-found: error
