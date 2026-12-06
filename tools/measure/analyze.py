@@ -113,28 +113,28 @@ def _hostname() -> str | None:
         return None
 
 
+# The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
+# that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
+_PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+
+
 def redact(text: str, *, redact_ip: bool = True) -> str:
     """Strip usernames, absolute Windows/UNC/POSIX paths, hostnames, e-mails, IPs."""
     if not isinstance(text, str):
         return text
     out = text
-    # The profile folder is matched whole, up to the next separator: a comma, ";", ")" or "]" is valid in a
-    # Windows folder name (C:\Users\Smith,Jane), so only characters Windows refuses in a name end it.
-    out = re.sub(r"(?i)c:\\users\\[^\\/:*?\"<>|\r\n]+(?:\\[^,;)\]\"'\r\n]*)?", "<USER>", out)
-    out = re.sub(r"(?i)\b[a-z]:\\[^,;)\]\"'\r\n]+", "<PATH>", out)
-    out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\[^,;)\]\"'\r\n]+", "<UNC>", out)
-    out = re.sub(
-        r"(?i)\b[a-z]:/(?:users|documents and settings)/[^\\/:*?\"<>|\r\n]+(?:/[^,;)\]\"'\r\n]*)?", "<USER>", out
-    )
-    out = re.sub(r"(?i)\b[a-z]:/[^,;)\]\"'\r\n]+", "<PATH>", out)
+    # Commas, semicolons, brackets and spaces are all valid in folder names, so a path is not cut at them: it
+    # runs to the end of the line, a quote, or the next command-line option (" -x" / " --x"). That can take
+    # some text after a path with it, which is the safe side for a report meant to be attached publicly.
+    end = _PATH_END
+    out = re.sub(r"(?i)\b[a-z]:[\\/](?:users|documents and settings)[\\/]" + end, "<USER>", out)
+    out = re.sub(r"(?i)\b[a-z]:[\\/]" + end, "<PATH>", out)
+    out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\" + end, "<UNC>", out)
     # POSIX: a path starts with "/" that does not follow a word character, ":" or "/", so relative paths
     # (tools/measure), fractions (1/2) and URLs (https://host/path) stay; file:// URLs are paths.
-    out = re.sub(r"(?i)\bfile://[^\s,;)\]\"']+", "<PATH>", out)
-    out = re.sub(
-        r"(?<![\w:/.~-])/(?:home|Users|root|var/home|mnt/[a-z]/Users)(?:/[^\s,;)\]\"']*)?(?=[\s,;)\]\"']|$)",
-        "<USER>", out,
-    )
-    out = re.sub(r"(?<![\w:/.~-])/[\w.-]+(?:/[\w.-]*)+", "<PATH>", out)
+    out = re.sub(r"(?i)\bfile://" + end, "<PATH>", out)
+    out = re.sub(r"(?<![\w:/.~-])/(?:home|Users|root|var/home|mnt/[a-z]/Users)(?=/|[\s\"']|$)" + end, "<USER>", out)
+    out = re.sub(r"(?<![\w:/.~-])/[\w.-]+/" + end, "<PATH>", out)
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", out)
     if redact_ip:
         out = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", out)

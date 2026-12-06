@@ -425,6 +425,8 @@ class AnalyzeTests(unittest.TestCase):
             "file:///home/alice/run.log": "<PATH>",
             "--cache /home/alice/cache --x": "--cache <USER> --x",
             "LARP_DATA_DIR=/srv/larp/data": "LARP_DATA_DIR=<PATH>",
+            "/home/alice/a -b/c --flag": "<USER> --flag",
+            "--out=/home/alice/x --log /tmp/y": "--out=<USER> --log <PATH>",
         }
         for text, want in cases.items():
             self.assertEqual(analyze.redact(text), want, text)
@@ -438,7 +440,7 @@ class AnalyzeTests(unittest.TestCase):
     def test_absolute_paths_are_redacted_whole(self):
         cases = {
             r"C:\Users\alice\Work\larp\capture.csv": "<USER>",
-            r"--out C:\Users\alice\Work\larp\capture.csv, next": "--out <USER>, next",
+            r"--out C:\Users\alice\Work\larp\capture.csv --next": "--out <USER> --next",
             "C:/Users/alice/Work/larp/capture.csv": "<USER>",
             r"D:\private\project\capture.csv": "<PATH>",
             r"\\fileserver\share\project\capture.csv": "<UNC>",
@@ -448,6 +450,26 @@ class AnalyzeTests(unittest.TestCase):
             self.assertEqual(out, want, text)
             for part in ("alice", "Work", "private", "project", "capture.csv", "fileserver"):
                 self.assertNotIn(part, out, text)
+
+    def test_no_suffix_of_a_path_survives_punctuation_or_spaces(self):
+        summary = support.make_summary(
+            env={
+                "LARP_DATA_DIR": r"D:\private\project,secret\capture.csv",
+                "LARP_CACHE_DIR": r"C:\Users\alice\Work;confidential\capture.csv",
+                "LARP_SHADER_REPLACE": "/home/alice/My Documents/larp/cache",
+                "LARP_DLSS_PATH": r"E:\tools (x86)\dlss [old]\nvngx",
+            },
+            extra_args=r"--out D:\private\project,secret\capture.csv --log /home/alice/My Documents/run.log",
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
+        for leak in ("alice", "private", "secret", "confidential", "capture.csv", "Documents", "cache", "tools (x86)",
+                     "dlss [old]", "run.log"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(report["env"]["LARP_DATA_DIR"], "<PATH>")
+        self.assertEqual(report["env"]["LARP_CACHE_DIR"], "<USER>")
+        self.assertEqual(report["env"]["LARP_SHADER_REPLACE"], "<USER>")
+        self.assertEqual(report["env"]["LARP_DLSS_PATH"], "<PATH>")
 
     def test_relative_paths_urls_and_ratios_are_kept(self):
         for text in ("tools/measure/out", "https://github.com/gamingwithhomie/larp/issues/663",
