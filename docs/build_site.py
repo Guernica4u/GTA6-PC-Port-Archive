@@ -5,7 +5,7 @@ import gzip, json, os, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "docs", "data")
-PROJECTS = ["leonida-new", "leonida-old", "xcl", "victory", "xbox2windows", "tuxbox", "hyphenn", "anyxboxx", "ztrx", "dexnom", "belobug", "victory-7900xtx", "cool-fox", "victory-nvidia", "kelvaroq", "victory-xmem", "revictory", "foxhound"]
+PROJECTS = ["leonida-new", "leonida-old", "xcl", "victory", "xbox2windows", "tuxbox", "hyphenn", "anyxboxx", "ztrx", "dexnom", "belobug", "victory-7900xtx", "cool-fox", "victory-nvidia", "kelvaroq", "victory-xmem", "revictory", "foxhound", "larp"]
 
 
 def rows(project, name):

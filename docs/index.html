@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GTA6 PC Port Archive</title>
-<meta name="description" content="Archive of the open-source projects trying to run GTA VI on PC: Leonida (old and new), xcl, VIctory, hyphenn, AnyXboxX, ztrx, DexNom Runtime, VIctory-Belobug-AMD, VIctory-7900XTX, cool_fox :CGBJ, VIctory-NVIDIA, Kelvaroq, VIctory xmem, ReVIctory, foxhound, Xbox2Windows and TuxBox. Code, branches, pull requests, issues and comments, synced hourly. Projects removed from GitHub stay here.">
+<meta name="description" content="Archive of the open-source projects trying to run GTA VI on PC: Leonida (old and new), xcl, VIctory, hyphenn, AnyXboxX, ztrx, DexNom Runtime, VIctory-Belobug-AMD, VIctory-7900XTX, cool_fox :CGBJ, VIctory-NVIDIA, Kelvaroq, VIctory xmem, ReVIctory, foxhound, larp, Xbox2Windows and TuxBox. Code, branches, pull requests, issues and comments, synced hourly. Projects removed from GitHub stay here.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <script>
   // old links pointed issues at index.html#project/number; they live on browse.html now ("leonida" is now "leonida-old")
-  if (/^#(leonida|leonida-old|leonida-new|xcl|victory|xbox2windows|tuxbox|hyphenn|victory-fork|anyxboxx|ztrx|dexnom|belobug|victory-7900xtx|cool-fox|victory-nvidia|kelvaroq|victory-xmem|revictory|foxhound|victory-gta6)(\/\d+)?$/.test(location.hash))
+  if (/^#(leonida|leonida-old|leonida-new|xcl|victory|xbox2windows|tuxbox|hyphenn|victory-fork|anyxboxx|ztrx|dexnom|belobug|victory-7900xtx|cool-fox|victory-nvidia|kelvaroq|victory-xmem|revictory|foxhound|larp|victory-gta6)(\/\d+)?$/.test(location.hash))
     location.replace("browse.html" + location.hash.replace(/^#leonida(?=\/|$)/, "#leonida-old").replace(/^#victory-(gta6|fork)/, "#hyphenn"));
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -181,7 +181,7 @@
 </main>
 
 <footer><div class="wrap">
-  <span>Licenses: Leonida (old and new) GPL-3.0 · xcl GPL-2.0 · VIctory GPL-3.0 · Xbox2Windows MIT · TuxBox Apache-2.0 · hyphenn GPL-3.0 · AnyXboxX GPL-3.0 · ztrx GPL-3.0 · DexNom Runtime GPL-3.0 · VIctory-Belobug-AMD GPL-3.0 · VIctory-7900XTX GPL-3.0 · cool_fox :CGBJ GPL-3.0 · VIctory-NVIDIA GPL-3.0 · Kelvaroq GPL-3.0 · VIctory xmem GPL-3.0 · ReVIctory GPL-3.0 · foxhound GPL-3.0</span>
+  <span>Licenses: Leonida (old and new) GPL-3.0 · xcl GPL-2.0 · VIctory GPL-3.0 · Xbox2Windows MIT · TuxBox Apache-2.0 · hyphenn GPL-3.0 · AnyXboxX GPL-3.0 · ztrx GPL-3.0 · DexNom Runtime GPL-3.0 · VIctory-Belobug-AMD GPL-3.0 · VIctory-7900XTX GPL-3.0 · cool_fox :CGBJ GPL-3.0 · VIctory-NVIDIA GPL-3.0 · Kelvaroq GPL-3.0 · VIctory xmem GPL-3.0 · ReVIctory GPL-3.0 · foxhound GPL-3.0 · larp GPL-3.0</span>
   <a href="https://github.com/Guernica4u/GTA6-PC-Port-Archive">GitHub repository</a>
 </div></footer>
 
@@ -195,16 +195,19 @@ const STEPS = ["Starts", "Menus", "Loads the world", "World on screen", "Playabl
 // builds = Windows builds kept as releases of this repo, newest first; the card lets you pick one or the code
 // gta = made only for GTA VI (the others run Xbox Series games in general); the "Only GTA VI projects" button keeps these
 const PROJECTS = {
-  "leonida-new": { repo: "ProjectLeonida/mandy", saved: "24 Nov 2026", name: "mandy", tag: "Leonida Continued", gta: true, gpu: "amd nvidia", top: 3, lic: "GPL-3.0", branch: "leonida-new", up: "https://github.com/ProjectLeonida/mandy",
+  "leonida-new": { repo: "ProjectLeonida/mandy", saved: "24 Nov 2026", name: "mandy", tag: "Leonida Continued", gta: true, gpu: "amd nvidia", top: 5, lic: "GPL-3.0", branch: "leonida-new", up: "https://github.com/ProjectLeonida/mandy",
     desc: "Leonida Continued, now at ProjectLeonida/mandy: picks up the original Leonida with its full history and runs the game natively on Windows.", reached: 5,
     note: "Playable in the open world at 16-18 fps on an RTX 4060 Ti (twice that shown with frame generation) and 14-16 fps on an RX 6800. Saving, phone, map and pads work.", src: "https://github.com/ProjectLeonida/mandy#where-it-stands" },
-  "victory-xmem": { repo: "lobomfz/VIctory-xmem", saved: "2 Dec 2026", name: "VIctory xmem", gta: true, gpu: "amd", top: 1, lic: "GPL-3.0", branch: "victory-xmem", up: "https://github.com/lobomfz/VIctory-xmem",
+  larp: { repo: "gamingwithhomie/larp", saved: "6 Dec 2026", name: "larp", gta: true, gpu: "nvidia amd", top: 1, lic: "GPL-3.0", branch: "larp", up: "https://github.com/gamingwithhomie/larp",
+    desc: "A community fork of the larp build of VIctory, with ready-made Windows NVIDIA, Windows AMD and Linux (Proton) releases, phone-call audio, mouse and keyboard, DualSense and HDR.", reached: 5,
+    note: "Plays in the world; its FAQ puts RAM use at about 10 GB. The original larp source (1c2a608) is kept on its stock-original branch.", src: "https://github.com/gamingwithhomie/larp#whats-added-in-this-fork" },
+  "victory-xmem": { repo: "lobomfz/VIctory-xmem", saved: "2 Dec 2026", name: "VIctory xmem", gta: true, gpu: "amd", top: 3, lic: "GPL-3.0", branch: "victory-xmem", up: "https://github.com/lobomfz/VIctory-xmem",
     desc: "VIctory on Linux with an AMD card: a patched RADV driver maps the game's memory straight into the GPU, the way the console shares it.", reached: 5,
     note: "35-45 fps in the world on an RX 9070 XT at 1080p without ray tracing, about 28 fps with it.", src: "https://github.com/lobomfz/VIctory-xmem#presets" },
-  revictory: { repo: "ReTerryDavis/ReVIctory", saved: "2 Dec 2026", name: "ReVIctory", gta: true, gpu: "amd", top: 2, lic: "GPL-3.0", branch: "revictory", up: "https://github.com/ReTerryDavis/ReVIctory",
+  revictory: { repo: "ReTerryDavis/ReVIctory", saved: "2 Dec 2026", name: "ReVIctory", gta: true, gpu: "amd", top: 4, lic: "GPL-3.0", branch: "revictory", up: "https://github.com/ReTerryDavis/ReVIctory",
     desc: "A VIctory fork for AMD RDNA 4 (RX 9070 XT) aiming for a steady 30 fps, with FSR upscaling and frame generation.", reached: 5,
     note: "25-30 fps while driving on an RX 9070 XT, capped at 30. Ray tracing works at about 15 fps. Streaming keeps up without freezes.", src: "https://github.com/ReTerryDavis/ReVIctory#status" },
-  foxhound: { repo: "readmet3xt-lab/foxhound", saved: "2 Dec 2026", name: "foxhound", gta: true, gpu: "nvidia amd", top: 4, lic: "GPL-3.0", branch: "foxhound", up: "https://github.com/readmet3xt-lab/foxhound",
+  foxhound: { repo: "readmet3xt-lab/foxhound", saved: "2 Dec 2026", name: "foxhound", gta: true, gpu: "nvidia amd", top: 6, lic: "GPL-3.0", branch: "foxhound", up: "https://github.com/readmet3xt-lab/foxhound",
     desc: "A compatibility layer for Xbox Series executables on Windows, NVIDIA RTX first, with DLSS and FSR. VIctory-NVIDIA is built on it.", reached: 5,
     note: "About 30 fps (median 33 ms) through a 26-minute run on a 12 GB RTX card, memory flat. Not a steady 30 yet; no ray tracing.", src: "https://github.com/readmet3xt-lab/foxhound/blob/main/docs/status.md" },
   "leonida-old": { repo: "ItsNotRexed/Leonida", saved: "23 Nov 2026", gone: "23 Nov 2026", born: "20 Nov 2026", commits: 11487, name: "Leonida", tag: "old", gta: true, lic: "GPL-3.0", branch: "leonida", up: null, frozen: "Final copy, 23 Nov 2026",
@@ -222,7 +225,7 @@ const PROJECTS = {
   tuxbox: { repo: "brcly/TuxBox", saved: "24 Nov 2026", name: "TuxBox", lic: "Apache-2.0", branch: "tuxbox", up: "https://github.com/brcly/TuxBox",
     desc: "Runs Xbox Series games on Linux (through Proton) and Windows.", reached: 2,
     note: "On Linux it starts and shows the player selection screen in 4K. What comes after that isn't checked yet.", src: "https://github.com/brcly/TuxBox/blob/main/docs/PROGRESS.md#games" },
-  hyphenn: { repo: "fxceless/victory-fork", saved: "24 Nov 2026", name: "hyphenn", gta: true, gpu: "nvidia", top: 9, lic: "GPL-3.0", branch: "hyphenn", up: "https://github.com/fxceless/victory-fork",
+  hyphenn: { repo: "fxceless/victory-fork", saved: "24 Nov 2026", name: "hyphenn", gta: true, gpu: "nvidia", top: 11, lic: "GPL-3.0", branch: "hyphenn", up: "https://github.com/fxceless/victory-fork",
     desc: "A fork of VIctory focused on getting GTA VI's world to render and run on a Windows PC.", reached: 4,
     note: "Plays the opening cutscene and renders the first gameplay scene with working input, but at 2-4 fps and with everything in shadow black.", src: "https://github.com/fxceless/victory-fork#status-of-this-fork-2026-11-25" },
   anyxboxx: { repo: "LooperSalty/AnyXboxX", saved: "24 Nov 2026", name: "AnyXboxX", gta: true, lic: "GPL-3.0", branch: "anyxboxx", up: "https://github.com/LooperSalty/AnyXboxX",
@@ -231,7 +234,7 @@ const PROJECTS = {
   ztrx: { repo: "Zettrox/ztrx", saved: "25 Nov 2026", gone: "25 Nov 2026", born: "25 Nov 2026", commits: 226, name: "ztrx", gta: true, lic: "GPL-3.0", branch: "ztrx", up: null, frozen: "Final copy, 25 Nov 2026",
     desc: "Ran GTA VI's Xbox Series build natively on Windows with NVIDIA cards, prologue playable at 1-3 fps. Built on VIctory and hyphenn. Its GitHub account was removed the day it was published.", reached: 5,
     note: "The prologue is playable from the cell to the boat chase, and it ran 1 h 30 min without a crash. Only 1-3 fps, shadows are black and there is no ray-traced lighting yet.", src: `${REPO}/tree/main/ztrx#status-2026-11-25` },
-  dexnom: { repo: "DexNom/VIctory", saved: "25 Nov 2026", name: "DexNom Runtime", gta: true, gpu: "amd", top: 8, lic: "GPL-3.0", branch: "dexnom", up: "https://github.com/DexNom/VIctory",
+  dexnom: { repo: "DexNom/VIctory", saved: "25 Nov 2026", name: "DexNom Runtime", gta: true, gpu: "amd", top: 10, lic: "GPL-3.0", branch: "dexnom", up: "https://github.com/DexNom/VIctory",
     desc: "A VIctory fork for AMD Radeon cards, with a one-click setup and experimental ray tracing.", reached: 4,
     note: "Plays in the city on an RX 7900 XTX, with experimental ray-traced lighting. Frames can still take seconds and some objects show black.", src: "https://github.com/DexNom/VIctory#changes-in-this-snapshot" },
   belobug: { repo: "Belobug/VIctory-Belobug-AMD", saved: "25 Nov 2026", gone: "27 Nov 2026", born: "25 Nov 2026", commits: 557, name: "VIctory-Belobug-AMD", gta: true, gpu: "amd", lic: "GPL-3.0", branch: "belobug", up: null, frozen: "Final copy, 27 Nov 2026",
@@ -240,13 +243,13 @@ const PROJECTS = {
   "victory-7900xtx": { repo: "avatarmanz/VIctory-7900XTX", saved: "25 Nov 2026", gone: "27 Nov 2026", born: "25 Nov 2026", commits: 604, name: "VIctory-7900XTX", gta: true, gpu: "amd", lic: "GPL-3.0", branch: "victory-7900xtx", up: null, frozen: "Final copy, 27 Nov 2026",
     desc: "A VIctory fork tuned for speed on an AMD RX 7900 XTX.", reached: 5,
     note: "Plays the prologue and the first mission at 13-22 fps, and 6-10 fps in busy street chases. Ran 41 minutes without a crash. Needs about 64 GB of RAM.", src: "https://github.com/avatarmanz/VIctory-7900XTX#where-it-stands-2026-11-25" },
-  "victory-nvidia": { repo: "trustno1-coder/VIctory-NVIDIA", saved: "27 Nov 2026", name: "VIctory-NVIDIA", gta: true, gpu: "nvidia", top: 6, lic: "GPL-3.0", branch: "victory-nvidia", up: "https://github.com/trustno1-coder/VIctory-NVIDIA",
+  "victory-nvidia": { repo: "trustno1-coder/VIctory-NVIDIA", saved: "27 Nov 2026", name: "VIctory-NVIDIA", gta: true, gpu: "nvidia", top: 8, lic: "GPL-3.0", branch: "victory-nvidia", up: "https://github.com/trustno1-coder/VIctory-NVIDIA",
     desc: "A VIctory fork tuned for NVIDIA RTX cards, with DLSS and frame generation, built on foxhound.", reached: 5,
     note: "Runs the opening rooms at 26-30 fps on an RTX 5070 at 1440p with DLSS, plus 2x-6x frame generation. No crashes in the measured runs. No ray tracing yet. Needs 32 GB of RAM.", src: "https://github.com/trustno1-coder/VIctory-NVIDIA#where-it-stands" },
-  kelvaroq: { repo: "stellarr-studio/kelvaroq", saved: "27 Nov 2026", name: "Kelvaroq", gta: true, gpu: "nvidia", top: 7, lic: "GPL-3.0", branch: "kelvaroq", up: "https://github.com/stellarr-studio/kelvaroq",
+  kelvaroq: { repo: "stellarr-studio/kelvaroq", saved: "27 Nov 2026", name: "Kelvaroq", gta: true, gpu: "nvidia", top: 9, lic: "GPL-3.0", branch: "kelvaroq", up: "https://github.com/stellarr-studio/kelvaroq",
     desc: "An Xbox Series compatibility runtime for Windows written in Rust, built on VIctory and hyphenn, with a desktop launcher.", reached: 5,
     note: "Plays the prologue at about 10 fps at 4K on an RTX 5080, 7-8 fps in its heaviest scenes. A tester's 36-minute session on an RTX 4090 ran without a crash. About 7% of draws are still dropped.", src: "https://github.com/stellarr-studio/kelvaroq#status" },
-  "cool-fox": { repo: "codec-d/cool_fox", saved: "26 Nov 2026", gone: "26 Nov 2026", born: "26 Nov 2026", private: true, commits: 627, name: "cool_fox :CGBJ", gta: true, gpu: "amd", top: 5, lic: "GPL-3.0", branch: "cool-fox", up: null, frozen: "Last public copy, 26 Nov 2026",
+  "cool-fox": { repo: "codec-d/cool_fox", saved: "26 Nov 2026", gone: "26 Nov 2026", born: "26 Nov 2026", private: true, commits: 627, name: "cool_fox :CGBJ", gta: true, gpu: "amd", top: 7, lic: "GPL-3.0", branch: "cool-fox", up: null, frozen: "Last public copy, 26 Nov 2026",
     desc: "codec_d's VIctory fork with ready-made Windows builds. Its repo went private a few hours after it was published; work goes on there, and new builds are kept here.", reached: 5,
     builds: [
       { label: "willy build 30e54b4 (newest)", url: `${REPO}/releases/download/cgbj-willy-30e54b4/victory-cool_fox-willy.zip` },
