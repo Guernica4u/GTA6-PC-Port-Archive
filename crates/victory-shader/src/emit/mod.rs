@@ -215,10 +215,10 @@ thread_local! {
 /// every value they leave behind is accounted for (`rayquery.rs`); a loop
 /// that is not keeps the software traversal (`intersect.rs`).
 ///
-/// Here only the translator side exists (step 2 of the hardware-RT port,
-/// from dyshay's VIctory-NVIDIA PR #3706): it is for the offline count of
-/// what lifts (`victory translate`, [`take_ray_queries`]). The host does not
-/// build or bind the structures yet, so `victory run` refuses the switch.
+/// This is the translator's side (step 2 of the hardware-RT port, from
+/// dyshay's VIctory-NVIDIA PR #3706); `victory translate` counts what lifts
+/// ([`take_ray_queries`]). The host builds and binds the structures the
+/// queries trace in `victory-gpu`'s `hwrt`, under the same switch.
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn hw_rt() -> bool {
     #[cfg(test)]

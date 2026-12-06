@@ -82,12 +82,14 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // Hardware ray tracing: only the translator's side is in (the lift of
-    // the structure walks to ray queries). A run has no host structures
-    // for those queries to trace yet, so it refuses the switch.
+    // Hardware ray tracing (`VICTORY_HW_RT=1`, off by default): the
+    // translator's lift, the builder tap, the host structures and their
+    // binding. Checked in play by its loss counters (all 0 over the check
+    // runs) and the card's time on the trace passes; not yet hit for hit
+    // against the console's own walk on a captured frame.
     if victory_shader::emit::hw_rt() {
-        anyhow::bail!(
-            "VICTORY_HW_RT=1 is for `victory translate` only until the host side of hardware ray tracing is in"
+        tracing::info!(
+            "VICTORY_HW_RT=1: hardware ray tracing (loss counters in the frame-rate lines; not yet checked hit for hit)"
         );
     }
 
@@ -313,6 +315,10 @@ pub fn run(
     // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
     // the FidelityFX interposer, which only looks at its own DLL.
     let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
+    // With VICTORY_HW_RT=1 the title's structure builder's build, rehydrate
+    // and copy calls run as before and are then handed to the host's
+    // hardware ray tracing (bound as before otherwise).
+    let with_dlls = victory_hle::modules::xboxbvh::TapBuilder { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -734,6 +740,8 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too
                 // (VICTORY_SKIP_BINK; bound as before otherwise).
                 let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
+                // And the structure builder's tap (VICTORY_HW_RT=1).
+                let resolver = victory_hle::modules::xboxbvh::TapBuilder { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
