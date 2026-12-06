@@ -31,6 +31,16 @@
          run the -Warm pre-steps once and repeat that lap once; a clean retry replaces
          the lap (the warnings say what happened).
 
+      In-world guard: the spot markers alone do not prove the spots were measured in the
+      world - the pause/MAP menu can be measured just as easily (an incident lap measured
+      it at 121 fps with 200-314 draws, where the world ran 41-49 fps and drew 2,150-10,300).
+      A lap is rejected when every spot's draw count is menu-level (< 1,000 draws), or when
+      the log shows the title was not focused for the spots and carries no draw counts to
+      prove the world. Such a lap prints a loud warning, exits 6, and is left out of the
+      -Repeats median and the -Compare delta (-Compare also exits 6). A focused=false alone
+      does not reject a lap: most real world laps ran unfocused, so draw counts decide when
+      they are present.
+
       A measured lap is only comparable if it did not translate shaders or make pipelines
       while it ran: a new VICTORY_* switch (or a new build) changes the shader cache key,
       so the first lap with it does that work during loading (black frames, compile stalls).
@@ -51,16 +61,19 @@
 
       3. Log-only analysis (-ParseLog <path>):
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
-         markers and prints the per-spot summary table without launching the game.
+         markers and prints the per-spot summary table without launching the game. A log
+         that was not taken in the world is flagged the same way and exits 6.
 
       4. Log comparison (-Compare <base.log> <other.log>):
          Parses two logs (the same parser as the summary), matches the spots by name and
          prints base / other / delta for avg fps, p95, p99 and 1%-low. A spot is marked
          when a lap translated shaders while the spots ran (or lost the device), since
-         its numbers are then not comparable. No game is launched.
+         its numbers are then not comparable; a log that was not taken in the world is
+         marked the same way and -Compare exits 6. No game is launched.
 
     Exit codes: 0 clean; 1 usage error; 2 no spots parsed; 3 shaders translated during
-    the spots; 4 device removed; 5 a measured lap timed out.
+    the spots; 4 device removed; 5 a measured lap timed out; 6 the title was not in the
+    world (a pause/MAP menu or other non-world screen was measured).
 
 .EXAMPLE
     # Bookmark heavy scenes interactively (aim down the street you want to fly and press F9):
@@ -99,6 +112,11 @@
     scripts\bench.ps1 -Compare old.log new.log
 
 .EXAMPLE
+    # Check the in-world guard offline against a menu/pause log and a world log
+    # (no game run; exits 0 when every check passes):
+    scripts\bench.ps1 -SelfTest -Exe menu.log -Config world.log
+
+.EXAMPLE
     # Translate shaders and warm pipelines for the same switches first, then measure
     # (avoids a first lap that compiles while it loads):
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Warm
@@ -110,6 +128,7 @@ param(
     [switch]$ParseLog,
     [string]$LogPath,
     [switch]$Compare,
+    [switch]$SelfTest,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [string]$Recomp = '2',
     [Alias('Adapter')][string]$Gpu,
@@ -128,7 +147,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:exitCode = 0   # 0 clean, 2 no spots parsed, 3 shaders translated during spots, 4 device removed, 5 timed out
+$script:exitCode = 0   # 0 clean, 2 no spots parsed, 3 shaders translated during spots, 4 device removed, 5 timed out, 6 not in the world
 $script:gpuAsked = $Gpu
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
@@ -139,8 +158,8 @@ if ($TimeoutMin -le 0) {
     exit 1
 }
 
-# Exit codes only ever grow: 5 (timed out) > 4 (device removed) > 3 (shaders translated
-# during the spots) > 2 (no spots parsed) > 0.
+# Exit codes only ever grow: 6 (not in the world) > 5 (timed out) > 4 (device removed)
+# > 3 (shaders translated during the spots) > 2 (no spots parsed) > 0.
 function Set-BenchExitCode {
     param([int]$Code)
     if ($Code -gt $script:exitCode) { $script:exitCode = $Code }
@@ -173,6 +192,48 @@ function Format-BenchNumber {
     return (('{0:' + $Format + '}') -f $Value)
 }
 
+# Was this lap measured in the world, or on the pause/MAP menu (or another screen)?
+# Pure decision, so -SelfTest can check it without a log or a game run.
+#
+# The trap we hit: the bench's spot markers are written whatever the title shows, so a
+# lap taken with the pause/MAP menu open measured 121 fps and 200-314 draws where the
+# world ran 41-49 fps and drew 2,150-10,300. When every spot has draw samples, the
+# draw counts decide: a menu lap drew far fewer primitives than a world view ever does.
+#
+# The log's focused=true/false state (the title window had the OS focus) is only a
+# fallback: most real world laps in data\logs ran unfocused (the script's console had
+# the focus) and still drew 7,100-8,000, so focused=false alone must not reject a lap.
+# It decides only when the log carries no draw counts at all to prove the world.
+function Test-BenchInWorld {
+    param(
+        [int]$Spots = 0,
+        [int]$SpotsWithDraws = 0,
+        [object]$MaxSpotDraws = $null,
+        [int]$FocusFalseBeforeSpots = 0,
+        [int]$FocusFalseDuringSpots = 0,
+        [double]$MinWorldDraws = 1000
+    )
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $menuDraws = ($Spots -gt 0 -and $SpotsWithDraws -eq $Spots -and $null -ne $MaxSpotDraws -and [double]$MaxSpotDraws -lt $MinWorldDraws)
+    $worldDraws = ($SpotsWithDraws -gt 0 -and $null -ne $MaxSpotDraws -and [double]$MaxSpotDraws -ge $MinWorldDraws)
+    $focusFalse = $FocusFalseBeforeSpots + $FocusFalseDuringSpots
+    if ($menuDraws) {
+        $reasons.Add(('every spot drew menu-level counts (highest spot average {0:N0} draws < {1:N0}; a world view draws thousands)' -f [double]$MaxSpotDraws, $MinWorldDraws))
+    } elseif (-not $worldDraws -and $focusFalse -gt 0) {
+        $reasons.Add(('the title was not focused before or while the spots were recorded ({0} focused=false line(s)) and the log has no draw counts that prove the world' -f $focusFalse))
+    }
+    [PSCustomObject]@{
+        InWorld               = ($reasons.Count -eq 0)
+        Reasons               = @($reasons)
+        MenuDraws             = $menuDraws
+        WorldDraws            = $worldDraws
+        MaxSpotDraws          = $MaxSpotDraws
+        MinWorldDraws         = $MinWorldDraws
+        FocusFalseBeforeSpots = $FocusFalseBeforeSpots
+        FocusFalseDuringSpots = $FocusFalseDuringSpots
+    }
+}
+
 # Parse one play-*.log. Everything downstream (-ParseLog, the per-lap summary,
 # -Compare, -Repeats and the scorecard) goes through this one parser, so all of
 # them count shader translations during the spots the same way.
@@ -185,6 +246,14 @@ function Get-BenchSpots {
         Spots                   = @()
         TranslationsDuringSpots = 0
         DeviceRemoved           = $false
+        # In-world guard: the title's focused=... state and the spots' draw counts
+        # tell a world lap from a pause/MAP-menu lap (see Test-BenchInWorld).
+        TitleInWorld            = $true
+        OutOfWorldReasons       = @()
+        FocusFalseBeforeSpots   = 0
+        FocusFalseDuringSpots   = 0
+        MaxSpotDraws            = $null
+        SpotsWithDraws          = 0
     }
     if (-not (Test-Path -LiteralPath $Path)) { return $result }
     $result.Exists = $true
@@ -195,6 +264,7 @@ function Get-BenchSpots {
     $firstSpotLine = $null
     $lastSpotEndLine = $null
     $cacheSamples = [System.Collections.Generic.List[object]]::new()
+    $focusFalseLines = [System.Collections.Generic.List[int]]::new()
     $deviceRemoved = $false
 
     foreach ($line in $lines) {
@@ -202,6 +272,7 @@ function Get-BenchSpots {
         if ($line -match 'shaders from the cache and translated so far.*misses=(\d+)') {
             $cacheSamples.Add([PSCustomObject]@{ Line = $lineNo; Misses = [int]$Matches[1] })
         }
+        if ($line -match 'focused=false') { $focusFalseLines.Add($lineNo) }
         if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
             if ($null -eq $firstSpotLine) { $firstSpotLine = $lineNo }
             $cur = [PSCustomObject]@{
@@ -269,9 +340,30 @@ function Get-BenchSpots {
             $translationsDuringSpots = [Math]::Max(0, [int]$after[0].Misses - [int]$before[0].Misses)
         }
     }
+    # In-world guard (Test-BenchInWorld): count the title's focused=false lines before
+    # the first spot and inside the measured window, and the highest per-spot average
+    # draw count, then let the pure decision say whether this was the world or a menu.
+    $focusFalseBefore = @($focusFalseLines | Where-Object { $_ -lt $firstSpotLine }).Count
+    $focusFalseDuring = @($focusFalseLines | Where-Object { $_ -ge $firstSpotLine -and $_ -le $lastSpotEndLine }).Count
+    $spotsWithDraws = 0
+    $maxSpotDraws = $null
+    foreach ($s in $spots) {
+        if ($s.Draws.Count -eq 0) { continue }
+        $spotsWithDraws++
+        $avgDraws = [double](($s.Draws | Measure-Object -Average).Average)
+        if ($null -eq $maxSpotDraws -or $avgDraws -gt $maxSpotDraws) { $maxSpotDraws = $avgDraws }
+    }
+    $inWorld = Test-BenchInWorld -Spots $spots.Count -SpotsWithDraws $spotsWithDraws -MaxSpotDraws $maxSpotDraws -FocusFalseBeforeSpots $focusFalseBefore -FocusFalseDuringSpots $focusFalseDuring
+
     $result.Spots = @($spots)
     $result.DeviceRemoved = $deviceRemoved
     $result.TranslationsDuringSpots = $translationsDuringSpots
+    $result.TitleInWorld = $inWorld.InWorld
+    $result.OutOfWorldReasons = @($inWorld.Reasons)
+    $result.FocusFalseBeforeSpots = $focusFalseBefore
+    $result.FocusFalseDuringSpots = $focusFalseDuring
+    $result.MaxSpotDraws = $maxSpotDraws
+    $result.SpotsWithDraws = $spotsWithDraws
     return $result
 }
 
@@ -313,8 +405,23 @@ function Format-BenchStatsRow {
     }
 }
 
-# The one-lap table. Returns the exit code this lap alone stands for: 2 no spots,
-# 3 shaders translated during the spots, 4 device removed, else 0.
+# The exit code a parsed lap stands for, without printing anything (the self-test asks
+# it too): 2 no spots, 3 shaders translated during the spots, 4 device removed, 6 the
+# title was not in the world, else 0.
+function Get-BenchLapCode {
+    param($Parse)
+    if ($null -eq $Parse -or -not $Parse.Exists) { return 0 }
+    if ($Parse.Spots.Count -eq 0) { return 2 }
+    if (-not $Parse.TitleInWorld) { return 6 }
+    if ($Parse.DeviceRemoved) { return 4 }
+    if ($Parse.TranslationsDuringSpots -gt 0) { return 3 }
+    return 0
+}
+
+# The one-lap table. Returns the exit code this lap alone stands for (Get-BenchLapCode):
+# 2 no spots, 3 shaders translated during the spots, 4 device removed, 6 the title was
+# not in the world, else 0. The numbers are still printed for a rejected lap, but with a
+# loud warning so they are not mistaken for a score.
 function Write-BenchSummary {
     param($Parse, [string]$LapLabel = '')
 
@@ -327,16 +434,21 @@ function Write-BenchSummary {
         return 2
     }
 
-    $code = 0
-    if ($Parse.DeviceRemoved) { $code = 4 }
+    $code = Get-BenchLapCode -Parse $Parse
+    if (-not $Parse.TitleInWorld) {
+        Write-Host ""
+        Write-Host "WARNING: this lap was not taken in the world - the pause/MAP menu (or another non-world screen) was measured, so these are not gameplay numbers (exit code 6)." -ForegroundColor Red
+        foreach ($reason in $Parse.OutOfWorldReasons) { Write-Host ("WARNING: " + $reason) -ForegroundColor Red }
+        Write-Host "A pause/MAP-menu lap renders at ~120 fps with a few hundred draws, where the world draws thousands; re-run and keep the title in the world through the spots." -ForegroundColor Yellow
+    }
     if ($Parse.TranslationsDuringSpots -gt 0) {
-        if ($code -eq 0) { $code = 3 }
         Write-Host ""
         Write-Host ("WARNING: {0} shaders were translated while the spots ran - this lap's numbers are not comparable. " -f $Parse.TranslationsDuringSpots) -ForegroundColor Yellow
         Write-Host "A new VICTORY_* switch (or a new build) changes the shader cache key; re-run, or pass -Warm." -ForegroundColor Yellow
     }
 
-    $title = if ($LapLabel) { "Benchmark summary ($LapLabel): " } else { "Benchmark summary: " }
+    $summaryLabel = if (-not $LapLabel) { $null } elseif ($Parse.TitleInWorld) { $LapLabel } else { $LapLabel + ', NOT IN WORLD' }
+    $title = if ($summaryLabel) { "Benchmark summary ($summaryLabel): " } else { "Benchmark summary: " }
     Write-Host ""
     Write-Host ($title + $Parse.Path) -ForegroundColor Cyan
     $rows = foreach ($s in $Parse.Spots) { Format-BenchStatsRow (Get-BenchSpotStats $s) }
@@ -404,8 +516,10 @@ function Write-BenchReport {
         ram_gb    = if ($os) { [Math]::Round($os.TotalVisibleMemorySize / 1MB, 1) } else { $null }
         switches  = $envs
         spots     = @($reportSpots)
+        title_in_world            = $Parse.TitleInWorld
+        out_of_world_reasons      = @($Parse.OutOfWorldReasons)
         translations_during_spots = $translationsDuringSpots
-        exit_code = $script:exitCode
+        exit_code                 = $script:exitCode
     }
     $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
     $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')
@@ -453,7 +567,17 @@ function Show-BenchComparison {
     }
     if ($base.DeviceRemoved) { Write-Host "WARNING: the base lap had a device removal." -ForegroundColor Yellow }
     if ($other.DeviceRemoved) { Write-Host "WARNING: the other lap had a device removal." -ForegroundColor Yellow }
-    $markDirty = $dirty -or $base.DeviceRemoved -or $other.DeviceRemoved
+    $notInWorld = $false
+    foreach ($side in @(
+        [PSCustomObject]@{ Name = 'base'; Parse = $base }
+        [PSCustomObject]@{ Name = 'other'; Parse = $other }
+    )) {
+        if (-not $side.Parse.TitleInWorld) {
+            Write-Host ("WARNING: the {0} lap was not taken in the world - its numbers are not gameplay ({1})." -f $side.Name, (($side.Parse.OutOfWorldReasons) -join '; ')) -ForegroundColor Red
+            $notInWorld = $true
+        }
+    }
+    $markDirty = $dirty -or $base.DeviceRemoved -or $other.DeviceRemoved -or $notInWorld
 
     $baseStats = @{}
     foreach ($s in $base.Spots) {
@@ -497,9 +621,10 @@ function Show-BenchComparison {
     }
     $rows | Format-Table -AutoSize | Out-Host
     if ($markDirty) {
-        Write-Host "! = a lap translated shaders during the spots (or lost the device): its numbers are not comparable." -ForegroundColor Yellow
+        Write-Host "! = a lap translated shaders during the spots, lost the device or was not taken in the world: its numbers are not comparable." -ForegroundColor Yellow
     }
     Write-Host "Delta = other - base (positive is better for fps, worse for ms)." -ForegroundColor DarkGray
+    if ($notInWorld) { return 6 }
     return 0
 }
 
@@ -707,7 +832,8 @@ function Get-BenchLap {
 }
 
 # -Repeats: the per-lap values and the median across the laps that are comparable
-# (a lap that translated shaders during the spots or lost the device is excluded).
+# (a lap that translated shaders during the spots, lost the device or was not taken in
+# the world is excluded).
 function Write-BenchAggregate {
     param($Laps, [int]$Repeats)
     if ($Laps.Count -le 1) { return }
@@ -719,6 +845,7 @@ function Write-BenchAggregate {
         if ($lap.TimedOut) { $reason = 'timed out' }
         elseif ($null -eq $lap.Parse -or -not $lap.Parse.Exists) { $reason = 'no log' }
         elseif ($lap.Parse.Spots.Count -eq 0) { $reason = 'no spots parsed' }
+        elseif (-not $lap.Parse.TitleInWorld) { $reason = 'the title was not in the world (pause/menu lap)' }
         elseif ($lap.Parse.TranslationsDuringSpots -gt 0) { $reason = ('translated {0} shaders during the spots' -f $lap.Parse.TranslationsDuringSpots) }
         elseif ($lap.Parse.DeviceRemoved) { $reason = 'device removed' }
         if ($reason) { $excluded.Add(('lap {0}: {1}' -f $lap.Index, $reason)) } else { $valid[$lap.Index] = $true }
@@ -778,6 +905,60 @@ function Write-BenchAggregate {
         }
     }
     $rows | Format-Table -AutoSize | Out-Host
+}
+
+# -SelfTest: offline unit-ish checks for the in-world guard (no game run). The pure
+# decision gets menu-like and world-like inputs; pass the two real logs as
+# `-SelfTest -Exe <menu.log> -Config <world.log>` to assert on captures too. The first
+# positional log must be flagged as not in the world (exit code 6), the second must be
+# clean. Exits 0 when every check passes, 1 otherwise.
+if ($SelfTest) {
+    $failures = [System.Collections.Generic.List[string]]::new()
+    $assert = {
+        param([string]$Name, [bool]$Pass, [string]$Detail = '')
+        if ($Pass) {
+            Write-Host ("PASS  " + $Name) -ForegroundColor Green
+        } else {
+            Write-Host ("FAIL  " + $Name + $(if ($Detail) { ' - ' + $Detail } else { '' })) -ForegroundColor Red
+            $failures.Add($Name)
+        }
+    }
+
+    # The incident shape: a pause/MAP-menu lap measured 121 fps and 200-314 draws.
+    $menuLap = Test-BenchInWorld -Spots 3 -SpotsWithDraws 3 -MaxSpotDraws 313 -FocusFalseBeforeSpots 5
+    & $assert 'menu-level draws reject the lap' (-not $menuLap.InWorld) ($menuLap.Reasons -join '; ')
+    $worldLap = Test-BenchInWorld -Spots 3 -SpotsWithDraws 3 -MaxSpotDraws 3824
+    & $assert 'world-level draws pass' $worldLap.InWorld ($worldLap.Reasons -join '; ')
+    # Real world laps ran unfocused (focused=false) and still drew the world.
+    $unfocusedWorld = Test-BenchInWorld -Spots 3 -SpotsWithDraws 3 -MaxSpotDraws 7100 -FocusFalseBeforeSpots 8 -FocusFalseDuringSpots 8
+    & $assert 'focused=false with world draws is still a world lap' $unfocusedWorld.InWorld ($unfocusedWorld.Reasons -join '; ')
+    # Without draw counts the focus state is the only evidence left.
+    $unfocusedNoDraws = Test-BenchInWorld -Spots 3 -MaxSpotDraws $null -FocusFalseBeforeSpots 1
+    & $assert 'focused=false without draw counts rejects the lap' (-not $unfocusedNoDraws.InWorld) ($unfocusedNoDraws.Reasons -join '; ')
+    $unknown = Test-BenchInWorld -Spots 3
+    & $assert 'a log with no focus or draw data does not reject the lap' $unknown.InWorld ($unknown.Reasons -join '; ')
+
+    # Real captures: the first positional log must be the pause/menu one.
+    foreach ($case in @(
+        [PSCustomObject]@{ Path = $Exe; WantInWorld = $false; Label = 'menu/pause log is flagged' }
+        [PSCustomObject]@{ Path = $Config; WantInWorld = $true; Label = 'world log is clean' }
+    )) {
+        if (-not $case.Path) { continue }
+        $parse = Get-BenchSpots -Path $case.Path
+        $code = Get-BenchLapCode -Parse $parse
+        $draws = if ($null -ne $parse.MaxSpotDraws) { [Math]::Round([double]$parse.MaxSpotDraws) } else { '-' }
+        $detail = 'title_in_world={0} exit={1} spots={2} max_spot_draws={3} reasons={4}' -f $parse.TitleInWorld, $code, $parse.Spots.Count, $draws, ($parse.OutOfWorldReasons -join '; ')
+        $pass = $parse.Exists -and $parse.Spots.Count -gt 0 -and ($parse.TitleInWorld -eq $case.WantInWorld)
+        if ($case.WantInWorld) { $pass = $pass -and ($code -ne 6) } else { $pass = $pass -and ($code -eq 6) }
+        & $assert ($case.Label + ': ' + $case.Path) $pass $detail
+    }
+
+    if ($failures.Count -gt 0) {
+        Write-Host ("Self-test failed: {0} check(s)." -f $failures.Count) -ForegroundColor Red
+        exit 1
+    }
+    Write-Host 'Self-test passed.' -ForegroundColor Green
+    exit 0
 }
 
 if ($ListGpus) {
@@ -974,10 +1155,12 @@ try {
                     $retry.Code = Write-BenchSummary -Parse $retry.Parse -LapLabel $retryLabel
                 }
                 $retryClean = (-not $retry.TimedOut) -and $retry.Parse -and $retry.Parse.Spots.Count -gt 0 -and
-                    $retry.Parse.TranslationsDuringSpots -eq 0 -and -not $retry.Parse.DeviceRemoved
+                    $retry.Parse.TitleInWorld -and $retry.Parse.TranslationsDuringSpots -eq 0 -and -not $retry.Parse.DeviceRemoved
                 if ($retryClean) {
                     Write-Host ("Warm retry: the repeated lap translated 0 shaders during the spots; it replaces {0}." -f $label) -ForegroundColor Green
                     $lap = $retry
+                } elseif ($retry.Parse -and $retry.Parse.Spots.Count -gt 0 -and -not $retry.Parse.TitleInWorld) {
+                    Write-Host ("Warm retry: the repeated lap was not taken in the world (pause/menu); {0} stays excluded." -f $label) -ForegroundColor Yellow
                 } elseif ($retry.Parse -and $retry.Parse.Spots.Count -gt 0) {
                     Write-Host ("Warm retry: the repeated lap still translated {0} shaders during the spots; {1} stays excluded." -f $retry.Parse.TranslationsDuringSpots, $label) -ForegroundColor Yellow
                 } else {
