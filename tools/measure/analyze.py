@@ -28,7 +28,7 @@ import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 SCHEMA_ID = "larp-measure-report@1"
 EXIT_PASS = 0
@@ -571,7 +571,8 @@ def build_report(
 
     identity = {
         "larp_sha256": sha256_file(larp_path),
-        "larp_name": larp_path.name if larp_path else None,
+        # The capture is from Windows; PureWindowsPath names it the same on any OS the report is made on.
+        "larp_name": PureWindowsPath(larp_value).name if larp_path else None,
         "game_sha256": sha256_file(game_path),
         "save_sha256": sha256_file(save_path),
         "settings_sha256": sha256_file(settings_path),
