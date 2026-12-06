@@ -16,6 +16,7 @@
 
 pub mod feed;
 pub mod input;
+pub(crate) mod larp_panels;
 pub(crate) mod paint;
 pub mod panel;
 pub(crate) mod ui;

@@ -103,7 +103,7 @@ fn events(points: egui::Vec2) -> (Vec<egui::Event>, egui::Modifiers) {
 /// brings the buffer to a render target).
 pub(crate) fn shown() -> bool {
     input::poll();
-    super::menu_open()
+    super::menu_open() || super::larp_panels::shown()
 }
 
 /// Records the drawer onto `target` (of that size and format, in state
@@ -117,7 +117,8 @@ pub(crate) fn draw(
     format: DXGI_FORMAT,
     held: D3D12_RESOURCE_STATES,
 ) -> Option<Vec<ID3D12Resource>> {
-    if !super::menu_open() {
+    let menu = super::menu_open();
+    if !menu && !super::larp_panels::shown() {
         return None;
     }
     let mut guard = PANEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,7 +155,12 @@ pub(crate) fn draw(
         width as f32 / pixels_per_point,
         height as f32 / pixels_per_point,
     );
-    let (events, modifiers) = events(points);
+    // (Only the drawer takes input; larp's panels are its own to drive.)
+    let (events, modifiers) = if menu {
+        events(points)
+    } else {
+        (Vec::new(), egui::Modifiers::default())
+    };
     let mut raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
         time: Some(p.began.elapsed().as_secs_f64()),
@@ -171,14 +177,15 @@ pub(crate) fn draw(
     let (stats, state, actions) = (&p.stats, &mut p.menu, &mut p.actions);
     let mut closed = false;
     let output = ctx.run(raw, |ctx| {
-        if !ui::menu(ctx, stats, state, actions) {
+        super::larp_panels::draw(ctx);
+        if menu && !ui::menu(ctx, stats, state, actions) {
             closed = true;
         }
     });
     if closed {
         super::set_menu(false);
     }
-    ui::set_wants_keyboard(ctx.wants_keyboard_input());
+    ui::set_wants_keyboard(menu && ctx.wants_keyboard_input());
     input::set_cursor(match output.platform_output.cursor_icon {
         egui::CursorIcon::Text => input::Cursor::Text,
         egui::CursorIcon::PointingHand => input::Cursor::Hand,

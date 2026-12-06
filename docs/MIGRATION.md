@@ -160,3 +160,19 @@ Each is checked against larp first; port only where larp lacks it.
 - Naming of switches: keep larp's `LARP_*` (simplest for merging larp updates later) or rename.
 - Keeping larp's upstream mergeable: prefer additions in new files over edits to larp's own, so later
   larp updates merge cleanly.
+
+## One file
+
+`ReVictory-RDNA3.exe` is the whole release: the C and C++ runtimes are linked in (`+crt-static`,
+`.cargo/config.toml`), and a release build packs `D3D12\`, `fsr\`, `dlss\` and `shader-replace\` into it
+(`REVICTORY_BUNDLE_DIR=<a folder holding them>`, outside the repository; `apps/larp/build.rs` `bundle`).
+At start it writes them beside itself when missing or different (`src/bundle.rs`; a stamp file skips the
+look afterwards). A build without that folder packs nothing.
+
+## One overlay
+
+- F1: ReVictory's drawer, with a Settings tab (larp's F10 options, changed through larp's own menu path
+  and saved to its `settings.ini`) and the Cheats tab.
+- F3: larp's performance panel (also F9).
+- larp's panels (F10 menu, F9 panel, pipelines' progress) are drawn in ReVictory's look by the overlay
+  (`larp-gpu` `rv/larp_panels.rs`); `LARP_RV_STYLE=0` leaves them in larp's own.

@@ -58,35 +58,35 @@ const fn white_alpha(alpha: u8) -> Color32 {
 // ============================================================================
 // Tactical Slate Palette (matte obsidian + architectural hairlines + Vice Amber)
 // ============================================================================
-const DRAWER_BG: Color32 = rgba(11, 12, 15, 244);
-const GLASS_PANEL: Color32 = rgba(18, 21, 29, 236);
-const GLASS_PANEL_HOVER: Color32 = rgba(25, 29, 40, 245);
-const GLASS_WELL: Color32 = rgba(9, 10, 13, 244);
-const GLASS_POPUP: Color32 = rgba(13, 15, 20, 252);
-const HUD_SCRIM_DARK: Color32 = rgba(11, 12, 15, 238);
+pub(crate) const DRAWER_BG: Color32 = rgba(11, 12, 15, 244);
+pub(crate) const GLASS_PANEL: Color32 = rgba(18, 21, 29, 236);
+pub(crate) const GLASS_PANEL_HOVER: Color32 = rgba(25, 29, 40, 245);
+pub(crate) const GLASS_WELL: Color32 = rgba(9, 10, 13, 244);
+pub(crate) const GLASS_POPUP: Color32 = rgba(13, 15, 20, 252);
+pub(crate) const HUD_SCRIM_DARK: Color32 = rgba(11, 12, 15, 238);
 
-const BORDER_GLASS: Color32 = Color32::from_rgb(38, 44, 56);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 32, 42);
-const BORDER_HOVER: Color32 = Color32::from_rgb(56, 64, 82);
+pub(crate) const BORDER_GLASS: Color32 = Color32::from_rgb(38, 44, 56);
+pub(crate) const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 32, 42);
+pub(crate) const BORDER_HOVER: Color32 = Color32::from_rgb(56, 64, 82);
 
-const INK_DARK: Color32 = Color32::from_rgb(11, 12, 15);
-const TEXT: Color32 = Color32::from_rgb(238, 241, 246);
-const SUBTEXT: Color32 = Color32::from_rgb(196, 203, 216);
-const DIM: Color32 = Color32::from_rgb(138, 147, 166);
-const FAINT: Color32 = Color32::from_rgb(92, 100, 117);
+pub(crate) const INK_DARK: Color32 = Color32::from_rgb(11, 12, 15);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(238, 241, 246);
+pub(crate) const SUBTEXT: Color32 = Color32::from_rgb(196, 203, 216);
+pub(crate) const DIM: Color32 = Color32::from_rgb(138, 147, 166);
+pub(crate) const FAINT: Color32 = Color32::from_rgb(92, 100, 117);
 
 // Disciplined Vice Amber accent & semantic telemetry colors.
-const ROSE: Color32 = Color32::from_rgb(240, 178, 58);
-const ROSE_TEXT: Color32 = Color32::from_rgb(247, 195, 92);
-const ROSE_SOFT: Color32 = rgba(240, 178, 58, 34);
-const ROSE_BORDER: Color32 = rgba(240, 178, 58, 135);
-const ORANGE: Color32 = Color32::from_rgb(235, 140, 62);
-const TEAL: Color32 = Color32::from_rgb(75, 194, 123);
-const TEAL_SOFT: Color32 = rgba(75, 194, 123, 32);
-const AMBER: Color32 = Color32::from_rgb(240, 178, 58);
-const BAD: Color32 = Color32::from_rgb(217, 76, 87);
-const BLUE_ACCENT: Color32 = Color32::from_rgb(111, 168, 232);
-const VIOLET_ACCENT: Color32 = Color32::from_rgb(163, 139, 230);
+pub(crate) const ROSE: Color32 = Color32::from_rgb(240, 178, 58);
+pub(crate) const ROSE_TEXT: Color32 = Color32::from_rgb(247, 195, 92);
+pub(crate) const ROSE_SOFT: Color32 = rgba(240, 178, 58, 34);
+pub(crate) const ROSE_BORDER: Color32 = rgba(240, 178, 58, 135);
+pub(crate) const ORANGE: Color32 = Color32::from_rgb(235, 140, 62);
+pub(crate) const TEAL: Color32 = Color32::from_rgb(75, 194, 123);
+pub(crate) const TEAL_SOFT: Color32 = rgba(75, 194, 123, 32);
+pub(crate) const AMBER: Color32 = Color32::from_rgb(240, 178, 58);
+pub(crate) const BAD: Color32 = Color32::from_rgb(217, 76, 87);
+pub(crate) const BLUE_ACCENT: Color32 = Color32::from_rgb(111, 168, 232);
+pub(crate) const VIOLET_ACCENT: Color32 = Color32::from_rgb(163, 139, 230);
 
 /// Framerate cap presets for the unified Display -> Framerate Cap dropdown.
 pub(crate) const FPS_CAP_PRESETS: [(&str, f32); 9] = [
@@ -344,14 +344,16 @@ pub(crate) enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Tab {
+    /// larp's settings (its F10 menu's options).
     #[default]
+    Settings,
     Cheats,
 }
 
-const TABS: [(Tab, &str); 1] = [(Tab::Cheats, "Cheats")];
+const TABS: [(Tab, &str); 2] = [(Tab::Settings, "Settings"), (Tab::Cheats, "Cheats")];
 
-/// The tabs shown (larp has its own settings menu, F10, and performance
-/// overlay, F9).
+/// The tabs shown: larp's settings (also its F10 menu) and the cheats. The
+/// performance panel is F3 (and larp's F9).
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     TABS.into_iter()
 }
@@ -3519,7 +3521,7 @@ pub(crate) fn menu(
 
     let shown: Vec<_> = shown_tabs().collect();
     if !shown.iter().any(|(t, _)| *t == state.tab) {
-        state.tab = Tab::Cheats;
+        state.tab = Tab::Settings;
     }
 
     // Q / E keyboard tab cycling when no text field has focus.
@@ -3677,6 +3679,7 @@ pub(crate) fn menu(
                     ui.set_width((inner.width() - 10.0).max(160.0));
                     ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                     match state.tab {
+                        Tab::Settings => settings_tab(ui, &mut inspector),
                         Tab::Cheats => cheats_tab(ui, state, &mut inspector),
                     }
                     ui.add_space(6.0);
@@ -3755,4 +3758,61 @@ pub(crate) fn menu(
 
 fn ui_key(ctx: &egui::Context, key: Key) -> bool {
     ctx.input(|i| i.key_pressed(key))
+}
+
+// ============================================================================
+// Settings tab: larp's options (its F10 menu's), in the drawer's look
+// ============================================================================
+
+/// larp's settings, grouped as its file groups them: each a row with its
+/// choices; a change goes through larp's own menu path
+/// (`larp_hle::settings::rv_sync`): saved to its `settings.ini` and applied
+/// as from F10.
+fn settings_tab(ui: &mut egui::Ui, inspector: &mut InspectorInfo) {
+    let settings = super::feed::larp_settings();
+    if settings.is_empty() {
+        note(ui, "larp's settings show here once the game has started.", DIM);
+        return;
+    }
+    for (page, title) in [("picture", "PICTURE & UPSCALING"), ("untested", "MORE (UNTESTED)")] {
+        let rows: Vec<_> = settings.iter().filter(|s| s.page == page).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        section_label(ui, title);
+        for s in rows {
+            let response = ui
+                .horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    ui.label(RichText::new(&s.label).size(12.0).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let shown = s.fixed.as_ref().map_or_else(
+                            || s.choices.get(s.current).cloned().unwrap_or_default(),
+                            |v| format!("{v} (fixed)"),
+                        );
+                        ui.add_enabled_ui(s.fixed.is_none(), |ui| {
+                            egui::ComboBox::from_id_salt(("larp setting", s.key))
+                                .selected_text(RichText::new(shown).size(11.5).monospace().color(ROSE_TEXT))
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, choice) in s.choices.iter().enumerate() {
+                                        if ui.selectable_label(i == s.current, choice).clicked() && i != s.current {
+                                            super::feed::request_larp_setting(s.key, i);
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                })
+                .response;
+            if response.hovered() || response.contains_pointer() {
+                *inspector = InspectorInfo {
+                    title: s.label.clone(),
+                    body: format!("{} ({})", s.about, s.when),
+                    reset_entry: None,
+                };
+            }
+            hairline(ui);
+        }
+    }
 }

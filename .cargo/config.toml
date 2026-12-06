@@ -6,3 +6,8 @@ TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The C and C++ runtimes linked into the program (no vcruntime140.dll or
+# msvcp140.dll beside it): `/MT` for the C++ that `cc` builds too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

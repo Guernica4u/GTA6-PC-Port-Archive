@@ -38,6 +38,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    bundle();
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -172,4 +173,54 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// The folders a release carries beside the program, packed into it
+/// (`src/bundle.rs` writes them out beside it at start): the Agility SDK's
+/// runtime (`D3D12\`), AMD's FidelityFX (`fsr\`), NVIDIA's DLSS (`dlss\`) and
+/// the compiled replacement shaders (`shader-replace\`). They come from the
+/// folder `REVICTORY_BUNDLE_DIR` names, outside the repository (none of them
+/// is in it: docs/asset-policy.md); without it nothing is packed and the
+/// program uses the folders beside it as before.
+fn bundle() {
+    use std::fmt::Write as _;
+    const FOLDERS: [&str; 4] = ["D3D12", "fsr", "dlss", "shader-replace"];
+    println!("cargo:rerun-if-env-changed=REVICTORY_BUNDLE_DIR");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut files: Vec<(String, usize, [u8; 32], String)> = Vec::new();
+    if let Some(root) = std::env::var_os("REVICTORY_BUNDLE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        for folder in FOLDERS {
+            let dir = root.join(folder);
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+            names.sort();
+            for path in names {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+                let hash = *blake3::hash(&raw).as_bytes();
+                let stored = format!("bundle-{}.zlib", blake3::Hash::from_bytes(hash).to_hex());
+                let zpath = out_dir.join(&stored);
+                if !zpath.is_file() {
+                    let mut buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+                    let (packed, rc) = zlib_rs::compress_slice(&mut buf, &raw, zlib_rs::DeflateConfig::new(9));
+                    assert_eq!(rc, zlib_rs::ReturnCode::Ok, "zlib compress failed for {}", path.display());
+                    std::fs::write(&zpath, packed).unwrap_or_else(|e| panic!("writing {}: {e}", zpath.display()));
+                }
+                files.push((format!("{folder}/{name}"), raw.len(), hash, stored));
+            }
+        }
+    }
+    let mut code = String::from("pub(crate) static BUNDLED: &[Bundled] = &[\n");
+    for (path, raw_len, hash, stored) in &files {
+        let _ = writeln!(
+            code,
+            "    Bundled {{ path: {path:?}, raw_len: {raw_len}, hash: {hash:?}, compressed: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stored}\")) }},"
+        );
+    }
+    code.push_str("];\n");
+    let generated = out_dir.join("bundled.rs");
+    if std::fs::read_to_string(&generated).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&generated, code).unwrap_or_else(|e| panic!("writing {}: {e}", generated.display()));
+    }
 }

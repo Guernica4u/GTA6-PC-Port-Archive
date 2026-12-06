@@ -1228,6 +1228,60 @@ pub fn take_title_settings_request() -> Option<Vec<(&'static str, u32)>> {
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// One of larp's settings, for the drawer's Settings tab
+/// (`larp_hle::settings` publishes them while the drawer is open).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LarpSetting {
+    /// Its key in larp's `settings.ini`.
+    pub key: &'static str,
+    pub label: String,
+    pub about: String,
+    /// Its choices as the menu names them, the default first.
+    pub choices: Vec<String>,
+    /// Which of `choices` is set.
+    pub current: usize,
+    /// The environment's value, when a variable fixes it (it cannot be
+    /// changed here then).
+    pub fixed: Option<String>,
+    /// When a change takes effect ("at once", "at the next start", ...).
+    pub when: String,
+    /// The settings file's section it is in (`picture`, `untested`).
+    pub page: &'static str,
+}
+
+static LARP_SETTINGS: Mutex<Vec<LarpSetting>> = Mutex::new(Vec::new());
+static LARP_REQUESTS: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+
+/// Whether larp's settings are wanted (the drawer is open).
+pub fn larp_settings_wanted() -> bool {
+    super::menu_open()
+}
+
+/// larp's settings as they stand.
+pub fn publish_larp_settings(settings: Vec<LarpSetting>) {
+    *LARP_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+}
+
+pub(crate) fn larp_settings() -> Vec<LarpSetting> {
+    LARP_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The drawer chose `choice` (an index of its `choices`) for `key`.
+pub(crate) fn request_larp_setting(key: &'static str, choice: usize) {
+    let mut asked = LARP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|(k, _)| *k != key);
+    asked.push((key, choice));
+    // Shown at once; larp's own state follows when it takes the change.
+    if let Some(s) = LARP_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|s| s.key == key) {
+        s.current = choice;
+    }
+}
+
+/// The changes the drawer asked for since the last call.
+pub fn take_larp_setting_requests() -> Vec<(&'static str, usize)> {
+    std::mem::take(&mut *LARP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

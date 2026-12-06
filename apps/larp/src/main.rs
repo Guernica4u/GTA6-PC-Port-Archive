@@ -22,6 +22,8 @@ mod shader;
 mod subrender;
 mod translate;
 mod ziplogs;
+// The release's folders packed into the program, written out at start.
+mod bundle;
 // ReVictory's launcher, shown when the program is started without arguments.
 #[cfg(windows)]
 mod launcher;
@@ -174,6 +176,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // First, before anything loads from them: the packed folders beside us.
+    bundle::extract();
     // Started without arguments, as from Explorer: the launcher.
     #[cfg(windows)]
     if std::env::args_os().len() <= 1 {

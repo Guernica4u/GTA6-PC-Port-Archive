@@ -1,5 +1,6 @@
 //! The overlay's input: the title's window procedure asks [`message`] first
-//! (`larp_hle::modules::lifecycle`). F1 is taken there; while the menu is open every
+//! (`larp_hle::modules::lifecycle`). F1 (the drawer) and F3 (the performance
+//! panel) are taken there; while the menu is open every
 //! keyboard and mouse message is kept from the title and queued for egui,
 //! and the cursor is the arrow (or what egui asks for).
 //!
@@ -150,6 +151,13 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
+        // F3: the performance panel (larp's, F9's), in our look.
+        if vk == VK_F3 {
+            if key_down && !repeat {
+                crate::overlay::perf::toggle();
+            }
+            return Some(0);
+        }
         if !super::captured() {
             return None;
         }
@@ -277,7 +285,7 @@ pub(crate) fn menu_changed(open: bool) {
 /// [`message`] (no window procedure of ours in front of the title's): F1
 /// and Esc, and with the menu open the cursor and the left button.
 pub(crate) fn poll() {
-    static DOWN: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    static DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
     static AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     if SEEN.load(Relaxed) || !super::enabled() {
         return;
@@ -286,7 +294,10 @@ pub(crate) fn poll() {
     let Some(hwnd) = foreground else {
         return;
     };
-    for (i, vk) in [VK_F1, VK_ESCAPE, VK_LBUTTON].into_iter().enumerate() {
+    for (i, vk) in [VK_F1, VK_ESCAPE, VK_LBUTTON, VK_F3]
+        .into_iter()
+        .enumerate()
+    {
         // SAFETY: a plain query.
         let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
         if DOWN[i].swap(down, Relaxed) == down {
@@ -294,6 +305,7 @@ pub(crate) fn poll() {
         }
         match (i, down) {
             (0, true) => super::set_menu(!super::menu_open()),
+            (3, true) => crate::overlay::perf::toggle(),
             (1, true) if super::captured() => super::set_menu(false),
             (2, _) if super::captured() => {
                 let at = cursor_share(hwnd);

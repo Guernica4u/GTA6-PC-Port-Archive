@@ -770,6 +770,9 @@ impl Hub {
         // (And while ReVictory's F1 drawer has them, `larp_gpu::rv`.)
         let blocked =
             menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input() || larp_gpu::rv::captured();
+        // ReVictory's F1 drawer's Settings tab: its changes, and the options
+        // while it is open (`crate::settings::rv_sync`).
+        crate::settings::rv_sync();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

@@ -928,3 +928,53 @@ fn thread() -> String {
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
 }
+
+/// ReVictory's F1 drawer (`larp_gpu::rv`, its Settings tab): takes the
+/// changes it asked for, through the menu's own path (saved to the file and
+/// applied as from F10), and, while it is open, publishes the options as
+/// they stand (four times a second). Called from the input poll.
+pub fn rv_sync() {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let requests = larp_gpu::rv::feed::take_larp_setting_requests();
+    let wanted = larp_gpu::rv::feed::larp_settings_wanted();
+    if requests.is_empty() && !wanted {
+        return;
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else { return };
+    let changed = !requests.is_empty();
+    for (key, choice) in requests {
+        if let Some(o) = s.opts.iter().position(|o| o.def.key == key && o.env.is_none()) {
+            menu::change(s, o, menu::pick(choice));
+        }
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if !changed && last.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let list = s
+        .opts
+        .iter()
+        .map(|o| larp_gpu::rv::feed::LarpSetting {
+            key: o.def.key,
+            label: o.def.label.to_owned(),
+            about: o.def.about.to_owned(),
+            choices: std::iter::once(o.display_text(None))
+                .chain((0..o.def.choices.len()).map(|i| o.display_text(Some(i))))
+                .collect(),
+            current: menu::index(o.wanted),
+            fixed: o.env.as_ref().map(|e| e.0.clone()),
+            when: match o.when(s.live) {
+                When::Now => "takes effect at once".to_owned(),
+                When::Reset => "takes effect at the next frame reset".to_owned(),
+                When::Start(why) => format!("takes effect at the next start ({why})"),
+            },
+            page: file::section(o.def.page),
+        })
+        .collect();
+    larp_gpu::rv::feed::publish_larp_settings(list);
+}
