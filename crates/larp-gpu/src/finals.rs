@@ -250,11 +250,20 @@ impl FinalsFast {
         }
     }
 
-    fn publish(&self, table: &FinalsTable) {
+    /// Marks a write in progress (odd `seq` + `fence(Release)`) *before* any
+    /// `FinalsTable` mutation so lock-free readers cannot accept the stale
+    /// pre-mutation bounds snapshot while bounds are expanding or shrinking.
+    /// Caller MUST hold `FinalsIndex::table.write()`.
+    fn begin_publish(&self) -> u64 {
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
+        s
+    }
+
+    /// Publishes the updated bounds and restores an even `seq` (`Release`).
+    fn end_publish(&self, s: u64, table: &FinalsTable) {
         let [streamed, wc] = table.classes;
         self.streamed_count.store(streamed.count, Relaxed);
         self.streamed_min.store(streamed.min, Relaxed);
@@ -271,19 +280,19 @@ impl FinalsFast {
         if s1 & 1 != 0 {
             return None;
         }
-        // `Acquire` on each field load + `fence(Acquire)` before the final
-        // sequence re-check both pair with `publish`'s `fence(Release)` after
-        // the odd `seq` store (C++11 `[atomics.fences]` / Boehm 2012 §4),
-        // ordering every bounds load strictly before `self.seq.load(Acquire)`.
+        // Payload loads stay `Relaxed` so hot probes avoid 6 acquire loads on
+        // weak architectures; the trailing `fence(Acquire)` pairs with
+        // `begin_publish`'s `fence(Release)` (Boehm 2012 §4 / C++11
+        // `[atomics.fences]`) before the final `seq.load(Acquire)` re-check.
         let streamed = ClassBounds {
-            count: self.streamed_count.load(Acquire),
-            min: self.streamed_min.load(Acquire),
-            max: self.streamed_max.load(Acquire),
+            count: self.streamed_count.load(Relaxed),
+            min: self.streamed_min.load(Relaxed),
+            max: self.streamed_max.load(Relaxed),
         };
         let wc = ClassBounds {
-            count: self.wc_count.load(Acquire),
-            min: self.wc_min.load(Acquire),
-            max: self.wc_max.load(Acquire),
+            count: self.wc_count.load(Relaxed),
+            min: self.wc_min.load(Relaxed),
+            max: self.wc_max.load(Relaxed),
         };
         fence(Acquire);
         if self.seq.load(Acquire) != s1 {
@@ -362,17 +371,20 @@ impl FinalsIndex {
 
     fn insert_replacing(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
         let mut table = self.write();
+        let s = self.fast.begin_publish();
         let gone = table.insert_replacing(entry);
-        self.fast.publish(&table);
+        self.fast.end_publish(s, &table);
         gone
     }
 
     fn remove_overlapping(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
         let mut table = self.write();
-        let gone = table.remove_overlapping(from, to);
-        if !gone.is_empty() {
-            self.fast.publish(&table);
+        if !has_overlapping(&table.map, from, to) {
+            return Vec::new();
         }
+        let s = self.fast.begin_publish();
+        let gone = table.remove_overlapping(from, to);
+        self.fast.end_publish(s, &table);
         gone
     }
 
@@ -380,6 +392,11 @@ impl FinalsIndex {
         if !self.may_have_origin_at_or_after(class, origin) {
             return Vec::new();
         }
+        // Allocator/contiguity invariant (unchanged from original `end_origin`):
+        // each `(class, origin)` owns a disjoint chunk `[origin, origin + len)`,
+        // and the two classes occupy disjoint address spaces (`Streamed` arena
+        // vs `WcHeap`), so all live entries belonging to `(class, origin)` are
+        // strictly contiguous in `map` beginning at the first key `>= origin`.
         if !self
             .read()
             .map
@@ -390,10 +407,17 @@ impl FinalsIndex {
             return Vec::new();
         }
         let mut table = self.write();
-        let gone = table.remove_origin(class, origin);
-        if !gone.is_empty() {
-            self.fast.publish(&table);
+        if !table
+            .map
+            .range(origin..)
+            .next()
+            .is_some_and(|(_, f)| f.class == class && f.origin == origin)
+        {
+            return Vec::new();
         }
+        let s = self.fast.begin_publish();
+        let gone = table.remove_origin(class, origin);
+        self.fast.end_publish(s, &table);
         gone
     }
 }
@@ -1426,8 +1450,9 @@ mod tests {
         idx.insert_replacing(make_final(Class::Streamed, 0x8000_0000, 0x8010_0000, 0x8000_0000, 2));
 
         let done = AtomicBool::new(false);
+        let expanding_published = AtomicUsize::new(0);
         let start = Barrier::new(READERS + 1);
-        let (idx_ref, done_ref, start_ref) = (&idx, &done, &start);
+        let (idx_ref, done_ref, exp_ref, start_ref) = (&idx, &done, &expanding_published, &start);
 
         std::thread::scope(|s| {
             for r in 0..READERS {
@@ -1440,8 +1465,22 @@ mod tests {
                         assert!(idx_ref.in_class(Class::Streamed, 0x8000_1000));
                         assert!(!idx_ref.in_class(Class::Streamed, 0x1000_1000));
                         // Inter-heap gap stays clear.
-                        assert!(!idx_ref.in_class(Class::WcHeap, 0x4000_0000));
-                        assert!(!idx_ref.in_class(Class::Streamed, 0x4000_0000));
+                        assert!(!idx_ref.in_class(Class::WcHeap, 0x7000_0000));
+                        assert!(!idx_ref.in_class(Class::Streamed, 0x7000_0000));
+                        // Every concurrently inserted range expanding bounds outside
+                        // the previous span must never be rejected by `may_meet`.
+                        let k = exp_ref.load(Acquire);
+                        if k > 0 {
+                            let latest = 0x5000_0000 + (k - 1) * 0x2000;
+                            assert!(
+                                idx_ref.may_meet(latest, latest + 0x1000),
+                                "false negative may_meet on newly expanded range {latest:#x}"
+                            );
+                            assert!(
+                                idx_ref.may_meet_class(Class::WcHeap, latest, latest + 0x1000),
+                                "false negative may_meet_class on newly expanded range {latest:#x}"
+                            );
+                        }
                         let _ = idx_ref.may_meet(0x2000_0000 + ((n + r) & 31) * 0x1_0000, 0x2000_1000 + ((n + r) & 31) * 0x1_0000);
                         n += 1;
                     }
@@ -1450,6 +1489,20 @@ mod tests {
             s.spawn(move || {
                 start_ref.wait();
                 for step in 0..ITERS {
+                    // Expand WcHeap upper bound outside the previous published span
+                    // on every 4th step while leaving those ranges live.
+                    if step % 4 == 0 {
+                        let k = step / 4;
+                        let base = 0x5000_0000 + k * 0x2000;
+                        idx_ref.insert_replacing(make_final(
+                            Class::WcHeap,
+                            base,
+                            base + 0x1000,
+                            base,
+                            10_000 + k as u64,
+                        ));
+                        exp_ref.store(k + 1, Release);
+                    }
                     let slot = step & 31;
                     let base = 0x2000_0000 + slot * 0x1_0000;
                     if idx_ref.remove_overlapping(base, base + 0x4000).is_empty() {
@@ -1465,6 +1518,44 @@ mod tests {
                 done_ref.store(true, Release);
             });
         });
+    }
+
+    #[test]
+    fn remove_origin_handles_adjacent_origins_and_classes() {
+        let idx = FinalsIndex::new();
+        // Adjacent origins and both classes placed tightly in address order:
+        // [0x1000..0x2000) Streamed origin=0x1000
+        // [0x2000..0x3000), [0x3000..0x4000), [0x4000..0x5000) WcHeap origin=0x2000 (contiguous chunk)
+        // [0x5000..0x6000) WcHeap origin=0x5000
+        // [0x6000..0x7000) Streamed origin=0x6000
+        idx.insert_replacing(make_final(Class::Streamed, 0x1000, 0x2000, 0x1000, 1));
+        idx.insert_replacing(make_final(Class::WcHeap, 0x2000, 0x3000, 0x2000, 2));
+        idx.insert_replacing(make_final(Class::WcHeap, 0x3000, 0x4000, 0x2000, 3));
+        idx.insert_replacing(make_final(Class::WcHeap, 0x4000, 0x5000, 0x2000, 4));
+        idx.insert_replacing(make_final(Class::WcHeap, 0x5000, 0x6000, 0x5000, 5));
+        idx.insert_replacing(make_final(Class::Streamed, 0x6000, 0x7000, 0x6000, 6));
+
+        // Wrong class at origin 0x2000 must remove nothing.
+        assert!(idx.remove_origin(Class::Streamed, 0x2000).is_empty());
+        // Absent origin below/between/above existing origins must remove nothing.
+        assert!(idx.remove_origin(Class::WcHeap, 0x0800).is_empty());
+        assert!(idx.remove_origin(Class::WcHeap, 0x9000).is_empty());
+
+        // Removing (WcHeap, 0x2000) must remove all 3 contiguous entries and leave
+        // both adjacent Streamed origins and the adjacent WcHeap origin 0x5000 intact.
+        let gone = idx.remove_origin(Class::WcHeap, 0x2000);
+        assert_eq!(gone.len(), 3);
+        let snap = idx.fast.snapshot().unwrap();
+        assert_eq!((snap[Class::WcHeap as usize].count, snap[Class::WcHeap as usize].min, snap[Class::WcHeap as usize].max), (1, 0x5000, 0x6000));
+        assert_eq!((snap[Class::Streamed as usize].count, snap[Class::Streamed as usize].min, snap[Class::Streamed as usize].max), (2, 0x1000, 0x7000));
+        assert!(!idx.may_meet_class(Class::WcHeap, 0x2000, 0x5000));
+        assert!(idx.may_meet_class(Class::WcHeap, 0x5000, 0x6000));
+
+        // Removing the last WcHeap origin resets WcHeap bounds to EMPTY without touching Streamed.
+        assert_eq!(idx.remove_origin(Class::WcHeap, 0x5000).len(), 1);
+        let snap = idx.fast.snapshot().unwrap();
+        assert_eq!((snap[Class::WcHeap as usize].count, snap[Class::WcHeap as usize].min, snap[Class::WcHeap as usize].max), (0, usize::MAX, 0));
+        assert_eq!((snap[Class::Streamed as usize].count, snap[Class::Streamed as usize].min, snap[Class::Streamed as usize].max), (2, 0x1000, 0x7000));
     }
 
     #[test]
