@@ -1288,11 +1288,26 @@ impl Shader {
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
+        // `dx.entryPoints` ShaderFlags must carry `NATIVE_LOW_PRECISION` whenever
+        // any signature element uses native 16-bit (`comp == 8`), even if dead-code
+        // elimination removes all 16-bit IR ops (while `SFI0` only sets `0x4_0000`
+        // when `used.low_precision` is true via `self.flags`).
+        let sig_low_precision = self
+            .inputs
+            .iter()
+            .chain(&self.outputs)
+            .chain(&self.prims)
+            .any(|e| e.comp == 8);
+        let entry_flags = if sig_low_precision {
+            self.flags | flags::NATIVE_LOW_PRECISION
+        } else {
+            self.flags
+        };
         let mut props = Vec::new();
-        if self.flags != 0 {
+        if entry_flags != 0 {
             props.push(i32c(&mut self, 0));
             let i64t = self.m.int(64);
-            let f = self.m.int_const(i64t, self.flags as i64);
+            let f = self.m.int_const(i64t, entry_flags as i64);
             props.push(self.m.md_value(f));
         }
         if let Some(g) = self.geometry {

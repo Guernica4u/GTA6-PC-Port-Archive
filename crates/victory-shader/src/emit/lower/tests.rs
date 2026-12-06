@@ -1580,3 +1580,127 @@ fn ps_native_f16_inputs_and_fallback_when_unsupported() {
     assert!(recovered[0].half);
     assert_ne!(super::host_key(), key_on);
 }
+
+#[test]
+fn ps_unused_native_f16_signature_validates_with_dxil_dll() {
+    use super::super::{container::SigElement, validator::Validator};
+    use super::*;
+    use crate::native::{PsInput, Usage};
+
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            super::TEST_NATIVE_FP16.set(self.0);
+        }
+    }
+    let _g = Guard(super::TEST_NATIVE_FP16.replace(Some(true)));
+
+    // Declare an unused `comp == 8` (native f16) input at row 0 alongside a
+    // live `comp == 9` (f32) input at row 1 (`v_interp_p1_f32` + `v_interp_p2_f32`
+    // -> `exp mrt0`), leaving zero live 16-bit IR ops after optimisation.
+    // `dx.entryPoints` ShaderFlags must still include `NATIVE_LOW_PRECISION`
+    // (`1 << 23`) while `SFI0` omits `0x4_0000`.
+    let words = [
+        0xC808_0400, // v_interp_p1_f32 v2, v0, attr1.x
+        0xC80C_0400, // v_interp_p2_f32 v2, v1, attr1.x
+        0xF800_180F,
+        0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![
+                PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                },
+                PsInput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    mask: 0b1111,
+                    attr: 1,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 1,
+                },
+            ],
+            input_addr: 2,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let inputs = vec![
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 8,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: true,
+        },
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        },
+    ];
+    let outputs = vec![SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0,
+        half: false,
+    }];
+    let mut s = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs,
+        outputs,
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .expect("PS with unused comp == 8 input lowers");
+    if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+        v.validate(&mut s.dxil).expect("PS DXIL with unused comp == 8 validates");
+    }
+    let c = crate::dxbc::Container::parse(&s.dxil).unwrap();
+    let sfi0 = u64::from_le_bytes(c.part(crate::dxbc::FourCC::SFI0).unwrap().data[..8].try_into().unwrap());
+    assert_eq!(sfi0 & 0x4_0000, 0, "SFI0 must not claim live 16-bit IR ops: {sfi0:#x}");
+}
