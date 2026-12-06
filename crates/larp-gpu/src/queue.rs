@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -37,8 +37,29 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
+    /// Number of `BeginEvent` calls forwarded onto the host queue from this
+    /// queue without a matching `EndEvent`, closed on [`Drop`].
+    pix_open_events: AtomicU32,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let open = *self.pix_open_events.get_mut();
+        if open > 0 && let Some(host) = crate::host::host() {
+            for _ in 0..open {
+                host.queue_pix_end_event(self.kind);
+            }
+        }
+    }
+}
+
+/// One queued PIX operation on a waiting title queue.
+enum PixOp {
+    SetMarker(String),
+    BeginEvent(String),
+    EndEvent,
+}
 
 /// One thing a waiting queue holds back.
 enum Held {
@@ -54,6 +75,8 @@ enum Held {
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(usize, u64),
+    /// A PIX marker/event operation ordered behind held waits/submissions.
+    Pix(PixOp),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -448,6 +471,11 @@ fn drain_held(all: bool) {
                             crate::fence::set(fence as This, value);
                         }
                     }
+                    Held::Pix(op) => {
+                        // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
+                        let q_ref = unsafe { &*(q as *const Queue) };
+                        emit_pix_op(q_ref, op);
+                    }
                 }
                 moved = true;
             }
@@ -548,6 +576,11 @@ pub(crate) fn held_report() -> Vec<String> {
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
             Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Pix(op)) => match op {
+                PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
+                PixOp::BeginEvent(name) => format!("a PIX event ({name})"),
+                PixOp::EndEvent => "a PIX event end".to_string(),
+            },
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
@@ -610,6 +643,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        pix_open_events: AtomicU32::new(0),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -777,8 +811,102 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     signal(this, fence, value)
 }
-/// Markers and events only matter to profilers.
-extern "system" fn marker(_: This) {}
+fn pix_op_from(marker: crate::pix::DecodedMarker) -> PixOp {
+    match marker.kind {
+        crate::pix::EventKind::SetMarker => PixOp::SetMarker(marker.name),
+        crate::pix::EventKind::BeginEvent => PixOp::BeginEvent(marker.name),
+        crate::pix::EventKind::EndEvent => PixOp::EndEvent,
+    }
+}
+
+fn emit_pix_op(q: &Queue, op: PixOp) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    match op {
+        PixOp::SetMarker(name) => host.queue_pix_set_marker(q.kind, &name),
+        PixOp::BeginEvent(name) => {
+            host.queue_pix_begin_event(q.kind, &name);
+            q.pix_open_events.fetch_add(1, Ordering::Relaxed);
+        }
+        PixOp::EndEvent => {
+            if q.pix_open_events
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+                .is_ok()
+            {
+                host.queue_pix_end_event(q.kind);
+            }
+        }
+    }
+}
+
+fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    crate::pix::log_marker("queue", &marker);
+    if !crate::pix::forward_enabled() || this.is_null() {
+        return;
+    }
+    let q = queue(this);
+    let op = pix_op_from(marker);
+    let mut held = lock(&q.held);
+    if !held.is_empty() {
+        held.push(Held::Pix(op));
+        return;
+    }
+    drop(held);
+    emit_pix_op(q, op);
+}
+
+extern "system" fn set_marker(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn begin_event(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn end_event(this: This) {
+    if crate::pix::enabled() {
+        apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
+    }
+}
+
+extern "system" fn insert_gpu_marker(
+    this: This,
+    opcode: u8,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
+    if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+    if crate::pix::enabled() {
+        crate::pix::log_timing_marker("queue", opcode);
+    }
+}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -1182,9 +1310,9 @@ const METHODS: [(usize, *const ()); 16] = [
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
     (10, execute as *const ()),              // 0x50
-    (11, marker as *const ()),               // 0x58 set marker
-    (12, marker as *const ()),               // 0x60 begin event
-    (13, marker as *const ()),               // 0x68 end event
+    (11, set_marker as *const ()),           // 0x58 set marker
+    (12, begin_event as *const ()),          // 0x60 begin event
+    (13, end_event as *const ()),            // 0x68 end event
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
@@ -1199,16 +1327,22 @@ const METHODS: [(usize, *const ()); 16] = [
     (32, signal2_x as *const ()),            // 0x100
 ];
 
-/// Newer titles' queues have two more methods before Signal, which moved
-/// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
-/// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from the title's calls: Signal 0x80 `(fence,
-/// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
-/// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
-/// lists, token, flags)` (title+0x24821dd).
+/// Newer GDK (`d3d12_xs.h` `ID3D12CommandQueue`) queues insert two PIX/marker
+/// methods right after `SetMarker` (11 / 0x58), `BeginEvent` (12 / 0x60), and
+/// `EndEvent` (13 / 0x68), and before `Signal`:
+/// slot 14 (0x70) = `InsertGpuMarker` and slot 15 (0x78) = `InsertTimingMarker`.
+/// That shifts `Signal` from slot 14 (0x70) to slot 16 (0x80) and every
+/// subsequent slot (`>= 14`) by `+2`: timestamp frequency 0x90 (18),
+/// suspend/resume 0xb8/0xc0, PresentX 0x100, frame-token submission 0x118.
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
+
+/// Methods only present in newer GDK command queue vtables (`d3d12_xs.h`).
+const NEWER_METHODS: [(usize, *const ()); 2] = [
+    (14, insert_gpu_marker as *const ()),
+    (15, insert_timing_marker as *const ()),
+];
 
 /// The table has the newer queues' length, 38 methods (to 0x128): a call of
 /// one we do not have is answered and said, not a jump past the table.
@@ -1218,6 +1352,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
+        i += 1;
+    }
+    let mut i = 0;
+    while newer && i < NEWER_METHODS.len() {
+        f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
     f
@@ -1294,5 +1433,24 @@ mod tests {
         assert_eq!(newer[0xb8 / 8], suspend as *const ());
         assert_eq!(newer[0xc0 / 8], resume as *const ());
         assert_eq!(resume(std::ptr::null_mut()), S_OK);
+    }
+
+    #[test]
+    fn old_and_newer_queue_marker_slots_match_gdk() {
+        let older = queue_table(false);
+        assert_eq!(older[11], set_marker as *const ());
+        assert_eq!(older[12], begin_event as *const ());
+        assert_eq!(older[13], end_event as *const ());
+        assert_eq!(older[14], signal as *const ());
+        assert_eq!(older[15], wait as *const ());
+
+        let newer = queue_table(true);
+        assert_eq!(newer[11], set_marker as *const ());
+        assert_eq!(newer[12], begin_event as *const ());
+        assert_eq!(newer[13], end_event as *const ());
+        assert_eq!(newer[14], insert_gpu_marker as *const ());
+        assert_eq!(newer[15], insert_timing_marker as *const ());
+        assert_eq!(newer[16], signal as *const ());
+        assert_eq!(newer[17], wait as *const ());
     }
 }

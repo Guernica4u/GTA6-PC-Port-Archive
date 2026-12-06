@@ -116,6 +116,8 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// Unmatched PIX `BeginEvent` depth on each host queue (`GRAPHICS` / `COMPUTE`).
+    pix_queue_depth: [Mutex<u32>; 2],
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -2093,6 +2095,9 @@ fn create() -> windows::core::Result<Host> {
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
+        if pix || (native && GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok()) {
+            crate::pix::mark_attached();
+        }
         let device = create_host_device()?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -2167,6 +2172,7 @@ fn create() -> windows::core::Result<Host> {
             rtv_size,
             messages,
             presenter: Mutex::new(None),
+            pix_queue_depth: [Mutex::default(), Mutex::default()],
             adapter,
         })
     }
@@ -2421,6 +2427,8 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Mutex<Vec<Note>>,
+    /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
+    pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -6726,6 +6734,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9059,6 +9068,57 @@ impl Host {
         }
     }
 
+    /// Records a PIX `SetMarker` onto the host command queue for `kind`.
+    pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
+        let queue = crate::queues::for_kind(kind);
+        crate::pix::with_utf16_nul(name, |wide| {
+            const UNICODE: u32 = 0;
+            // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
+            unsafe {
+                self.queues[queue].SetMarker(
+                    UNICODE,
+                    Some(wide.as_ptr().cast()),
+                    (wide.len() * 2) as u32,
+                );
+            }
+        });
+    }
+
+    /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
+    /// keeping depth so unmatched `EndEvent` calls are never forwarded.
+    pub(crate) fn queue_pix_begin_event(&self, kind: u32, name: &str) {
+        let queue = crate::queues::for_kind(kind);
+        let mut depth = self.pix_queue_depth[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::pix::with_utf16_nul(name, |wide| {
+            const UNICODE: u32 = 0;
+            // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
+            unsafe {
+                self.queues[queue].BeginEvent(
+                    UNICODE,
+                    Some(wide.as_ptr().cast()),
+                    (wide.len() * 2) as u32,
+                );
+            }
+        });
+        *depth = depth.saturating_add(1);
+    }
+
+    /// Records a matching PIX `EndEvent` onto the host command queue for `kind`
+    /// if a prior `BeginEvent` is open on that host queue.
+    pub(crate) fn queue_pix_end_event(&self, kind: u32) {
+        let queue = crate::queues::for_kind(kind);
+        let mut depth = self.pix_queue_depth[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *depth > 0 {
+            // SAFETY: valid host queue with a matching open BeginEvent on this host queue.
+            unsafe { self.queues[queue].EndEvent() };
+            *depth -= 1;
+        }
+    }
+
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
@@ -10553,6 +10613,11 @@ impl HostList {
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
+        let open = self.pix_depth.swap(0, Ordering::Relaxed);
+        for _ in 0..open {
+            // SAFETY: an open host list; balances open BeginEvent calls before Close.
+            unsafe { self.list.EndEvent() };
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -10668,6 +10733,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -11077,6 +11143,62 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((what, range));
+    }
+
+    /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
+    /// Under `LARP_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
+    /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
+    pub(crate) fn pix_set_marker(&self, name: &str) {
+        let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
+        let text = if let Some(_notes) = notes.as_ref() {
+            #[cfg(feature = "diagnostics")]
+            {
+                let at = _notes.len() as u32;
+                if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                    // SAFETY: an open list and our query heap.
+                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                }
+            }
+            std::borrow::Cow::Owned(format!("pix: {name}"))
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        crate::pix::with_utf16_nul(&text, |wide| {
+            const UNICODE: u32 = 0;
+            // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
+            unsafe {
+                self.list
+                    .SetMarker(UNICODE, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            }
+        });
+        if let Some(mut notes) = notes {
+            notes.push((text.into_owned(), None));
+        }
+    }
+
+    /// Records a title PIX `BeginEvent` with UTF-16LE NUL-terminated `name`.
+    pub(crate) fn pix_begin_event(&self, name: &str) {
+        crate::pix::with_utf16_nul(name, |wide| {
+            const UNICODE: u32 = 0;
+            // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
+            unsafe {
+                self.list
+                    .BeginEvent(UNICODE, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            }
+        });
+        self.pix_depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a matching PIX `EndEvent` if an open PIX `BeginEvent` exists on this list.
+    pub(crate) fn pix_end_event(&self) {
+        if self
+            .pix_depth
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+            .is_ok()
+        {
+            // SAFETY: an open host list with a matching open BeginEvent on this list.
+            unsafe { self.list.EndEvent() };
+        }
     }
 
     /// A submission takes this host list for a title list holding `repeat`.

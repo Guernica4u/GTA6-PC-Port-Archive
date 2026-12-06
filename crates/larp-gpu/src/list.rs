@@ -131,6 +131,10 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Open PIX `BeginEvent` names currently active on this title list, kept
+    /// when `pix::forward_enabled()` so host list splits (`cut` / `end_at_write`)
+    /// preserve the event stack on the replacement host list.
+    open_events: std::sync::Mutex<Vec<String>>,
 }
 
 impl Drop for List {
@@ -481,6 +485,7 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
+        replay_open_pix(list, host);
     }
 }
 
@@ -584,6 +589,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
+        replay_open_pix(list, host);
     }
     write(WRITE_ENDED);
 }
@@ -871,6 +877,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        open_events: std::sync::Mutex::new(Vec::new()),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -927,6 +934,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.open_events
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -2655,11 +2666,106 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
     list.defer_write(address as *mut u8, what, bytes);
 }
 
+fn replay_open_pix(list: &List, host: &crate::host::HostList) {
+    if !crate::pix::forward_enabled() {
+        return;
+    }
+    for name in list
+        .open_events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        host.pix_begin_event(name);
+    }
+}
+
+fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    crate::pix::log_marker("list", &marker);
+    if !crate::pix::forward_enabled() || this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is non-null and points to one of our live `List`s.
+    let list = unsafe { &*this.cast::<List>() };
+    let Some(host) = list.host.as_ref() else {
+        return;
+    };
+    match marker.kind {
+        crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
+        crate::pix::EventKind::BeginEvent => {
+            host.pix_begin_event(&marker.name);
+            let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
+            if open.len() < 1024 {
+                open.push(marker.name);
+            }
+        }
+        crate::pix::EventKind::EndEvent => {
+            list.open_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            host.pix_end_event();
+        }
+    }
+}
+
+extern "system" fn set_marker(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn begin_event(
+    this: This,
+    metadata: u32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
+    if let Some(decoded) = unsafe {
+        crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
+    } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn end_event(this: This) {
+    if crate::pix::enabled() {
+        apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
+    }
+}
+
+extern "system" fn insert_gpu_marker(
+    this: This,
+    opcode: u8,
+    data: *const std::ffi::c_void,
+    size: u32,
+) {
+    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
+    if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
+        apply_pix_marker(this, decoded);
+    }
+}
+
+extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+    if crate::pix::enabled() {
+        crate::pix::log_timing_marker("list", opcode);
+    }
+}
+
 /// The list methods by their slot in older titles' lists (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 55] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2700,6 +2806,9 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (56, set_marker as *const ()),                // 0x1c0 PIX SetMarker
+    (57, begin_event as *const ()),               // 0x1c8 PIX BeginEvent
+    (58, end_event as *const ()),                 // 0x1d0 PIX EndEvent
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2728,20 +2837,22 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (137, reset_x as *const ()), // 0x448
 ];
 
-/// Newer titles' lists have two more methods in the console part of the
-/// base list, after the clears (0x198/0x1a0 as before) and before
-/// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
-/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
+/// Newer GDK (`d3d12_xs.h` `ID3D12GraphicsCommandList`) lists insert two
+/// PIX/marker methods right after `SetMarker` (56 / 0x1c0), `BeginEvent`
+/// (57 / 0x1c8), and `EndEvent` (58 / 0x1d0), and before `ExecuteIndirect`:
+/// slot 59 (0x1d8) = `InsertGpuMarker` and slot 60 (0x1e0) = `InsertTimingMarker`.
+/// That shifts `ExecuteIndirect` from slot 59 (0x1d8) to slot 61 (0x1e8) and
+/// every subsequent base slot (`>= 59`) by `+2` (bottom-of-pipe writes
+/// 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
+/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
-/// Methods only newer titles' lists have. 0x490: the enhanced barrier
+/// Methods only newer titles' lists have. Slots 59/60 (`0x1d8`/`0x1e0`)
+/// are Xbox GDK `InsertGpuMarker` / `InsertTimingMarker`. `0x490` (146): the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
+/// and 40-byte buffer barriers (title+0x95e0 builds them). `0x470` (142) `(u64)`:
 /// the quad sample mask, sixteen bits of sample enables for each pixel of a
 /// 2 x 2 quad, in place of the pipeline's sample mask until the next
 /// pipeline set; the title sends it from its state flush before a draw, and
@@ -2749,7 +2860,9 @@ const fn newer_slot(slot: usize) -> usize {
 /// Kept by the draw state
 /// (`crate::draw::State::set_quad_mask`), which draws with a pipeline's
 /// variant that kills the pixels it leaves out.
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 5] = [
+    (59, insert_gpu_marker as *const ()),
+    (60, insert_timing_marker as *const ()),
     (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -2782,3 +2895,30 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod pix_table_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_newer_list_marker_slots_match_gdk() {
+        let older = list_table(false);
+        assert_eq!(older[56], set_marker as *const ());
+        assert_eq!(older[57], begin_event as *const ());
+        assert_eq!(older[58], end_event as *const ());
+        assert_eq!(older[59], execute_indirect as *const ());
+        assert_eq!(older[60], copy_memory as *const ());
+
+        let newer = list_table(true);
+        assert_eq!(newer[56], set_marker as *const ());
+        assert_eq!(newer[57], begin_event as *const ());
+        assert_eq!(newer[58], end_event as *const ());
+        assert_eq!(newer[59], insert_gpu_marker as *const ());
+        assert_eq!(newer[60], insert_timing_marker as *const ());
+        assert_eq!(newer[61], execute_indirect as *const ());
+        assert_eq!(newer[62], copy_memory as *const ());
+        assert_eq!(newer[142], state::quad_mask as *const ());
+        assert_eq!(newer[146], barrier_groups as *const ());
+        assert_eq!(newer[148], allocate_upload as *const ());
+    }
+}
