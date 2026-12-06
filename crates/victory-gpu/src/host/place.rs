@@ -61,6 +61,10 @@ impl Placed {
         self.card_only
     }
 
+    pub(super) fn gpu_only(&self) -> bool {
+        self.card_only && self.from.is_none()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);

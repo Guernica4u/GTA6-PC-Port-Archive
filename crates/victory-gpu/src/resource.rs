@@ -4700,7 +4700,7 @@ mod tests {
                 null,
                 &PROPERTIES,
                 0,
-                &buffer(1024),
+                &buffer(3072),
                 0,
                 null.cast(),
                 iid,
@@ -4709,8 +4709,8 @@ mod tests {
             S_OK
         );
         let (data, _) = buffer_bytes(source).unwrap();
-        // SAFETY: the buffer holds 1024 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+        // SAFETY: the buffer holds 3072 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 3072) };
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
@@ -4775,8 +4775,28 @@ mod tests {
         type Copy =
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+        let from_second = Location {
+            resource: source,
+            kind: 1,
+            footprint: PlacedFootprint { offset: 1024, ..rows },
+        };
+        slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_second, null.cast());
+        let from_third = Location {
+            resource: source,
+            kind: 1,
+            footprint: PlacedFootprint { offset: 2048, ..rows },
+        };
+        slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from_third, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        // Inspect retention after translation and before submission can retire the flight.
+        let recordings = crate::list::thin::submitted(&[list]);
+        assert_eq!(recordings.len(), 1);
+        recordings[0].wait();
+        assert!(!recordings[0].back().is_null());
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        crate::queue::before_sync();
+        crate::host::settle_for_fence();
 
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -4814,8 +4834,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -4862,7 +4880,7 @@ mod tests {
         };
         for row in 0..4 {
             let at = row * 256;
-            assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+            assert_eq!(read[at..at + 16], bytes[2048 + at..2048 + at + 16], "row {row}");
         }
     }
 

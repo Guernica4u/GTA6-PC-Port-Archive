@@ -2408,6 +2408,85 @@ enum Step {
     Placed(place::Placed),
 }
 
+struct TextureUploadCursor {
+    index: usize,
+    data: usize,
+    used: u64,
+    capacity: u64,
+}
+
+fn texture_upload_offset(used: u64, capacity: u64, size: u64) -> Option<u64> {
+    let at = used.checked_add(511)? & !511;
+    (size != 0 && at.checked_add(size)? <= capacity).then_some(at)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn texture_upload_arena_exact_offsets() {
+    let host = host().expect("D3D12 host");
+    let list = host.new_list().expect("recording");
+    let (first, zero, first_data) = list.texture_upload(host, 777).expect("first upload");
+    assert_eq!(zero, 0);
+    assert_eq!(unsafe { first.GetDesc().Width }, 777);
+    unsafe { first_data.write_bytes(0x71, 777); }
+    let (a, x, p) = list.texture_upload(host, 777).expect("arena upload");
+    let (b, y, q) = list.texture_upload(host, 513).expect("second arena upload");
+    assert_ne!(first.as_raw(), a.as_raw());
+    assert_eq!(a.as_raw(), b.as_raw());
+    assert_eq!((x, y), (0, 1024));
+    assert_eq!(q as usize - p as usize, y as usize);
+    unsafe {
+        p.write_bytes(0x35, 777);
+        q.write_bytes(0x9a, 513);
+        assert!(std::slice::from_raw_parts(first_data, 777).iter().all(|&b| b == 0x71));
+        assert!(std::slice::from_raw_parts(p, 777).iter().all(|&b| b == 0x35));
+        assert!(std::slice::from_raw_parts(q, 513).iter().all(|&b| b == 0x9a));
+    }
+    let (c, z, _) = list.texture_upload(host, 65536).expect("new chunk");
+    assert_ne!(a.as_raw(), c.as_raw());
+    assert_eq!(z, 0);
+    assert_eq!(texture_upload_offset(u64::MAX, u64::MAX, 1), None);
+    assert_eq!(texture_upload_offset(65535, 65536, 1), None);
+    assert_eq!(list.deferred().uploads.len(), 3);
+    println!("DR14_TEXTURE_UPLOAD_ARENA_EXACT allocations=3 requests=4 second_offset=1024");
+    for requests in [1usize, 2, 32] {
+        for pair in 0..32 {
+            let mut timings = [0u128; 2];
+            for mode in [pair % 2, 1 - pair % 2] {
+                let recording = host.new_list().expect("paired recording");
+                let sources: Vec<Vec<u8>> = (0..requests).map(|i| vec![i as u8; if i%2==0 {777} else {513}]).collect();
+                let started = std::time::Instant::now();
+                let mut slices = Vec::new();
+                for i in 0..requests {
+                    let size = if i % 2 == 0 { 777 } else { 513 };
+                    let (buffer, offset, data) = if mode == 0 {
+                        recording.upload(host, size).map(|(b, p)| {
+                            recording.defer_fill(p, sources[i].as_ptr(), size as usize);
+                            (b, 0, p)
+                        })
+                    } else {
+                        recording.texture_upload_inner(host, size, Some(sources[i].as_ptr()))
+                    }.expect("paired upload");
+                    unsafe { data.write_bytes(i as u8, size as usize); }
+                    slices.push((buffer, offset, data, size));
+                }
+                timings[mode] = started.elapsed().as_nanos();
+                assert_eq!(recording.deferred().uploads.len(), if mode == 0 { requests } else { requests.min(2) });
+                let d=recording.deferred();
+                assert_eq!(d.copies.len(),requests);
+                for (i, (_, offset, data, size)) in slices.iter().enumerate() {
+                    assert!(matches!(d.copies[i], Step::Fill(dst,src,len)
+                        if dst == *data as usize && src == sources[i].as_ptr() as usize && len == *size as usize));
+                    assert_eq!(offset % 512, 0);
+                    assert!(unsafe { std::slice::from_raw_parts(*data, *size as usize) }.iter().all(|&b| b == i as u8));
+                }
+            }
+            println!("PRC_TEXTURE_ARENA requests={requests} pair={pair} baseline_ns={} candidate_ns={}", timings[0], timings[1]);
+        }
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2416,6 +2495,8 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    texture_upload_cursor: Option<TextureUploadCursor>,
+    texture_upload_seen: bool,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6123,6 +6204,72 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// Fallback texture uploads are independent read-only GPU sources. Pack
+    /// them into the already retained shared upload allocations, with the
+    /// D3D12 placed-footprint alignment and no reuse before list retirement.
+    /// Keep the original write-back L0 heap, and at most one active cursor.
+    #[cfg(test)]
+    fn texture_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.texture_upload_inner(host, size, None)
+    }
+
+    pub(crate) fn texture_upload_fill(&self, host: &Host, source: *const u8, size: u64)
+        -> Option<(ID3D12Resource, u64)> {
+        self.texture_upload_inner(host, size, Some(source)).map(|(buffer, offset, _)| (buffer, offset))
+    }
+
+    fn texture_upload_inner(&self, host: &Host, size: u64, source: Option<*const u8>)
+        -> Option<(ID3D12Resource, u64, *mut u8)> {
+        const MAX: u64 = 4 << 20;
+        let len = usize::try_from(size).ok()?;
+        let fill = |d: &mut Deferred, data: *mut u8| {
+            if let Some(src) = source {
+                d.copies.push(Step::Fill(data as usize, src as usize, len));
+            }
+        };
+        let dedicated = || {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            let mut d = self.deferred();
+            d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
+            Some((buffer, 0, data))
+        };
+        if size == 0 || size > MAX {
+            return dedicated();
+        }
+        let mut d = self.deferred();
+        if !d.texture_upload_seen {
+            let (buffer, data) = host.shared_buffer(size)?;
+            name(&buffer, || format!("list upload {size:#x}"));
+            d.hold_upload(buffer.clone(), size);
+            fill(&mut d, data);
+            d.texture_upload_seen = true;
+            return Some((buffer, 0, data));
+        }
+        if let Some(cursor) = d.texture_upload_cursor.as_mut() {
+            if let Some(at) = texture_upload_offset(cursor.used, cursor.capacity, size) {
+                cursor.used = at + size;
+                let (index, data) = (cursor.index, cursor.data);
+                let buffer = d.uploads.get(index)?.clone();
+                let dst = (data as *mut u8).wrapping_add(at as usize);
+                fill(&mut d, dst);
+                return Some((buffer, at, dst));
+            }
+        }
+        let capacity = size.next_multiple_of(64 << 10);
+        let Some((buffer, data)) = host.shared_buffer(capacity) else {
+            drop(d);
+            return dedicated();
+        };
+        name(&buffer, || format!("list upload {capacity:#x}"));
+        let index = d.uploads.len();
+        d.hold_upload(buffer.clone(), capacity);
+        d.texture_upload_cursor = Some(TextureUploadCursor { index, data: data as usize, used: size, capacity });
+        fill(&mut d, data);
+        Some((buffer, 0, data))
+    }
+
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.shared_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
@@ -6609,6 +6756,11 @@ impl HostList {
                     let started = crate::clock::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
+                    } else if p.gpu_only() {
+                        // Pure placed-to-placed copies have no CPU reader or
+                        // writer. Keep their GPU order and ownership metadata,
+                        // but do not split unrelated CPU upload batches.
+                        continue;
                     }
                     let free = !p.card_only()
                         && !touches(air, p.src, p.src + p.len)
