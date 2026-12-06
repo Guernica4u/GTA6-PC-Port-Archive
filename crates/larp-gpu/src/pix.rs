@@ -170,13 +170,7 @@ fn compute_flags(mode: EnvMode, attached: bool) -> u8 {
             }
         }
         EnvMode::Forward => FLAG_FORWARD,
-        EnvMode::LogOnly => {
-            if attached {
-                FLAG_FORWARD | FLAG_LOG
-            } else {
-                FLAG_LOG
-            }
-        }
+        EnvMode::LogOnly => FLAG_LOG,
         EnvMode::ForwardAndLog => FLAG_FORWARD | FLAG_LOG,
     }
 }
@@ -1849,5 +1843,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compute_flags_respects_log_only_even_when_pix_attached() {
+        assert_eq!(compute_flags(EnvMode::LogOnly, true), FLAG_LOG);
+        assert_eq!(compute_flags(EnvMode::LogOnly, false), FLAG_LOG);
+        assert_eq!(compute_flags(EnvMode::Default, true), FLAG_FORWARD);
+        assert_eq!(compute_flags(EnvMode::Default, false), 0);
+        assert_eq!(compute_flags(EnvMode::Disabled, true), FLAG_DISABLED);
+        assert_eq!(compute_flags(EnvMode::Forward, false), FLAG_FORWARD);
+        assert_eq!(
+            compute_flags(EnvMode::ForwardAndLog, false),
+            FLAG_FORWARD | FLAG_LOG
+        );
     }
 }
