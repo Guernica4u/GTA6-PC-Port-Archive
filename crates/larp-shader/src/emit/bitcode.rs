@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+mod link;
 pub mod opt;
 mod pairs;
 
