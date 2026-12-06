@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -1026,10 +1026,43 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 /// Largest per-worker scratch buffer retained per slot between requests
-/// (4 MiB per slot, keeping worst-case steady-state retention bounded on
-/// high-core-count CPUs). Larger outlier requests allocate and free
-/// immediately without evicting the warm thread-local buffer.
+/// (4 MiB per slot). Larger outlier requests allocate and free immediately
+/// without evicting the warm thread-local buffer.
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Process-wide ceiling on total retained scratch capacity across all workers
+/// combined (64 MiB). Even with `LARP_DSTORAGE_WORKERS` set up to its max (64),
+/// total retained scratch across all threads cannot exceed this budget.
+const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
+
+/// Total `Vec::capacity()` bytes currently retained inside all threads'
+/// [`WORKER_SCRATCH`] slots.
+static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_in(counter: &AtomicUsize, bytes: usize, budget: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > budget {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_retained(bytes: usize) {
+    if bytes > 0 {
+        RETAINED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ScratchSlot {
@@ -1060,13 +1093,20 @@ impl WorkerScratch {
     }
 }
 
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        release_retained(self.source.capacity() + self.intermediate.capacity());
+    }
+}
+
 thread_local! {
     static WORKER_SCRATCH: std::cell::RefCell<WorkerScratch> =
         const { std::cell::RefCell::new(WorkerScratch::new()) };
 }
 
 /// Reusable per-worker byte buffer checked out from [`WORKER_SCRATCH`] and
-/// returned on drop.
+/// returned on drop (subject to both [`SCRATCH_RETAIN_CAP`] and the
+/// process-wide [`PROCESS_SCRATCH_BUDGET`]).
 ///
 /// The backing `Vec<u8>` keeps its high-water initialized length so repeat
 /// requests avoid per-request `VirtualAlloc`/`VirtualFree` TLB shootdowns and
@@ -1095,7 +1135,11 @@ impl ScratchBuf {
         }
         let mut buf = WORKER_SCRATCH.with(|cell| {
             cell.try_borrow_mut()
-                .map(|mut scratch| std::mem::take(scratch.slot_mut(slot)))
+                .map(|mut scratch| {
+                    let taken = std::mem::take(scratch.slot_mut(slot));
+                    release_retained(taken.capacity());
+                    taken
+                })
                 .unwrap_or_default()
         });
         if buf.len() < len {
@@ -1130,15 +1174,18 @@ impl std::ops::Deref for ScratchBuf {
 impl Drop for ScratchBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() > 0 && buf.capacity() <= SCRATCH_RETAIN_CAP {
+        let cap = buf.capacity();
+        if cap > 0 && cap <= SCRATCH_RETAIN_CAP {
             let slot = self.slot;
             let _ = WORKER_SCRATCH.try_with(|cell| {
                 if let Ok(mut scratch) = cell.try_borrow_mut() {
                     let retained = scratch.slot_mut(slot);
-                    if buf.capacity() > retained.capacity()
-                        || (buf.capacity() == retained.capacity() && buf.len() > retained.len())
-                    {
-                        *retained = buf;
+                    let old_cap = retained.capacity();
+                    if cap > old_cap || (cap == old_cap && buf.len() > retained.len()) {
+                        let delta = cap - old_cap;
+                        if try_reserve_in(&RETAINED_BYTES, delta, PROCESS_SCRATCH_BUDGET) {
+                            *retained = buf;
+                        }
                     }
                 }
             });
@@ -1457,6 +1504,7 @@ mod queue_tests {
 
     #[test]
     fn worker_scratch_reuses_buffers_keeps_slots_disjoint_and_drops_outliers() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Run on a fresh thread so TLS starts completely empty.
         std::thread::spawn(|| {
             // 1. Initial take allocates power-of-two capacity and returns on drop.
@@ -1524,6 +1572,74 @@ mod queue_tests {
         })
         .join()
         .unwrap();
+    }
+
+    static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+        // 1. A failed read (returning Err mid-use) returns the scratch buffer safely via Drop,
+        // and oversized requests never retain or increment RETAINED_BYTES.
+        std::thread::spawn(|| {
+            fn simulated_read(fail: bool, size: usize) -> Result<(*const u8, usize), ()> {
+                let mut scratch = ScratchBuf::take(ScratchSlot::Source, size);
+                let ptr = scratch.as_ptr();
+                let cap = scratch.buf.capacity();
+                scratch.as_mut_slice().fill(if fail { 0xCC } else { 0x42 });
+                if fail {
+                    return Err(());
+                }
+                Ok((ptr, cap))
+            }
+
+            let (ptr1, cap1) = simulated_read(false, 256 << 10).unwrap();
+            assert!(RETAINED_BYTES.load(Ordering::Acquire) >= cap1);
+            // Failed read checks out the warm buffer, dirties it, and returns Err -> Drop returns it cleanly.
+            assert!(simulated_read(true, 256 << 10).is_err());
+            let (ptr2, _) = simulated_read(false, 256 << 10).unwrap();
+            assert_eq!(ptr2, ptr1, "failed read must return the scratch buffer safely for reuse");
+
+            // Oversized request (> SCRATCH_RETAIN_CAP) is never retained and leaves retained bytes unchanged.
+            let retained_before = RETAINED_BYTES.load(Ordering::Acquire);
+            assert!(simulated_read(true, SCRATCH_RETAIN_CAP + (512 << 10)).is_err());
+            assert!(simulated_read(false, SCRATCH_RETAIN_CAP + (512 << 10)).is_ok());
+            assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_before);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Process-wide byte budget caps total retained memory across many worker threads
+        // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
+        let threads = 20usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                {
+                    let mut src = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, SCRATCH_RETAIN_CAP);
+                    src.as_mut_slice()[0] = 1;
+                    mid.as_mut_slice()[0] = 2;
+                }
+                // Wait while all 20 threads hold whatever fit under PROCESS_SCRATCH_BUDGET.
+                b.wait();
+                assert!(
+                    RETAINED_BYTES.load(Ordering::Acquire) <= PROCESS_SCRATCH_BUDGET,
+                    "retained bytes {} exceeded process budget {}",
+                    RETAINED_BYTES.load(Ordering::Acquire),
+                    PROCESS_SCRATCH_BUDGET
+                );
+                b.wait();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // After all worker threads exit, WorkerScratch::drop releases their retained bytes.
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
     }
 
     #[test]
