@@ -511,6 +511,13 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    drop(xma);
+    // Every voice's buffers, made now rather than as the voices play.
+    let mut spare = lock(&BUFFERS);
+    spare.reserve(counts[4] as usize);
+    while spare.len() < counts[4] as usize {
+        spare.push(VoiceBuffers::new());
+    }
     S_OK
 }
 
@@ -716,6 +723,59 @@ impl Xma {
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
 
+/// A voice's sample and packet buffers, kept from one voice to the next.
+struct VoiceBuffers {
+    pcm: VecDeque<i16>,
+    scratch: Vec<i16>,
+    frame_buf: Vec<u8>,
+}
+
+impl VoiceBuffers {
+    /// Room for two channels: a frame and a block on their way out, a frame
+    /// as decoded, a packet.
+    fn new() -> VoiceBuffers {
+        VoiceBuffers {
+            pcm: VecDeque::with_capacity(2 * VOICE_SAMPLES),
+            scratch: Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+        }
+    }
+
+    /// Emptied, their memory kept.
+    fn cleared(mut self) -> VoiceBuffers {
+        self.pcm.clear();
+        self.scratch.clear();
+        self.frame_buf.clear();
+        self
+    }
+}
+
+/// The buffers of disabled voices, for the next ones enabled. Voices are
+/// enabled and disabled by the title's audio thread and fed by the
+/// decoder's, both on a deadline: neither allocates or frees for a voice
+/// once there are buffers (the process heap's lock is every thread's, and a
+/// long session makes it slow to get; see `apu`'s `State`).
+static BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
+
+/// Room for a frame and a block on their way out, per channel.
+const VOICE_SAMPLES: usize = xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK;
+
+fn take_buffers() -> VoiceBuffers {
+    lock(&BUFFERS).pop().unwrap_or_else(VoiceBuffers::new)
+}
+
+fn give_buffers(buffers: VoiceBuffers) {
+    let buffers = buffers.cleared();
+    let mut spare = lock(&BUFFERS);
+    // (Room for every voice was made with the context array.)
+    if spare.len() < spare.capacity() {
+        spare.push(buffers);
+    } else {
+        drop(spare);
+        drop(buffers);
+    }
+}
+
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -854,11 +914,16 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        // (A voice enabled again without being disabled gives its own.)
+        let VoiceBuffers { pcm, scratch, frame_buf } = match voice.take() {
+            Some(old) => VoiceBuffers { pcm: old.pcm, scratch: old.scratch, frame_buf: old.frame_buf }.cleared(),
+            None => take_buffers(),
+        };
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -905,6 +970,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(VoiceBuffers { pcm: voice.pcm, scratch: voice.scratch, frame_buf: voice.frame_buf });
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -1250,6 +1316,8 @@ fn wake_decoder() {
         std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                // Fading voices decode to denormal floats otherwise.
+                super::placement::console_float_mode();
                 #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
