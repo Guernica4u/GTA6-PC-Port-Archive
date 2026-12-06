@@ -160,6 +160,7 @@ mentioned in its header. Diagnostics settings are listed under
 | Setting | Effect |
 |---|---|
 | `VICTORY_MENU=0` | Disables the settings menu |
+| `VICTORY_INDIRECT_SINGLE_RECORD=1` | Experimental single-record GPU indirect clamp; falls back to the existing clamp for other records or if the specialized pipeline is unavailable. Off by default |
 | `VICTORY_MOUSE_SENS` | Scales mouse look |
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |

@@ -88,12 +88,18 @@ static const uint GROUPS = 1u << 20;
 // record, 64 threads racing for one word, cost a round for each record of a
 // window, and in memory the CPU maps every atomic crosses the bus on a card of
 // its own.
+#if !SINGLE_RECORD
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
+#if SINGLE_RECORD
+[numthreads(1, 1, 1)]
+#else
 [numthreads(64, 1, 1)]
+#endif
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
@@ -109,10 +115,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#if SINGLE_RECORD
+    if (!active) return;
+#else
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -157,6 +167,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#if SINGLE_RECORD
+    // Same saturating reservation as the one-record group, without LDS.
+    uint before;
+    budget.InterlockedOr(0, 0, before);
+    [allow_uav_condition]
+    while (before < BUDGET) {
+        uint next = cost > BUDGET - before ? (REST ? BUDGET : before) : before + cost;
+        if (next == before) break;
+        uint prev;
+        budget.InterlockedCompareExchange(0, before, next, prev);
+        if (prev == before) break;
+        before = prev;
+    }
+    bool over = cost > 0 && (before >= BUDGET || BUDGET - before < cost);
+    uint told;
+    if (over) budget.InterlockedAdd(12, 1, told);
+    if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, told);
+    if (kind > 2) {
+        budget.InterlockedMax(4, asked, told);
+        budget.InterlockedAdd(8, min(asked, 1u << 24), told);
+    }
+#else
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -228,6 +260,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -269,6 +302,22 @@ fn clamp() -> Option<&'static Clamp> {
             }
         })
         .as_ref()
+}
+
+// A single record does not need the general group's lane-prefix reservation.
+fn single_record_source() -> String {
+    format!("#define SINGLE_RECORD 1\n{SOURCE}")
+}
+
+fn single_record_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    if std::env::var("VICTORY_INDIRECT_SINGLE_RECORD").as_deref() != Ok("1") {
+        return None;
+    }
+    CLAMP.get_or_init(|| {
+        let device = &host()?.device;
+        make_from(device, &single_record_source()).ok()
+    }).as_ref()
 }
 
 fn make() -> windows::core::Result<Clamp> {
@@ -444,7 +493,12 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let c = if spec.2 == 1 {
+        single_record_clamp().or_else(clamp)?
+    } else {
+        clamp()?
+    };
+    let (budget, dst) = (list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
@@ -3465,6 +3519,238 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// A batch clamps records exactly as the clamp of one execution does, of
     /// any kind, sensible or not; they are added to its table after the pass
     /// was recorded; it charges each as often as it is read.
+    #[test]
+    fn warp_single_record_gpu_producer_consumer_exact() {
+        let mut warp = WarpHarness::new().expect("WARP required for GPU chain");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        let single = make_from(&warp.device, &single_record_source()).expect("single-record PSO");
+        let producer = compile_cs(&warp.device, r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint groups; };
+RWByteAddressBuffer args : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { args.Store3(0, uint3(groups,1,1)); }
+"#).expect("GPU argument producer");
+        let src = warp.default_uav(256);
+        let dst = warp.default_uav(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let sig = warp.signature(2, 12);
+        // No CPU readback or submit between the argument producer and consumer.
+        // Overwrite the same source and scratch in the same list repeatedly.
+        for pass in [&baseline, &single] {
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+            }
+            let mut dst_state = D3D12_RESOURCE_STATE_COMMON;
+            let mut src_state = D3D12_RESOURCE_STATE_COMMON;
+            for groups in [3u32, 0, 17, 1, u32::MAX, 29] {
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, src_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    warp.list.SetComputeRootSignature(&producer.root);
+                    warp.list.SetPipelineState(&producer.pso);
+                    warp.list.SetComputeRoot32BitConstants(0, 1, (&groups as *const u32).cast(), 0);
+                    warp.list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
+                    warp.list.Dispatch(1, 1, 1);
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                src_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                assert!(record_clamp_as(
+                    pass, &warp.list, (&dst, dst_state), budget_gpu, (&src, 0),
+                    None, (2, 12, 1), false,
+                ));
+                dst_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                unsafe {
+                    warp.list.SetComputeRootSignature(&warp.worker.root);
+                    warp.list.SetPipelineState(&warp.worker.pso);
+                    warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    warp.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
+                    warp.list.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&src, src_state, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&dst, dst_state, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            warp.submit_and_wait();
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            // WARP limits the deliberately oversized record to 65,535 groups.
+            let expected = 3 + 17 + 1 + 65535 + 29;
+            assert_eq!(hits, expected);
+            assert_eq!(spent, expected * 64);
+        }
+        println!("DR14_SINGLE_GPU_CHAIN_EXACT records=6 arms=2");
+    }
+
+    #[test]
+    fn warp_single_record_gpu_producer_consumer_paired() {
+        let mut warp = WarpHarness::new().expect("WARP required for GPU chain");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        let single = make_from(&warp.device, &single_record_source()).expect("single-record PSO");
+        let producer = compile_cs(&warp.device, r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint groups; };
+RWByteAddressBuffer args : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { args.Store3(0, uint3(groups,1,1)); }
+"#).expect("GPU argument producer");
+        let src = warp.default_uav(256);
+        let dst = warp.default_uav(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let sig = warp.signature(2, 12);
+        // No CPU readback or submit between the argument producer and consumer.
+        // Overwrite the same source and scratch in the same list repeatedly.
+        let passes = [&baseline, &single];
+        for block in 0..9 {
+          for mode in [block % 2, 1 - block % 2] {
+            let pass = passes[mode];
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+            }
+            let mut dst_state = D3D12_RESOURCE_STATE_COMMON;
+            let mut src_state = D3D12_RESOURCE_STATE_COMMON;
+            let begin = std::time::Instant::now();
+            for groups in [3u32, 0, 17, 1, 7, 29].into_iter().cycle().take(96) {
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, src_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    warp.list.SetComputeRootSignature(&producer.root);
+                    warp.list.SetPipelineState(&producer.pso);
+                    warp.list.SetComputeRoot32BitConstants(0, 1, (&groups as *const u32).cast(), 0);
+                    warp.list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
+                    warp.list.Dispatch(1, 1, 1);
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                src_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                assert!(record_clamp_as(
+                    pass, &warp.list, (&dst, dst_state), budget_gpu, (&src, 0),
+                    None, (2, 12, 1), false,
+                ));
+                dst_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                unsafe {
+                    warp.list.SetComputeRootSignature(&warp.worker.root);
+                    warp.list.SetPipelineState(&warp.worker.pso);
+                    warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    warp.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
+                    warp.list.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&src, src_state, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&dst, dst_state, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            let record_us = begin.elapsed().as_secs_f64() * 1e6;
+            let submit = std::time::Instant::now();
+            warp.submit_and_wait();
+            let submit_us = submit.elapsed().as_secs_f64() * 1e6;
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            let expected = (3 + 17 + 1 + 7 + 29) * 16;
+            assert_eq!(hits, expected);
+            assert_eq!(spent, expected * 64);
+            if block != 0 {
+                println!("PRC_GPU_CHAIN block={block} mode={mode} records=96 record_us={record_us:.3} submit_us={submit_us:.3} hits={hits} budget={spent}");
+            }
+          }
+        }
+    }
+
+    #[test]
+    fn warp_single_record_clamp_exact() {
+        let mut warp = WarpHarness::new().expect("WARP required for exact single-record gate");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        let single = make_from(&warp.device, &single_record_source()).expect("single-record PSO");
+        let (upload, upload_ptr, _) = warp.shared_buffer(256);
+        let src = warp.default_uav(256);
+        let (back, back_ptr, _) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let dst = warp.default_uav(256);
+        let mut checked = 0;
+        for kind in [0u32, 1, 2, 10] {
+            for (i, words) in [
+                [0, 0, 0], [1, 1, 1], [65535, 2, 1], [65536, 1, 1],
+                [1 << 20, 1, 1], [1 << 23, u32::MAX, 1],
+                [1 << 22, 16, 1], [u32::MAX, u32::MAX, u32::MAX],
+            ].into_iter().enumerate() {
+                for count in [None, Some(0u32), Some(1u32), Some(9u32)] {
+                    for seed in [0u32, (1 << 27) - 1, 1 << 27] {
+                        let mut seen = Vec::new();
+                        for c in [&baseline, &single] {
+                            // GPU copy supplies the arguments immediately before the clamp.
+                            unsafe {
+                                std::ptr::write_bytes(upload_ptr, 0xa5, 256);
+                                let p = upload_ptr.cast::<u32>();
+                                for (j, word) in words.into_iter().enumerate() {
+                                    p.add(8 + j).write_volatile(word);
+                                }
+                                p.add(24).write_volatile(count.unwrap_or(0));
+                                std::ptr::write_bytes(budget_ptr, 0, 256);
+                                budget_ptr.cast::<u32>().write_volatile(seed);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                warp.list.CopyBufferRegion(&src, 0, &upload, 0, 256);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                )]);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                warp.list.CopyBufferRegion(&dst, 0, &upload, 128, 32);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
+                            assert!(record_clamp_as(
+                                c, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON),
+                                budget_gpu, (&src, 32), count.map(|_| (&src, 96)),
+                                (kind, 32, 1), false,
+                            ));
+                            unsafe {
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                )]);
+                                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 32);
+                                warp.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
+                            warp.submit_and_wait();
+                            unsafe {
+                                seen.push((
+                                    std::slice::from_raw_parts(back_ptr.cast::<u32>(), 8).to_vec(),
+                                    std::slice::from_raw_parts(budget_ptr.cast::<u32>(), 5).to_vec(),
+                                ));
+                            }
+                        }
+                        assert_eq!(seen[0], seen[1], "kind={kind} case={i} count={count:?} seed={seed}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        println!("DR14_SINGLE_INDIRECT_EXACT cases={checked}");
+        assert_eq!(checked, 384);
+    }
+
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
         let Some(mut warp) = WarpHarness::new() else {
