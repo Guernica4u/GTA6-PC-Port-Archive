@@ -355,3 +355,15 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
     let copy = copy.into_inner().unwrap_or_else(|e| e.into_inner());
     assert!(copy.0 == title.bytes(), "a write was not told to the copy");
 }
+
+#[test]
+fn view_threads_scales_on_high_core_cpus_and_honors_override() {
+    assert_eq!(view_threads(false, None, Some(8)), 4);
+    assert_eq!(view_threads(false, None, Some(12)), 6);
+    assert_eq!(view_threads(false, None, Some(32)), 6);
+    assert_eq!(view_threads(false, None, None), 4);
+    assert_eq!(view_threads(true, None, Some(4)), 6);
+    assert_eq!(view_threads(false, Some("2"), Some(32)), 2);
+    assert_eq!(view_threads(false, Some("99"), Some(32)), 16);
+    assert_eq!(view_threads(true, Some("0"), Some(32)), 1);
+}

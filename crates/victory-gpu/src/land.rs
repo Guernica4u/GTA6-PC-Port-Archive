@@ -395,17 +395,30 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// Default worker count for [`each_view`]: 6 for descriptor records (and for
+/// `victory-views` on high-core CPUs with >= 12 logical processors), 4 for
+/// `victory-views` on smaller CPUs; `VICTORY_VIEW_THREADS` overrides both.
+fn view_threads(records: bool, setting: Option<&str>, logical_cpus: Option<usize>) -> usize {
+    let default = if records || logical_cpus.is_some_and(|n| n >= 12) { 6 } else { 4 };
+    setting.and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 16)
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
-/// bytes, are others than those for the views picked by index: submissions
-/// wait for the first, lists for the second, and each kept the other waiting.
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 6 on >= 12 logical CPUs
+/// or for records, 4 otherwise; 1: on this one alone). Those for `records`,
+/// the heaps' records copied as bytes, are others than those for the views
+/// picked by index: submissions wait for the first, lists for the second, and
+/// each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+            let threads = view_threads(
+                records,
+                std::env::var("VICTORY_VIEW_THREADS").ok().as_deref(),
+                std::thread::available_parallelism().ok().map(|n| n.get()),
+            );
+            Pool::new(if records { "victory-records" } else { "victory-views" }, threads)
         })
         .each(count, f);
 }

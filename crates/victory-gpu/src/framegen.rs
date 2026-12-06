@@ -371,23 +371,38 @@ fn parse_asked(variable: Option<&str>, saved: Option<&str>) -> bool {
     }
 }
 
+/// Whether this run asks specifically for AMD FSR Frame Generation
+/// (`VICTORY_FSR_FRAMEGEN=1`, or saved `fsr_framegen=1` when unset).
+fn fsr_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        parse_asked(
+            std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
+            crate::overlay::saved("fsr_framegen").as_deref(),
+        )
+    })
+}
+
+/// Whether the FFX frame-interpolation proxy swap chain should be loaded for
+/// this run: only when FSR frame generation is asked for (or explicitly forced
+/// via `VICTORY_FSR_FRAMEGEN_PROXY=1`). Bypassing the FFX proxy when
+/// `VICTORY_FSR_FRAMEGEN=0` avoids its internal present-thread pacing bubbles
+/// and extra swap-chain VRAM, using a direct DXGI swap chain instead (matching
+/// NVIDIA DLSS-G's restart-to-arm behavior in `live.rs` / `Status::Off`).
+fn should_load_proxy(fsr_asked: bool, proxy_env: Option<&str>) -> bool {
+    fsr_asked || proxy_env.is_some_and(|v| v.trim() == "1")
+}
+
 /// Whether this run asks for frame generation (read once): either NVIDIA DLSS
 /// Frame Generation (`VICTORY_DLSS_FRAMEGEN=1`) or AMD FSR Frame Generation
 /// (`VICTORY_FSR_FRAMEGEN=1` or saved `fsr_framegen`).
 pub fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        crate::dlss::fg_requested()
-            || parse_asked(
-                std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
-                crate::overlay::saved("fsr_framegen").as_deref(),
-            )
-    })
+    crate::dlss::fg_requested() || fsr_asked()
 }
 
 /// Frame generation was asked for but the run has no PC upscaler.
 pub fn no_upscaler() {
-    if asked() {
+    if fsr_asked() {
         tracing::warn!(
             "FidelityFX frame generation was asked for (VICTORY_FSR_FRAMEGEN) but the run has no PC FSR upscaler (-Fsr3 or -Fsr4K, VICTORY_FSR_4K), whose depth and motion vectors it needs: not used"
         );
@@ -396,18 +411,31 @@ pub fn no_upscaler() {
 }
 
 /// Loads the frame generation DLL from `dir` (the upscaler's folder) if
-/// frame generation is asked for. Without it, says what to copy there.
+/// AMD FSR frame generation is asked for (or `VICTORY_FSR_FRAMEGEN_PROXY=1`).
+/// Without it, uses a direct DXGI swap chain; when asked for and missing, says
+/// what to copy there.
 pub fn use_dir(dir: &Path) {
-    // (Asked for or not: the swap chain is FFX's from the start of a run with
-    // the upscaler, so the menu turns generation on while playing.)
     if API.get().is_some() {
         return;
     }
-    let path = dir.join(DLL);
-    if !path.is_file() && !asked() {
+    let fsr_on = fsr_asked();
+    if !should_load_proxy(
+        fsr_on,
+        std::env::var("VICTORY_FSR_FRAMEGEN_PROXY").ok().as_deref(),
+    ) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "FidelityFX: frame generation is off; using a direct DXGI swap chain (set VICTORY_FSR_FRAMEGEN=1 or VICTORY_FSR_FRAMEGEN_PROXY=1 for FFX frame generation)"
+            );
+        });
         return;
     }
+    let path = dir.join(DLL);
     if !path.is_file() {
+        if !fsr_on {
+            return;
+        }
         tracing::warn!(
             folder = %dir.display(),
             file = DLL,
@@ -1963,6 +1991,17 @@ mod tests {
         assert!(!parse_asked(Some(""), Some("0")));
         assert!(parse_asked(Some(""), Some("1")));
         assert!(!parse_asked(None, Some("yes")));
+    }
+
+    #[test]
+    fn proxy_swap_chain_is_bypassed_when_framegen_is_off_unless_forced() {
+        assert!(!should_load_proxy(false, None));
+        assert!(!should_load_proxy(false, Some("0")));
+        assert!(!should_load_proxy(false, Some("")));
+        assert!(should_load_proxy(false, Some("1")));
+        assert!(should_load_proxy(false, Some(" 1 ")));
+        assert!(should_load_proxy(true, None));
+        assert!(should_load_proxy(true, Some("0")));
     }
 
     #[test]

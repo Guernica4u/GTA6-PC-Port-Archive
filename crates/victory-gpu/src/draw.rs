@@ -1472,15 +1472,124 @@ pub(crate) static HANDED_BACK: AtomicU64 = AtomicU64::new(0);
 /// buffer views looked at, and of them those written since the pass before.
 pub(crate) static HEAP_BUFFER_LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Maximum due slots fetched per batch on the aside texture thread
+/// (`HostHeap::texture_slots_due`).
+const ASIDE_DUE_CAP: usize = 4096;
+
+/// Bytes uploaded before re-querying DXGI `video_memory()` inside
+/// [`State::texture_pass`] (shared with [`AsideState`] so external uploads
+/// from `How::Handed` count toward the same 32 MiB ceiling).
+const VIDEO_MEM_RECHECK_BYTES: u64 = 32 << 20;
+
+/// Monotonic counter incremented whenever a synchronous `How::Whole` texture
+/// pass runs on a list thread, so [`AsideState`] invalidates its carried
+/// `due` slice and VRAM cache even if the list thread finished before
+/// `aside_texture_pass` observed `TEXTURE_PASS_WANTED > 0`.
+static WHOLE_PASS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// State carried across 4 ms pieces of a single [`aside_texture_pass`] so
+/// subsequent pieces in the same frame do not re-query DXGI `video_memory()`
+/// or re-scan/re-sort all 64 texture-queue shards every 4 ms.
+#[derive(Default)]
+struct AsideState {
+    due: Vec<(u32, u64)>,
+    known: Vec<Option<crate::descriptor::host::Checked>>,
+    cursor: usize,
+    on_time: usize,
+    /// Whether the current `due` snapshot hit [`ASIDE_DUE_CAP`] (after
+    /// filtering out handed-back slots): draining it means more due slots may
+    /// still remain in `TextureQueue`, so we return `End::Piece` to fetch the
+    /// next batch instead of ending the pass early.
+    capped: bool,
+    frame: u64,
+    memory: Option<[u64; 4]>,
+    memory_valid: bool,
+    since_asked: u64,
+    whole_epoch: u64,
+    last_spent: u64,
+}
+
+impl AsideState {
+    fn invalidate(&mut self) {
+        self.due.clear();
+        self.known.clear();
+        self.cursor = 0;
+        self.capped = false;
+        self.memory_valid = false;
+        self.since_asked = 0;
+    }
+
+    /// Synchronizes carried state at the start of an aside piece against frame
+    /// rollover, any interleaved `How::Whole` pass, and bytes uploaded by
+    /// concurrent `How::Handed` passes.
+    fn prepare(&mut self, frame: u64, whole_epoch: u64, current_spent: u64) {
+        if self.frame != frame || self.whole_epoch != whole_epoch {
+            self.invalidate();
+            self.frame = frame;
+            self.whole_epoch = whole_epoch;
+            self.last_spent = current_spent;
+            return;
+        }
+        let external = current_spent.saturating_sub(self.last_spent);
+        if external > 0 {
+            self.since_asked = self.since_asked.saturating_add(external);
+            if self.since_asked >= VIDEO_MEM_RECHECK_BYTES {
+                self.memory_valid = false;
+                self.since_asked = 0;
+            }
+        }
+    }
+
+    /// Updates carried state at the end of an aside piece and returns the
+    /// effective [`End`] status for `aside_texture_pass`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_piece(
+        &mut self,
+        end: End,
+        memory: Option<[u64; 4]>,
+        room: bool,
+        since_asked: u64,
+        current_spent: u64,
+        budget_left: bool,
+        due: Vec<(u32, u64)>,
+        known: Vec<Option<crate::descriptor::host::Checked>>,
+        next_cursor: usize,
+    ) -> End {
+        self.memory = memory;
+        self.memory_valid = room;
+        self.since_asked = since_asked;
+        self.last_spent = current_spent;
+        if end == End::Piece {
+            if next_cursor < due.len() {
+                self.cursor = next_cursor;
+                self.due = due;
+                self.known = known;
+                return End::Piece;
+            }
+            self.due.clear();
+            self.known.clear();
+            self.cursor = 0;
+            let more = self.capped && budget_left;
+            self.capped = false;
+            return if more { End::Piece } else { End::Done };
+        }
+        self.due.clear();
+        self.known.clear();
+        self.cursor = 0;
+        let more = end == End::Done && self.capped && budget_left;
+        self.capped = false;
+        if more { End::Piece } else { end }
+    }
+}
+
 /// What [`State::texture_pass`] is to do.
-#[derive(Clone, Copy, Debug)]
-enum How {
+enum How<'a> {
     /// The whole pass, its uploads recorded into the list.
     Whole,
     /// A piece of it on the thread beside the lists, with no list: until
     /// `until`, within the pass's time counted from `began`; the queue's
     /// own steps at the `first` piece.
-    Aside { first: bool, began: std::time::Instant, until: std::time::Instant },
+    Aside { first: bool, began: std::time::Instant, until: std::time::Instant, state: &'a mut AsideState },
     /// The slots the pass beside the lists handed back, until `until`, their
     /// uploads recorded into the list.
     Handed { until: std::time::Instant },
@@ -1550,6 +1659,7 @@ pub(crate) fn aside_texture_pass(at: usize) {
     let began = std::time::Instant::now();
     let piece = std::time::Duration::from_millis(piece_ms());
     let mut first = true;
+    let mut state = AsideState::default();
     loop {
         // (Bounded: two seconds of lists that run the pass themselves.)
         let mut waited = 0;
@@ -1557,10 +1667,13 @@ pub(crate) fn aside_texture_pass(at: usize) {
             std::thread::sleep(std::time::Duration::from_millis(1));
             waited += 1;
         }
+        if waited > 0 {
+            state.invalidate();
+        }
         let end = {
             let _held = TEXTURE_PASS.lock().unwrap_or_else(|e| e.into_inner());
             let started = std::time::Instant::now();
-            let how = How::Aside { first, began, until: started + piece };
+            let how = How::Aside { first, began, until: started + piece, state: &mut state };
             let end = crate::descriptor::with_heap(at, |heap| {
                 heap.host().map(|host| State::texture_pass(None, heap, host, how))
             })
@@ -1767,20 +1880,26 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             return None;
         }
         let view = host.mirror_for_pass(index, heap.handle(index)?)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-        }
+        // The copy the slot shows (`buffer_copy_with`), not the one the
+        // view's range alone would find. Avoids cloning `Arc<Shadow>` for
+        // read-only `in_place` / `gpu_only` buffers that never need refreshes.
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        crate::descriptor::host::buffer_copy_with(&view, |shadow, address, len| {
+            #[cfg(feature = "diagnostics")]
+            if host.shows(index, &shadow.buffer) == Some(false) {
+                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            }
+            if !written && (shadow.in_place() || shadow.gpu_only()) {
+                return None;
+            }
+            Some(((shadow.clone(), address, address + len), written))
+        })
+        .flatten()
     };
-    // Some slots at a time, on several threads. Skip pushing no-op `None`
-    // updates for slots not currently present in `ranges` (most draw-table
-    // slots), avoiding tens of thousands of wasted writes on the aside thread.
-    const AT_A_TIME: usize = 256;
+    // Some slots at a time, on several threads. Use 64-slot chunks so a few
+    // slow brand-new buffer creations do not strand one worker behind the rest,
+    // and skip pushing no-op `None` updates for slots not currently in `ranges`.
+    const AT_A_TIME: usize = 64;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     {
@@ -1815,11 +1934,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         crate::host::log_removal_context();
     }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
+        let range = shows.and_then(|(range, written)| {
             if written {
                 unordered.push(range.clone());
             }
-            range
+            (!(range.0.in_place() || range.0.gpu_only())).then_some(range)
         });
         ranges.set(index, range);
     }
@@ -1836,6 +1955,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut last: Option<(usize, &std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = None;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
+        if shadow.in_place() || shadow.gpu_only() {
+            continue;
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if let Some((lk, _, lf, lt)) = &mut last
             && *lk == key
@@ -1870,6 +1992,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(spans.len());
     let mut next_unwatched = std::collections::HashMap::new();
     for &(shadow, from, to) in spans.values() {
+        // Only immutable `Shadow` properties (`in_place`, `gpu_only`, `left`)
+        // may be culled inside `heap_buffer_pass`: its output is cached in
+        // `aside::SWEEPS` across frames and before `Step::Copy` (`watch::wrote`
+        // -> `recomp_mem::invalidate_synced`), `title_memory_written`, or
+        // `watch::gpu_only_freed` run at submission time. Mutable `recomp_mem`
+        // and `watch::gpu_only` state is checked live at submission time by
+        // `Shadow::asked_ahead` and `Shadow::nothing_new_fast`.
+        let to = to.min(from + shadow.left(from));
+        if to <= from {
+            continue;
+        }
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1880,7 +2013,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             next_unwatched.insert(id, (frame, from, to));
         }
-        found.push((shadow.clone(), from, to.min(from + shadow.left(from))));
+        found.push((shadow.clone(), from, to));
     }
     let copies = spans.len();
     drop(spans);
@@ -3787,7 +3920,7 @@ impl State {
         list: Option<&HostList>,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-        how: How,
+        how: How<'_>,
     ) -> End {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
@@ -3796,14 +3929,34 @@ impl State {
         use crate::descriptor::host::Told;
         // (The queue's own steps once a pass: not again for each piece of
         // one beside the lists, nor for the slots handed back.)
-        let first_piece = match how {
-            How::Whole => true,
-            How::Aside { first, .. } => first,
-            How::Handed { .. } => false,
+        let (first_piece, aside, handed_back, began, until, mut aside_state) = match how {
+            How::Whole => {
+                WHOLE_PASS_EPOCH.fetch_add(1, Ordering::AcqRel);
+                (true, false, false, std::time::Instant::now(), None, None)
+            }
+            How::Aside { first, began, until, state } => (first, true, false, began, Some(until), Some(state)),
+            How::Handed { until } => (false, false, true, std::time::Instant::now(), Some(until), None),
         };
-        let aside = matches!(how, How::Aside { .. });
-        let handed_back = matches!(how, How::Handed { .. });
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static SPENT: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            SPENT.store(0, Ordering::Relaxed);
+        }
+        let current_spent = SPENT.load(Ordering::Relaxed);
+        if let Some(s) = aside_state.as_deref_mut() {
+            s.prepare(frame, WHOLE_PASS_EPOCH.load(Ordering::Acquire), current_spent);
+        }
+        // Bytes uploaded by this pass since the card was last asked
+        // whether it has room: asked again every 32 MiB (a pass may upload
+        // 192 MB and more, and one asking a pass let the queue run some
+        // 400 MB past its line while the world loaded: run 193).
+        let (mut memory, mut since_asked) = match aside_state.as_deref() {
+            Some(s) if s.memory_valid && s.frame == frame && crate::resource::room(s.memory) => {
+                (s.memory, s.since_asked)
+            }
+            _ => (crate::host::host().and_then(|h| h.video_memory()), 0u64),
+        };
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3818,12 +3971,6 @@ impl State {
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -3832,11 +3979,6 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        // Bytes uploaded by this pass since the card was last asked
-        // whether it has room: asked again every 32 MiB (a pass may upload
-        // 192 MB and more, and one asking a pass let the queue run some
-        // 400 MB past its line while the world loaded: run 193).
-        let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
@@ -3876,11 +4018,11 @@ impl State {
         // Slots handed back to the lists by the pass beside them, each with
         // what that pass found of it (`HostHeap::handed`).
         let mut handed: Vec<(u32, crate::host::aside::HandedSlot)> = Vec::new();
-        let (mut due, mut known, on_time, has_known) = if let Some(slots) = picked {
+        let (mut due, mut known, due_start, on_time, has_known, carried) = if let Some(slots) = picked {
             let due = host.texture_slots_due_of(&slots, frame + BAKE_AHEAD[0]);
             let known = vec![None; due.len()];
-            (due, known, 0, false)
-        } else if let How::Handed { .. } = how {
+            (due, known, 0usize, 0, false, false)
+        } else if handed_back {
             handed = host.handed.lock().unwrap_or_else(|e| e.into_inner()).take(512);
             // (Served since by another pass, or written again: what the
             // queue holds now is the pass's.)
@@ -3890,9 +4032,16 @@ impl State {
             host.handed.lock().unwrap_or_else(|e| e.into_inner()).release(&gone);
             let due: Vec<(u32, u64)> = handed.iter().map(|&(index, slot)| (index, slot.write)).collect();
             let known = vec![None; due.len()];
-            (due, known, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) as usize, false)
+            (due, known, 0usize, HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) as usize, false, false)
+        } else if let Some(s) = aside_state.as_deref_mut().filter(|s| !baking && s.frame == frame && s.cursor < s.due.len()) {
+            let start = s.cursor;
+            s.cursor = 0;
+            let due = std::mem::take(&mut s.due);
+            let known = std::mem::take(&mut s.known);
+            let has_known = known.len() == due.len();
+            (due, known, start, s.on_time, has_known, true)
         } else {
-            let (mut due, mut known, census) = host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 });
+            let (mut due, mut known, census) = host.texture_slots_due_known(frame, if baking { 1 << 16 } else { ASIDE_DUE_CAP });
             // (Those that are due later after all that are due.)
             let on_time = due.len();
             if aside {
@@ -3915,7 +4064,12 @@ impl State {
             for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
                 count.store(now, Ordering::Relaxed);
             }
-            (due, known, on_time, true)
+            if let Some(s) = aside_state.as_deref_mut() {
+                s.frame = frame;
+                s.on_time = on_time;
+                s.capped = !baking && on_time >= ASIDE_DUE_CAP && !due.is_empty();
+            }
+            (due, known, 0usize, on_time, true, false)
         };
         if baking && !of_a_bake {
             let seen_slots: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
@@ -4009,14 +4163,6 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
-        // A pass beside the lists counts its time from its first piece, and
-        // ends a piece at its end (or when a list wants to run the pass
-        // itself); the slots handed back have a time of their own.
-        let (began, until) = match how {
-            How::Whole => (std::time::Instant::now(), None),
-            How::Aside { began, until, .. } => (began, Some(until)),
-            How::Handed { until } => (std::time::Instant::now(), Some(until)),
-        };
         if !handed_back {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
@@ -4025,14 +4171,16 @@ impl State {
         // What came of the slots taken, told to the queue a batch at a time
         // (`VICTORY_QUEUE_BATCH`; the rest told when the pass ends).
         let mut tells = Tells::new(host);
-        // What the queue knew of each slot when the slots due were taken
-        // ([`HostHeap::texture_slots_due_known`]).
-        let mut known = known.into_iter();
-        // Where in `due` the pass is, for the slots handed back it did not
-        // get to.
+        // Where in `due[due_start..]` the pass is, for slots handed back or
+        // carried to the next aside piece.
         let mut reached = 0usize;
-        for (index, write) in due {
-            let knew = known.next().flatten();
+        let mut last_uploaded: Option<u32> = None;
+        for (offset, &(index, write)) in due[due_start..].iter().enumerate() {
+            let knew = if has_known {
+                known.get(due_start + offset).copied().flatten()
+            } else {
+                None
+            };
             reached += 1;
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -4045,6 +4193,9 @@ impl State {
                 served = false;
                 end = End::Piece;
                 break;
+            }
+            if carried && !host.texture_slot_due_as(index, write, frame) {
+                continue;
             }
             let handed_slot = handed.get(reached - 1).map(|&(_, slot)| slot);
             // The write the queue held for the slot when the slots due were
@@ -4584,17 +4735,9 @@ impl State {
                     });
                 });
             }
-            // A texture view the host refuses removes the device: name it.
-            static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !GONE.load(Ordering::Relaxed)
-                && let Some(why) = crate::descriptor::host::device_removed()
-            {
-                GONE.store(true, Ordering::Relaxed);
-                let text: String = format!("{view:?}").chars().take(300).collect();
-                tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
-                crate::host::log_removal_context();
-                return End::Done;
-            }
+            // Track the latest processed slot so we check `device_removed()`
+            // once per pass instead of issuing a COM call on every slot.
+            last_uploaded = Some(index);
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
@@ -4621,7 +4764,7 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            let memory = if again.is_none() && heap_recheck() {
+            let staged_mem = if again.is_none() && heap_recheck() {
                 crate::texture::staged_memory(resource)
             } else {
                 None
@@ -4629,13 +4772,14 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if room && since_asked >= VIDEO_MEM_RECHECK_BYTES {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                memory = crate::host::host().and_then(|h| h.video_memory());
+                room = crate::resource::room(memory);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            match memory {
+            match staged_mem {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
@@ -4643,6 +4787,41 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if let Some(s) = aside_state {
+            let now_spent = SPENT.load(Ordering::Relaxed);
+            let budget_left = now_spent < bytes_at_most && began.elapsed() <= span;
+            end = s.finish_piece(
+                end,
+                memory,
+                room,
+                since_asked,
+                now_spent,
+                budget_left,
+                due,
+                known,
+                due_start + reached.saturating_sub(1),
+            );
+        }
+        // A texture view the host refuses removes the device: check once per
+        // pass rather than per slot (matching `heap_buffer_pass`).
+        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(last_index) = last_uploaded
+            && !GONE.load(Ordering::Relaxed)
+            && let Some(why) = crate::descriptor::host::device_removed()
+            && !GONE.swap(true, Ordering::Relaxed)
+        {
+            let text: String = heap
+                .handle(last_index)
+                .and_then(crate::descriptor::view)
+                .map_or_else(|| "None".into(), |v| format!("{v:?}").chars().take(300).collect());
+            tracing::error!(
+                why,
+                slot = last_index,
+                "the host device went while textures picked by index were made ready; last: {text}"
+            );
+            crate::host::log_removal_context();
+            return End::Done;
         }
         if baking && served && !of_a_bake {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -8845,6 +9024,74 @@ mod memo_tests {
             .join()
             .expect("thread");
         assert_eq!(other, Some(first as *const _ as usize));
+    }
+
+    #[test]
+    fn aside_state_continues_capped_batches_and_invalidates_on_interleaved_passes() {
+        use super::{AsideState, End, VIDEO_MEM_RECHECK_BYTES};
+
+        let mut s = AsideState::default();
+        s.prepare(10, 1, 0);
+        assert_eq!(s.frame, 10);
+        assert_eq!(s.whole_epoch, 1);
+
+        // Piece 1 fetches a capped 4096-slot batch and stops mid-batch on End::Piece.
+        s.capped = true;
+        let due: Vec<(u32, u64)> = (0..4).map(|i| (i, 1)).collect();
+        let known = vec![None; due.len()];
+        let end = s.finish_piece(End::Piece, Some([16 << 30, 4 << 30, 0, 0]), true, 4 << 20, 4 << 20, true, due, known, 2);
+        assert_eq!(end, End::Piece);
+        assert_eq!(s.cursor, 2);
+        assert_eq!(s.due.len(), 4);
+        assert_eq!(s.known.len(), 4);
+        assert!(s.memory_valid);
+        assert!(s.capped);
+
+        // Piece 2 same frame, no Whole pass, but Handed uploaded 28 MiB -> hits 32 MiB threshold!
+        s.prepare(10, 1, 32 << 20);
+        assert!(!s.memory_valid, "external Handed uploads crossing 32 MiB must invalidate cached VRAM");
+        assert_eq!(s.since_asked, 0);
+        assert_eq!(s.cursor, 2, "external Handed uploads alone keep carried due cursor");
+
+        // Piece 2 finishes the capped slice with budget remaining -> must return End::Piece so the
+        // aside loop fetches the next batch from TextureQueue instead of stranding >4096 slots.
+        let taken = std::mem::take(&mut s.due);
+        let taken_known = std::mem::take(&mut s.known);
+        let end = s.finish_piece(End::Done, Some([16 << 30, 5 << 30, 0, 0]), true, 8 << 20, 40 << 20, true, taken, taken_known, 4);
+        assert_eq!(end, End::Piece, "draining a capped batch with budget left must continue fetching");
+        assert!(s.due.is_empty() && s.known.is_empty());
+        assert!(!s.capped);
+
+        // If a capped batch drains right as budget runs out, do not loop for another scan.
+        s.capped = true;
+        let end = s.finish_piece(End::Done, Some([16 << 30, 5 << 30, 0, 0]), true, 8 << 20, 48 << 20, false, vec![(1, 1)], vec![None], 1);
+        assert_eq!(end, End::Done);
+        assert!(!s.capped);
+
+        // An uncapped batch draining cleanly returns End::Done.
+        s.capped = false;
+        let end = s.finish_piece(End::Done, Some([16 << 30, 5 << 30, 0, 0]), true, 8 << 20, 48 << 20, true, vec![(1, 1)], vec![None], 1);
+        assert_eq!(end, End::Done);
+
+        // Interleaved How::Whole incrementing whole_epoch (even when aside did not sleep/wait)
+        // must invalidate both carried due slots and cached VRAM.
+        s.capped = true;
+        let _ = s.finish_piece(End::Piece, Some([16 << 30, 5 << 30, 0, 0]), true, 1 << 20, 50 << 20, true, vec![(7, 1), (8, 1)], vec![None; 2], 1);
+        assert!(s.memory_valid && s.due.len() == 2 && s.known.len() == 2);
+        s.prepare(10, 2, 50 << 20);
+        assert!(!s.memory_valid, "interleaved Whole pass must invalidate VRAM cache");
+        assert!(s.due.is_empty() && s.known.is_empty() && s.cursor == 0 && !s.capped, "interleaved Whole pass must invalidate carried due");
+
+        // External uploads below 32 MiB accumulate into `since_asked` without forcing an early re-query.
+        let _ = s.finish_piece(End::Piece, Some([16 << 30, 5 << 30, 0, 0]), true, 10 << 20, 60 << 20, true, vec![(9, 1), (10, 1)], vec![None; 2], 1);
+        s.prepare(10, 2, 70 << 20);
+        assert!(s.memory_valid);
+        assert_eq!(s.since_asked, 20 << 20);
+        assert!(s.since_asked < VIDEO_MEM_RECHECK_BYTES);
+
+        // Frame rollover invalidates everything.
+        s.prepare(11, 2, 0);
+        assert!(!s.memory_valid && s.due.is_empty() && s.cursor == 0);
     }
 }
 

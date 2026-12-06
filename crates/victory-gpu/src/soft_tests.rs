@@ -1085,11 +1085,9 @@ fn words_and_merged_answers_are_as_before() {
                 stamped.push(base + k);
             }
         }
-        {
-            let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
-            for &p in &stamped {
-                stamps.insert(p, 30 + round);
-            }
+        for &p in &stamped {
+            let mut stamps = STAMPS[stamp_shard_index(p)].0.write().unwrap_or_else(|e| e.into_inner());
+            stamps.insert(p, (30 + round, 0));
         }
         let mut want: std::collections::BTreeMap<usize, u64> = pages.iter().copied().collect();
         for &p in &stamped {
@@ -1099,8 +1097,8 @@ fn words_and_merged_answers_are_as_before() {
         let (now, got) = merge(soft, soft + 200 * PAGE, (77, pages));
         assert_eq!(now, 77);
         assert_eq!(got, want.into_iter().collect::<Vec<_>>());
-        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
         for p in stamped {
+            let mut stamps = STAMPS[stamp_shard_index(p)].0.write().unwrap_or_else(|e| e.into_inner());
             stamps.remove(&p);
         }
     }
@@ -1489,4 +1487,249 @@ fn coming_since_catches_in_flight_and_completed_overlapping_writes() {
 
     let after = coming_seq();
     assert!(!coming_since(base, base + PAGE, after));
+}
+
+/// Proves the post-`guard_views_ranges` re-cull in `Batch::refresh_spans` /
+/// `Batch::flush_all` is sound:
+/// - A soft-table page whose `QUIET` bit was cleared without a write settles
+///   under `guard_views_ranges` and immediately answers `Some(true)` to
+///   `nothing_new_quick` (culled before waking refresh workers).
+/// - A soft-table page whose aliased pool view was opened and written gets
+///   stamped past `ranged` by `guard_views_ranges` and NEVER answers
+///   `Some(true)` to `nothing_new_quick` (kept for refresh).
+#[test]
+fn guard_views_ranges_settles_clean_pages_and_stamps_written_ones() {
+    let _one = crate::watch::one_test_at_a_time();
+    let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+        MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        VirtualAlloc, VirtualFree,
+    };
+    use_soft_pages(SoftHooks {
+        read_write: fake_read_write,
+        fault: fake_fault,
+    });
+    crate::watch::PORT_GUARD_IN_TEST.set(true);
+    // SAFETY: test-owned pagefile section and reserved virtual address range.
+    let (section, pool, heap) = unsafe {
+        let section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            (2 * PAGE) as u32,
+            std::ptr::null(),
+        );
+        assert!(!section.is_null());
+        let pool = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE).Value as usize;
+        let heap = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+        assert!(pool != 0 && heap != 0);
+        (section, pool, heap)
+    };
+    crate::inplace::title_memory_view(pool, 2 * PAGE, section as usize, 0);
+    FAKE.lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(heap, vec![0; PAGE]);
+    crate::watch::title_memory_unmapping(heap, PAGE);
+    title_memory_soft(heap, PAGE, true);
+    crate::watch::title_memory_remapped(heap, PAGE);
+    crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+
+    let page = heap / PAGE;
+    // Establish baseline asking & guard the alias view.
+    let _ = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+    let ranged = crate::watch::writes(heap, heap + PAGE, true).unwrap().0;
+    assert_eq!(crate::watch::nothing_new_quick(heap, heap + PAGE, ranged), Some(true));
+
+    // Case 1: `QUIET` cleared without any write (e.g. concurrent alias census update).
+    // Before `guard_views_ranges`, fast-filter must keep the span (`Some(false)`).
+    quiet_lost(&[page]);
+    assert_eq!(crate::watch::nothing_new_quick(heap, heap + PAGE, ranged), Some(false));
+    // `guard_views_ranges_scoped` sees the pool alias is already guarded, restores `QUIET`
+    // without stamping, so the post-guard re-cull immediately proves it clean (`Some(true)`).
+    drop(guard_views_ranges_scoped(&[(heap, heap + PAGE)]));
+    assert_eq!(crate::watch::nothing_new_quick(heap, heap + PAGE, ranged), Some(true));
+
+    // Case 2: Actual write through the aliased pool view.
+    // SAFETY: `pool` is mapped read-write (protected read-only; fault handler opens it).
+    unsafe { (pool as *mut u64).write_volatile(0x1234_5678) };
+    assert_eq!(crate::watch::nothing_new_quick(heap, heap + PAGE, ranged), Some(false));
+    // `guard_views_ranges_scoped` re-guards the pool view AND stamps the page past `ranged`,
+    // so `nothing_new_quick` must NOT return `Some(true)`.
+    drop(guard_views_ranges_scoped(&[(heap, heap + PAGE)]));
+    assert_ne!(
+        crate::watch::nothing_new_quick(heap, heap + PAGE, ranged),
+        Some(true),
+        "a page written through its pool alias must never be culled by post-guard fast check"
+    );
+
+    crate::watch::title_memory_unmapping(heap, PAGE);
+    title_memory_soft(heap, PAGE, false);
+    crate::watch::title_memory_unmapping(pool, 2 * PAGE);
+    // SAFETY: test-owned mappings and handles.
+    unsafe {
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: pool as *mut _,
+        });
+        CloseHandle(section);
+        VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+    }
+}
+
+/// Verifies sharded `STAMPS` invariants across shard boundaries (each shard
+/// spans `1 << STAMP_SHARD_SHIFT` = 256 pages = 16 MiB):
+/// - empty `stamp(&[])` is a no-op;
+/// - pages spanning multiple shards are visited in strictly ascending page order
+///   by `stamps_each`, `merge`, and `texture_pages`;
+/// - `unstamp` clears both map entries and `STAMPED` bits across shard boundaries;
+/// - oversized ranges (`> BITS_MOST`) still scan and unstamp without looping.
+#[test]
+fn sharded_stamps_preserve_order_across_shards_and_unstamp_cleanly() {
+    let _one = crate::watch::one_test_at_a_time();
+    // Pick a high synthetic page base that spans 3 contiguous shards (255, 256, 512).
+    let shard_pages = 1usize << STAMP_SHARD_SHIFT;
+    let base_page = 0x30_0000usize;
+    let p0 = base_page + shard_pages - 1;
+    let p1 = base_page + shard_pages;
+    let p2 = base_page + 2 * shard_pages + 3;
+    let pages = [p2, p0, p1]; // Intentionally unsorted input.
+
+    ANY.store(true, Ordering::Release);
+    stamp(&[]);
+    stamp(&pages);
+
+    assert_ne!(stamp_shard_index(p0), stamp_shard_index(p1));
+    assert_ne!(stamp_shard_index(p1), stamp_shard_index(p2));
+    assert!(stamp_of(p0).is_some());
+    assert!(stamp_of(p1).is_some());
+    assert!(stamp_of(p2).is_some());
+
+    // `stamps_each` must visit strictly ascending page order across shards.
+    let mut visited = Vec::new();
+    assert!(stamps_each(p0, p2 + 1, |page, s| {
+        assert!(s > 0);
+        visited.push(page);
+        true
+    }));
+    assert_eq!(visited, vec![p0, p1, p2]);
+
+    // `merge` must interleave existing sorted guard pages and multi-shard stamps in order.
+    let merged = merge(
+        p0 * PAGE,
+        (p2 + 1) * PAGE,
+        (999, vec![(p0, 0), (p1 + 1, 42)]),
+    );
+    let merged_pages: Vec<usize> = merged.1.iter().map(|&(p, _)| p).collect();
+    assert_eq!(merged_pages, vec![p0, p1, p1 + 1, p2]);
+    assert!(merged.1[0].1 >= stamp_of(p0).unwrap());
+    assert_eq!(merged.1[2], (p1 + 1, 42));
+
+    // `texture_pages` must report the newest frame across shards.
+    let (_, frame) = texture_pages(p0 * PAGE, (p2 - p0 + 1) * PAGE);
+    assert!(frame.is_some());
+
+    // Oversized range (`> BITS_MOST`) falls back to the 64-shard scan in ascending order.
+    let mut wide_visited = Vec::new();
+    for_stamps_in(p0, p0 + BITS_MOST + 1024, StampScan::StampedOnly, |page, _, _| {
+        if page >= p0 && page <= p2 {
+            wide_visited.push(page);
+        }
+        true
+    });
+    assert_eq!(wide_visited, vec![p0, p1, p2]);
+
+    // `unstamp` clears every shard touched in `[p0, p2]`.
+    unstamp(p0 * PAGE, (p2 - p0 + 1) * PAGE);
+    assert_eq!(stamp_of(p0), None);
+    assert_eq!(stamp_of(p1), None);
+    assert_eq!(stamp_of(p2), None);
+    assert!(!involved(p0 * PAGE, (p2 + 1) * PAGE));
+
+    // Wide range (> STAMP_FULL_CYCLE = 1 GiB, <= BITS_MOST) with pages wrapping
+    // around onto the same shard index must still visit strictly ascending pages
+    // and unstamp cleanly.
+    let w0 = base_page + 5;
+    let w1 = base_page + STAMP_FULL_CYCLE + 5; // Same shard index as w0!
+    let w2 = base_page + STAMP_FULL_CYCLE + shard_pages + 7;
+    assert_eq!(stamp_shard_index(w0), stamp_shard_index(w1));
+    assert_ne!(stamp_shard_index(w1), stamp_shard_index(w2));
+    stamp(&[w2, w0, w1]);
+
+    let mut cycle_visited = Vec::new();
+    for_stamps_in(w0, w2 + 1, StampScan::Locked, |page, _, _| {
+        cycle_visited.push(page);
+        true
+    });
+    assert_eq!(cycle_visited, vec![w0, w1, w2]);
+
+    let mut stamped_only = Vec::new();
+    assert!(stamps_each(w0, w2 + 1, |page, _| {
+        stamped_only.push(page);
+        true
+    }));
+    assert_eq!(stamped_only, vec![w0, w1, w2]);
+
+    let merged_wide = merge(w0 * PAGE, (w2 + 1) * PAGE, (1000, vec![(w1 - 1, 7)]));
+    let merged_wide_pages: Vec<usize> = merged_wide.1.iter().map(|&(p, _)| p).collect();
+    assert_eq!(merged_wide_pages, vec![w0, w1 - 1, w1, w2]);
+
+    unstamp(w0 * PAGE, (w2 - w0 + 1) * PAGE);
+    assert_eq!(stamp_of(w0), None);
+    assert_eq!(stamp_of(w1), None);
+    assert_eq!(stamp_of(w2), None);
+    assert!(!involved(w0 * PAGE, (w2 + 1) * PAGE));
+}
+
+#[test]
+fn sharded_stamps_concurrent_stamp_merge_and_unstamp_stay_ordered() {
+    let _one = crate::watch::one_test_at_a_time();
+    ANY.store(true, Ordering::Release);
+    let shard_pages = 1usize << STAMP_SHARD_SHIFT;
+    let base_page = 0x34_0000usize;
+    let span_pages = 4 * shard_pages;
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for t in 0..4usize {
+        let stop = stop.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) && n < 250 {
+                let p0 = base_page + (t * 17 + n) % span_pages;
+                let p1 = base_page + ((t * 17 + n + shard_pages) % span_pages);
+                stamp(&[p1, p0]);
+                if n.is_multiple_of(5) {
+                    unstamp(p0 * PAGE, PAGE);
+                }
+                n += 1;
+            }
+        }));
+    }
+    for _ in 0..200 {
+        let (_, merged) = merge(
+            base_page * PAGE,
+            (base_page + span_pages) * PAGE,
+            (1, vec![(base_page + 10, 1), (base_page + shard_pages + 10, 2)]),
+        );
+        assert!(
+            merged.windows(2).all(|w| w[0].0 < w[1].0),
+            "merge across shards must always return strictly ascending pages"
+        );
+        let mut prev = 0usize;
+        assert!(stamps_each(base_page, base_page + span_pages, |page, s| {
+            assert!(page >= prev && (prev == 0 || page > prev));
+            assert!(s > 0);
+            prev = page;
+            true
+        }));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+    unstamp(base_page * PAGE, span_pages * PAGE);
+    assert!(!involved(base_page * PAGE, (base_page + span_pages) * PAGE));
 }
