@@ -58,6 +58,8 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
+> **Optional GUI Launcher (`larp-launcher.exe`):** Drop `larp-launcher.exe` into your `Larp\` or `Larp\bin\` folder for an 11-language visual launcher (`eframe`/`egui` + `wgpu`, Light/Dark/System themes) with click/drag-and-drop folder selection, DXGI VRAM `Series X`/`Series S`, `--stream-budget`, `LARP_PIPELINE_WAIT_MS`, and `LARP_SKIP_INTRO` presets, a dedicated **Launch Options** tab documenting and toggling all optional `LARP_*` environment variables, persistent UAC NVIDIA shader heap controls (`1024`/`2048` MiB / Reset), Authenticode-verified official D3D12 / NVIDIA DLSS / AMD FSR SDK installers, safe derived-cache clearing, and exit-code crash diagnostics + `zip-logs`. CLI scripts and `larp.exe` flags stay untouched.
+
 ---
 
 ## Fast Self-Diagnosis (Most Common Issues)
@@ -118,6 +120,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
 - **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
+- **Standalone GUI Launcher (`apps/larp-launcher` / `larp-launcher.exe`):** optional 11-language desktop launcher (`eframe`/`egui` + `wgpu`, `MIT OR Apache-2.0`) featuring a Darner-inspired neon dark palette (`GPL-3.0-or-later`), daylight & OS-synced themes, guided setup & Authenticode SDK flow inspired by Foxhound (`readmet3xt-lab/foxhound`, `GPL-3.0-or-later`), click/drag-and-drop game folder selection, GPU-recommended `series-s`/`series-x` and `--stream-budget` presets, a dedicated **Launch Options** tab exposing launch-time `LARP_*` variables not adjustable in the in-game `F10` menu (including `LARP_PIPELINE_WAIT_MS` and `LARP_SKIP_INTRO`), persistent NVIDIA `nv-profile` controls, official Microsoft D3D12 / NVIDIA DLSS / AMD FSR installers, safe derived-cache cleanup, and crash exit diagnostics + `zip-logs`.
 
 ---
 

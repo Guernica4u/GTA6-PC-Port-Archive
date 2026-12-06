@@ -44,6 +44,9 @@ opus-pure = "0.2.4"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+# Lightweight native GUI framework for `larp-launcher` (MIT OR Apache-2.0, MSRV 1.88).
+eframe = { version = "0.33.3", default-features = false, features = ["wgpu", "default_fonts"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12", "vulkan", "wgsl", "std"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

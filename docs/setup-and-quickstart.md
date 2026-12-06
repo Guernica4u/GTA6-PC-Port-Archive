@@ -10,6 +10,10 @@ To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
 2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
 
+> [!NOTE]
+> **Optional GUI Launcher (`larp-launcher.exe`):**
+> You can also place `larp-launcher.exe` inside `Larp\` or `Larp\bin\` alongside your FULL package to configure game/save/cache folders (click or drag-and-drop), apply `1024`/`2048` MiB or default NVIDIA shader heap profiles via UAC, pick `Series X` / `Series S` and `--stream-budget` presets from GPU detection, configure launch-time `LARP_*` variables not adjustable in the in-game `F10` menu (such as `LARP_PIPELINE_WAIT_MS`, `LARP_SKIP_INTRO`, `LARP_KEPT_MIPS_MB`, and `LARP_AUDIO_LOCK`) in the dedicated **Launch Options** tab, verify/install official Microsoft D3D12, NVIDIA DLSS, or AMD FSR binaries, clear derived shader caches safely, and bundle `zip-logs` diagnostics across all 10 supported languages without modifying `larp.exe` CLI behaviour.
+
 > [!WARNING]
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
