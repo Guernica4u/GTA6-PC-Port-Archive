@@ -28,6 +28,8 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+// ReVictory: the commit left, page-file growth included (`shadow.rs`'s idle windows go by it).
+mod commit;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;

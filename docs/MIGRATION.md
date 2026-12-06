@@ -105,7 +105,11 @@ Each is checked against larp first; port only where larp lacks it.
 - [=] AMD RX 9000: leave out the glass prepass program `cad3ecfdcdcf2a7d` (amdxc64 crash): larp does
       it on AMD cards (`LARP_AMD_GLASS_PREPASS=1` keeps it).
 - [ ] RDNA 3 tuning (`rx7000-settings.ps1`, launcher presets): re-measure on larp before porting.
-- [ ] Commit valve with page-file growth (memory headroom on 32 GB PCs).
+- [~] Commit valve with page-file growth: `larp-gpu` `commit.rs` measures the commit left with what the
+      page files can still grow by (`LARP_COMMIT_GROWTH=0`: today's limit only); larp's idle windows of
+      title memory (`shadow.rs`, the cache larp times by free memory) now go by the lesser of free memory
+      and that. ReVictory's valve also let go of its other caches under a floor; larp's caches differ,
+      so that part waits for a measured case.
 - [ ] F1 overlay additions: cheats tabs (relationship, criminal profiles), benchmark tools (teleport,
       speed, fly, immunity, cash), live switches.
 - [x] Hide cursor (PR #66): `LARP_HIDE_CURSOR=1` in larp-hle `lifecycle.rs` (no cursor over the picture
