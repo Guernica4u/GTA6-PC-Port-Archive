@@ -47,16 +47,39 @@ struct Queue {
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
     pix_owner: u64,
-    /// Set once this queue forwards a `BeginEvent` onto its host queue.
+    /// Set once [`crate::pix::QueueEventStack`] holds tracked scope or
+    /// rejected-overflow state for this queue on its host queue.
     pix_active: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+impl Queue {
+    fn record_pix_begin(&self, begin: impl FnOnce(u64) -> crate::pix::BeginOutcome) {
+        if begin(self.pix_owner).is_tracked() {
+            self.pix_active.store(true, Ordering::Release);
+        }
+    }
+
+    fn record_pix_end(&self, end: impl FnOnce(u64)) {
+        if self.pix_active.load(Ordering::Acquire) {
+            end(self.pix_owner);
+        }
+    }
+
+    fn drop_pix_owner(&mut self, drop_owner: impl FnOnce(u64, u32)) {
+        if std::mem::replace(self.pix_active.get_mut(), false) {
+            drop_owner(self.pix_owner, self.kind);
+        }
+    }
+}
+
 impl Drop for Queue {
     fn drop(&mut self) {
-        if *self.pix_active.get_mut() && let Some(host) = crate::host::host() {
-            host.queue_pix_drop_owner(self.kind, self.pix_owner);
-        }
+        self.drop_pix_owner(|owner, kind| {
+            if let Some(host) = crate::host::host() {
+                host.queue_pix_drop_owner(kind, owner);
+            }
+        });
     }
 }
 
@@ -833,14 +856,10 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
     match op {
         PixOp::SetMarker(name) => host.queue_pix_set_marker(q.kind, &name),
         PixOp::BeginEvent(name) => {
-            if host.queue_pix_begin_event(q.kind, q.pix_owner, &name) {
-                q.pix_active.store(true, Ordering::Relaxed);
-            }
+            q.record_pix_begin(|owner| host.queue_pix_begin_event(q.kind, owner, &name));
         }
         PixOp::EndEvent => {
-            if q.pix_active.load(Ordering::Relaxed) {
-                host.queue_pix_end_event(q.kind, q.pix_owner);
-            }
+            q.record_pix_end(|owner| host.queue_pix_end_event(q.kind, owner));
         }
     }
 }
@@ -1467,7 +1486,7 @@ mod tests {
             flags: 0,
             nodes: 0,
         };
-        let q1 = Queue {
+        let mut q1 = Queue {
             object: Object::new(&FUNCTIONS),
             kind: desc.kind,
             desc,
@@ -1475,7 +1494,7 @@ mod tests {
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
-        let q2 = Queue {
+        let mut q2 = Queue {
             object: Object::new(&FUNCTIONS),
             kind: desc.kind,
             desc,
@@ -1503,32 +1522,38 @@ mod tests {
         };
         let on_end = || emitted.borrow_mut().push("E");
 
-        assert!(stack.begin(q1.pix_owner, "Frame", on_begin));
-        q1.pix_active.store(true, Ordering::Relaxed);
-        assert!(stack.begin(q2.pix_owner, "Compute", on_begin));
-        q2.pix_active.store(true, Ordering::Relaxed);
-        assert!(stack.begin(q1.pix_owner, "Shadows", on_begin));
-        assert!(q1.pix_active.load(Ordering::Relaxed));
-        assert!(q2.pix_active.load(Ordering::Relaxed));
+        q1.record_pix_begin(|owner| stack.begin(owner, "Frame", on_begin));
+        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
+        q1.record_pix_begin(|owner| stack.begin(owner, "Shadows", on_begin));
+        assert!(q1.pix_active.load(Ordering::Acquire));
+        assert!(q2.pix_active.load(Ordering::Acquire));
 
-        assert!(stack.end(q2.pix_owner, on_begin, on_end));
+        q2.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
         assert_eq!(
             *emitted.borrow(),
             vec!["B:Frame", "B:Compute", "B:Shadows", "E", "E", "B:Shadows"]
         );
         assert_eq!(stack.depth(), 2);
 
-        assert!(stack.begin(q2.pix_owner, "Compute", on_begin));
+        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
         assert_eq!(stack.depth(), 3);
-        let closed_q1 = stack.drop_owner(q1.pix_owner, on_begin, on_end);
+        let mut closed_q1 = 0;
+        q1.drop_pix_owner(|owner, _| {
+            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
+        });
         assert_eq!(closed_q1, 2);
         assert_eq!(stack.depth(), 1);
 
-        let closed_q2 = stack.drop_owner(
-            q2.pix_owner,
-            |_| unreachable!("no remaining scopes after q2 drops"),
-            on_end,
-        );
+        let mut closed_q2 = 0;
+        q2.drop_pix_owner(|owner, _| {
+            closed_q2 = stack.drop_owner(
+                owner,
+                |_| unreachable!("no remaining scopes after q2 drops"),
+                on_end,
+            );
+        });
         assert_eq!(closed_q2, 1);
         assert_eq!(stack.depth(), 0);
 
@@ -1536,5 +1561,130 @@ mod tests {
         let begins = log.iter().filter(|op| op.starts_with("B:")).count();
         let ends = log.iter().filter(|op| **op == "E").count();
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn same_kind_queues_track_overflow_begin_end_and_drop_without_corrupting_peer_scopes() {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q1 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let mut q2 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        assert_eq!(q1.kind, 0);
+        assert_eq!(q2.kind, 0);
+        assert_eq!(
+            crate::queues::for_kind(q1.kind),
+            crate::queues::for_kind(q2.kind)
+        );
+        assert_ne!(q1.pix_owner, q2.pix_owner);
+
+        let mut stack = crate::pix::QueueEventStack::default();
+        let host_begins = std::cell::Cell::new(0usize);
+        let host_ends = std::cell::Cell::new(0usize);
+        let on_begin = |_: &str| host_begins.set(host_begins.get() + 1);
+        let on_end = || host_ends.set(host_ends.get() + 1);
+
+        // q1 fills the shared host queue stack to MAX_QUEUE_EVENT_DEPTH (1024).
+        for i in 0..crate::pix::MAX_QUEUE_EVENT_DEPTH {
+            let name = format!("q1-{i}");
+            q1.record_pix_begin(|owner| {
+                let out = stack.begin(owner, &name, on_begin);
+                assert_eq!(out, crate::pix::BeginOutcome::Pushed);
+                out
+            });
+        }
+        assert!(q1.pix_active.load(Ordering::Acquire));
+        assert!(!q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(host_ends.get(), 0);
+
+        // Single-owner overflow through q1's queue forwarding path: 1025th begin
+        // is absorbed and its matching end leaves all 1024 q1 scopes intact.
+        q1.record_pix_begin(|owner| {
+            let out = stack.begin(owner, "q1-overflow", on_begin);
+            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+            out
+        });
+        assert_eq!(stack.overflow_count(q1.pix_owner), 1);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        q1.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
+        assert_eq!(stack.overflow_count(q1.pix_owner), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // Cross-owner overflow: q2 (with 0 tracked scopes!) calls BeginEvent while
+        // q1 holds all 1024 slots. q2 becomes pix_active so its EndEvent / Drop
+        // consumes q2's overflow without touching q1 or emitting host EndEvent.
+        q2.record_pix_begin(|owner| {
+            let out = stack.begin(owner, "q2-overflow-1", on_begin);
+            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+            out
+        });
+        assert!(q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.overflow_count(q2.pix_owner), 1);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+
+        q2.record_pix_end(|owner| {
+            assert!(stack.end(owner, on_begin, on_end));
+        });
+        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
+        assert_eq!(stack.overflow_owners(), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // q2 overflows again and drops before calling EndEvent: drop_owner clears
+        // q2's overflow count cleanly while leaving q1's 1024 scopes untouched.
+        for _ in 0..2 {
+            q2.record_pix_begin(|owner| {
+                let out = stack.begin(owner, "q2-overflow-leaked", on_begin);
+                assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
+                out
+            });
+        }
+        assert_eq!(stack.overflow_count(q2.pix_owner), 2);
+        let mut closed_q2 = usize::MAX;
+        q2.drop_pix_owner(|owner, _| {
+            closed_q2 = stack.drop_owner(owner, on_begin, on_end);
+        });
+        assert_eq!(closed_q2, 0);
+        assert!(!q2.pix_active.load(Ordering::Acquire));
+        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
+        assert_eq!(stack.overflow_owners(), 0);
+        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
+        assert_eq!(host_ends.get(), 0);
+
+        // Dropping q1 closes all 1024 tracked scopes and balances host begins/ends.
+        let mut closed_q1 = 0;
+        q1.drop_pix_owner(|owner, _| {
+            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
+        });
+        assert_eq!(closed_q1, crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(stack.depth(), 0);
+        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+        assert_eq!(host_ends.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
     }
 }

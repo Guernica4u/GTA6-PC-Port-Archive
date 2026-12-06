@@ -9108,8 +9108,14 @@ impl Host {
     }
 
     /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
-    /// tracking the scope under `owner` in [`crate::pix::QueueEventStack`].
-    pub(crate) fn queue_pix_begin_event(&self, kind: u32, owner: u64, name: &str) -> bool {
+    /// tracking the scope (or rejected overflow depth) under `owner` in
+    /// [`crate::pix::QueueEventStack`].
+    pub(crate) fn queue_pix_begin_event(
+        &self,
+        kind: u32,
+        owner: u64,
+        name: &str,
+    ) -> crate::pix::BeginOutcome {
         let queue = crate::queues::for_kind(kind);
         let host_queue = &self.queues[queue];
         let mut stack = self.pix_queue_events[queue]
@@ -9119,7 +9125,8 @@ impl Host {
     }
 
     /// Closes the newest open PIX `BeginEvent` owned by `owner` on the host
-    /// command queue for `kind`, unwinding and re-opening outer scopes safely.
+    /// command queue for `kind`, consuming any rejected overflow depth before
+    /// unwinding tracked host scopes.
     pub(crate) fn queue_pix_end_event(&self, kind: u32, owner: u64) {
         let queue = crate::queues::for_kind(kind);
         let host_queue = &self.queues[queue];
@@ -9133,8 +9140,9 @@ impl Host {
         );
     }
 
-    /// Closes every open PIX `BeginEvent` owned by a dropped title queue
-    /// `owner` on the host command queue for `kind`, keeping other queues' scopes.
+    /// Clears overflow state and closes every open PIX `BeginEvent` owned by a
+    /// dropped title queue `owner` on the host command queue for `kind`,
+    /// keeping other queues' scopes intact.
     pub(crate) fn queue_pix_drop_owner(&self, kind: u32, owner: u64) {
         let queue = crate::queues::for_kind(kind);
         let host_queue = &self.queues[queue];
