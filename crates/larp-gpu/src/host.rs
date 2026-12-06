@@ -116,8 +116,9 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
-    /// Unmatched PIX `BeginEvent` depth on each host queue (`GRAPHICS` / `COMPUTE`).
-    pix_queue_depth: [Mutex<u32>; 2],
+    /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
+    /// originating title queue owner ID (`GRAPHICS` / `COMPUTE`).
+    pix_queue_events: [Mutex<crate::pix::QueueEventStack>; 2],
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -2172,7 +2173,7 @@ fn create() -> windows::core::Result<Host> {
             rtv_size,
             messages,
             presenter: Mutex::new(None),
-            pix_queue_depth: [Mutex::default(), Mutex::default()],
+            pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
         })
     }
@@ -9071,6 +9072,9 @@ impl Host {
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
     pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
         let queue = crate::queues::for_kind(kind);
+        let _guard = self.pix_queue_events[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::pix::with_utf16_nul(name, |wide| {
             const UNICODE: u32 = 0;
             // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
@@ -9084,39 +9088,64 @@ impl Host {
         });
     }
 
-    /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
-    /// keeping depth so unmatched `EndEvent` calls are never forwarded.
-    pub(crate) fn queue_pix_begin_event(&self, kind: u32, name: &str) {
-        let queue = crate::queues::for_kind(kind);
-        let mut depth = self.pix_queue_depth[queue]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn queue_begin_event_raw(host_queue: &ID3D12CommandQueue, name: &str) {
         crate::pix::with_utf16_nul(name, |wide| {
             const UNICODE: u32 = 0;
             // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.queues[queue].BeginEvent(
+                host_queue.BeginEvent(
                     UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
                 );
             }
         });
-        *depth = depth.saturating_add(1);
     }
 
-    /// Records a matching PIX `EndEvent` onto the host command queue for `kind`
-    /// if a prior `BeginEvent` is open on that host queue.
-    pub(crate) fn queue_pix_end_event(&self, kind: u32) {
+    fn queue_end_event_raw(host_queue: &ID3D12CommandQueue) {
+        // SAFETY: valid host queue with a matching open BeginEvent on this host queue.
+        unsafe { host_queue.EndEvent() };
+    }
+
+    /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
+    /// tracking the scope under `owner` in [`crate::pix::QueueEventStack`].
+    pub(crate) fn queue_pix_begin_event(&self, kind: u32, owner: u64, name: &str) -> bool {
         let queue = crate::queues::for_kind(kind);
-        let mut depth = self.pix_queue_depth[queue]
+        let host_queue = &self.queues[queue];
+        let mut stack = self.pix_queue_events[queue]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *depth > 0 {
-            // SAFETY: valid host queue with a matching open BeginEvent on this host queue.
-            unsafe { self.queues[queue].EndEvent() };
-            *depth -= 1;
-        }
+        stack.begin(owner, name, |n| Self::queue_begin_event_raw(host_queue, n))
+    }
+
+    /// Closes the newest open PIX `BeginEvent` owned by `owner` on the host
+    /// command queue for `kind`, unwinding and re-opening outer scopes safely.
+    pub(crate) fn queue_pix_end_event(&self, kind: u32, owner: u64) {
+        let queue = crate::queues::for_kind(kind);
+        let host_queue = &self.queues[queue];
+        let mut stack = self.pix_queue_events[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stack.end(
+            owner,
+            |n| Self::queue_begin_event_raw(host_queue, n),
+            || Self::queue_end_event_raw(host_queue),
+        );
+    }
+
+    /// Closes every open PIX `BeginEvent` owned by a dropped title queue
+    /// `owner` on the host command queue for `kind`, keeping other queues' scopes.
+    pub(crate) fn queue_pix_drop_owner(&self, kind: u32, owner: u64) {
+        let queue = crate::queues::for_kind(kind);
+        let host_queue = &self.queues[queue];
+        let mut stack = self.pix_queue_events[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stack.drop_owner(
+            owner,
+            |n| Self::queue_begin_event_raw(host_queue, n),
+            || Self::queue_end_event_raw(host_queue),
+        );
     }
 
     /// Signals host queue `queue`'s fence behind what was sent to it: the

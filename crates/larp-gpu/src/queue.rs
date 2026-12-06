@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,6 +28,12 @@ pub(crate) struct QueueDesc {
     nodes: u32,
 }
 
+static NEXT_PIX_OWNER: AtomicU64 = AtomicU64::new(1);
+
+fn next_pix_owner() -> u64 {
+    NEXT_PIX_OWNER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The title reads the list type right after the header.
 #[repr(C)]
 struct Queue {
@@ -37,19 +43,19 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
-    /// Number of `BeginEvent` calls forwarded onto the host queue from this
-    /// queue without a matching `EndEvent`, closed on [`Drop`].
-    pix_open_events: AtomicU32,
+    /// Unique ID of this title queue so shared host queues can unwind and
+    /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
+    /// and queue drops.
+    pix_owner: u64,
+    /// Set once this queue forwards a `BeginEvent` onto its host queue.
+    pix_active: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        let open = *self.pix_open_events.get_mut();
-        if open > 0 && let Some(host) = crate::host::host() {
-            for _ in 0..open {
-                host.queue_pix_end_event(self.kind);
-            }
+        if *self.pix_active.get_mut() && let Some(host) = crate::host::host() {
+            host.queue_pix_drop_owner(self.kind, self.pix_owner);
         }
     }
 }
@@ -643,7 +649,8 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
-        pix_open_events: AtomicU32::new(0),
+        pix_owner: next_pix_owner(),
+        pix_active: AtomicBool::new(false),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -826,15 +833,13 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
     match op {
         PixOp::SetMarker(name) => host.queue_pix_set_marker(q.kind, &name),
         PixOp::BeginEvent(name) => {
-            host.queue_pix_begin_event(q.kind, &name);
-            q.pix_open_events.fetch_add(1, Ordering::Relaxed);
+            if host.queue_pix_begin_event(q.kind, q.pix_owner, &name) {
+                q.pix_active.store(true, Ordering::Relaxed);
+            }
         }
         PixOp::EndEvent => {
-            if q.pix_open_events
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
-                .is_ok()
-            {
-                host.queue_pix_end_event(q.kind);
+            if q.pix_active.load(Ordering::Relaxed) {
+                host.queue_pix_end_event(q.kind, q.pix_owner);
             }
         }
     }
@@ -1452,5 +1457,84 @@ mod tests {
         assert_eq!(newer[15], insert_timing_marker as *const ());
         assert_eq!(newer[16], signal as *const ());
         assert_eq!(newer[17], wait as *const ());
+    }
+
+    #[test]
+    fn two_same_kind_queues_interleave_pix_begin_end_and_drop_safely() {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let q1 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let q2 = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        assert_eq!(q1.kind, 0);
+        assert_eq!(q2.kind, 0);
+        assert_eq!(
+            crate::queues::for_kind(q1.kind),
+            crate::queues::for_kind(q2.kind)
+        );
+        assert_ne!(q1.pix_owner, q2.pix_owner);
+
+        let mut stack = crate::pix::QueueEventStack::default();
+        let emitted: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let on_begin = |n: &str| {
+            emitted.borrow_mut().push(match n {
+                "Frame" => "B:Frame",
+                "Compute" => "B:Compute",
+                "Shadows" => "B:Shadows",
+                _ => unreachable!(),
+            });
+        };
+        let on_end = || emitted.borrow_mut().push("E");
+
+        assert!(stack.begin(q1.pix_owner, "Frame", on_begin));
+        q1.pix_active.store(true, Ordering::Relaxed);
+        assert!(stack.begin(q2.pix_owner, "Compute", on_begin));
+        q2.pix_active.store(true, Ordering::Relaxed);
+        assert!(stack.begin(q1.pix_owner, "Shadows", on_begin));
+        assert!(q1.pix_active.load(Ordering::Relaxed));
+        assert!(q2.pix_active.load(Ordering::Relaxed));
+
+        assert!(stack.end(q2.pix_owner, on_begin, on_end));
+        assert_eq!(
+            *emitted.borrow(),
+            vec!["B:Frame", "B:Compute", "B:Shadows", "E", "E", "B:Shadows"]
+        );
+        assert_eq!(stack.depth(), 2);
+
+        assert!(stack.begin(q2.pix_owner, "Compute", on_begin));
+        assert_eq!(stack.depth(), 3);
+        let closed_q1 = stack.drop_owner(q1.pix_owner, on_begin, on_end);
+        assert_eq!(closed_q1, 2);
+        assert_eq!(stack.depth(), 1);
+
+        let closed_q2 = stack.drop_owner(
+            q2.pix_owner,
+            |_| unreachable!("no remaining scopes after q2 drops"),
+            on_end,
+        );
+        assert_eq!(closed_q2, 1);
+        assert_eq!(stack.depth(), 0);
+
+        let log = emitted.borrow();
+        let begins = log.iter().filter(|op| op.starts_with("B:")).count();
+        let ends = log.iter().filter(|op| **op == "E").count();
+        assert_eq!(begins, ends);
     }
 }

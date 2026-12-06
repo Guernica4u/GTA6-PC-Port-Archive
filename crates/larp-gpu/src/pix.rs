@@ -182,6 +182,105 @@ fn refresh_flags() -> u8 {
     flags
 }
 
+/// Hard cap on tracked per-host-queue PIX `BeginEvent` depth so unbalanced
+/// title markers cannot grow the tracking stack without bound.
+pub(crate) const MAX_QUEUE_EVENT_DEPTH: usize = 1024;
+
+/// Per-host-queue stack of open PIX `BeginEvent` scopes tagged with their
+/// originating title queue owner ID.
+///
+/// Multiple title queues of the same kind share one host `ID3D12CommandQueue`,
+/// so closing an outer owner's scope or dropping a queue unwinds inner scopes
+/// on the host queue and re-opens the remaining owners in order.
+#[derive(Default)]
+pub(crate) struct QueueEventStack {
+    entries: Vec<(u64, String)>,
+}
+
+impl QueueEventStack {
+    /// Opens a scope on behalf of `owner` when depth is below
+    /// [`MAX_QUEUE_EVENT_DEPTH`].
+    pub(crate) fn begin(
+        &mut self,
+        owner: u64,
+        name: &str,
+        mut emit_begin: impl FnMut(&str),
+    ) -> bool {
+        if self.entries.len() >= MAX_QUEUE_EVENT_DEPTH {
+            return false;
+        }
+        emit_begin(name);
+        self.entries.push((owner, name.to_owned()));
+        true
+    }
+
+    /// Closes the most recent open scope owned by `owner`, unwinding and
+    /// re-opening any interleaved scopes from other queues above it.
+    pub(crate) fn end(
+        &mut self,
+        owner: u64,
+        mut emit_begin: impl FnMut(&str),
+        mut emit_end: impl FnMut(),
+    ) -> bool {
+        let Some(pos) = self.entries.iter().rposition(|(id, _)| *id == owner) else {
+            return false;
+        };
+        if pos + 1 == self.entries.len() {
+            emit_end();
+            self.entries.pop();
+            return true;
+        }
+        let tail_len = self.entries.len() - pos - 1;
+        for _ in 0..=tail_len {
+            emit_end();
+        }
+        let reopened: Vec<(u64, String)> = self.entries.drain(pos + 1..).collect();
+        self.entries.pop();
+        for (id, name) in reopened {
+            emit_begin(&name);
+            self.entries.push((id, name));
+        }
+        true
+    }
+
+    /// Closes every open scope owned by `owner` (e.g. on queue drop), leaving
+    /// other queues' scopes intact on the host queue.
+    pub(crate) fn drop_owner(
+        &mut self,
+        owner: u64,
+        mut emit_begin: impl FnMut(&str),
+        mut emit_end: impl FnMut(),
+    ) -> usize {
+        let Some(first) = self.entries.iter().position(|(id, _)| *id == owner) else {
+            return 0;
+        };
+        let unwind_len = self.entries.len() - first;
+        for _ in 0..unwind_len {
+            emit_end();
+        }
+        if self.entries[first..].iter().all(|(id, _)| *id == owner) {
+            self.entries.truncate(first);
+            return unwind_len;
+        }
+        let mut closed = 0usize;
+        let drained: Vec<(u64, String)> = self.entries.drain(first..).collect();
+        for (id, name) in drained {
+            if id == owner {
+                closed += 1;
+            } else {
+                emit_begin(&name);
+                self.entries.push((id, name));
+            }
+        }
+        closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[inline]
 fn flags() -> u8 {
     let f = FLAGS.load(Ordering::Relaxed);
@@ -1857,5 +1956,55 @@ mod tests {
             compute_flags(EnvMode::ForwardAndLog, false),
             FLAG_FORWARD | FLAG_LOG
         );
+    }
+
+    #[test]
+    fn host_queue_stack_handles_interleaved_begin_end_and_drop_across_title_queues() {
+        let mut stack = QueueEventStack::default();
+        let ops: std::cell::RefCell<Vec<(char, String)>> = std::cell::RefCell::new(Vec::new());
+        let begin_fn = |n: &str| ops.borrow_mut().push(('B', n.to_owned()));
+        let end_fn = || ops.borrow_mut().push(('E', String::new()));
+
+        assert!(stack.begin(1, "A", begin_fn));
+        assert!(stack.begin(2, "B", begin_fn));
+        assert!(stack.end(1, begin_fn, end_fn));
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                ('B', "A".to_owned()),
+                ('B', "B".to_owned()),
+                ('E', String::new()),
+                ('E', String::new()),
+                ('B', "B".to_owned()),
+            ]
+        );
+        assert_eq!(stack.depth(), 1);
+
+        ops.borrow_mut().clear();
+        assert!(stack.begin(2, "C", begin_fn));
+        assert!(stack.begin(1, "D", begin_fn));
+        let closed = stack.drop_owner(2, begin_fn, end_fn);
+        assert_eq!(closed, 2);
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                ('B', "C".to_owned()),
+                ('B', "D".to_owned()),
+                ('E', String::new()),
+                ('E', String::new()),
+                ('E', String::new()),
+                ('B', "D".to_owned()),
+            ]
+        );
+        assert_eq!(stack.depth(), 1);
+
+        ops.borrow_mut().clear();
+        assert!(!stack.end(99, begin_fn, end_fn));
+        assert!(ops.borrow().is_empty());
+
+        assert_eq!(stack.drop_owner(1, begin_fn, end_fn), 1);
+        assert_eq!(stack.depth(), 0);
+        assert_eq!(*ops.borrow(), vec![('E', String::new())]);
     }
 }
