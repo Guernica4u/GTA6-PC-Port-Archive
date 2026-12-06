@@ -3436,17 +3436,7 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    ..Default::default()
-                },
-            },
-        };
+        let desc = null_buffer_uav_desc(None);
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -5443,11 +5433,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_buffer_uav_desc(Some(view))
     } else {
         null_uav_desc(dimension)
     };
@@ -5460,6 +5446,31 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+/// Untyped buffers are read through raw handles, including structured views
+/// made raw by `buffer_uav`. Their null descriptors use the same kind.
+/// A caller that already knows it needs a raw descriptor can omit the view.
+fn null_buffer_uav_desc(view: Option<&View>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let typed = view.and_then(view_elements).is_some_and(|(stride, raw, format)| {
+        stride == 0 && !raw && format != DXGI_FORMAT_UNKNOWN.0 as u32
+    });
+    let (format, flags) = if typed {
+        (DXGI_FORMAT_R32_UINT, D3D12_BUFFER_UAV_FLAG_NONE)
+    } else {
+        (DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW)
+    };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: flags,
+                ..Default::default()
+            },
+        },
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -6006,6 +6017,71 @@ mod tests {
         ] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+    }
+
+    #[test]
+    fn null_buffer_uavs_encode_the_handle_kind() {
+        let ordinary = |format, stride, flags| {
+            View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]))
+        };
+        let mut buffer = [0; 14];
+        buffer[0] = 1;
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&[0, 1, 0, 0, 64, 16, 0, 0, 0, 0]);
+        for (view, format, flags) in [
+            (None, DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW),
+            (
+                Some(ordinary(39, 0, 1)),
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_BUFFER_UAV_FLAG_RAW,
+            ),
+            (
+                Some(View::Placed(true, buffer, placed)),
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_BUFFER_UAV_FLAG_RAW,
+            ),
+            (
+                Some(ordinary(42, 0, 0)),
+                DXGI_FORMAT_R32_UINT,
+                D3D12_BUFFER_UAV_FLAG_NONE,
+            ),
+        ] {
+            let desc = null_buffer_uav_desc(view.as_ref());
+            assert_eq!(desc.Format, format);
+            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: this description names a buffer.
+            let buffer = unsafe { desc.Anonymous.Buffer };
+            assert_eq!(buffer.Flags, flags);
+            assert_eq!(buffer.StructureByteStride, 0);
+            assert_eq!(buffer.NumElements, 1);
+        }
+    }
+
+    /// The actual fallback can make raw, structured and typed nulls in the
+    /// same heap without removing the device.
+    #[test]
+    fn null_buffer_uavs_are_accepted_by_the_device() {
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let ordinary = |format, stride, flags| {
+            View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]))
+        };
+        let mut buffer = [0; 14];
+        buffer[0] = 1;
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&[0, 1, 0, 0, 64, 16, 0, 0, 0, 0]);
+        for (slot, view) in [
+            ordinary(39, 0, 1),
+            ordinary(42, 0, 0),
+            View::Placed(true, buffer, placed),
+        ]
+        .iter()
+        .enumerate()
+        {
+            null_for(view, heap.cpu(slot as u32));
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
