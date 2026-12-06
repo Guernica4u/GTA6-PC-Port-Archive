@@ -539,9 +539,12 @@ enum BudgetedWait {
     DefaultPath,
 }
 
-/// A quad mask variant is never waited for unless `LARP_QUAD_VARIANT_WAIT=1`
-/// ([`quad_variant_waits`]), with or without a wait budget: its draw has the
-/// base pipeline meanwhile (`draw::State::quad_pipeline`).
+/// A quad mask variant that is not lasting is never waited for unless
+/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
+/// wait budget: its draw has the base pipeline meanwhile
+/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
+/// into a target kept across frames) keeps the default wait: drawn whole
+/// there, the pixels the mask leaves out would stay.
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
@@ -549,6 +552,9 @@ fn budgeted_wait(
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
+    if lasting {
+        return BudgetedWait::DefaultPath;
+    }
     if is_quad_variant && !quad_variant_waits {
         return BudgetedWait::SkipQuadVariant;
     }
@@ -2041,13 +2047,10 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for lasting in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(
-                        budgeted_wait(lasting, true, dropped_once, budget, false),
-                        BudgetedWait::SkipQuadVariant
-                    );
-                }
+            for dropped_once in [false, true] {
+                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+                // A lasting variant (a bake target) keeps the default wait.
+                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
             }
         }
         // Other pipelines are unchanged by it.
