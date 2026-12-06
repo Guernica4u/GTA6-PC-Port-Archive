@@ -414,6 +414,64 @@ class AnalyzeTests(unittest.TestCase):
             self.assertEqual(analyze.redact(digest), digest)
             self.assertEqual(analyze.redact("host abcdef here"), "host <HOST> here")
 
+    def test_posix_paths_are_redacted(self):
+        cases = {
+            "/home/alice/larp/data": "<USER>",
+            "/Users/alice/Library/larp": "<USER>",
+            "/mnt/c/Users/alice/larp": "<USER>",
+            "/var/home/alice": "<USER>",
+            "/root/.cache/larp": "<USER>",
+            "/opt/larp/bin/larp": "<PATH>",
+            "file:///home/alice/run.log": "<PATH>",
+            "--cache /home/alice/cache --x": "--cache <USER> --x",
+            "LARP_DATA_DIR=/srv/larp/data": "LARP_DATA_DIR=<PATH>",
+        }
+        for text, want in cases.items():
+            self.assertEqual(analyze.redact(text), want, text)
+
+    def test_profile_folders_with_separators_in_the_name_are_redacted_whole(self):
+        for text in (r"C:\Users\Smith,Jane\builds\larp.exe", r"C:\Users\a;b\x", r"C:\Users\Jane (work)\x",
+                     r"C:\Users\[jane]\x", "C:/Users/Smith,Jane/builds/larp.exe", r"C:\Users\Smith,Jane"):
+            out = analyze.redact(text)
+            self.assertEqual(out, "<USER>", text)
+
+    def test_absolute_paths_are_redacted_whole(self):
+        cases = {
+            r"C:\Users\alice\Work\larp\capture.csv": "<USER>",
+            r"--out C:\Users\alice\Work\larp\capture.csv, next": "--out <USER>, next",
+            "C:/Users/alice/Work/larp/capture.csv": "<USER>",
+            r"D:\private\project\capture.csv": "<PATH>",
+            r"\\fileserver\share\project\capture.csv": "<UNC>",
+        }
+        for text, want in cases.items():
+            out = analyze.redact(text)
+            self.assertEqual(out, want, text)
+            for part in ("alice", "Work", "private", "project", "capture.csv", "fileserver"):
+                self.assertNotIn(part, out, text)
+
+    def test_relative_paths_urls_and_ratios_are_kept(self):
+        for text in ("tools/measure/out", "https://github.com/gamingwithhomie/larp/issues/663",
+                     "1/2 rate", "dlss", "./measure-out/main-1", "~/larp"):
+            self.assertEqual(analyze.redact(text), text)
+
+    def test_posix_paths_in_env_and_args_are_redacted_in_the_report(self):
+        summary = support.make_summary(
+            larp="/home/alice/larp/target/release/larp",
+            env={
+                "LARP_DATA_DIR": "/home/alice/.local/share/larp",
+                "LARP_CACHE_DIR": "/Users/alice/Library/Caches/larp",
+                "LARP_SHADER_REPLACE": "/mnt/c/Users/alice/larp/shader-replace",
+                "LARP_UPSCALER": "dlss",
+            },
+            extra_args="--save /home/alice/saves/slot1 --see https://github.com/gamingwithhomie/larp",
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
+        for leak in ("alice", "/home/", "/Users/", "/mnt/c"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(report["env"]["LARP_UPSCALER"], "dlss")
+        self.assertIn("https://github.com/gamingwithhomie/larp", text)
+
     def test_forward_slash_paths_are_redacted(self):
         summary = support.make_summary(
             larp="C:/Users/bob/builds/larp.exe",

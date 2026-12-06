@@ -6,8 +6,10 @@ and ``<tag>.log``.  This analyzer reads those files, checks that the evidence
 actually supports the run, and writes ``<tag>.report.json`` plus a short
 ``<tag>.summary.md`` that can be attached to an issue or a pull request.
 
-It uses only the Python standard library.  It never starts the title and never
-reads a game file: identity hashes are taken only from paths the caller names.
+It uses only the Python standard library.  It never starts the title, and it
+never parses or runs a game file.  The identity hashes read whole files, but only
+the ones the caller names (``--game``, ``--save``, ...), locally: only the
+SHA-256 digests go into the report, never the contents.
 
 Exit codes: 0 pass, 1 fail (crash or GPU device removal), 2 inconclusive
 (the evidence does not support a verdict either way).
@@ -112,15 +114,27 @@ def _hostname() -> str | None:
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
-    """Strip Windows usernames, absolute/UNC paths, hostnames, e-mails, IPs."""
+    """Strip usernames, absolute Windows/UNC/POSIX paths, hostnames, e-mails, IPs."""
     if not isinstance(text, str):
         return text
     out = text
-    out = re.sub(r"(?i)c:\\users\\[^,;)\]\"'\r\n]+", "<USER>", out)
+    # The profile folder is matched whole, up to the next separator: a comma, ";", ")" or "]" is valid in a
+    # Windows folder name (C:\Users\Smith,Jane), so only characters Windows refuses in a name end it.
+    out = re.sub(r"(?i)c:\\users\\[^\\/:*?\"<>|\r\n]+(?:\\[^,;)\]\"'\r\n]*)?", "<USER>", out)
     out = re.sub(r"(?i)\b[a-z]:\\[^,;)\]\"'\r\n]+", "<PATH>", out)
     out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\[^,;)\]\"'\r\n]+", "<UNC>", out)
-    out = re.sub(r"(?i)\b[a-z]:/(?:users|documents and settings)/[^,;)\]\"'\r\n]+", "<USER>", out)
+    out = re.sub(
+        r"(?i)\b[a-z]:/(?:users|documents and settings)/[^\\/:*?\"<>|\r\n]+(?:/[^,;)\]\"'\r\n]*)?", "<USER>", out
+    )
     out = re.sub(r"(?i)\b[a-z]:/[^,;)\]\"'\r\n]+", "<PATH>", out)
+    # POSIX: a path starts with "/" that does not follow a word character, ":" or "/", so relative paths
+    # (tools/measure), fractions (1/2) and URLs (https://host/path) stay; file:// URLs are paths.
+    out = re.sub(r"(?i)\bfile://[^\s,;)\]\"']+", "<PATH>", out)
+    out = re.sub(
+        r"(?<![\w:/.~-])/(?:home|Users|root|var/home|mnt/[a-z]/Users)(?:/[^\s,;)\]\"']*)?(?=[\s,;)\]\"']|$)",
+        "<USER>", out,
+    )
+    out = re.sub(r"(?<![\w:/.~-])/[\w.-]+(?:/[\w.-]*)+", "<PATH>", out)
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", out)
     if redact_ip:
         out = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", out)
