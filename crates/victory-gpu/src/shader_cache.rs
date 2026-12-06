@@ -146,6 +146,13 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // Hardware ray tracing (`VICTORY_HW_RT=1`, which `victory shaders` and
+    // `translate --warm` take): only when on, so the caches made without it
+    // stay valid, and none of them is given a lifted program.
+    if victory_shader::emit::hw_rt() {
+        hash.update(b"hw_rt");
+        hash.update(&[u8::from(victory_shader::emit::hw_rt_lift())]);
+    }
     let records = victory_shader::emit::records();
     if records != 0 {
         hash.update(b"records");

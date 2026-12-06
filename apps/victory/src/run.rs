@@ -82,6 +82,15 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Hardware ray tracing: only the translator's side is in (the lift of
+    // the structure walks to ray queries). A run has no host structures
+    // for those queries to trace yet, so it refuses the switch.
+    if victory_shader::emit::hw_rt() {
+        anyhow::bail!(
+            "VICTORY_HW_RT=1 is for `victory translate` only until the host side of hardware ray tracing is in"
+        );
+    }
+
     // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
     // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
     // workers, probes): their Vulkan devices have no swapchain (lsfg-vk 1.0 refuses those) and the layer
