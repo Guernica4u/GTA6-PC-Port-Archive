@@ -30,6 +30,29 @@ mod tiled;
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
+    // Full original declarations, including groups removed from scanning.
+    // Present only for a native variant, compiled once with the shader.
+    native_sources:Vec<NativeTableSource>,
+    native_bindings:Vec<NativeBinding>,
+    native_user_slots:Vec<Option<usize>>,
+}
+
+// Compiled once with the translated shader. Dynamic words are still resolved
+// and validated against current title roots at recording time.
+struct NativeBinding {
+    root: RootType,
+    slot: u8,
+    word: u32,
+    source: usize,
+    table_index: usize,
+    dynamic: Option<RootIndexedView>,
+    kind: Option<ResourceType>,
+}
+
+struct NativeTableSource {
+    slot:u8,
+    max_dword:u32,
+    kinds:Vec<(u32,ResourceType)>,
 }
 
 struct TableGroup {
@@ -90,7 +113,137 @@ impl TablePlan {
                 .map(|&(k, _)| k)
                 .collect();
         }
-        Self { groups }
+        Self { groups,native_sources:Vec::new(),native_bindings:Vec::new(),native_user_slots:Vec::new() }
+    }
+
+    pub(crate) fn with_native_sources(mut self, used: &[UsedResource],
+        user_data: impl Iterator<Item=(RootType,u8,u32)>, indexed: &[RootIndexedView]) -> Option<Self> {
+        use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,
+            USER_NATIVE_DYNAMIC_CBV, USER_NATIVE_DYNAMIC_TEXTURE};
+        let mut sources=std::collections::BTreeMap::<u8,std::collections::BTreeMap<u32,ResourceType>>::new();
+        for u in used.iter().filter(|u|u.root==RootType::Table){
+            // Preserve the original first declaration for duplicate words.
+            sources.entry(u.slot).or_default().entry(u.table_offset_dwords).or_insert(u.kind);
+        }
+        self.native_sources=sources.into_iter().map(|(slot,kinds)|NativeTableSource{
+            slot,max_dword:*kinds.last_key_value().unwrap().0,kinds:kinds.into_iter().collect(),
+        }).collect();
+        let mut selected = Vec::new();
+        for (root,slot,word) in user_data {
+            if !matches!(root,RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV |
+                USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE)) {
+                self.native_user_slots.push(None);
+                continue;
+            }
+            if let Some(i)=self.native_bindings.iter().position(|b| (b.root,b.slot,b.word)==(root,slot,word)) {
+                self.native_user_slots.push(Some(i));
+                continue;
+            }
+            self.native_user_slots.push(Some(self.native_bindings.len()));
+            let source = self.native_sources.binary_search_by_key(&slot, |s| s.slot).ok()?;
+            let table_index = if let Some(i) = selected.iter().position(|&s| s==source) {
+                i
+            } else {
+                if selected.len() == 8 { return None; }
+                selected.push(source);
+                selected.len()-1
+            };
+            let dynamic = if matches!(root,RootType::Other(USER_NATIVE_DYNAMIC_CBV |
+                USER_NATIVE_DYNAMIC_TEXTURE)) {
+                let proof = *indexed.get(word as usize)?;
+                if proof.table_slot != slot || proof.shift != 5 { return None; }
+                Some(proof)
+            } else { None };
+            let kind = if dynamic.is_none() {
+                let kind = self.native_sources[source].kind(word)?;
+                if root == RootType::Other(USER_NATIVE_TEXTURE_SRV) && kind != ResourceType::Srv {
+                    return None;
+                }
+                Some(kind)
+            } else { None };
+            self.native_bindings.push(NativeBinding { root,slot,word,source,table_index,dynamic,kind });
+        }
+        Some(self)
+    }
+}
+
+#[test]
+fn native_compiled_binding_plan_preserves_order_and_admission() {
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV, USER_NATIVE_DYNAMIC_CBV};
+    let raw = RootType::Other(USER_NATIVE_RAW_SRV);
+    let tex = RootType::Other(USER_NATIVE_TEXTURE_SRV);
+    let dynamic = RootType::Other(USER_NATIVE_DYNAMIC_CBV);
+    let srv = UsedResource { kind: ResourceType::Srv, root: RootType::Table,
+        table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 2 };
+    let cbv = UsedResource { kind: ResourceType::Cbv, table_offset_dwords: 8, ..srv };
+    let second = UsedResource { slot: 7, ..srv };
+    let used = [srv,cbv,second];
+    let entries = [(raw,7,0),(RootType::Table,2,0),(tex,2,0),(raw,7,0),(raw,2,8)];
+    let plan = TablePlan::new(&[],&[]).with_native_sources(&used,entries.into_iter(),&[]).unwrap();
+    let actual: Vec<_> = plan.native_bindings.iter().map(|b|
+        (b.root,b.slot,b.word,b.table_index,b.kind)).collect();
+    assert_eq!(actual,vec![(raw,7,0,0,Some(ResourceType::Srv)),
+        (tex,2,0,1,Some(ResourceType::Srv)),(raw,2,8,1,Some(ResourceType::Cbv))]);
+    assert_eq!(plan.native_user_slots,vec![Some(0),None,Some(1),Some(0),Some(2)]);
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(tex,2,8)].into_iter(),&[]).is_none());
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(raw,2,16)].into_iter(),&[]).is_none());
+    assert!(TablePlan::new(&[],&[]).with_native_sources(&used,[(dynamic,2,0)].into_iter(),&[]).is_none());
+}
+
+#[test]
+fn prc_compiled_binding_plan_paired() {
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+    let raw = RootType::Other(USER_NATIVE_RAW_SRV);
+    let tex = RootType::Other(USER_NATIVE_TEXTURE_SRV);
+    for count in [1u8, 4, 8] {
+        let mut used = Vec::new();
+        let mut entries = Vec::new();
+        for slot in 0..count {
+            for word in [0, 8, 16, 24] {
+                used.push(UsedResource { kind: ResourceType::Srv, root: RootType::Table,
+                    table_offset_dwords: word, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot });
+                entries.push((if word % 16 == 0 { raw } else { tex }, slot, word));
+                entries.push(*entries.last().unwrap());
+            }
+        }
+        let plan = TablePlan::new(&[], &[]).with_native_sources(&used, entries.iter().copied(), &[]).unwrap();
+        let old = || {
+            let mut selected = Vec::new();
+            let mut out = Vec::new();
+            for &(root, slot, word) in &entries {
+                if out.iter().any(|&(r,s,w,_,_,_)| (r,s,w) == (root,slot,word)) { continue; }
+                let source = &plan.native_sources[plan.native_sources.binary_search_by_key(&slot, |s| s.slot).unwrap()];
+                let table_index = selected.iter().position(|&s| s == slot).unwrap_or_else(|| {
+                    selected.push(slot);
+                    selected.len()-1
+                });
+                out.push((root, slot, word, table_index, source.max_dword, source.kind(word)));
+            }
+            out
+        };
+        let compiled = || plan.native_bindings.iter().map(|b|
+            (b.root,b.slot,b.word,b.table_index,plan.native_sources[b.source].max_dword,b.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(old(),compiled());
+        let measure = |candidate: bool| {
+            let started = std::time::Instant::now();
+            for _ in 0..2048 {
+                std::hint::black_box(if candidate { compiled() } else { old() });
+            }
+            started.elapsed().as_nanos() as f64 / 2048.0
+        };
+        let _ = (measure(false),measure(true));
+        for pair in 0..8 {
+            let (baseline,candidate) = if pair % 2 == 0 { (measure(false),measure(true)) }
+                else { let candidate = measure(true); (measure(false),candidate) };
+            println!("PRC_COMPILED_PLAN tables={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+        }
+    }
+}
+
+impl NativeTableSource{
+    fn kind(&self,word:u32)->Option<ResourceType>{
+        self.kinds.binary_search_by_key(&word,|&(w,_)|w).ok().map(|i|self.kinds[i].1)
     }
 }
 
@@ -2014,79 +2167,95 @@ impl State {
 
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
-    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(RootType,u8,u32,u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE};
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<u32>> {
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV,USER_NATIVE_DYNAMIC_CBV,USER_NATIVE_DYNAMIC_TEXTURE};
         const REACH: u64 = 0xE000_0000;
-        let mut pending = Vec::new();
-        let mut positions = Vec::new();
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
+        let mut raw = Vec::new();
+        let mut positions = Vec::new();
+        // Keep each stage's dynamic proof index in its own namespace.
+        // Each raw lease remains within the existing eight-view limit.
+        // Admission depends on the table and its declared extent, not on
+        // the individual native binding. Reuse it only within this draw;
+        // every descriptor still receives its own exact snapshot validation.
+        let mut admitted:Few<(u64,u32),8>=Few::default();
         for stage in &p.stages {
+            let mut tables = [None; 8];
             let t = stage.translated();
-            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
-                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV | USER_NATIVE_DYNAMIC_CBV | USER_NATIVE_DYNAMIC_TEXTURE))) {
-                let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
-                    return None;
+            for binding in &t.tables.native_bindings {
+                // The compiled stage order is also the payload's ordinal order.
+                let position=bindings.len();
+                bindings.push(0);
+                let source=&t.tables.native_sources[binding.source];
+                let max=source.max_dword;
+                let table=if let Some(table)=tables[binding.table_index] {
+                    table
+                }else{
+                    let Root::Table(table) = *self.roots_ref(true).get(usize::from(binding.slot))? else {
+                        return None;
+                    };
+                    if !admitted.contains(&(table,max)){
+                        if table % 32 != 0 { return None; }
+                        let heap = self.heap_of(table)?;
+                        if heap.samplers() { return None; }
+                        let bytes = u64::from(max) * 4 + 32;
+                        let n = u64::from(max / 8 + 1);
+                        if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
+                        // CPU-only reservations are snapshotted even inside the direct window.
+                        let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
+                        if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
+                            .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
+                        {
+                            #[cfg(feature = "diagnostics")]
+                            crate::records::native_profile_end(crate::records::native_profile_start(),
+                                "reject_direct_mutable_table",1,false);
+                            return None;
+                        }
+                        admitted.push((table,max));
+                    }
+                    tables[binding.table_index]=Some(table);
+                    table
                 };
-                if table % 32 != 0 { return None; }
-                let heap = self.heap_of(table)?;
-                if heap.samplers() { return None; }
-                let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
-                    .map(|v| v.table_offset_dwords).max()?;
-                let bytes = u64::from(max) * 4 + 32;
-                let n = u64::from(max / 8 + 1);
-                if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
-                // The baseline snapshots CPU-only reservations even inside
-                // the direct address window. Match its decision exactly.
-                let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
-                if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
-                    .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
-                {
-                    #[cfg(feature = "diagnostics")]
-                    crate::records::native_profile_end(crate::records::native_profile_start(),
-                        "reject_direct_mutable_table",1,false);
-                    return None;
-                }
-                let word=if matches!(u.root,RootType::Other(USER_NATIVE_DYNAMIC_CBV|USER_NATIVE_DYNAMIC_TEXTURE)) {
-                    let proof=t.host.root_indexed_views.get(u.dword as usize)?;
-                    if proof.table_slot!=u.slot||proof.shift!=5{return None;}
+                let word=if let Some(proof)=&binding.dynamic {
                     let value=self.user_value(true,proof.constant_slot,RootType::Constants,proof.constant_dword);
                     // The guest uses wrapping arithmetic; only specialize
                     // the subset proven inside the snapshotted declared table.
                     let at=value.checked_mul(32)?.checked_add(proof.byte_offset)?;
                     if at%32!=0||at/4>max{return None;}
                     at/4
-                } else {u.dword};
+                } else {binding.word};
                 let address=table.checked_add(u64::from(word)*4)?;
-                let position=(u.root,u.slot,u.dword);
-                if positions.contains(&position)||textures.iter().any(|&(p,_)|p==position){continue;}
-                let kind=t.used.iter().find(|v|v.root==RootType::Table
-                    &&v.slot==u.slot&&v.table_offset_dwords==word)?.kind;
-                if u.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
-                if matches!(u.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
+                let kind=match binding.kind { Some(kind)=>kind, None=>source.kind(word)? };
+                if binding.root==RootType::Other(USER_NATIVE_DYNAMIC_CBV)&&kind!=ResourceType::Cbv{return None;}
+                if matches!(binding.root,RootType::Other(USER_NATIVE_TEXTURE_SRV|USER_NATIVE_DYNAMIC_TEXTURE)) {
                     if kind != ResourceType::Srv { return None; }
                     textures.push((position,address));
                 } else {
-                    pending.push((address, kind));
-                    positions.push(position);
+                    let index=raw.len();
+                    raw.push((address,kind));
+                    positions.push((position,index));
                 }
             }
         }
-        if !pending.is_empty() {
-            let indices = list.prepare_native_raw_requests(&pending)?;
-            bindings.extend(positions.into_iter().zip(indices).map(|((root,slot,word),index)|
-                (root,slot,word,index)));
+        // Publish once per unique record, across the complete selected PSO.
+        // Each chunk retains the original exact snapshot/generation check.
+        let indices=if raw.is_empty() { Vec::new() } else { list.prepare_native_raw_requests(&raw)? };
+        for (position,i) in positions {
+            bindings[position]=indices[i];
         }
         if !textures.is_empty() {
             let slots = list.prepare_native_textures(textures.iter().map(|&(_,at)|at))?;
-            bindings.extend(textures.into_iter().zip(slots).map(|(((root,slot,word),_),index)|
-                (root,slot,word,index)));
+            if slots.len()!=textures.len(){return None;}
+            for ((position,_),index) in textures.into_iter().zip(slots) {
+                bindings[position]=index;
+            }
         }
         Some(bindings)
     }
 
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
-        native: &[(RootType,u8,u32,u32)]) -> bool
+        native: &[u32]) -> bool
     {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
@@ -2166,8 +2335,11 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let mut native_base=0;
         for stage in &p.stages {
             let t = stage.translated();
+            let stage_base=native_base;
+            native_base+=t.tables.native_bindings.len();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
             let made = self.record_tables(list, canon, &t.tables, compute);
@@ -2262,12 +2434,12 @@ impl State {
                         &mut more
                     }
                 };
-                for u in &t.host.user_data {
+                for (user_index,u) in t.host.user_data.iter().enumerate() {
                     if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
                         | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
                         | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
-                        let Some(&(_,_,_,index))=native.iter().find(|&&(root,slot,word,_)|root==u.root&&slot==u.slot&&word==u.dword) else {
+                        let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
                             return false;
                         };
                         values[u.index as usize] = index;
@@ -6121,6 +6293,77 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+}
+
+fn native_stage_binding(bindings:&[u32],base:usize,slots:&[Option<usize>],user:usize)->Option<u32>{
+    let ordinal=slots.get(user).copied().flatten()?;
+    bindings.get(base.checked_add(ordinal)?).copied()
+}
+
+#[cfg(test)]
+#[test]
+fn native_stage_binding_preserves_independent_dynamic_proofs(){
+    let bindings=[17,31,42,99];
+    let slots=[Some(0),None,Some(1),Some(0)];
+    assert_eq!(native_stage_binding(&bindings,0,&slots,0),Some(17));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,0),Some(42));
+    assert_eq!(native_stage_binding(&bindings,0,&slots,2),Some(31));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,2),Some(99));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,3),Some(42));
+    assert_eq!(native_stage_binding(&bindings,2,&slots,1),None);
+    assert_eq!(native_stage_binding(&bindings,4,&slots,0),None);
+    assert_eq!(native_stage_binding(&bindings,2,&slots,4),None);
+}
+
+#[cfg(test)]
+#[test]
+fn prc_native_payload_ordinals_paired() {
+    let root = RootType::Other(victory_shader::emit::USER_NATIVE_DYNAMIC_CBV);
+    for count in [1usize, 8, 32] {
+        let mut baseline = Vec::new();
+        let mut bindings = Vec::new();
+        let mut slots = Vec::new();
+        let mut users = Vec::new();
+        for word in 0..count {
+            let slot = (word % 8) as u8;
+            let index = 17 + word as u32;
+            slots.push(Some(word));
+            slots.push(Some(word));
+            slots.push(None);
+            users.push((slot, word as u32, true));
+            users.push((slot, word as u32, true));
+            users.push((slot, word as u32, false));
+            baseline.push((0usize, root, slot, word as u32, index));
+            bindings.push(index);
+        }
+        let old = |user: usize| {
+            let (slot, word, native) = users[user];
+            if !native { return None; }
+            baseline.iter().find(|&&(s,r,sl,w,_)| s==0 && r==root && sl==slot && w==word)
+                .map(|&(_,_,_,_,index)| index)
+        };
+        for user in 0..slots.len() {
+            assert_eq!(old(user),native_stage_binding(&bindings,0,&slots,user));
+        }
+        let measure = |candidate: bool| {
+            let started = std::time::Instant::now();
+            for _ in 0..4096 {
+                for user in 0..slots.len() {
+                    let user = std::hint::black_box(user);
+                    std::hint::black_box(if candidate {
+                        native_stage_binding(&bindings,0,&slots,user)
+                    } else { old(user) });
+                }
+            }
+            started.elapsed().as_nanos() as f64 / (4096 * slots.len()) as f64
+        };
+        let _ = (measure(false),measure(true));
+        for pair in 0..8 {
+            let (baseline,candidate) = if pair % 2 == 0 { (measure(false),measure(true)) }
+                else { let candidate = measure(true); (measure(false),candidate) };
+            println!("PRC_PAYLOAD_ORDINAL count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+        }
     }
 }
 
