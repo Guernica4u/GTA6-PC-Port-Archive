@@ -42,6 +42,19 @@ fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
     (0..i64::from(span)).contains(&(i64::from(within) + i64::from(offset)))
 }
 
+thread_local! {
+    static NATIVE_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { NATIVE_FIXED.set(self.0); }
+    }
+    let _restore = Restore(NATIVE_FIXED.replace(true));
+    f()
+}
+
 struct GuestAddress {
     effective: (V, V),
     directory: (V, V),
@@ -3516,6 +3529,10 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if NATIVE_FIXED.get() {
+            let live = self.s.prune_user_words();
+            self.user_reads.retain(|index, _| live.contains(index));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -10476,8 +10493,22 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(h) = self.constants_raw(site, src)? {
-            for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
-                self.write(inst, Reg::S(code + k as u8), x, None);
+            // Native scalar CBV reads keep partial OOB behavior without
+            // assuming that a backend splits an out-of-range vector load.
+            let native_cbv = kind.is_some_and(|u| u.kind == ResourceType::Cbv)
+                && matches!(src, Source::Loaded { load, first: 0 }
+                    if self.native_fixed_descriptor(*load).is_some());
+            if native_cbv {
+                for k in 0..count {
+                    let off = self.s.m.i32(4 * k);
+                    let at = self.s.m.bin(self.cur, Bin::Add, addr, off);
+                    let x = self.raw_dwords(h, at, 1)[0];
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -10542,6 +10573,13 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        if self.native_fixed_descriptor(site).is_some() || self.native_texture_descriptor(site).is_some() {
+            for &(_, v) in &inst.writes {
+                self.stale.insert(v);
+                self.vals.insert(v, Val::Missing("native resource descriptor used as data"));
+            }
+            return Ok(());
+        }
         let x = self.x;
         let mut firsts: Vec<u8> = x
             .res
@@ -12127,6 +12165,110 @@ impl<'a> Lower<'a> {
     }
 
     /// A handle for the descriptor `src` read at `site`.
+    /// Only sink fixed raw SRVs with direct uses confined to one non-entry
+    /// block in a read-only acyclic shader with a large descriptor working set.
+    /// Keep the compact locator in the entry; reuse the full view locally.
+    // Fixed table descriptors and aligned SRV reads, or fixed-offset
+    // scalar CBV reads. Structured indices lower to aligned byte offsets.
+    // Wide vector reads retain whole-access bounds; scalar CBVs retain
+    // per-dword bounds. No numeric descriptor consumers or mixed sources.
+    fn native_fixed_descriptor(&self, load: Site) -> Option<(u8, u32)> {
+        if !NATIVE_FIXED.get() || super::shader::records() == 0
+            || !super::shader::records_carry_ranges()
+            || self.x.res.waterfall.loads.contains(&load)
+        { return None; }
+        let producer = &self.x.p.blocks[load.0].insts[load.1];
+        if producer.name() != "s_load_dwordx4"
+            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+        { return None; }
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some()
+            || a.offset % 32 != 0
+        { return None; }
+        let word = a.offset / 4;
+        let mut entries = self.x.native.used.iter().filter(|u|
+            u.root == RootType::Table && u.user_data == root.user_data
+                && u.table_offset_dwords == word);
+        let used = entries.next()?;
+        let cbv = used.kind == ResourceType::Cbv;
+        if entries.next().is_some() || !(cbv || used.kind == ResourceType::Srv)
+            || used.slot != root.slot || used.dwords != 4
+            || (!cbv && !(used.stride == 1 || used.stride >= 4 && used.stride.is_multiple_of(4)))
+        { return None; }
+        let mut sites = HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)))
+        {
+            let consumer = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            if d.role != Role::Resource
+                || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+            { return None; }
+            let admitted = if cbv {
+                matches!(consumer.name(), "s_buffer_load_dword" | "s_buffer_load_dwordx2"
+                    | "s_buffer_load_dwordx4" | "s_buffer_load_dwordx8" | "s_buffer_load_dwordx16")
+                    && matches!(&consumer.fields, Fields::Smem {
+                        soffset: Operand::Scalar { code: NULL, .. }, offset, ..
+                    } if *offset % 4 == 0 && (*offset as u32) <= 0x00ff_ffff)
+            } else {
+                matches!(consumer.name(), "buffer_load_dword" | "buffer_load_dwordx2"
+                    | "buffer_load_dwordx3" | "buffer_load_dwordx4")
+                    && matches!(&consumer.fields, Fields::Buffer {
+                        idxen, offen: false, format: None, lds: false, tfe: false,
+                        soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. },
+                        offset, ..
+                    } if *offset % 4 == 0 && (!*idxen || used.stride >= 4
+                        && consumer.name() == "buffer_load_dword"))
+            };
+            if !admitted { return None; }
+            sites.insert(d.site);
+        }
+        if sites.is_empty() || producer.writes.iter().any(|&(_, v)| {
+            self.idx.phi_uses.contains_key(&v)
+                || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
+                || !self.descriptor_only(v)
+        }) { return None; }
+        Some((root.slot, word))
+    }
+
+    // First texture family: a fixed eight-dword SRV, read only by image
+    // loads, with no numerical descriptor uses or waterfall selection.
+    fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
+        if !NATIVE_FIXED.get() || super::shader::records() == 0
+            || self.x.res.waterfall.loads.contains(&load)
+        { return None; }
+        let producer = &self.x.p.blocks[load.0].insts[load.1];
+        if producer.name() != "s_load_dwordx8"
+            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
+        { return None; }
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() || a.offset % 32 != 0
+        { return None; }
+        let word = a.offset / 4;
+        let mut entries = self.x.native.used.iter().filter(|u| u.root == RootType::Table
+            && u.user_data == root.user_data && u.table_offset_dwords == word);
+        let used = entries.next()?;
+        if entries.next().is_some() || used.kind != ResourceType::Srv || used.slot != root.slot || used.dwords != 8
+        { return None; }
+        let mut sites = HashSet::new();
+        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)))
+        {
+            if d.role != Role::Resource
+                || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+                || self.x.p.blocks[d.site.0].insts[d.site.1].name() != "image_load"
+            { return None; }
+            sites.insert(d.site);
+        }
+        if sites.is_empty() || producer.writes.iter().any(|&(_, v)| {
+            self.idx.phi_uses.contains_key(&v)
+                || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
+                || !self.descriptor_only(v)
+        }) { return None; }
+        Some((root.slot, word))
+    }
+
     fn handle(
         &mut self,
         site: Site,
@@ -12136,20 +12278,41 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let entry = self.s.entry;
+                if !sampler && *first == 0 && props == (11, 0)
+                    && let Some((slot, word)) = self.native_fixed_descriptor(*load)
+                {
+                    let key = (self.cur, *load, *first, sampler, props);
+                    if let Some(&h) = self.handles.get(&key) { return Ok(h); }
+                    let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
+                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    self.handles.insert(key, h);
+                    return Ok(h);
+                }
+                if !sampler && *first == 0 && (1..=9).contains(&(props.0 & 0xFF))
+                    && props.0 & 0xF000 == 0
+                    && let Some((slot, word)) = self.native_texture_descriptor(*load)
+                {
+                    let key = (self.cur, *load, *first, sampler, props);
+                    if let Some(&h) = self.handles.get(&key) { return Ok(h); }
+                    let index = self.host_word(RootType::Other(super::USER_NATIVE_TEXTURE_SRV), slot, word);
+                    let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
+                    self.handles.insert(key, h);
+                    return Ok(h);
+                }
+                let placement = self.s.entry;
                 if super::shader::records() != 0
                     && !sampler
-                    && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
+                    && let Some(&h) = self.handles.get(&(placement, *load, *first, sampler, props))
                 {
                     return Ok(h);
                 }
                 if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
-                    let here = std::mem::replace(&mut self.cur, entry);
+                    let here = std::mem::replace(&mut self.cur, placement);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
                     let h = h?;
                     self.handles
-                        .insert((entry, *load, *first, sampler, props), h);
+                        .insert((placement, *load, *first, sampler, props), h);
                     return Ok(h);
                 }
                 let key = (self.cur, *load, *first, sampler, props);
@@ -12312,6 +12475,11 @@ impl<'a> Lower<'a> {
         nonuniform: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // Only clear NonUniform when the actual SSA expression proves
+        // dispatch-uniformity. An unproven EXEC/phi/wave source retains
+        // the original lane-local descriptor selection.
+        let nonuniform = nonuniform && !(NATIVE_FIXED.get()
+            && self.s.m.uniform_descriptor_index(index, self.s.user_handle()));
         if super::shader::records() != 0 && !sampler {
             return self.record_handle(index, nonuniform, props);
         }
@@ -12748,6 +12916,23 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.cmp(c, pred::IULT, end, len);
         let outside = self.s.m.i32(0xFFFF_FFF0);
         self.s.m.select(c, inside, at, outside)
+    }
+
+    /// A native bounded view returns zero for individual out-of-range dwords.
+    /// The original by-address path rejects the entire wide access. Keep
+    /// that behavior using the native byte extent, without record reconstruction.
+    fn native_wide_at(&mut self, h: V, off: V, bytes: u32) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let len = self.s.m.extract(c, d, 0);
+        let reach = self.s.m.i32(bytes - 1);
+        let end = self.s.m.bin(c, Bin::Add, off, reach);
+        let inside = self.s.m.cmp(c, pred::IULT, end, len);
+        let outside = self.s.m.i32(0xFFFF_FFF0);
+        self.s.m.select(c, inside, off, outside)
     }
 
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
@@ -18237,7 +18422,12 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    let off = self.at(h, off, 4 * count);
+                    let off = if count > 1 && !uav
+                        && matches!(src, Source::Loaded { load, first: 0 }
+                            if self.native_fixed_descriptor(*load).is_some())
+                    {
+                        self.native_wide_at(h, off, 4 * count)
+                    } else { self.at(h, off, 4 * count) };
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -19753,6 +19943,17 @@ mod tests {
         wave64: bool,
         threads: [u32; 3],
     ) -> Result<Lowered, crate::ShaderError> {
+        lower_group_with_lds(words, layout, used, wave64, threads, 1)
+    }
+
+    fn lower_group_with_lds(
+        words: &[u32],
+        layout: Vec<RootParam>,
+        used: Vec<UsedResource>,
+        wave64: bool,
+        threads: [u32; 3],
+        lds_blocks: u32,
+    ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
         let native = NativeProgram {
@@ -19763,7 +19964,7 @@ mod tests {
             used,
             io: StageIo::Cs(ComputeIo {
                 // The layout's user SGPRs (at least two), 512 bytes of LDS.
-                rsrc2: 1 << 15 | sgprs.max(2) << 1,
+                rsrc2: lds_blocks << 15 | sgprs.max(2) << 1,
                 threads,
             }),
             code,
@@ -20949,6 +21150,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn descriptor_uniformity_keeps_lane_varying_waterfall_handles() {
+        use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+        let (layout, used) = texture_tables();
+        let base = lower_wave(WATERFALL_FETCHED_WAVE32, layout.clone(), used.clone(), false).unwrap();
+        let native = super::with_native_fixed(|| lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false)).unwrap();
+        assert_eq!(base.nonuniform_handles, 1);
+        assert_eq!(native.nonuniform_handles, base.nonuniform_handles);
+    }
+
     /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
     pub(crate) fn texture_and_uav_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
         let (layout, mut used) = texture_tables();
@@ -20992,6 +21203,11 @@ mod tests {
         };
         let hashed = lowered(0);
         assert_eq!(hashed.record_places, (1, 0));
+        let native = super::with_native_fixed(|| lowered(1));
+        assert_eq!(native.record_places, (0,0), "fixed texture uses pinned host slot");
+        assert!(native.user_data.iter().any(|u|
+            u.root == RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV) && u.slot == 0));
+        assert!(native.dxil.len() < hashed.dxil.len());
         for level in [1, 2] {
             let carried = lowered(level);
             assert_eq!(carried.record_places, (0, 1), "level {level}");
@@ -21055,6 +21271,441 @@ mod tests {
         CARRY_PLACES_HERE.set(None);
         CARRY_RANGES_HERE.set(None);
         l.expect("translates")
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "strict translated compute resource ABI GPU output"]
+    fn native_fixed_compute_exact() {
+        native_fixed_compute_fixture(true, false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "compile-only DXIL export, not execution evidence"]
+    fn native_fixed_compute_export() {
+        native_fixed_compute_fixture(false, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_structured_compute_exact() {
+        native_fixed_compute_fixture(true, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_structured_compute_export() {
+        native_fixed_compute_fixture(false, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_wide_compute_exact() {
+        for width in 2..=4 { native_fixed_compute_fixture_width(true, false, width); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn native_wide_compute_export() {
+        for width in 2..=4 { native_fixed_compute_fixture_width(false, false, width); }
+    }
+
+    #[cfg(windows)]
+    fn native_fixed_compute_fixture(execute: bool, structured: bool) {
+        native_fixed_compute_fixture_width(execute, structured, 1);
+    }
+
+    #[cfg(windows)]
+    fn native_fixed_compute_fixture_width(execute: bool, structured: bool, width: u32) {
+        use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
+            shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
+                CARRY_RANGES_HERE, record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=execute.then(|| Host::new(true).expect("WARP"));
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
+        RECORDS_HERE.set(Some(1));
+        CARRY_RANGES_HERE.set(Some(true));
+        // GFX10 encodes x4 before x3 in both MUBUF opcode ranges.
+        let width_opcode = match width { 1=>0,2=>1,3=>3,4=>2,_=>unreachable!() };
+        let offsets = if width == 1 { [0u32,4,8] } else { [0,12,16] };
+        for offset in offsets {
+        let mut words = vec![
+            0xBE820300, 0xBE830380, // s[2:3] input table
+            0xBE840301, 0xBE850380, // s[4:5] output table
+            0xF4080201, 0xFA000000, // s[8:11] input descriptor
+            0xF4080402, 0xFA000000, // s[16:19] output descriptor
+            0xBF8CC07F,
+            0xE0300000 | (width_opcode << 18) | offset | (u32::from(structured) << 13), 0x80020200,
+            0xBF8C0F70,
+        ];
+        if structured {
+            words.extend([0x34060082, 0xE0701000, 0x80040203]); // lane * 4; indexed output
+        } else {
+            words.extend([0xE0700000 | (width_opcode << 18), 0x80040200]);
+        }
+        words.push(S_ENDPGM);
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
+        let used = || [ResourceType::Srv, ResourceType::Uav].into_iter().enumerate()
+            .map(|(slot, kind)| UsedResource {
+                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+                stride: if structured && slot == 0 { 4 } else { 1 },
+                dwords: 4, user_data: slot as u8, slot: slot as u8,
+            }).collect();
+
+            let lanes = if structured { 2 } else { 1 };
+            let base=lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0).unwrap();
+            let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+            assert!(native.record_ranges.1 < base.record_ranges.1);
+            assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
+            for (mode, lowered) in [base,native].into_iter().enumerate() {
+                assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
+                let mut shader=HostShader {
+                    stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
+                    samplers: lowered.samplers, static_samplers: vec![],
+                    root_cbvs:lowered.root_cbvs,root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![], half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out {
+                    let stem = if width > 1 { format!("abi-wide{width}") }
+                        else if structured { "abi-structured".to_owned() } else { "abi".to_owned() };
+                    std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}-{offset}-{mode}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let Some(host)=host.as_ref() else { continue; };
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap_or_else(|e|panic!("mode={mode} offset={offset} adapter={:?} caps={:?}: {e}",host.adapter_name(),host.translation_caps()));
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,
+                        (RootType::Table,1)=>32,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>0,
+                        _=>panic!("unexpected ABI root {u:?}"),
+                    };
+                }
+                for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
+                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
+                    let data = &pattern[..if width == 1 { 2 } else { 4 }];
+                    let mut records=vec![0u32;16+data.len()];
+                    for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,data.len() as u32*4),
+                        (u64::from(RECORDS_SPACE),lanes*width*4)].into_iter().enumerate() {
+                        let key=(n as u32+7,11);
+                        let (tail,high)=record_range_words(key.0,key.1,address,len);
+                        records[n*8..n*8+4].copy_from_slice(&[RECORD_TAG,key.0,key.1,(1<<31)|high]);
+                        records[n*8+4..n*8+8].copy_from_slice(&tail);
+                    }
+                    records[16..].copy_from_slice(data);
+                    let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                    views[0]=View::Buffer{data,stride:Stride::Raw};
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
+                    let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
+                        views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let expected: Vec<u32> = if width == 1 {
+                        (0..lanes).map(|lane| data.get((offset/4+lane) as usize).copied().unwrap_or(0)).collect()
+                    } else {
+                        data.get((offset/4) as usize..(offset/4+width) as usize)
+                            .map_or_else(|| vec![0; width as usize], |v| v.to_vec())
+                    };
+                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode}");
+                }
+                println!("DR12_ABI_GPU_EXACT structured={structured} width={width} offset={offset} mode={mode}");
+            }
+        }
+        CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "translated texture SRV execution including OOB"]
+    fn native_texture_compute_exact() { native_texture_compute_fixture(true); }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "fixed texture compile-only export"]
+    fn native_texture_compute_export() { native_texture_compute_fixture(false); }
+
+    #[cfg(windows)]
+    fn native_texture_compute_fixture(execute: bool) {
+        use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
+            shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
+                CARRY_RANGES_HERE, CARRY_PLACES_HERE, record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=execute.then(|| Host::new(true).expect("WARP"));
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out=std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir)=&out { std::fs::create_dir_all(dir).unwrap(); }
+        RECORDS_HERE.set(Some(1)); CARRY_RANGES_HERE.set(Some(true)); CARRY_PLACES_HERE.set(Some(1));
+        for offset in [0u32,4,8] {
+            let words = [
+                0xBE820300, 0xBE830380,
+                0xF40C0201, 0xFA000000, // fixed texture
+                0xF4080401, 0xFA000040, // UAV at word 16
+                0xBF8CC07F,
+                0x7E000280 | offset/4, 0x7E020280, // x and y
+                0xF0000108, 0x00020200, // image_load v2, v[0:1]
+                0xE0700000, 0x80040200, // buffer_store_dword v2 at zero
+                S_ENDPGM,
+            ];
+            let (layout,used)=texture_and_uav_tables();
+            let base=lower_group_with_lds(&words,layout.clone(),used.clone(),false,[1,1,1],0).unwrap();
+            let native=super::with_native_fixed(|| lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
+            assert_eq!(native.record_places,(0,0));
+            assert!(native.user_data.iter().any(|u|u.root==RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV)));
+            for (mode,lowered) in [base,native].into_iter().enumerate() {
+                let mut shader=HostShader {
+                    stage: HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                    samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                    root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![],half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir)=&out {
+                    let stem=format!("abi-texture-{offset}-{mode}");
+                    std::fs::write(dir.join(format!("{stem}.dxil")),&shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")),shader.user_data_dwords().to_string()).unwrap();
+                }
+                let Some(host)=host.as_ref() else {continue;};
+                let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize]=match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,
+                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_TEXTURE_SRV=>3,
+                        _=>panic!("unexpected texture root {u:?}"),
+                    };
+                }
+                for pixels in [[[0.25f32,0.,0.,1.],[0.75,0.,0.,1.]],
+                    [[-0.5f32,0.,0.,1.],[17.,0.,0.,1.]]] {
+                    let mut records=vec![0u32;24];
+                    // Synthetic valid record whose key hashes to place 0.
+                    // Both shader lookup and host-slot arm resolve slot 3.
+                    records[..4].copy_from_slice(&[RECORD_TAG,0,0,3]);
+                    let (tail,high)=record_range_words(7,11,u64::from(RECORDS_SPACE),4);
+                    records[16..20].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                    records[20..24].copy_from_slice(&tail);
+                    let places=[0u32,0,3,0];
+                    let mut views:Vec<_>=(0..3+2*RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                    views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[3]=View::Texture(2,1,&pixels);
+                    views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(1);
+                    views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
+                    let got=host.dispatch(&root,&pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let expected=pixels.get((offset/4) as usize).map_or(0,|p|p[0].to_bits());
+                    assert_eq!(got,vec![vec![expected]],"texture offset={offset} mode={mode}");
+                }
+                println!("DR12_ABI_TEXTURE_EXACT offset={offset} mode={mode}");
+            }
+        }
+        CARRY_PLACES_HERE.set(None); CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "translated fixed CBV execution and partial OOB oracle"]
+    fn native_cbv_compute_exact() {
+        native_cbv_compute_fixture(true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "compile-only fixed CBV export"]
+    fn native_cbv_compute_export() {
+        native_cbv_compute_fixture(false);
+    }
+
+    #[cfg(windows)]
+    fn native_cbv_compute_fixture(execute: bool) {
+        use super::super::{HostShader, host::{Host, Dispatch, Root, View, Stride},
+            shader::{RECORDS_HERE, RECORDS_CHUNKS, RECORDS_SPACE, RECORD_TAG,
+                CARRY_RANGES_HERE, record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host = execute.then(|| Host::new(true).expect("WARP"));
+        let mut validator = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        let out = std::env::var_os("VICTORY_NATIVE_ABI_EXPORT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out { std::fs::create_dir_all(dir).unwrap(); }
+        RECORDS_HERE.set(Some(1));
+        CARRY_RANGES_HERE.set(Some(true));
+        for offset in [0u32,4,12,16] {
+            let words = [
+                0xBE820300, 0xBE830380, // s[2:3] input table
+                0xBE840301, 0xBE850380, // s[4:5] output table
+                0xF4080201, 0xFA000000, // CBV record
+                0xF4080402, 0xFA000000, // UAV record
+                0xBF8CC07F,
+                0xF4280504, 0xFA000000 | offset, // s_buffer_load_dwordx4 s[20:23]
+                0xBF8CC07F,
+                0x7E040214, 0x7E060215, 0x7E080216, 0x7E0A0217, // v2:5 = s20:23
+                0xE0780000, 0x80040200, // buffer_store_dwordx4
+                S_ENDPGM,
+            ];
+            let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
+            let used = || [ResourceType::Cbv, ResourceType::Uav].into_iter().enumerate()
+                .map(|(slot,kind)| UsedResource {
+                    kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+                    stride: if slot == 0 { 0 } else { 1 }, dwords: 4,
+                    user_data: slot as u8, slot: slot as u8,
+                }).collect();
+            let base = lower_group_with_lds(&words, layout(), used(), false, [1,1,1], 0).unwrap();
+            let native = super::with_native_fixed(|| lower_group_with_lds(
+                &words, layout(), used(), false, [1,1,1], 0)).unwrap();
+            assert!(native.record_ranges.1 < base.record_ranges.1);
+            assert!(native.user_data.iter().any(|u|
+                u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV) && u.slot == 0));
+            assert!(native.user_data.iter().all(|u| u.root != RootType::Table || u.slot != 0));
+            for (mode, lowered) in [base,native].into_iter().enumerate() {
+                assert_eq!(lowered.wave_size,None);
+                let mut shader = HostShader {
+                    stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
+                    samplers: lowered.samplers, static_samplers: vec![],
+                    root_cbvs:lowered.root_cbvs,root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                    root_indexed_views:vec![], half_views:lowered.half_views,
+                };
+                validator.validate(&mut shader.dxil).unwrap();
+                if let Some(dir) = &out {
+                    let stem = format!("abi-cbv-{offset}-{mode}");
+                    std::fs::write(dir.join(format!("{stem}.dxil")), &shader.dxil).unwrap();
+                    std::fs::write(dir.join(format!("{stem}.words")), shader.user_data_dwords().to_string()).unwrap();
+                }
+                let Some(host) = host.as_ref() else { continue; };
+                let root = host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+                let pso = host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+                let mut constants = vec![0;shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    constants[u.index as usize] = match (u.root,u.slot) {
+                        (RootType::Table,0)=>0,
+                        (RootType::Table,1)=>32,
+                        (RootType::Other(k),0) if k == super::super::USER_NATIVE_RAW_SRV => 0,
+                        _ => panic!("unexpected CBV root {u:?}"),
+                    };
+                }
+                for data in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
+                    [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
+                    let mut records = vec![0u32;20];
+                    let address = u64::from(RECORDS_SPACE) + 64;
+                    records[..4].copy_from_slice(&[RECORD_TAG,address as u32,
+                        (1<<30) | (16<<15) | (address>>32) as u32,1<<31]);
+                    let (tail,high) = record_range_words(7,11,u64::from(RECORDS_SPACE),16);
+                    records[8..12].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                    records[12..16].copy_from_slice(&tail);
+                    records[16..].copy_from_slice(&data);
+                    let mut views: Vec<_> = (0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                    views[0] = View::Buffer{data:&data,stride:Stride::Raw};
+                    views[1] = View::Buffer{data:&records,stride:Stride::Raw};
+                    views[(1+RECORDS_CHUNKS) as usize] = View::RawUav(4);
+                    let got = host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
+                        views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                    let expected: Vec<u32> = (0..4).map(|i|
+                        data.get((offset/4+i) as usize).copied().unwrap_or(0)).collect();
+                    assert_eq!(got,vec![expected],"CBV offset={offset} mode={mode}");
+                }
+                println!("DR12_ABI_CBV_EXACT offset={offset} mode={mode}");
+            }
+        }
+        CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    fn native_fixed_compute_srv_separate_uav() {
+        use super::super::shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE};
+        let words = [
+            0xBE820300, 0xBE830380, // s[2:3] input table
+            0xBE840301, 0xBE850380, // s[4:5] output table
+            0xF4080201, 0xFA000000, // s[8:11] input descriptor
+            0xF4080402, 0xFA000000, // s[16:19] output descriptor
+            0xBF8CC07F,
+            0xE0300000, 0x80020200, // raw dword load
+            0xBF8C0F70,
+            0xE0700000, 0x80040200, // raw dword store
+            S_ENDPGM,
+        ];
+        let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1)];
+        let used = || [ResourceType::Srv, ResourceType::Uav].into_iter().enumerate()
+            .map(|(slot, kind)| UsedResource {
+                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0,
+                stride: 1, dwords: 4, user_data: slot as u8, slot: slot as u8,
+            }).collect();
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        CARRY_RANGES_HERE.set(Some(true));
+        let baseline = lower_wave(&words, layout(), used(), false).unwrap();
+        let native = super::with_native_fixed(|| lower_wave(&words, layout(), used(), false)).unwrap();
+        assert_eq!(native.user_data.iter().filter(|u|
+            u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV)
+            && u.slot == 0 && u.dword == 0).count(), 1);
+        assert!(native.record_ranges.1 < baseline.record_ranges.1);
+        assert!(native.user_data.iter().all(|u| u.root != RootType::Table || u.slot != 0),
+            "native input must not need its original table pointer");
+        assert_ne!(baseline.dxil, native.dxil);
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    fn native_fixed_raw_srvs_use_bounded_handles() {
+        use super::super::{container::SigElement, shader::{RECORDS_HERE, RECORDS_CHUNKS, CARRY_RANGES_HERE}};
+        let mut words = vec![0xBE82_0300u32, 0xBE83_0380];
+        for i in 0..8u32 {
+            words.extend([0xF408_0201 + (i << 8), 0xFA00_0000 + i * 32]);
+        }
+        words.extend([0xBF8C_C07F, 0x7E00_0280, 0xBF06_8001, 0xBF85_0001, 0x7E00_0284]);
+        for i in 0..8u32 {
+            words.extend([0xE030_0000, 0x8002_0200 + (i << 16) + (i << 8)]);
+        }
+        words.extend([0xF800_000F, 0x0504_0302, 0xF800_181F, 0x0908_0706, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)],
+            used: (0..8u32).map(|i| UsedResource {
+                kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: i * 8,
+                lower_bound: 0, stride: 1, dwords: 4, user_data: 0, slot: 0,
+            }).collect(),
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![], formats: None },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(res.descriptors.len(), 8);
+        let outputs = (0..2).map(|n| SigElement {
+            name: "SV_Target".into(), index: n, kind: 16, comp: 9, interp: 0,
+            row: Some(n), col: 0, cols: 4, usage: 15, half: false,
+        }).collect::<Vec<_>>();
+        let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs, prims: vec![], mesh_stride: 0 };
+        RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+        CARRY_RANGES_HERE.set(Some(true));
+        let baseline = lower(&parts).unwrap();
+        let native = super::with_native_fixed(|| lower(&parts)).unwrap();
+        let native_words: Vec<_> = native.user_data.iter()
+            .filter(|u| u.root == RootType::Other(super::super::USER_NATIVE_RAW_SRV))
+            .map(|u| (u.slot, u.dword)).collect();
+        assert_eq!(native_words.len(), 8);
+        for i in 0..8u32 { assert!(native_words.contains(&(0, i * 8))); }
+        assert_eq!(native.record_ranges, (0, 0));
+        assert_ne!(baseline.dxil, native.dxil);
+        assert!(baseline.record_ranges.1 > 0);
+        println!("DR12_NATIVE_RAW_ACTIVATION 8 bounded descriptors");
+        CARRY_RANGES_HERE.set(None);
+        RECORDS_HERE.set(None);
     }
 
     /// A raw buffer read through its record finds its range in the host's table; with

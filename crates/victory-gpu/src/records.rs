@@ -6,6 +6,7 @@ use std::sync::atomic::{
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::descriptor::host::HostHeap;
 use crate::descriptor::{Heap, VIEW_TAG, View};
@@ -428,6 +429,326 @@ pub(crate) fn carried_range(view: &View) -> Option<(u64, u32)> {
             u32::MAX,
         )),
         Kind::Texture | Kind::Other => None,
+    }
+}
+
+/// Optional production-path census. Do not mix these diagnostic timings
+/// with the uninstrumented paired benchmark or infer physical GPU time.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_profile_start() -> Option<std::time::Instant> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    (*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_PROFILE").as_deref()==Ok("1")))
+        .then(std::time::Instant::now)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_profile_end(start: Option<std::time::Instant>, event: &'static str,
+    count: usize, active: bool) {
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos() as u64;
+        static ROWS: AtomicU64 = AtomicU64::new(0);
+        if ROWS.fetch_add(1,Relaxed) < 32768 {
+            tracing::info!(target:"native_abi_profile",frame=crate::frame::current(),
+                event,count,active,ns,"NATIVE_ABI_COMPONENT");
+        }
+    }
+}
+
+/// An immutable descriptor slot owned by the recording, not by a submission.
+pub(crate) struct NativeRawLease {
+    heap: &'static HostHeap,
+    slot: u32,
+    count: u32,
+    // Descriptor heaps do not retain the referenced COM resources.
+    _buffers: Vec<ID3D12Resource>,
+}
+
+impl NativeRawLease {
+    pub(crate) fn index(&self) -> u32 { self.slot }
+}
+
+impl Drop for NativeRawLease {
+    fn drop(&mut self) {
+        // The recording owns these slots until its last execution retires.
+        #[cfg(feature = "diagnostics")]
+        let started = native_profile_start();
+        for slot in self.slot..self.slot+self.count {
+            self.heap.null_raw_at(slot);
+        }
+        self.heap.release(self.slot, self.count);
+        #[cfg(feature = "diagnostics")]
+        native_profile_end(started,"slot_retirement",self.count as usize,true);
+    }
+}
+
+/// Pin the canonical generation for every execution of this recording.
+pub(crate) struct NativeTextureLease {
+    canon: &'static Canon,
+    slot: u32,
+}
+
+impl NativeTextureLease {
+    pub(crate) fn index(&self) -> u32 { self.slot }
+}
+
+impl Drop for NativeTextureLease {
+    fn drop(&mut self) { self.canon.release(self.slot); }
+}
+
+pub(crate) fn native_texture_snapshot(handle: u64) -> Option<NativeTextureLease> {
+    let words = read_native_record(handle)?;
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0
+        || words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2])
+    { return None; }
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    if !matches!(kind(&view), Kind::Texture) || !crate::descriptor::host::is_texture_view(&view) {
+        return None;
+    }
+    let c = canon();
+    let header = [words[0],words[1],words[2],words[3]];
+    let slot = resolve(c,&header);
+    let key = key_of(words[1],words[2]);
+    if slot == 0 || !c.hold(slot,key) { return None; }
+    let lease = NativeTextureLease { canon:c, slot };
+    // Match the shader's existing lookup, not just its stale slot hint.
+    if places()?.find(&c.keys,key) != slot || read_native_record(handle)? != words
+        || crate::descriptor::view_of(words[1],words[2]).as_ref() != Some(&view)
+    { return None; }
+    Some(lease)
+}
+
+pub(crate) struct NativeRawPrepared {
+    handle: u64,
+    words: [u32; 8],
+    view: View,
+    buffer: ID3D12Resource,
+    offset: u64,
+    len: u32,
+}
+
+fn read_native_record(handle: u64) -> Option<[u32; 8]> {
+    let mut bytes = [0u8; 32];
+    crate::host::read_into(handle as *const u8, &mut bytes).then(||
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap())))
+}
+
+/// Exact recording-local identity: a reused address with a different
+/// record, resource object or extent must not reuse a descriptor.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct NativeRawKey {
+    handle: u64,
+    words: [u32; 8],
+    buffer: usize,
+    offset: u64,
+    len: u32,
+}
+
+pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
+    if prepared.is_empty() || prepared.len() > 8 { return None; }
+    prepared.iter().map(|p| {
+        if read_native_record(p.handle) != Some(p.words)
+            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
+        { return None; }
+        Some(NativeRawKey { handle: p.handle, words: p.words,
+            buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
+    }).collect()
+}
+
+/// Publish a complete table after native_raw_key verified its snapshots.
+pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    let count = u32::try_from(prepared.len()).ok()?;
+    if count == 0 || count > 8 { return None; }
+    let heap = canon().host;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(count);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",count as usize,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    for (i,p) in prepared.iter().enumerate() {
+        heap.raw_at(slot+i as u32, &p.buffer, p.offset, u64::from(p.len));
+    }
+    let lease = NativeRawLease { heap, slot, count,
+        _buffers: prepared.iter().map(|p| p.buffer.clone()).collect() };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",count as usize,true);
+    Some(lease)
+}
+
+/// Validate the complete carried record, not just its tag or slot hint.
+/// Only exact read-only placed buffer views are admitted initially.
+fn native_record_range(words: [u32; 8], start: u64, len: u64) -> Option<(u64, u32)> {
+    let len = u32::try_from(len).ok()?;
+    if start == 0 || start >> 40 != 0 || start % 16 != 0 || len == 0 || len % 4 != 0
+        || start.checked_add(u64::from(len)).is_none() || words[0] != VIEW_TAG
+    { return None; }
+    let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, len);
+    (words[3] == BUFFER | high && words[4..] == tail).then_some((start, len))
+}
+
+/// Prepare one native view from the exact CPU snapshot of a table that
+/// the baseline already copies at record time. Direct GPU-read tables
+/// must never call this: their contents may change before execution.
+fn native_cbv_record_range(words: [u32; 8], start: u64, len: u32) -> Option<(u64, u32)> {
+    // The inline constant record names the whole extent in its header.
+    // Its trailing words do not carry the range and are not interpreted.
+    if words[0] != VIEW_TAG || words[3] != BUFFER
+        || start == 0 || start >> 40 != 0 || start % 16 != 0
+        || len == 0 || len % 4 != 0 || start.checked_add(u64::from(len)).is_none()
+        || crate::descriptor::constant_record(start, len)? != [words[1], words[2]]
+    { return None; }
+    Some((start, len))
+}
+
+pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+    use victory_shader::ResourceType;
+    if !victory_shader::emit::records_carry_ranges() { return None; }
+    let words = read_native_record(handle)?;
+    let view = crate::descriptor::view_of(words[1], words[2])?;
+    let (start, len) = match (&view, kind) {
+        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len)?,
+        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
+            let (start, len) = crate::descriptor::host::buffer_range(&view)?;
+            native_record_range(words, start, len)?
+        }
+        _ => return None,
+    };
+    let Some((buffer, offset)) = crate::um::mirror_at(start, u64::from(len)) else {
+        #[cfg(feature = "diagnostics")]
+        native_profile_end(native_profile_start(), "reject_uncovered_or_unmirrored_resource",1,false);
+        return None;
+    };
+    if offset % 16 != 0 || offset.checked_add(u64::from(len))? > unsafe { buffer.GetDesc().Width }
+        || read_native_record(handle)? != words
+    { return None; }
+    Some(NativeRawPrepared { handle, words, view, buffer, offset, len })
+}
+
+#[cfg(test)]
+mod native_record_tests {
+    use super::*;
+    #[test]
+    fn native_recording_key_requires_exact_identity() {
+        let key = NativeRawKey { handle: 32, words: [1; 8], buffer: 64, offset: 16, len: 128 };
+        let mut map = HashMap::new();
+        map.insert(vec![key.clone()], 7);
+        assert_eq!(map.get(&vec![key.clone()]), Some(&7));
+        for n in 0..8 {
+            let mut changed = key.clone();
+            changed.words[n] ^= 1;
+            assert_eq!(map.get(&vec![changed]), None);
+        }
+        for changed in [
+            NativeRawKey { handle: 64, ..key.clone() },
+            NativeRawKey { buffer: 128, ..key.clone() },
+            NativeRawKey { offset: 32, ..key.clone() },
+            NativeRawKey { len: 64, ..key.clone() },
+        ] { assert_eq!(map.get(&vec![changed]), None); }
+        assert_eq!(map.get(&vec![key.clone(), key]), None);
+    }
+
+    // Real D3D12 allocation/publication and recording-local reuse.
+    // The fixture starts at the prepared-record boundary: it is not a
+    // guest dispatch, UM admission, or a physical GPU timing.
+    #[test]
+    #[ignore]
+    fn native_recording_table_publication_paired() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (buffer, _) = host.shared_buffer(64 << 10).expect("mapped buffer");
+        let _ = canon();
+        for count in [1usize, 4, 8] {
+            let mut slots = vec![[0u64; 4]; count];
+            let mut prepared = Vec::new();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let handle = slot.as_mut_ptr() as u64;
+                let resource: [u32; 14] = std::array::from_fn(|k| match k {
+                    0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+                });
+                let start = 0x32_2100_0000u64 + (i as u64)*128;
+                let mut desc = [0u32; 16];
+                (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, 32, 1);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+                let words = read_native_record(handle).expect("record");
+                let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
+                assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
+                prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
+                    offset: i as u64*128, len: 128});
+            }
+            for block in 0..8 {
+                let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
+                for (pos, reuse) in order.into_iter().enumerate() {
+                    let list = host.new_list().expect("recording");
+                    let mut uncached = Vec::with_capacity(128);
+                    let mut indices = [0; 128];
+                    let begin = std::time::Instant::now();
+                    let mut cold_ns = 0;
+                    for op in 0..128 {
+                        let index = if reuse {
+                            list.prepare_native_raw(std::hint::black_box(&prepared)).expect("cached table")
+                        } else {
+                            std::hint::black_box(native_raw_key(&prepared).expect("exact record"));
+                            let lease = native_raw_publish(&prepared).expect("uncached table");
+                            let index = lease.index();
+                            uncached.push(lease);
+                            index
+                        };
+                        if op == 0 {
+                            cold_ns = begin.elapsed().as_nanos();
+                        }
+                        indices[op] = index;
+                    }
+                    let prepare_ns = begin.elapsed().as_nanos();
+                    let unique = indices.into_iter().collect::<std::collections::HashSet<_>>().len();
+                    assert_eq!(unique, if reuse {1} else {128});
+                    let retire = std::time::Instant::now();
+                    drop(uncached);
+                    drop(list);
+                    let retire_ns = retire.elapsed().as_nanos();
+                    println!("DR12_ABI_PREPARED count={count} block={block} pos={pos} cache={} operations=128 allocations={} cold_ns={cold_ns} prepare_ns={prepare_ns} retire_ns={retire_ns}",
+                        u32::from(reuse), unique);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_cbv_inline_record_requires_exact_bounded_header() {
+        let start = 0x1234_5670;
+        let len = 128;
+        let [first, second] = crate::descriptor::constant_record(start, len).unwrap();
+        let words = [VIEW_TAG, first, second, BUFFER, 9, 8, 7, 6];
+        assert_eq!(native_cbv_record_range(words, start, len), Some((start, len)));
+        for i in 0..4 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert_eq!(native_cbv_record_range(changed, start, len), None);
+        }
+        assert_eq!(native_cbv_record_range(words, start + 16, len), None);
+        assert_eq!(native_cbv_record_range(words, start, len + 4), None);
+        let mut trailing = words;
+        trailing[7] ^= 1;
+        assert_eq!(native_cbv_record_range(trailing, start, len), Some((start, len)));
+    }
+
+    #[test]
+    fn native_snapshot_requires_exact_full_record() {
+        let start = 0x1234_5670;
+        let len = 128;
+        let (tail, high) = victory_shader::emit::record_range_words(7, 11, start, len);
+        let mut words = [VIEW_TAG, 7, 11, BUFFER | high, 0, 0, 0, 0];
+        words[4..].copy_from_slice(&tail);
+        assert_eq!(native_record_range(words, start, u64::from(len)), Some((start, len)));
+        for i in 0..8 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert_eq!(native_record_range(changed, start, u64::from(len)), None, "word {i}");
+        }
+        assert_eq!(native_record_range(words, start + 16, u64::from(len)), None);
+        assert_eq!(native_record_range(words, start, u64::from(len) + 4), None);
+        assert_eq!(native_record_range(words, start, 0), None);
     }
 }
 

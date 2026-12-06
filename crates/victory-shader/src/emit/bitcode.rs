@@ -465,7 +465,19 @@ impl Module {
     /// wave size. Only literals and data from this shader's user buffer
     /// may enter the proof. A bounded walk rejects large expression trees.
     pub(crate) fn uniform_user_address(&self, v: V, user: Option<V>) -> bool {
-        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize) -> bool {
+        self.uniform_user_value(v, user, false)
+    }
+
+    /// A descriptor index proven identical for all invocations, including
+    /// helper lanes and distinct host waves. No first-lane broadcast is
+    /// introduced; joins with distinct operands or unfinished/loop phis
+    /// are conservatively unknown even if each incoming value is uniform.
+    pub(crate) fn uniform_descriptor_index(&self, v: V, user: Option<V>) -> bool {
+        self.uniform_user_value(v, user, true)
+    }
+
+    fn uniform_user_value(&self, v: V, user: Option<V>, descriptor: bool) -> bool {
+        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize, descriptor: bool) -> bool {
             if *left == 0 {
                 return false;
             }
@@ -474,13 +486,24 @@ impl Module {
                 V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
                 V::Inst(i) => match &m.insts[i as usize].op {
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
-                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
+                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left, descriptor) && uniform(m, *b, user, left, descriptor),
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, a, b) if descriptor =>
+                        uniform(m, *a, user, left, descriptor) && uniform(m, *b, user, left, descriptor),
                     Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
-                        uniform(m, *v, user, left)
+                        uniform(m, *v, user, left, descriptor)
                     }
                     Op::Select(c, a, b) => {
-                        uniform(m, *c, user, left) && uniform(m, *a, user, left)
-                            && uniform(m, *b, user, left)
+                        // Identical arms need no proof about EXEC/condition.
+                        (descriptor && a == b || uniform(m, *c, user, left, descriptor))
+                            && uniform(m, *a, user, left, descriptor)
+                            && uniform(m, *b, user, left, descriptor)
+                    }
+                    Op::Phi(incoming) if descriptor => {
+                        let Some(&(first, _)) = incoming.first() else { return false; };
+                        // Never infer uniformity from independently uniform
+                        // but different incoming values. Reject cyclic phis.
+                        incoming.iter().all(|(value, _)| *value == first)
+                            && first != v && uniform(m, first, user, left, descriptor)
                     }
                     Op::Extract(V::Inst(source), _) => {
                         let Op::Call(func, args) = &m.insts[*source as usize].op else {
@@ -495,7 +518,7 @@ impl Module {
                 _ => false,
             }
         }
-        uniform(self, v, user, &mut 32)
+        uniform(self, v, user, &mut if descriptor { 64 } else { 32 }, descriptor)
     }
 
     /// The count and residue of low bits fixed by this i32 expression.
@@ -788,6 +811,34 @@ impl Module {
             });
         }
         live
+    }
+
+    /// Drop unused scalar computations and explicitly identified immutable
+    /// user-data reads. All other calls and memory operations remain roots.
+    pub(crate) fn prune_user_reads(&mut self, reads: &[V]) -> Vec<bool> {
+        let read_ids: std::collections::HashSet<_> = reads.iter().filter_map(|v|
+            if let V::Inst(i) = *v { Some(i) } else { None }).collect();
+        let mut live = vec![false; self.insts.len()];
+        let mut work = Vec::new();
+        let root = |i: u32| !read_ids.contains(&i) && !matches!(&self.insts[i as usize].op,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..));
+        for b in &self.blocks {
+            work.extend(b.body.iter().copied().filter(|&i| root(i)));
+            if let Some(Term::CondBr(V::Inst(i), ..)) = b.term { work.push(i); }
+        }
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut live[i as usize], true) { continue; }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                if let V::Inst(i) = v { work.push(i); }
+            });
+        }
+        for b in &mut self.blocks {
+            b.body.retain(|&i| live[i as usize]);
+            b.phis.retain(|&i| live[i as usize]);
+        }
+        reads.iter().map(|v| match *v {
+            V::Inst(i) => live[i as usize], _ => true,
+        }).collect()
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1563,6 +1614,35 @@ mod tests {
             assert!(!m.uniform_user_address(value, Some(user)));
         }
         assert!(!m.uniform_user_address(known, None));
+    }
+
+    #[test]
+    fn descriptor_uniformity_requires_identical_join_or_uniform_selection() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let join = m.new_block();
+        let ty = m.int(32);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let lane = m.undef(ty);
+        let bit = m.int(1);
+        let divergent = m.undef(bit);
+        let shifted = m.bin(b, Bin::Shl, one, two);
+        let same = m.select(b, divergent, shifted, shifted);
+        let mixed = m.select(b, divergent, one, two);
+        let phi = m.phi(join, ty);
+        let unequal = m.phi(join, ty);
+        let pending = m.phi(join, ty);
+        let cycle = m.phi(join, ty);
+        m.set_phi(phi, vec![(shifted,b),(shifted,join)]);
+        m.set_phi(unequal, vec![(one,b),(two,join)]);
+        m.set_phi(cycle, vec![(cycle,b),(cycle,join)]);
+        for value in [shifted, same, phi] {
+            assert!(m.uniform_descriptor_index(value,None));
+        }
+        for value in [lane,mixed,unequal,pending,cycle] {
+            assert!(!m.uniform_descriptor_index(value,None));
+        }
     }
 
     #[test]

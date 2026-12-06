@@ -535,6 +535,18 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
     Ok(c)
 }
 
+pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
+/// A pinned canonical texture slot, retaining the ordinary texture refresh path.
+pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
+
+/// Explicit variant request. The caller must bind every native word to a
+/// generation-validated, retained raw SRV before selecting this pipeline.
+pub fn translate_native_resource(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    let host = lower::with_native_fixed(|| translate(container))?;
+    Ok(host.user_data.iter().any(|u| matches!(u.root,
+        RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))).then_some(host))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {

@@ -2009,6 +2009,71 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_native(list, p, compute, &[])
+    }
+
+    /// The baseline snapshots CPU-only/out-of-reach tables at recording.
+    /// Never specialize a directly GPU-readable mutable table.
+    fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+        const REACH: u64 = 0xE000_0000;
+        let mut pending = Vec::new();
+        let mut positions = Vec::new();
+        let mut textures = Vec::new();
+        let mut bindings = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
+                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))) {
+                let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
+                    return None;
+                };
+                if table % 32 != 0 { return None; }
+                let heap = self.heap_of(table)?;
+                if heap.samplers() { return None; }
+                let max = t.used.iter().filter(|v| v.root == RootType::Table && v.slot == u.slot)
+                    .map(|v| v.table_offset_dwords).max()?;
+                let bytes = u64::from(max) * 4 + 32;
+                let n = u64::from(max / 8 + 1);
+                if u64::from(heap.index(table)?) + n > u64::from(heap.count()) { return None; }
+                // The baseline snapshots CPU-only reservations even inside
+                // the direct address window. Match its decision exactly.
+                let cpu_only = crate::um::cpu_ask(table, bytes, "record table");
+                if !cpu_only && table.checked_sub(u64::from(RECORDS_SPACE))
+                    .and_then(|at| at.checked_add(bytes)).is_some_and(|end| end <= REACH)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(crate::records::native_profile_start(),
+                        "reject_direct_mutable_table",1,false);
+                    return None;
+                }
+                let address = table.checked_add(u64::from(u.dword) * 4)?;
+                if positions.contains(&(u.slot, u.dword)) { continue; }
+                let kind = t.used.iter().find(|v| v.root == RootType::Table
+                    && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
+                if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
+                    if kind != ResourceType::Srv { return None; }
+                    let lease = crate::records::native_texture_snapshot(address)?;
+                    bindings.push((u.slot,u.dword,lease.index()));
+                    textures.push(lease);
+                } else {
+                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
+                    positions.push((u.slot, u.dword));
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let first = list.prepare_native_raw(&pending)?;
+            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
+                (slot,word,first+i as u32)));
+        }
+        list.keep_native_textures(textures);
+        Some(bindings)
+    }
+
+    fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
+        native: &[(u8, u32, u32)]) -> bool
+    {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2184,6 +2249,14 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
+                        let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
+                            return false;
+                        };
+                        values[u.index as usize] = index;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
@@ -4464,7 +4537,38 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let variant = crate::pipeline::host_pipeline_for_native_raw(self.pipeline as This);
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"pipeline_variant",1,variant.is_some());
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let alternate = variant
+            .and_then(|variant| self.native_raw_bindings(list, variant).map(|bindings| (variant, bindings)));
+        #[cfg(feature = "diagnostics")]
+        if variant.is_some() {
+            crate::records::native_profile_end(started,"guest_admission_and_prepare",
+                alternate.as_ref().map_or(0,|(_,v)|v.len()),alternate.is_some());
+        }
+        #[cfg(feature = "diagnostics")]
+        let baseline_hash = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
+        let (p, native) = match &alternate {
+            Some((variant, bindings)) => (*variant, bindings.as_slice()),
+            None => (p, &[][..]),
+        };
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let bound = self.bind_native(list, p, true, native)
+            && (!self.planes_due(list) || self.bind_native(list, p, true, native));
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::records::native_profile_end(started,
+                if native.is_empty() {"legacy_bind"} else {"native_bind"},native.len(),bound);
+            if bound && !native.is_empty() {
+                crate::records::native_profile_end(started,"native_bind_complete",native.len(),true);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
@@ -4523,7 +4627,23 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        #[cfg(feature = "diagnostics")]
+        let dispatch_started = crate::records::native_profile_start();
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(dispatch_started,
+            if native.is_empty() { "legacy_dispatch_recorded" } else { "native_dispatch_recorded" },
+            native.len(), true);
+        #[cfg(feature = "diagnostics")]
+        if dispatch_started.is_some() {
+            static CENSUS: AtomicU64 = AtomicU64::new(0);
+            if CENSUS.fetch_add(1, Ordering::Relaxed) < 8192 {
+                let shader = p.stages.first().map(|stage| stage.shader.hash.as_str()).unwrap_or("");
+                tracing::info!(target:"native_abi_profile",frame=crate::frame::current(),
+                    baseline_hash,shader,x,y,z,native_descriptors=native.len(),
+                    "NATIVE_ABI_DISPATCH_CENSUS");
+            }
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]

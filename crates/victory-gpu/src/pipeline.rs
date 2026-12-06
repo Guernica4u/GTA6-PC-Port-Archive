@@ -73,6 +73,8 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    native_raw: OnceLock<Option<host::HostPipeline>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -139,6 +141,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                native_raw: OnceLock::new(),
             })
         })
         .clone()
@@ -515,6 +519,61 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
         return None;
     }
     make::ready_for_dispatch(&pipeline(this).host)
+}
+
+/// Opt-in alternate pipeline. The normal pipeline remains available for
+/// every draw and every resource set not admitted by the native binder.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    use victory_shader::{RootType, ResourceType};
+    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if this.is_null() || !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_RAW_SRV").as_deref() == Ok("1")) {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder { return None; }
+    let [shader] = p.shaders.as_slice() else { return None; };
+    if shader.stage != "compute" || shader.ambient.is_some() || shader.probe.is_some() {
+        return None;
+    }
+    shader.native_raw.get_or_init(|| {
+        let baseline = shader.translated()?;
+        let native = victory_shader::emit::translate_native_resource(&shader.container).ok()??;
+        let words: Vec<_> = native.user_data.iter()
+            .filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV))
+            .map(|u| (u.slot, u.dword)).collect();
+        let textures = native.user_data.iter().filter(|u|
+            u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
+        if words.len() + textures == 0 || words.len() + textures > 8
+            || native.user_data_dwords() > 64 { return None; }
+        let specialized = |slot| words.iter().any(|&(s, _)| s == slot);
+        // A whole table group must be covered: never retain the old shader
+        // lookup chain for that group or remove unrelated descriptor work.
+        if baseline.used.iter().any(|u| u.root == RootType::Table && specialized(u.slot)
+            && (!matches!(u.kind, ResourceType::Srv | ResourceType::Cbv)
+                || !words.contains(&(u.slot, u.table_offset_dwords))))
+            || native.root_indexed_views.iter().any(|v| specialized(v.table_slot))
+            || native.user_data.iter().any(|u| u.root == RootType::Table && specialized(u.slot))
+        { return None; }
+        let remaining: Vec<_> = baseline.used.iter().copied()
+            .filter(|u| u.root != RootType::Table || !specialized(u.slot)).collect();
+        let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views);
+        let translated = Translated {
+            host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
+            stores: baseline.stores, stores_by_address: baseline.stores_by_address,
+        };
+        let mut key = blake3::Hasher::new();
+        key.update(b"native-resource-v2");
+        key.update(&shader.container);
+        let alternate = Arc::new(Shader {
+            stage: shader.stage, hash: key.finalize().to_hex()[..16].to_owned(),
+            material_fields: None, container: shader.container.clone(), ambient: None,
+            probe: None, bake: false, translated: OnceLock::from(Some(translated)),
+            native_raw: OnceLock::new(),
+        });
+        host::HostPipeline::new(&[alternate], None)
+    }).as_ref()
 }
 
 #[cfg(windows)]

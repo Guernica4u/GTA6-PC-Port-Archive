@@ -560,6 +560,28 @@ impl Shader {
         word
     }
 
+    /// Retain metadata only for root words still used by emitted SSA.
+    pub(crate) fn prune_user_words(&mut self) -> std::collections::HashSet<u32> {
+        let mut words = Vec::new();
+        let mut reads = Vec::new();
+        for (&row, (value, columns)) in &self.user_rows {
+            for (column, word) in columns.iter().enumerate() {
+                if let Some(word) = word {
+                    words.push(row * 4 + column as u32);
+                    reads.push(*word);
+                }
+            }
+        }
+        let count = reads.len();
+        reads.extend(self.user_rows.values().map(|(value, _)| *value));
+        let live = self.m.prune_user_reads(&reads);
+        let kept: std::collections::HashSet<_> = words.into_iter().zip(live.into_iter().take(count))
+            .filter_map(|(word, used)| used.then_some(word)).collect();
+        // Keep the existing CBV declaration size: its handle may remain
+        // in the module even if every extracted word has become dead.
+        kept
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     fn user_data_handle(&mut self) -> V {
         let bind = [
