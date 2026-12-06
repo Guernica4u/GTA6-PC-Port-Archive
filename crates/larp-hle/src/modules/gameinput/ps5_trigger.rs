@@ -174,6 +174,10 @@ pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
             frequency: v[0],
             amplitudes: v[1..11].try_into().unwrap(),
         },
+        // Kind 6 is not decoded: the decoders this follows (Darner,
+        // lobomfz/VIctory-xmem#273) have no encoding for it either, and the
+        // title was not seen sending it in play (kinds 2, 3, 4 and 7 were).
+        // `capture` releases a trigger that gets one.
         _ => return None,
     })
 }
