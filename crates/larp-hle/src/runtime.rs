@@ -106,8 +106,12 @@ impl Title {
     }
 
     /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// data directory, never the cache. `LARP_SAVES_DIR` names another
+    /// folder (the ReVictory launcher's save profiles).
     pub fn saves(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("LARP_SAVES_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
         self.storage.with_file_name("saves")
     }
 
