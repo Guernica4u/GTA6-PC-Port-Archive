@@ -363,7 +363,11 @@ impl Recorder {
         let delta = counters.delta(&self.last);
         self.last = counters;
         self.last_interval = Some(interval);
-        if interval < Duration::from_millis(self.threshold_ms) {
+        // A gap is preserved whatever the hitch threshold is: the point of
+        // the gap path is to keep a long pause, not to apply the normal
+        // hitch cutoff to it. `LARP_SPIKE_MS=0` still turns the record off.
+        let long = interval > Duration::from_secs(5);
+        if interval < Duration::from_millis(self.threshold_ms) && !long {
             return None;
         }
         self.ordinal += 1;
@@ -373,7 +377,7 @@ impl Recorder {
             present,
             ms,
             prev_ms,
-            long: interval > Duration::from_secs(5),
+            long,
             counters: delta,
             submitting: String::new(),
         };
@@ -700,6 +704,20 @@ mod tests {
             "{report}"
         );
         assert_eq!(recorder.report(), None);
+    }
+
+    #[test]
+    fn a_gap_is_recorded_even_below_a_high_threshold() {
+        let mut recorder = Recorder::with(10_000, 8);
+        recorder.frame(Duration::ZERO, 0, 1, Counters::default());
+        let (spike, _) = recorder
+            .frame(Duration::from_secs(6), 1, 2, Counters::default())
+            .expect("a gap over five seconds is recorded below a 10 s threshold");
+        assert!(spike.long);
+        assert!(spike.line().starts_with("gap: "), "{}", spike.line());
+        recorder.note(&spike);
+        let report = recorder.report().expect("one gap");
+        assert!(report.contains("gaps over 5 s: 1"), "{report}");
     }
 
     #[test]

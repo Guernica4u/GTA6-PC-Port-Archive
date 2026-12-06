@@ -21,7 +21,7 @@ $env:LARP_SPIKE_MOST = "8"    # optional: full reports per run (default 8, max 3
 - **`LARP_SPIKE_MOST` is per run, not per minute.** Startup hitches can use all 8 full reports; later hitches then appear only in the summary. There is no mid-run reset. For a late hitch, raise it to `32`, use a higher threshold, or start a fresh run from a save in the affected area.
 - **The first report may say `previous 0.0 ms`** and the first summary may cover only the first few seconds.
 - Reproduce the hitch, then run `larp zip-logs` and attach the ZIP. The reports are in `logs\play.log`; `zip-logs` includes it and strips the Windows username. Do not attach the game, saves or a raw memory dump.
-- A frame over five seconds is written as a `gap:` report (a pause, alt-tab or freeze) and counted apart from the hitches. A gap's counters span the whole gap.
+- A frame over five seconds is written as a `gap:` report (a pause, alt-tab or freeze) and counted apart from the hitches, even if `LARP_SPIKE_MS` is higher than that. The record still has to be on. A gap's counters span the whole gap.
 
 To find the reports in a log:
 
