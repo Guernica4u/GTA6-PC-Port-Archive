@@ -60,6 +60,7 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 
 # With frame generation: without AMD's proxy swap chain, on VIctory's own
 # queue; the real frame is shown half a frame after the generated one. Always on with 4.
+# With VICTORY_HDR=1 the frames are HDR10.
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 

@@ -8597,7 +8597,8 @@ impl Host {
             copy.keep(texture);
             if p.direct.is_some() {
                 if let Some(i) = slot
-                    && format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    && (format == DXGI_FORMAT_R8G8B8A8_UNORM
+                        || (hdr() && format == DXGI_FORMAT_R10G10B10A2_UNORM))
                     && let Some(shown) = self.present_direct(
                         p,
                         i,
@@ -8988,12 +8989,8 @@ impl Host {
         let fg = direct.as_mut()?;
         let same_size =
             [desc.Width as u32, desc.Height] == display && rect == [0, 0, display[0], display[1]];
-        let rgba8 = matches!(
-            desc.Format,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS
-                | DXGI_FORMAT_R8G8B8A8_UNORM
-                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        );
+        // S is in the swap chain's format (RGBA8, or RGB10A2 with HDR10): a frame in its family is copied.
+        let rgba8 = swap_format(desc.Format) == Some(*format);
         let scene_view = crate::compose::view(desc);
         if !(same_size && rgba8) && scene_view.is_none() {
             return None;
@@ -9003,7 +9000,7 @@ impl Host {
             return None;
         }
         if direct_composer.is_none() {
-            match crate::compose::Composer::new(self, DXGI_FORMAT_R8G8B8A8_UNORM) {
+            match crate::compose::Composer::new(self, *format) {
                 Ok(c) => *direct_composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "FidelityFX frame generation (direct): no composer; real frames only");
@@ -9052,7 +9049,7 @@ impl Host {
                 display,
                 rect,
                 // The interface goes over S, whatever format the title's frame is in.
-                DXGI_FORMAT_R8G8B8A8_UNORM,
+                *format,
             )
         });
         // An interface the generator would have to take apart goes into S.
@@ -9166,7 +9163,7 @@ impl Host {
                         self,
                         at,
                         list,
-                        [(from, rgba), (ui.texture(), rgba)],
+                        [(from, *format), (ui.texture(), rgba)],
                         to,
                         (display[0], display[1]),
                         full,
