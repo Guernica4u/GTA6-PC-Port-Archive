@@ -405,7 +405,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Inflate every entry stream of one of the title's RPF9 archives (names
     /// are not known: streams are listed by offset) into a folder of yours.
     RpfScan {
@@ -638,7 +638,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::RpfScan {
             archive,
             out,

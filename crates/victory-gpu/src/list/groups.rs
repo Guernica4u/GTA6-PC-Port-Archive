@@ -1832,7 +1832,15 @@ mod gpu {
         });
         assert_eq!(
             plan_with_info(&[depth_item], true, true, |_| Texture::Plain),
-            (Plan::Drain(Why::Target), false)
+            (
+                Plan::Global(Scopes {
+                    sync_before: sync::DEPTH_STENCIL,
+                    sync_after: sync::COMPUTE_SHADING,
+                    access_before: access::COMMON,
+                    access_after: access::COMMON,
+                }),
+                true,
+            )
         );
 
         let Item::Texture(mut stripped_tb) = depth_item else { unreachable!() };

@@ -215,13 +215,27 @@ fn every_tab_is_drawn_and_written() {
             ui::menu(ctx, &stats, &mut state, true, &mut actions);
         };
         let rgb = render(host, (width, height), &mut [(&back, &mut draw_back), (&front, &mut draw_front)]);
-        // The floating left Vice Glass drawer covers the left third of the frame.
+        // The floating left drawer covers the left third of the frame with a dark
+        // backdrop over the bright sunset sky; sample across its interior so a
+        // text glyph or control landing on one coordinate does not flake.
         let at = |x: u32, y: u32| {
             let i = ((y * width + x) * 3) as usize;
             [rgb[i], rgb[i + 1], rgb[i + 2]]
         };
-        let menu = at(width / 6, height / 2);
-        assert!(menu[0] < 120 && menu[1] < 100 && menu[2] < 140, "the drawer's Vice Glass backdrop at {menu:?}");
+        let (mut dark, mut total) = (0usize, 0usize);
+        for y in (height / 3..height * 2 / 3).step_by(4) {
+            for x in (width / 12..width / 4).step_by(4) {
+                let p = at(x, y);
+                if p[0] < 120 && p[1] < 100 && p[2] < 140 {
+                    dark += 1;
+                }
+                total += 1;
+            }
+        }
+        assert!(
+            dark * 100 >= total * 70,
+            "the drawer's dark backdrop on tab {name}: only {dark}/{total} dark pixels"
+        );
         if let Some(folder) = &folder {
             std::fs::create_dir_all(folder).unwrap();
             let path = folder.join(format!("overlay-{name}.png"));
