@@ -198,9 +198,14 @@ fn put_content(place: Place, panel: Content) {
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        SLOTS[place as usize].shown.store(false, Ordering::Release);
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+    // What it showed is let go too (a painted picture keeps its pixels: some 10 MB for the large
+    // panel's bars at 4K); showing again puts new content.
+    *SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
