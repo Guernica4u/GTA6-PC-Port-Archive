@@ -256,6 +256,12 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     // Only the counts and a copy of the record here; the percentiles, the sorts and the system's
     // queries are the painting thread's.
     let rates = r.rates(now, presents);
+    // The large panel with none of its parts shown: nothing to figure (no copy, no sort, no
+    // query), and its bars taken away (under the record's lock, as the painting thread does).
+    if size == Size::Large && !large_shows_any() {
+        super::show_on_edges(None, None);
+        return;
+    }
     let frozen = r.frozen();
     if let Some(to) = &r.to_paint {
         let _ = to.send((frozen, rates, now, busy, size));
@@ -771,20 +777,7 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Stri
     use super::panels::Part;
     // With none of the columns and neither graph shown there is nothing to paint (nor a canvas to
     // make for it): no bar, and the last ones painted must not stay.
-    if ![
-        Part::LargeFps,
-        Part::LargeTime,
-        Part::LargeInfo,
-        Part::LargePicture,
-        Part::LargeGpu,
-        Part::LargeCpu,
-        Part::LargeResponse,
-        Part::FpsGraph,
-        Part::FrameGraph,
-    ]
-    .into_iter()
-    .any(super::panels::shows)
-    {
+    if !large_shows_any() {
         return Some((None, None));
     }
     let mut canvas = paint::paint_overlay(s, e, s.width, s.height);
@@ -866,6 +859,24 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Stri
     .into_iter()
     .any(super::panels::shows);
     Some(((top_h > 0 && columns).then_some(top), (bottom_h > 0).then_some(bottom)))
+}
+
+/// Whether any part of the large panel shows (a column or a graph).
+fn large_shows_any() -> bool {
+    use super::panels::Part;
+    [
+        Part::LargeFps,
+        Part::LargeTime,
+        Part::LargeInfo,
+        Part::LargePicture,
+        Part::LargeGpu,
+        Part::LargeCpu,
+        Part::LargeResponse,
+        Part::FpsGraph,
+        Part::FrameGraph,
+    ]
+    .into_iter()
+    .any(super::panels::shows)
 }
 
 /// A painter for the overlay giving `strip`, if it was painted for that output.
