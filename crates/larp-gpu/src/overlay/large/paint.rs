@@ -444,11 +444,11 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                 let l = l0 + 25.0;
                 let avg = dash(format!("{:.1}", s.fps_avg));
                 let (badge, tint, figure) = if times == 0 {
-                    ("FG off".to_owned(), O_OFF, O_WHITE)
+                    (tr("panel.fg_off").to_owned(), O_OFF, O_WHITE)
                 } else {
                     (format!("FG \u{00d7}{times}"), O_CYAN, O_CYAN)
                 };
-                let bw = c.measure(14.0 * kt, 700, "FG off") / kx + 10.0;
+                let bw = c.measure(14.0 * kt, 700, tr("panel.fg_off")) / kx + 10.0;
                 let bx = r - 2.5 - bw;
                 let (shown, usual) = if times == 0 { (format!("{:.1}", s.fps), "88.8") } else { (format!("{:.0}", s.screen_fps), "888") };
                 const UNIT: f32 = 0.62;
@@ -467,9 +467,9 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                 tt(&mut c, bx + bw / 2.0, mid, 13.0, 700, tint, Align::Center, &badge);
                 let mut ax = l + 2.0;
                 let parts: Vec<(String, bool)> = if times == 0 {
-                    vec![("Average ".into(), true), (avg, false)]
+                    vec![(format!("{} ", tr("panel.average")), true), (avg, false)]
                 } else {
-                    vec![("Base ".into(), true), (format!("{:.0}", s.fps), false), (" \u{00b7} Avg ".into(), true), (avg, false)]
+                    vec![(format!("{} ", tr("panel.base")), true), (format!("{:.0}", s.fps), false), (format!(" \u{00b7} {} ", tr("panel.avg")), true), (avg, false)]
                 };
                 for (part, label) in parts {
                     let (weight, color) = if label { (400, O_LABEL) } else { (600, O_WHITE) };
@@ -477,22 +477,22 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                     ax += c.measure(17.0 * kt, weight, &part) / kx;
                 }
                 let low001 = if s.p9999_ms > 0.0 { 1000.0 / f64::from(s.p9999_ms) } else { low01 };
-                for (at, label, low) in [(84.0, "1% low", s.low1_fps), (102.0, "0.1% low", low01), (120.0, "0.01% low", low001)] {
+                for (at, label, low) in [(84.0, tr("panel.low1"), s.low1_fps), (102.0, tr("panel.low01"), low01), (120.0, tr("panel.low001"), low001)] {
                     tt(&mut c, l + 2.0, ty(at), 16.0, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), 15.0, 600, O_WHITE, Align::Right, &dash(format!("{low:.0}")));
                 }
                 c.rect(x(l + 2.0), ty(131.5), x(r - l - 2.0), line, O_WHITE, 0.24);
                 let session = format!("{}:{:02}", s.session_s / 60, s.session_s % 60);
-                tt(&mut c, l + 2.0, ty(140.5), 16.0, 400, O_LABEL, Align::Left, "Session");
+                tt(&mut c, l + 2.0, ty(140.5), 16.0, 400, O_LABEL, Align::Left, tr("panel.session"));
                 tt(&mut c, r, ty(140.5), 15.0, 600, O_WHITE, Align::Right, &session);
             }
             Part::LargeTime => {
                 // The time at 30 and 60 fps or better, severe stutters, the longest pause.
                 let half = (r - l - 17.0) / 2.0;
-                let heading = if times == 0 { "Time at FPS" } else { "Time at base FPS" };
+                let heading = if times == 0 { tr("panel.time_at_fps") } else { tr("panel.time_at_base_fps") };
                 let size = fit(&c, heading, 600, x(r - l) * 0.7, 22.0);
                 tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, heading);
-                tt(&mut c, r, ty(31.5), 14.0, 400, O_SOFT_NOTE, Align::Right, "Session");
+                tt(&mut c, r, ty(31.5), 14.0, 400, O_SOFT_NOTE, Align::Right, tr("panel.session"));
                 for (cx, label, share) in [(l, "\u{2265}30", s.on_target), (r - half, "\u{2265}60", s.on_target60)] {
                     tt(&mut c, cx, ty(61.0), 18.0, 400, O_SOFT, Align::Left, label);
                     let after = cx + c.measure(18.0 * kt, 400, label) / kx + 9.0;
@@ -502,11 +502,11 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                         c.rect(x(cx), ty(77.0), x(half) * share / 100.0, line * 3.0, O_CYAN, 1.0);
                     }
                 }
-                for (at, label, value) in [(94.0, "Severe stutters", format!("{}", s.stalls)), (138.0, "Longest pause", dash(duration_text(s.worst_session)))] {
+                for (at, label, value) in [(94.0, tr("panel.severe_stutters"), format!("{}", s.stalls)), (138.0, tr("panel.longest_pause"), dash(duration_text(s.worst_session)))] {
                     tt(&mut c, l, ty(at), 15.0, 600, O_WHITE, Align::Left, label);
                     tt(&mut c, r, ty(at), 20.0, 700, O_WHITE, Align::Right, &value);
                 }
-                tt(&mut c, l, ty(115.0), 15.0, 400, O_LABEL, Align::Left, "> 2\u{00d7} typical and > 25 ms");
+                tt(&mut c, l, ty(115.0), 15.0, 400, O_LABEL, Align::Left, tr("panel.stutter_rule"));
             }
             Part::LargeInfo => {
                 // The output's size, the upscaler and the draws.
@@ -517,29 +517,29 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                 let size = fit(&c, &api, 400, x(r - l), 17.0);
                 tt(&mut c, l, ty(57.0), size, 400, O_SOFT, Align::Left, &api);
                 let average = if s.draws_avg > 0 { format!("{}", s.draws_avg) } else { "--".to_owned() };
-                for (at, label, value) in [(84.0, "Draw calls", format!("{}", s.draws)), (111.0, "Avg draws", average), (138.0, "Dropped calls", format!("{}", s.skipped))] {
+                for (at, label, value) in [(84.0, tr("panel.draw_calls"), format!("{}", s.draws)), (111.0, tr("panel.avg_draws"), average), (138.0, tr("panel.dropped_calls"), format!("{}", s.skipped))] {
                     tt(&mut c, l, ty(at), 17.0, 400, O_SOFT, Align::Left, label);
                     tt(&mut c, r, ty(at), 17.0, 600, O_SOFT, Align::Right, &value);
                 }
             }
             Part::LargePicture => {
                 // The picture and the game, two to a row.
-                let size = fit(&c, "Picture", 600, x(r - l), 22.0);
-                tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, "Picture");
+                let size = fit(&c, tr("panel.picture"), 600, x(r - l), 22.0);
+                tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, tr("panel.picture"));
                 if !e.build.is_empty() {
                     let size = fit(&c, &e.build, 400, x(r - l) * 0.55, 13.0);
                     tt(&mut c, r, ty(31.5), size, 400, O_SOFT_NOTE, Align::Right, &e.build);
                 }
                 let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
                 let items: [(&str, String, [u8; 3]); 8] = [
-                    ("Scene", e.scene.map_or("Native".to_owned(), |(w, h)| format!("{w}\u{00d7}{h}")), O_WHITE),
-                    ("Upscaler", if s.upscaler.is_empty() { "Off".to_owned() } else { s.upscaler.clone() }, O_WHITE),
-                    ("FG", if e.generator.is_empty() { "Off".to_owned() } else { format!("{} \u{00d7}{times}", e.generator) }, if e.generator.is_empty() { O_OFF } else { O_CYAN }),
-                    ("Reflex", match e.reflex { Some(true) => format!("{lat:.0} ms"), Some(false) => "Off".to_owned(), None => "--".to_owned() }, O_WHITE),
-                    ("HDR", e.hdr_nits.map_or("Off".to_owned(), |n| format!("{n:.0} nits")), O_WHITE),
-                    ("RT", if e.rays { "On" } else { "Off" }.to_owned(), if e.rays { O_CYAN } else { O_OFF }),
-                    ("Console", e.console.replace("Xbox ", ""), O_WHITE),
-                    ("Shaders", match e.compiling { Some((m, q)) => format!("{}", m + q), None => "Ready".to_owned() }, if e.compiling.is_some() { O_AMBER } else { O_OFF }),
+                    (tr("panel.scene"), e.scene.map_or(tr("panel.native").to_owned(), |(w, h)| format!("{w}\u{00d7}{h}")), O_WHITE),
+                    (tr("panel.upscaler"), if s.upscaler.is_empty() { tr("panel.off").to_owned() } else { s.upscaler.clone() }, O_WHITE),
+                    ("FG", if e.generator.is_empty() { tr("panel.off").to_owned() } else { format!("{} \u{00d7}{times}", e.generator) }, if e.generator.is_empty() { O_OFF } else { O_CYAN }),
+                    ("Reflex", match e.reflex { Some(true) => format!("{lat:.0} ms"), Some(false) => tr("panel.off").to_owned(), None => "--".to_owned() }, O_WHITE),
+                    ("HDR", e.hdr_nits.map_or(tr("panel.off").to_owned(), |n| format!("{n:.0} nits")), O_WHITE),
+                    ("RT", if e.rays { tr("panel.on") } else { tr("panel.off") }.to_owned(), if e.rays { O_CYAN } else { O_OFF }),
+                    (tr("panel.console"), e.console.replace("Xbox ", ""), O_WHITE),
+                    (tr("panel.shaders"), match e.compiling { Some((m, q)) => format!("{}", m + q), None => tr("panel.ready").to_owned() }, if e.compiling.is_some() { O_AMBER } else { O_OFF }),
                 ];
                 let half = (r - l - 14.0) / 2.0;
                 for (i, (label, value, tint)) in items.iter().enumerate() {
@@ -562,25 +562,25 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                 c.face = super::canvas::Face::Plain;
                 let rows = if gpu {
                     [
-                        ("Usage", format!("{}%", s.gpu_pct), O_WHITE),
-                        ("Temp", h.temperature.map_or("-- \u{00b0}C".to_owned(), |t| format!("{t} \u{00b0}C")), h.temperature.map_or(O_WHITE, |t| temperature_color(t as f32))),
-                        ("Power", h.watts.map_or("-- W".to_owned(), |w| format!("{w} W")), O_WHITE),
-                        ("Clock", h.mhz.map_or("-- MHz".to_owned(), |m| format!("{m} MHz")), O_WHITE),
+                        (tr("panel.usage"), format!("{}%", s.gpu_pct), O_WHITE),
+                        (tr("panel.temp"), h.temperature.map_or("-- \u{00b0}C".to_owned(), |t| format!("{t} \u{00b0}C")), h.temperature.map_or(O_WHITE, |t| temperature_color(t as f32))),
+                        (tr("panel.power"), h.watts.map_or("-- W".to_owned(), |w| format!("{w} W")), O_WHITE),
+                        (tr("panel.clock"), h.mhz.map_or("-- MHz".to_owned(), |m| format!("{m} MHz")), O_WHITE),
                     ]
                 } else {
                     [
-                        ("Usage", format!("{:.0}%", s.cpu_pct), O_WHITE),
-                        ("Threads", format!("{}", s.cores_pct.len()), O_WHITE),
-                        ("Game", format!("{:.0}%", e.cpu_game_pct), O_WHITE),
-                        ("Clock", h.cpu_ghz.map_or("-- GHz".to_owned(), |g| format!("{g:.2} GHz")), O_WHITE),
+                        (tr("panel.usage"), format!("{:.0}%", s.cpu_pct), O_WHITE),
+                        (tr("panel.threads"), format!("{}", s.cores_pct.len()), O_WHITE),
+                        (tr("panel.game"), format!("{:.0}%", e.cpu_game_pct), O_WHITE),
+                        (tr("panel.clock"), h.cpu_ghz.map_or("-- GHz".to_owned(), |g| format!("{g:.2} GHz")), O_WHITE),
                     ]
                 };
                 for (at, (label, value, color)) in [52.0, 96.0, 118.0, 140.0].into_iter().zip(rows) {
-                    let (size, weight) = if label == "Usage" { (21.0, 700) } else { (18.0, 600) };
+                    let (size, weight) = if label == tr("panel.usage") { (21.0, 700) } else { (18.0, 600) };
                     tt(&mut c, l, ty(at), 18.5, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), size, weight, color, Align::Right, &value);
                 }
-                let bars = c.measure(18.5 * kt, 400, "Usage").max(c.measure(18.5 * kt, 400, "VRAM")) + 10.0 * kt;
+                let bars = c.measure(18.5 * kt, 400, tr("panel.usage")).max(c.measure(18.5 * kt, 400, "VRAM")) + 10.0 * kt;
                 let share_room = c.measure(21.0 * kt, 700, "100%") + 9.0 * kt;
                 let bar_rows = |at: f32| (ty(at - 6.0).round(), (ty(at + 10.0) - ty(at - 6.0)).round());
                 let cores = s.cores_pct.len().min(64);
@@ -620,15 +620,15 @@ pub(super) fn paint_overlay(s: &Snapshot, e: &super::compact::Extra, width: u32,
                 tt(&mut c, r, ty(at), 21.0, 700, O_WHITE, Align::Right, &format!("{pct:.0}%"));
             }
             Part::LargeResponse => {
-                let size = fit(&c, "Response", 600, x(r - l), 22.0);
-                tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, "Response");
+                let size = fit(&c, tr("panel.response"), 600, x(r - l), 22.0);
+                tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, tr("panel.response"));
                 let lat = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
-                for (at, label, value) in [(57.0, "Est. latency", format!("{lat:.0} ms")), (84.0, "CPU time", format!("{:.1} ms", s.submit_ms)), (111.0, "GPU time", format!("{:.1} ms", s.gpu_ms))] {
+                for (at, label, value) in [(57.0, tr("panel.est_latency"), format!("{lat:.0} ms")), (84.0, tr("panel.cpu_time"), format!("{:.1} ms", s.submit_ms)), (111.0, tr("panel.gpu_time"), format!("{:.1} ms", s.gpu_ms))] {
                     tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);
                 }
                 let limiter = if s.gpu_pct >= 90 { "GPU" } else { "CPU" };
-                tt(&mut c, l, ty(138.0), 15.0, 700, O_AMBER, Align::Left, "Limited by");
+                tt(&mut c, l, ty(138.0), 15.0, 700, O_AMBER, Align::Left, tr("panel.limited_by"));
                 tt(&mut c, r, ty(138.0), 15.0, 700, O_AMBER, Align::Right, limiter);
             }
             _ => {}
@@ -719,7 +719,7 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
         let vx = left + (rightx - left) * i as f32 / 6.0;
         c.rect(x(vx), y(head), line, y(foot - head), O_WHITE, 0.12);
     }
-    for (i, label) in [(0.0, "-30 s"), (2.0, "-20 s"), (4.0, "-10 s"), (6.0, "Now")] {
+    for (i, label) in [(0.0, "-30 s"), (2.0, "-20 s"), (4.0, "-10 s"), (6.0, tr("panel.now"))] {
         let align = match i as u32 {
             0 => Align::Left,
             6 => Align::Right,
@@ -809,7 +809,7 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
     let (generated, color, title) = if times == 0 {
         (false, O_WHITE, "FPS")
     } else {
-        (true, O_CYAN, "FPS with FG")
+        (true, O_CYAN, tr("panel.fps_with_fg"))
     };
     trace(&mut c, generated, color);
     // The rate now, past the graph's right end at its height.
@@ -868,12 +868,12 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
     let after = 55.0 + c.measure(21.0 * kt, 600, title) / kx + 10.0;
     text(&mut c, after, y(691.5 + off), 15.0, 400, O_LABEL, Align::Left, "30 s");
     // The legend, as the frame times' beside it: what the line's colours say.
-    let base_name = if generated { "With FG" } else { "Base FPS" };
+    let base_name = if generated { tr("panel.with_fg") } else { tr("panel.base_fps") };
     for (lx, tint, label) in [
         (300.0, color, base_name),
-        (420.0, O_AMBER, "Slow"),
-        (505.0, O_RED, "Stutter"),
-        (600.0, [150, 156, 166], "Settling"),
+        (420.0, O_AMBER, tr("panel.slow")),
+        (505.0, O_RED, tr("panel.stutter")),
+        (600.0, [150, 156, 166], tr("panel.settling")),
     ] {
         c.rect(x(lx), y(690.0 + off) - line, x(24.0), line * 2.0, tint, 1.0);
         text(&mut c, lx + 30.0, y(690.0 + off), 15.0, 600, O_WHITE, Align::Left, label);
@@ -885,7 +885,7 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
     }
 
     let b = |v: f32| by + v * k;
-    let title = if times == 0 { "Frametime" } else { "Base frametime" };
+    let title = if times == 0 { tr("panel.frametime") } else { tr("panel.base_frametime") };
     text(&mut c, 865.0, b(690.0), 21.0, 600, O_WHITE, Align::Left, title);
     let after = 865.0 + c.measure(21.0 * kt, 600, title) / kx + 10.0;
     text(&mut c, after, b(691.5), 15.0, 400, O_LABEL, Align::Left, "30 s");
@@ -943,8 +943,8 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
     for (row, (label, value)) in [
         ("P95", dash(duration_text(s.p95_ms))),
         ("P99", dash(duration_text(s.p99_ms))),
-        ("Max", dash(duration_text(s.worst_session))),
-        ("Pacing", dash(format!("±{}", duration_text(s.pacing_ms)))),
+        (tr("panel.max"), dash(duration_text(s.worst_session))),
+        (tr("panel.pacing"), dash(format!("±{}", duration_text(s.pacing_ms)))),
     ]
     .into_iter()
     .enumerate()
@@ -960,9 +960,9 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
     }
     // The legend, beside the title: inside the graph the tallest spikes ran into it.
     for (lx, color, label) in [
-        (1100.0, O_CYAN, "Normal"),
-        (1210.0, O_AMBER, "Slow"),
-        (1305.0, O_RED, "Stutter"),
+        (1100.0, O_CYAN, tr("panel.normal")),
+        (1210.0, O_AMBER, tr("panel.slow")),
+        (1305.0, O_RED, tr("panel.stutter")),
     ] {
         c.rect(x(lx), b(690.0) - line, x(24.0), line * 2.0, color, 1.0);
         text(
@@ -1282,7 +1282,7 @@ pub(super) fn bottom_graphs(mut c: &mut super::canvas::Canvas, s: &Snapshot, kx:
         400,
         O_SOFT,
         Align::Right,
-        "Now",
+        tr("panel.now"),
     );}
 
 pub(super) fn typical_frame(frames: impl Iterator<Item = f32>) -> Option<f32> {
@@ -1296,3 +1296,7 @@ pub(super) fn typical_frame(frames: impl Iterator<Item = f32>) -> Option<f32> {
     })
 }
 
+/// A panel text in the menu's language (`locales/*.json`, `panel.*`).
+fn tr(key: &'static str) -> &'static str {
+    larp_core::i18n::text(key)
+}

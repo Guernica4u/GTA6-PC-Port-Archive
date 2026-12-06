@@ -255,7 +255,7 @@ impl Recorder {
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
             crate::dlss::FSR => "FSR".to_owned(),
-            _ => "Native".to_owned(),
+            _ => larp_core::i18n::text("panel.native").to_owned(),
         };
         let usual = self.usual();
         let shown = if times > 1 { times as u8 } else { 1 };

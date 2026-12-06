@@ -243,14 +243,14 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     let (shown, tint) = if times == 0 { (s.fps, O_WHITE) } else { (s.screen_fps, O_CYAN) };
     let big = text(&mut c, pad, 27.0, 31.0, 700, tint, Align::Left, &format!("{shown:.1}"));
     text(&mut c, pad + big + 6.0, 29.0, 20.0, 600, tint, Align::Left, "FPS");
-    let (badge, badge_tint) = if times == 0 { ("FG off".to_owned(), O_OFF) } else { (format!("FG \u{00d7}{times}"), O_CYAN) };
+    let (badge, badge_tint) = if times == 0 { (tr("panel.fg_off").to_owned(), O_OFF) } else { (format!("FG \u{00d7}{times}"), O_CYAN) };
     let bw = c.measure(13.0 * k, 700, &badge) / k + 18.0;
     c.round_outline((right - bw) * k, 16.0 * k, bw * k, 22.0 * k, 4.0 * k, k.max(1.0), badge_tint);
     text(&mut c, right - bw / 2.0, 27.0, 13.0, 700, badge_tint, Align::Center, &badge);
-    left_pair(&mut c, 66.0, "Base", &dash(format!("{:.1}", s.fps)), "FPS");
-    right_pair(&mut c, 66.0, "1% low", &dash(format!("{:.0}", s.low1_fps)), "FPS", O_WHITE);
-    left_pair(&mut c, 89.0, "Longest", &dash(format!("{:.1}", e.longest_ms)), "ms");
-    right_pair(&mut c, 89.0, "0.1% low", &dash(format!("{:.0}", e.low01_fps)), "FPS", O_WHITE);
+    left_pair(&mut c, 66.0, tr("panel.base"), &dash(format!("{:.1}", s.fps)), "FPS");
+    right_pair(&mut c, 66.0, tr("panel.low1"), &dash(format!("{:.0}", s.low1_fps)), "FPS", O_WHITE);
+    left_pair(&mut c, 89.0, tr("panel.longest"), &dash(format!("{:.1}", e.longest_ms)), "ms");
+    right_pair(&mut c, 89.0, tr("panel.low01"), &dash(format!("{:.0}", e.low01_fps)), "FPS", O_WHITE);
     let row = 26.0;
     let mut y = 106.0;
     if panels::shows(Part::MiniGraphs) && e.fps_history.len() > 1 {
@@ -273,35 +273,35 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     if panels::shows(Part::Picture) {
         group(&mut c, &mut y);
         if panels::shows(Part::Hardware) && !e.console.is_empty() {
-            model(&mut c, y, "Console", &e.console);
+            model(&mut c, y, tr("panel.console"), &e.console);
             y += row;
         }
         if !e.build.is_empty() {
-            left_pair(&mut c, y, "Build", &e.build, "");
+            left_pair(&mut c, y, tr("panel.build"), &e.build, "");
             y += row;
         }
-        left_pair(&mut c, y, "Output", &format!("{} \u{00d7} {}", s.width, s.height), "");
+        left_pair(&mut c, y, tr("panel.output"), &format!("{} \u{00d7} {}", s.width, s.height), "");
         if let Some((sw, sh)) = e.scene {
-            right_pair(&mut c, y, "Scene", &format!("{sw} \u{00d7} {sh}"), "", O_WHITE);
+            right_pair(&mut c, y, tr("panel.scene"), &format!("{sw} \u{00d7} {sh}"), "", O_WHITE);
         }
         y += row;
-        let upscaler = if s.upscaler.is_empty() { "Off".to_owned() } else { s.upscaler.clone() };
-        left_pair(&mut c, y, "Upscaler", &upscaler, "");
-        let fg = if e.generator.is_empty() { "Off".to_owned() } else { format!("{} \u{00d7}{times}", e.generator) };
-        right_pair(&mut c, y, "Frame gen", &fg, "", if e.generator.is_empty() { O_OFF } else { O_CYAN });
+        let upscaler = if s.upscaler.is_empty() { tr("panel.off").to_owned() } else { s.upscaler.clone() };
+        left_pair(&mut c, y, tr("panel.upscaler"), &upscaler, "");
+        let fg = if e.generator.is_empty() { tr("panel.off").to_owned() } else { format!("{} \u{00d7}{times}", e.generator) };
+        right_pair(&mut c, y, tr("panel.frame_gen"), &fg, "", if e.generator.is_empty() { O_OFF } else { O_CYAN });
         y += row;
         // Reflex with the estimated latency (as the large panel's: the processor's and the card's
         // times and half a frame).
         let latency = s.submit_ms + s.gpu_ms + s.frame_ms / 2.0;
         let reflex = match e.reflex {
             Some(true) => format!("On \u{00b7} {latency:.1} ms"),
-            Some(false) => "Off".to_owned(),
+            Some(false) => tr("panel.off").to_owned(),
             None => "--".to_owned(),
         };
         left_pair(&mut c, y, "Reflex", &reflex, "");
-        right_pair(&mut c, y, "Ray tracing", if e.rays { "On" } else { "Off" }, "", if e.rays { O_CYAN } else { O_OFF });
+        right_pair(&mut c, y, tr("panel.ray_tracing"), if e.rays { tr("panel.on") } else { tr("panel.off") }, "", if e.rays { O_CYAN } else { O_OFF });
         y += row;
-        let hdr = e.hdr_nits.map_or_else(|| "Off".to_owned(), |n| format!("On \u{00b7} {n:.0} nits"));
+        let hdr = e.hdr_nits.map_or_else(|| tr("panel.off").to_owned(), |n| format!("On \u{00b7} {n:.0} nits"));
         left_pair(&mut c, y, "HDR", &hdr, "");
         y += row;
     }
@@ -321,23 +321,23 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         }
         y += row;
         if system {
-            left_pair(&mut c, y, "Usage", &format!("{}%", s.gpu_pct), "");
+            left_pair(&mut c, y, tr("panel.usage"), &format!("{}%", s.gpu_pct), "");
             let busy = s.frame_ms as f32 * s.gpu_pct as f32 / 100.0;
-            right_pair(&mut c, y, "Busy", &format!("{busy:.1}"), "ms", O_WHITE);
+            right_pair(&mut c, y, tr("panel.busy"), &format!("{busy:.1}"), "ms", O_WHITE);
             y += row;
-            left_pair(&mut c, y, "Waited for", &format!("{:.1}", e.gpu_wait_ms), "ms");
-            right_pair(&mut c, y, "Copied", &format!("{:.0}", e.copied_mb), "MB/frame", O_WHITE);
+            left_pair(&mut c, y, tr("panel.waited"), &format!("{:.1}", e.gpu_wait_ms), "ms");
+            right_pair(&mut c, y, tr("panel.copied"), &format!("{:.0}", e.copied_mb), "MB/frame", O_WHITE);
             y += row;
             if let Some((used, target, budget)) = e.vram {
                 left_pair(&mut c, y, "VRAM", &format!("{} / {} / {}", gib1(used), gib1(target), gib1(budget)), "GB");
                 y += row;
             }
             if let Some((used, budget)) = e.shared {
-                left_pair(&mut c, y, "Shared", &format!("{} / {}", gib1(used), gib1(budget)), "GB");
+                left_pair(&mut c, y, tr("panel.shared"), &format!("{} / {}", gib1(used), gib1(budget)), "GB");
                 y += row;
             }
-            left_pair(&mut c, y, "Draws", &grouped(s.draws), "");
-            right_pair(&mut c, y, "Dropped", &grouped(s.skipped), "", if s.skipped > 0 { O_AMBER } else { O_WHITE });
+            left_pair(&mut c, y, tr("panel.draws"), &grouped(s.draws), "");
+            right_pair(&mut c, y, tr("panel.dropped"), &grouped(s.skipped), "", if s.skipped > 0 { O_AMBER } else { O_WHITE });
             y += row;
         }
         if pools {
@@ -395,10 +395,10 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         y += row;
         if system {
             let ghz = s.hw.cpu_ghz.map_or("--".to_owned(), |g| format!("{g:.2}"));
-            left_pair(&mut c, y, "Clock", &ghz, "GHz");
-            right_pair(&mut c, y, "Threads", &format!("{}", s.cores_pct.len()), "", O_WHITE);
+            left_pair(&mut c, y, tr("panel.clock"), &ghz, "GHz");
+            right_pair(&mut c, y, tr("panel.threads"), &format!("{}", s.cores_pct.len()), "", O_WHITE);
             y += row;
-            left_pair(&mut c, y, "Game", &format!("{:.0}%", e.cpu_game_pct), "");
+            left_pair(&mut c, y, tr("panel.game"), &format!("{:.0}%", e.cpu_game_pct), "");
             right_pair(&mut c, y, "PC", &format!("{:.0}%", s.cpu_pct), "", level(s.cpu_pct));
             y += row;
         }
@@ -420,11 +420,11 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         y += row;
         if system {
             let pct = if s.sys_ram_total_gb > 0.0 { (s.sys_ram_used_gb / s.sys_ram_total_gb * 100.0) as f32 } else { 0.0 };
-            left_pair(&mut c, y, "Used", &format!("{:.1} / {:.0}", s.sys_ram_used_gb, s.sys_ram_total_gb), "GB");
-            right_pair(&mut c, y, "Free", &gib1(e.ram_free), "GB", if e.ram_free < 3 << 30 { O_AMBER } else { level(pct) });
+            left_pair(&mut c, y, tr("panel.used"), &format!("{:.1} / {:.0}", s.sys_ram_used_gb, s.sys_ram_total_gb), "GB");
+            right_pair(&mut c, y, tr("panel.free"), &gib1(e.ram_free), "GB", if e.ram_free < 3 << 30 { O_AMBER } else { level(pct) });
             y += row;
-            left_pair(&mut c, y, "Game", &gib1(e.ram_process), "GB");
-            right_pair(&mut c, y, "Commit left", &gib1(e.commit_left), "GB", O_WHITE);
+            left_pair(&mut c, y, tr("panel.game"), &gib1(e.ram_process), "GB");
+            right_pair(&mut c, y, tr("panel.commit_left"), &gib1(e.commit_left), "GB", O_WHITE);
             y += row;
         }
         if minis && e.ram_history.len() > 1 {
@@ -435,10 +435,10 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
 
     if panels::shows(Part::Pipelines) {
         group(&mut c, &mut y);
-        left_pair(&mut c, y, "Pipelines", &grouped(e.pipelines), "");
+        left_pair(&mut c, y, tr("panel.pipelines"), &grouped(e.pipelines), "");
         match e.compiling {
-            Some((making, queued)) => right_pair(&mut c, y, "Shaders", &format!("{} compiling", making + queued), "", O_AMBER),
-            None => right_pair(&mut c, y, "Shaders", "Ready", "", O_OFF),
+            Some((making, queued)) => right_pair(&mut c, y, tr("panel.shaders"), &larp_core::i18n::format("panel.compiling", &[&(making + queued)]), "", O_AMBER),
+            None => right_pair(&mut c, y, tr("panel.shaders"), tr("panel.ready"), "", O_OFF),
         }
         y += row;
     }
@@ -450,16 +450,16 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         let [cpu, copy, wait, back, sleep, present] = e.submit;
         let frame = (s.frame_ms as f32).max(0.001);
         let parts = [
-            ("Copies", copy, [255u8, 146, 72]),
-            ("Preparing", (cpu - copy).max(0.0), O_CYAN),
-            ("Waiting GPU", wait, [184, 124, 255]),
-            ("Copy back", back, [96, 206, 124]),
-            ("Reflex sleep", sleep, [86, 156, 255]),
-            ("Present", present, [236, 206, 76]),
-            ("Outside", (frame - cpu - wait - back - sleep - present).max(0.0), [136, 140, 150]),
+            (tr("panel.copies"), copy, [255u8, 146, 72]),
+            (tr("panel.preparing"), (cpu - copy).max(0.0), O_CYAN),
+            (tr("panel.waiting_gpu"), wait, [184, 124, 255]),
+            (tr("panel.copy_back"), back, [96, 206, 124]),
+            (tr("panel.reflex_sleep"), sleep, [86, 156, 255]),
+            (tr("panel.present"), present, [236, 206, 76]),
+            (tr("panel.outside"), (frame - cpu - wait - back - sleep - present).max(0.0), [136, 140, 150]),
         ];
-        heading(&mut c, y, "Submit");
-        text(&mut c, right, y, 15.0, 400, O_LABEL, Align::Right, &format!("of {frame:.1} ms"));
+        heading(&mut c, y, tr("panel.submit"));
+        text(&mut c, right, y, 15.0, 400, O_LABEL, Align::Right, &larp_core::i18n::format("panel.of_ms", &[&format!("{frame:.1}")]));
         y += 14.0;
         let bar_w = BOX_W - 2.0 * pad;
         let mut at = pad;
@@ -528,7 +528,7 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     y += 6.0;
 
     if panels::shows(Part::Cost) {
-        text(&mut c, right, y, 12.0, 400, O_OFF, Align::Right, &format!("Panel {:.1} ms a painting, off the frame", e.paint_ms));
+        text(&mut c, right, y, 12.0, 400, O_OFF, Align::Right, &larp_core::i18n::format("panel.cost", &[&format!("{:.1}", e.paint_ms)]));
         y += 16.0;
     }
 
@@ -540,3 +540,7 @@ fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     c
 }
 
+/// A panel text in the menu's language (`locales/*.json`, `panel.*`).
+fn tr(key: &'static str) -> &'static str {
+    larp_core::i18n::text(key)
+}
