@@ -6200,6 +6200,13 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            // Buffer refresh/retention and write declarations have already
+            // run above. A real buffer resource has no host texture, alias,
+            // twin, texture upload or texture state to prepare. Do not
+            // infer this from the view's dimension (it can be malformed).
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -6248,6 +6255,9 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
+            if crate::resource::is_buffer_resource(*resource as This) {
+                return;
+            }
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
@@ -6516,6 +6526,25 @@ mod tests {
     use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
 
     #[test]
+    fn actual_buffer_has_no_texture_preparation() {
+        let buffer = crate::resource::test_buffer(65536);
+        assert!(crate::resource::is_buffer_resource(buffer));
+        assert!(!crate::resource::is_buffer_resource(std::ptr::null()));
+        assert!(crate::resource::alias_of(buffer).is_none());
+        assert!(crate::resource::host_copy(buffer).is_none());
+        assert!(crate::resource::twin(buffer).is_none());
+        assert!(crate::resource::texture_kind(buffer).is_none());
+        assert!(!crate::resource::title_fills(buffer));
+        // Release through its real resource vtable.
+        unsafe {
+            let table = *(buffer as *const *const usize);
+            let release: extern "system" fn(crate::object::This) -> u32 =
+                std::mem::transmute(*table.add(2));
+            release(buffer);
+        }
+    }
+
+    #[test]
     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
         // Non-title-filled host targets finish immediately.
         assert_eq!(
@@ -6600,4 +6629,142 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+#[cfg(test)]
+fn prc_baseline_readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: bool) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_deref().unwrap_or(view);
+    // Buffer views read title memory: their range is copied at submission;
+    // what shaders write through unordered access goes back to it after.
+    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        shadow.refresh(list, address, len);
+        if kind == ResourceType::Uav {
+            // A shader that cannot store to buffers leaves the range as
+            // the title has it: nothing to find afterwards.
+            if STORES.get() {
+                #[cfg(feature = "diagnostics")]
+                crate::host::wide_write(address, len, 0);
+                if precise && shadow.in_place() && len <= 1 << 32 {
+                    list.defer_page_write(address as usize, len.min(shadow.left(address)) as usize);
+                } else {
+                    shadow.gpu_writes(list, address, len);
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                    crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+                }
+            }
+        }
+    }
+    match (view, kind) {
+        (View::Shader(resource, _), ResourceType::Srv) => {
+            // A view the title placed, in another format, in the memory of
+            // a texture the host writes: that texture's texels, copied on
+            // the host (title memory does not have them).
+            let aliased = crate::resource::alias_of(*resource as This)
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if !aliased
+                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && t.flags() & 0x7 == 0
+            {
+                // (A texture the title writes: no target, depth or unordered
+                // access, `crate::texture::title_written`.)
+                // Of a texture the title placed, the levels the view shows.
+                let first = match (&placed, view) {
+                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                crate::texture::upload_from(list, *resource as This, first);
+            }
+            // A depth texture shaders also write: what they wrote, first.
+            list.twin_use(*resource as This, false, false);
+            // The depth target the draw only tests is read in both ways at
+            // once: both read states, which its preparation asks for too.
+            let (tested, _) = TESTED_DEPTH.get();
+            let state = if tested != 0 && tested == *resource {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, *resource as This, state);
+            #[cfg(feature = "diagnostics")]
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && let Some(t) = crate::resource::host_resource(*resource as This)
+            {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                if d.Flags.0 & 7 == 0 {
+                    tracing::debug!(
+                        resource = format_args!("{resource:#x}"),
+                        ?d,
+                        "a shader reads a texture the title fills"
+                    );
+                }
+            }
+        }
+        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(*resource as This);
+            // Some compute-written textures are also read by the title CPU.
+            list.texture_written(*resource as This);
+            // Unordered access to a depth texture is its colour twin's.
+            if !list.twin_use(*resource as This, true, true) {
+                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            }
+        }
+        _ => {}
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn prc_buffer_binding_real_paired() {
+    let host = crate::host::host().expect("D3D12 host");
+    let buffer = crate::resource::test_buffer(65536);
+    let srv = View::Shader(buffer as usize, None);
+    let uav = View::Unordered(buffer as usize, 0, None);
+    let empty = View::Constant(0, 0);
+    for mode in [0, 1, 2, 3] {
+        let measure = |candidate: bool| {
+            let list = host.new_list().expect("recording");
+            let run = if candidate { readable_inner } else { prc_baseline_readable_inner };
+            let start = std::time::Instant::now();
+            for i in 0..8192 {
+                let (kind, view) = match mode {
+                    0 => (ResourceType::Srv, &srv),
+                    1 => (ResourceType::Uav, &uav),
+                    2 if i % 4 == 0 => (ResourceType::Srv, &empty),
+                    2 if i % 2 == 0 => (ResourceType::Srv, &srv),
+                    2 => (ResourceType::Uav, &uav),
+                    _ => (ResourceType::Srv, &empty),
+                };
+                run(&list, kind, std::hint::black_box(view), false);
+            }
+            start.elapsed().as_nanos()
+        };
+        let _ = (measure(false), measure(true));
+        for pair in 0..12 {
+            let (baseline, candidate) = if pair % 2 == 0 {
+                (measure(false), measure(true))
+            } else {
+                let c = measure(true);
+                (measure(false), c)
+            };
+            println!("PRC_BUFFER_BINDING mode={mode} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+        }
+    }
+    unsafe {
+        let table = *(buffer as *const *const usize);
+        let release: extern "system" fn(crate::object::This) -> u32 =
+            std::mem::transmute(*table.add(2));
+        release(buffer);
+    }
 }

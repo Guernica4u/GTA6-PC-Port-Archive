@@ -3384,6 +3384,13 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A resource object's immutable dimension, without resolving its memory
+/// or making a host texture. Placed views still use their own resolution.
+#[cfg(windows)]
+pub(crate) fn is_buffer_resource(this: This) -> bool {
+    !this.is_null() && resource(this).desc.dimension == BUFFER
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
