@@ -90,6 +90,49 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
+/// Extra multiplier while the title reports a non-hipfire zoom scale
+/// (`LARP_MOUSE_CAMERA_AIM_SENS`, default `1.0`). Applied after normalizing
+/// the block's zoom fields so ADS/scope feel can be tuned without touching hipfire.
+static AIM_SENS: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_MOUSE_CAMERA_AIM_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.05..=4.0).contains(v))
+        .unwrap_or(1.0)
+});
+
+/// Turns the title's look-block zoom fields into a mouse scale factor.
+///
+/// Values in `(0, 1]` are treated as FOV/hipfire ratios (already screen-constant).
+/// Values in `(1, 50]` are treated as magnification and inverted (`1/z`), so a
+/// 3× scope no longer triples world rotation. Out-of-range / non-finite → `1.0`.
+fn normalize_zoom_scale(z: f32) -> f32 {
+    if !z.is_finite() {
+        return 1.0;
+    }
+    if (0.02..=1.0).contains(&z) {
+        z
+    } else if (1.0..=50.0).contains(&z) {
+        // Exactly 1.0 stays hipfire; anything above is magnification.
+        if (z - 1.0).abs() < f32::EPSILON {
+            1.0
+        } else {
+            1.0 / z
+        }
+    } else {
+        1.0
+    }
+}
+
+/// Hipfire uses the raw scale; when zoomed, also apply [`AIM_SENS`].
+fn zoom_mouse_scale(z: f32) -> f32 {
+    let scale = normalize_zoom_scale(z);
+    if (scale - 1.0).abs() < 0.02 {
+        1.0
+    } else {
+        scale * *AIM_SENS
+    }
+}
 
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
@@ -227,8 +270,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-            let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-            let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            // Former clamp `(0.02..=2.0)` rejected common magnification factors
+            // (>2) and left ADS at hipfire sensitivity (#596).
+            let sx = zoom_mouse_scale(zoom_x);
+            let sy = zoom_mouse_scale(zoom_y);
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
@@ -374,7 +419,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{normalize_zoom_scale, parse_direct_camera};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +434,16 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn zoom_scale_keeps_fov_ratios_and_inverts_magnification() {
+        assert!((normalize_zoom_scale(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(0.25) - 0.25).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(4.0) - 0.25).abs() < 1e-6);
+        assert!((normalize_zoom_scale(3.0) - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((normalize_zoom_scale(0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(100.0) - 1.0).abs() < f32::EPSILON);
+        assert!((normalize_zoom_scale(f32::NAN) - 1.0).abs() < f32::EPSILON);
     }
 }
