@@ -48,6 +48,9 @@ pub unsafe fn install_postfx(base: usize, size: usize) {
     unsafe { victory_loader::postfx::apply_asked(base, size, vignette, dof) };
 }
 
+#[cfg(windows)]
+pub use modules::xboxbvh::install_structure_memory;
+
 /// What the title's task-queue function calls first
 /// (`victory_loader::queue_hook`): the Cheats tab's call-in on threads with
 /// the game's queues. Must not unwind.

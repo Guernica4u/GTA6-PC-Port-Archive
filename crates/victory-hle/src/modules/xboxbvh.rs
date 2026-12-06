@@ -124,6 +124,97 @@ extern "system" fn validate_rehydrate(_this: *mut c_void, _desc: *const XboxBuil
 /// `XboxBvhBuilder::CpuValidateResultX(...)`.
 extern "system" fn cpu_validate(_this: *mut c_void, _list: This, _desc: *const XboxBuildDesc) {}
 
+// ---------------------------------------------------------------------------
+// The title's structure memory as host buffers (`victory_gpu::rtmem`)
+// ---------------------------------------------------------------------------
+
+/// `xmem_alloc_wc_256_or_break(size) -> address` in game_scarlett_master.exe
+/// 1.0.2.1: a block of ray-tracing structure memory from the write-combined
+/// heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null). Its
+/// callers: the structure arena's block, each top level's block, the cube's
+/// and the quad's. Displaced: `sub rsp, 28h ; mov dl, 1`. (Offsets and bytes
+/// from larp's `crates/larp-game/src/hooks.rs`, GPL-3.0-or-later.)
+const BVH_ALLOC_AT: usize = 0x56A_BF90;
+const BVH_ALLOC_ENTRY: [u8; 6] = [0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01];
+/// `xmem_free_bvh(memory)`: gives structure memory back (to the arena when its
+/// owns entry says it holds it, else to the write-combined heap); every caller
+/// delays it past the GPU's last use. Displaced: `push rsi ; sub rsp, 20h`.
+const BVH_FREE_AT: usize = 0xBF_AFB0;
+const BVH_FREE_ENTRY: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+/// `g_mem_bvh_arena_q`: the structure arena (an allocator object or null).
+const BVH_ARENA_AT: usize = 0x842_0808;
+
+/// The two functions as they were.
+static BVH_ALLOC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BVH_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer's card
+/// address (`victory_gpu::rtmem::block`), or what the function as it was makes.
+extern "system" fn bvh_alloc(size: u64) -> u64 {
+    victory_gpu::rtmem::block(size, |size| {
+        // SAFETY: the function as it was, which takes the size and returns the address.
+        let original: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(BVH_ALLOC.load(std::sync::atomic::Ordering::Acquire)) };
+        original(size)
+    })
+}
+
+/// In place of `xmem_free_bvh(memory)`: the layer ends what it holds at the
+/// address (`victory_gpu::rtmem::freed`), then the function as it was gives the
+/// memory back unless it was a buffer of ours. The function returns nothing
+/// its callers read; 0 stands for it when it does not run.
+extern "system" fn bvh_freed(memory: u64) -> u64 {
+    if !victory_gpu::rtmem::freed(memory) {
+        return 0;
+    }
+    // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
+    let original: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(BVH_FREE.load(std::sync::atomic::Ordering::Acquire)) };
+    original(memory)
+}
+
+/// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at
+/// `base` (both or neither: both entries are compared first), when hardware
+/// ray tracing and its title memory are asked for (`VICTORY_HW_RT=1`,
+/// `VICTORY_HW_RT_MEM` not `0`). Another build is left alone and said so.
+///
+/// # Safety
+/// The image is mapped at `base` (`size` bytes) and no title code runs yet.
+#[cfg(windows)]
+pub unsafe fn install_structure_memory(base: usize, size: usize) {
+    if !victory_gpu::rtmem::requested() {
+        return;
+    }
+    let fits = |at: usize, entry: &[u8]| {
+        // SAFETY: inside the mapped image, checked against its size.
+        at + entry.len() <= size && unsafe { std::slice::from_raw_parts((base + at) as *const u8, entry.len()) } == entry
+    };
+    if !fits(BVH_ALLOC_AT, &BVH_ALLOC_ENTRY) || !fits(BVH_FREE_AT, &BVH_FREE_ENTRY) || BVH_ARENA_AT + 8 > size {
+        tracing::warn!(
+            "host ray tracing: xmem_alloc_wc_256_or_break / xmem_free_bvh are not where this layer knows them (another \
+             build): the title's structure memory stays its own"
+        );
+        return;
+    }
+    let placed = [
+        ("xmem_alloc_wc_256_or_break", BVH_ALLOC_AT, &BVH_ALLOC_ENTRY[..], bvh_alloc as *const () as usize, &BVH_ALLOC),
+        ("xmem_free_bvh", BVH_FREE_AT, &BVH_FREE_ENTRY[..], bvh_freed as *const () as usize, &BVH_FREE),
+    ];
+    for (name, at, entry, hook, original) in placed {
+        // SAFETY: the bytes were compared above, the image is mapped and no title
+        // code runs yet. A detour placed before the other fails runs the function
+        // as it was until `now_hooked`, which then is not called.
+        match unsafe { victory_loader::detour::detour(base + at, entry, &[], hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{at:#x} (host ray tracing)"),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{at:#x} not placed: {e}; the title's structure memory stays its own");
+                return;
+            }
+        }
+    }
+    victory_gpu::rtmem::now_hooked(base + BVH_ARENA_AT);
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xboxbvh",

@@ -112,6 +112,7 @@ pub mod shader_cache;
 /// Hardware ray tracing: host DXR 1.1 structures for lifted ray queries (`VICTORY_HW_RT=1`).
 #[cfg(windows)]
 pub mod hwrt;
+pub mod rtmem;
 #[cfg(windows)]
 mod shader_replace;
 #[cfg(windows)]

@@ -576,6 +576,9 @@ pub fn run(
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+        // With hardware ray tracing (VICTORY_HW_RT=1): the title's structure
+        // memory is host buffers (VICTORY_HW_RT_MEM, on unless 0).
+        unsafe { victory_hle::install_structure_memory(image.base(), size) };
         // The title's hang watchdog left harmless (VICTORY_TITLE_WATCHDOG=0;
         // the title's own unless asked): long stalls such as the frame
         // recorder's no longer end the run.

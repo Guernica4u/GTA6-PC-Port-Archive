@@ -1074,6 +1074,11 @@ struct HostAs {
     /// [`now_ms`] when it was last built, refitted or (BLAS) named by a sampled
     /// TLAS on the card ([`HwRtManager::harvest`]); a TLAS: when it was last built.
     seen_ms: AtomicU64,
+    /// In a block of the title's structure memory that is a host buffer
+    /// (`crate::rtmem`): its buffer is the block's, its address the title's own,
+    /// and it lives until the title frees its range or block, never let go for
+    /// being idle.
+    in_block: bool,
     /// TLAS only: structures let go while this TLAS's last build may still name
     /// them. Kept until its next build is recorded, then held by that list until
     /// it has run (so no trace walks into a freed BLAS).
@@ -1233,14 +1238,16 @@ unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
 
-static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
 // 12: blas_prep_us, 13: tlas_prep_us, 14: bytes let go with evictions,
 // 15: title buffer releases that held something of ours, 16: BLAS let go for
 // being idle, 17: built again from a kept build, 18: samples read, 19: sampled
-// instances naming a structure we did not have
+// instances naming a structure we did not have, 20: structures built in the
+// title's own range of a block (`crate::rtmem`), 21: ranges the host's size
+// did not fit (built in a buffer of ours)
 
 fn create_default_buffer(
     device: &ID3D12Device,
@@ -1505,6 +1512,7 @@ impl HwRtManager {
             geom_keys: Vec::new(),
             num_descs: 0,
             seen_ms: AtomicU64::new(now_ms()),
+            in_block: false,
             graveyard: Mutex::new(Vec::new()),
         }))
     }
@@ -1598,15 +1606,36 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        // SAFETY: live resource.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        // The title's own range of a block of its structure memory, when the
+        // host's size fits it (larp's `placed`): the structure is then named on
+        // the card by the address the title gave it, so a top level's instances
+        // name it as they are. Else a buffer of ours, named through the remap
+        // table as before.
+        let placed = crate::rtmem::range_at(console_va).and_then(|(block, range)| {
+            if need <= range {
+                STATS[20].fetch_add(1, Ordering::Relaxed);
+                Some((block, console_va, range))
+            } else {
+                STATS[21].fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        });
+        let in_block = placed.is_some();
+        let (buffer, gpu_va, alloc_size) = match placed {
+            Some(p) => p,
+            None => {
+                let buffer = create_default_buffer(
+                    &self.device,
+                    alloc_size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                )
+                .ok()?;
+                // SAFETY: live resource.
+                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                (buffer, gpu_va, alloc_size)
+            }
+        };
         let entry = Arc::new(HostAs {
             kind,
             buffer,
@@ -1618,6 +1647,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             seen_ms: AtomicU64::new(now_ms()),
+            in_block,
             graveyard: Mutex::new(Vec::new()),
         });
         let replaced = {
@@ -1890,7 +1920,9 @@ impl HwRtManager {
             if may_evict {
                 let keys: Vec<u64> = map
                     .iter()
-                    .filter(|(_, e)| e.kind == AsKind::Blas && e.seen_ms.load(Ordering::Relaxed) < cutoff)
+                    .filter(|(_, e)| {
+                        e.kind == AsKind::Blas && !e.in_block && e.seen_ms.load(Ordering::Relaxed) < cutoff
+                    })
                     .map(|(&va, _)| va)
                     .collect();
                 gone.extend(keys.iter().filter_map(|va| map.remove(va)));
@@ -3085,7 +3117,10 @@ impl HwRtManager {
                     rebuilt = STATS[17].load(Ordering::Relaxed),
                     samples = STATS[18].load(Ordering::Relaxed),
                     sampled_missing = STATS[19].load(Ordering::Relaxed),
-                    recipes = self.recipes.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                    in_title_range = STATS[20].load(Ordering::Relaxed),
+                    range_too_small = STATS[21].load(Ordering::Relaxed),
+                    title_blocks = ?crate::rtmem::counts(),
+                    recipes =self.recipes.lock().unwrap_or_else(|e| e.into_inner()).len(),
                     instances = inputs.NumDescs,
                     dest_va = format_args!("{:#x}", b.dest_va),
                     "hwrt: built native DXR TLAS"
@@ -3537,6 +3572,47 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 /// Whether the title releasing a buffer lets go of the acceleration structures
 /// and decoded index buffers kept for the memory it covered
 /// (`VICTORY_HW_RT_EVICT=0`: kept, as before 2026-11-30).
+/// A host buffer of `size` bytes in the structures' state, for a block of the
+/// title's structure memory (`crate::rtmem::block`); `None` without host ray
+/// tracing or when none can be made.
+pub(crate) fn structure_block_buffer(size: u64) -> Option<ID3D12Resource> {
+    let mgr = manager()?;
+    let buffer = create_default_buffer(
+        &mgr.device,
+        size.max(256).next_multiple_of(65536),
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    )
+    .inspect_err(|e| tracing::warn!(size, error = %e, "host ray tracing: a block of structure memory not made"))
+    .ok()?;
+    crate::host::name(&buffer, || format!("host ray tracing: structure memory, {size} bytes"));
+    Some(buffer)
+}
+
+/// The title freed the structure memory at `[at, at + len)` (a range its arena
+/// handed out: `len` 1, the structure named `at`; or a whole block,
+/// `crate::rtmem::freed`): every structure named there ends. The title delays
+/// these frees past the card's last use, as on the console, so nothing waits
+/// for a top level's next build here; each buffer is released behind the
+/// submissions in flight (`HostAs`'s drop).
+pub(crate) fn structures_ended(at: u64, len: u64) {
+    let Some(mgr) = manager() else { return };
+    let hi = at.saturating_add(len.max(1));
+    let gone: Vec<Arc<HostAs>> = {
+        let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = map.range(at..hi).map(|(&va, _)| va).collect();
+        keys.iter().filter_map(|va| map.remove(va)).collect()
+    };
+    if gone.iter().any(|e| e.kind == AsKind::Blas) {
+        mgr.as_map_version.fetch_add(1, Ordering::Release);
+    }
+    if !gone.is_empty() {
+        let mut recipes = mgr.recipes.lock().unwrap_or_else(|e| e.into_inner());
+        recipes.retain(|&va, _| !(at..hi).contains(&va));
+    }
+    drop(gone);
+}
+
 fn evict_on_release() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_EVICT").is_none_or(|v| v != "0"))
