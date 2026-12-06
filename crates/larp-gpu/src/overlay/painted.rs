@@ -579,7 +579,7 @@ fn output() -> (u32, u32) {
 static LAST_PAINT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// A painted bar: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
+type Strip = Arc<(u32, u32, Arc<Vec<[u8; 4]>>)>;
 
 /// Starts the painting thread; it ends when the recorder (the sender) goes.
 fn painter() -> Sender<Ask> {
@@ -709,7 +709,7 @@ fn paint_loop(from: Receiver<Ask>) {
                     medium::paint(&s, &extra, s.height)
                 };
                 shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-                let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
+                let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
                 LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_some() && super::perf::size() == size {
@@ -840,11 +840,11 @@ fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Stri
         };
         strength * (0.5 + 0.5 * smoothstep(0.0, 0.6, edge))
     });
-    let straight = straight(&canvas.px);
+    let mut straight = straight(&canvas.px);
     let split = (w * top_h) as usize;
-    let top = Arc::new((w, top_h, straight[..split].to_vec()));
     let bottom_h = canvas.h - top_h;
-    let bottom = Arc::new((w, bottom_h, straight[split..].to_vec()));
+    let bottom = Arc::new((w, bottom_h, Arc::new(straight.split_off(split))));
+    let top = Arc::new((w, top_h, Arc::new(straight)));
     // (A bar of no height is a bar not shown: the last one painted must not stay.)
     // (The same for the top bar with none of its columns shown.)
     let columns = [
