@@ -38,6 +38,11 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[cfg(feature = "diagnostics")]
+mod waitinfo;
+#[cfg(feature = "diagnostics")]
+pub(crate) use waitinfo::report as waits_report;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -64,6 +69,10 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// What its creation, asks and makings showed, for the lines of its waits
+    /// (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    seen: waitinfo::Seen,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -87,6 +96,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            #[cfg(feature = "diagnostics")]
+            seen: Default::default(),
         }
     }
 
@@ -106,6 +117,8 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            #[cfg(feature = "diagnostics")]
+            seen: Default::default(),
         }
     }
 
@@ -156,6 +169,12 @@ impl Pending {
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
+        #[cfg(feature = "diagnostics")]
+        let making = {
+            self.seen.begin_making();
+            super::blobs::take_tried();
+            Instant::now()
+        };
         let compute = self.computes();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
@@ -170,6 +189,9 @@ impl Pending {
             }
             made = host();
         }
+        #[cfg(feature = "diagnostics")]
+        self.seen
+            .note_made(super::blobs::take_tried(), making.elapsed());
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -489,6 +511,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        #[cfg(feature = "diagnostics")]
+        p.seen.note_asked(waitinfo::Asked::of(p));
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -686,6 +710,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let makers = waitinfo::Load::now();
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -710,6 +736,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     if long_in_play(waited, holding_input()) {
+        // Every such wait, with what settles why it was long, and the sum for
+        // the report (diagnostics builds; the info line below is as in release).
+        #[cfg(feature = "diagnostics")]
+        waitinfo::waited(p, makers, started, waited, here);
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1072,6 +1102,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    #[cfg(feature = "diagnostics")]
+    p.seen.note_created(Instant::now());
     queue(&p);
     p
 }
