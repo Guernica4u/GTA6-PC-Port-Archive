@@ -2539,7 +2539,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(slot), None, self.sampler, true) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2566,7 +2566,9 @@ impl HostHeap {
             self.unmake(index);
             return;
         };
-        if let Some(kept) = make_descriptor(&view, self.at(index), self.twin(index), true) {
+        if let Some(kept) =
+            make_descriptor(&view, self.at(index), self.twin(index), self.sampler, true)
+        {
             self.put(index);
             self.twin_made(index, twinned(&view));
             self.keep(index, kept);
@@ -2598,7 +2600,9 @@ impl HostHeap {
                 self.unmake(slot);
                 continue;
             };
-            if let Some(kept) = make_descriptor(&view, self.at(slot), self.twin(slot), true) {
+            if let Some(kept) =
+                make_descriptor(&view, self.at(slot), self.twin(slot), self.sampler, true)
+            {
                 self.put(slot);
                 self.twin_made(slot, twinned(&view));
                 self.keep(slot, kept);
@@ -2826,7 +2830,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, self.sampler, true) {
                 #[cfg(feature = "diagnostics")]
                 note_before(
                     f.index,
@@ -3307,7 +3311,7 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        let Some(kept) = make_descriptor(&old, self.at(to), None, true) else {
+        let Some(kept) = make_descriptor(&old, self.at(to), None, self.sampler, true) else {
             return false;
         };
         self.put(to);
@@ -3688,7 +3692,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_descriptor(&view, self.at(index), self.twin(index), true)
+                make_descriptor(&view, self.at(index), self.twin(index), self.sampler, true)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4849,8 +4853,18 @@ fn make_descriptor(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sampler_heap: bool,
     shared: bool,
 ) -> Option<Kept> {
+    if !sampler_heap && matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if seen <= 16 || seen.is_power_of_two() {
+            tracing::warn!(seen, "skipping a sampler record left in a resource view heap");
+        }
+        // The caller's null-view or invalidation path handles this slot.
+        return None;
+    }
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5003,7 +5017,7 @@ fn make_descriptor(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_descriptor(&view, at, None, shared);
+                return make_descriptor(&view, at, None, sampler_heap, shared);
             }
             const BUFFER: u32 = 1;
             let memory = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -5723,6 +5737,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn resource_view_heap_nulls_stale_sampler_records() {
+        let host = host().expect("a D3D12 adapter");
+        let heap = HostHeap::new(false, 4).expect("a resource view heap");
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let descriptor_bytes = |index| {
+            let mut bytes = [0u8; 32];
+            assert!(crate::host::read_into(heap.cpu(index).ptr as *const u8, &mut bytes));
+            bytes
+        };
+
+        heap.raw_at(1, &buffer, 0, 1024);
+        let neighbor = descriptor_bytes(1);
+        heap.make_null(2);
+        let null = descriptor_bytes(2);
+        assert_ne!(neighbor, null);
+
+        let mut words = [0u32; 8];
+        let handle = words.as_mut_ptr() as u64;
+        for sampler in [View::Sampler([0; 13]), View::ConsoleSampler([0; 27])] {
+            heap.raw_at(0, &buffer, 0, 1024);
+            assert_ne!(descriptor_bytes(0), null);
+            crate::descriptor::record(handle, sampler.clone());
+            assert_eq!(heap.mirror(0, handle, true), Some(sampler));
+            assert_eq!(descriptor_bytes(0), null);
+            assert_eq!(descriptor_bytes(1), neighbor);
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
