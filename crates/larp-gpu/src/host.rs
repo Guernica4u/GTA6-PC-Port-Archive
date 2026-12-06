@@ -4863,10 +4863,12 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
     if s1 & 1 != 0 {
         return false;
     }
-    let min = IN_AIR_MIN.load(Ordering::Relaxed);
-    let max = IN_AIR_MAX.load(Ordering::Relaxed);
+    let min = IN_AIR_MIN.load(Ordering::Acquire);
+    let max = IN_AIR_MAX.load(Ordering::Acquire);
+    // Pairs with `fence(Release)` after the writer's odd `IN_AIR_SEQ` store so
+    // the bounds loads cannot sink past the sequence re-check on weak models.
     std::sync::atomic::fence(Ordering::Acquire);
-    if IN_AIR_SEQ.load(Ordering::Relaxed) != s1 {
+    if IN_AIR_SEQ.load(Ordering::Acquire) != s1 {
         return false;
     }
     min >= max || to <= min || from >= max
@@ -4890,7 +4892,8 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
         }
     }
     let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
-    IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
     now.0.clear();
     now.0.extend_from_slice(written);
     now.1.clear();
