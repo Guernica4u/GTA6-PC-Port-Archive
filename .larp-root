@@ -1,5 +1,7 @@
-This marker file identifies the root of the larp source tree.
+This marker identifies the root of a larp source checkout. It is treated as a
+source-tree marker only when the workspace Cargo.toml is also present.
 
 Tools refuse to write game-derived output (caches, converted assets, prepared
-images, logs containing game data) anywhere below a directory that contains
-this file.
+images, logs containing game data) anywhere below a directory containing both
+this file and the workspace manifest. Packaged runtime folders may include
+this marker without being source checkouts.

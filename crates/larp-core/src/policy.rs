@@ -16,6 +16,13 @@ fn compiled_workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
+/// A marker alone is not enough: release packages can carry the marker while
+/// containing no source checkout. A source tree also has the workspace
+/// manifest; this keeps the release's adjacent cache/data directories usable.
+fn is_source_tree(root: &Path) -> bool {
+    root.join(ROOT_MARKER).is_file() && root.join("Cargo.toml").is_file()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
@@ -34,13 +41,14 @@ pub enum PolicyError {
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains the [`ROOT_MARKER`] file (catches
-///    other clones/copies of the repository).
+/// 2. none of its ancestors contains both the source marker and workspace
+///    manifest (catches other clones/copies of the repository without
+///    mistaking a packaged release folder for a source checkout).
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
+        && is_source_tree(&root)
         && resolved.starts_with(&root)
     {
         return Err(PolicyError::InsideRepo {
@@ -50,7 +58,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if is_source_tree(ancestor) {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -114,4 +122,43 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-policy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch directory");
+        dir
+    }
+
+    #[test]
+    fn a_release_folder_with_only_the_marker_is_not_a_source_tree() {
+        let root = scratch("release");
+        std::fs::write(root.join(ROOT_MARKER), b"").expect("the release marker");
+        let cache = root.join("cache").join("images");
+        assert!(ensure_outside_repo(&cache).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copied_source_tree_with_marker_and_manifest_is_refused() {
+        let root = scratch("source");
+        std::fs::write(root.join(ROOT_MARKER), b"").expect("the source marker");
+        std::fs::write(root.join("Cargo.toml"), b"[workspace]")
+            .expect("the workspace manifest");
+        let cache = root.join("cache").join("images");
+        assert!(ensure_outside_repo(&cache).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_inside_the_compiled_source_tree_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache-never-made");
+        assert!(ensure_outside_repo(&inside).is_err());
+        assert!(!inside.exists());
+    }
 }
