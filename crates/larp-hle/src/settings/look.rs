@@ -86,7 +86,40 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+            (
+                "look.section.panel_medium",
+                &[
+                    "+panel_picture",
+                    "+panel_hardware",
+                    "+panel_system",
+                    "+panel_pools",
+                    "+panel_mini_graphs",
+                    "+panel_pipelines",
+                    "+panel_submit",
+                    "+panel_cost",
+                ],
+            ),
+            (
+                "look.section.panel_large",
+                &[
+                    "+panel_large_fps",
+                    "+panel_large_time",
+                    "+panel_large_info",
+                    "+panel_large_picture",
+                    "+panel_large_gpu",
+                    "+panel_large_cpu",
+                    "+panel_large_response",
+                ],
+            ),
+            ("look.section.panel_graphs", &["+panel_fps_graph", "+panel_frame_graph"]),
+        ],
     ),
     (
         "look.tab.memory",
@@ -643,7 +676,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let mut notes = if o.key == "display_mode" || o.key.starts_with("panel_") { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }

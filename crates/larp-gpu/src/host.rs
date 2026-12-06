@@ -12822,6 +12822,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::times(cpu, gpu, copy_ms, back_ms);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -13595,6 +13596,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// The host GPU adapter's name and its own memory in bytes (the large
+    /// performance panel).
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        let d = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())?;
+        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        Some((String::from_utf16_lossy(&d.Description[..end]), d.DedicatedVideoMemory as u64))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

@@ -145,6 +145,11 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Whether the driver has Reflex on now (the performance panel).
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
