@@ -39,8 +39,9 @@ use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
+use super::{controls, i18n};
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES,
+    CAPS, CONTROLS_MODES, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES,
     extra, logical_cpus, thread_counts, threads_for,
 };
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -160,6 +161,7 @@ enum SettingsSub {
     Upscaling,
     Engine,
     Game,
+    Controls,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +180,7 @@ enum What {
     TabSettings,
     TabProfiles,
     GpuSelect,
+    Language,
     Minimize,
     Close,
     // Play (Hero Hub) telemetry strip & command bar
@@ -195,6 +198,7 @@ enum What {
     SubUpscaling,
     SubEngine,
     SubGame,
+    SubControls,
     // Settings -> Display & Output
     Resolution,
     Ultrawide,
@@ -233,7 +237,17 @@ enum What {
     Warm,
     WarmAll,
     ClearCaches,
+    // Settings -> Keyboard & Mouse
+    ControlsMode,
+    MouseSens,
+    InvertY,
+    WheelInvert,
+    AutoCenter,
+    KeyboardDriving,
+    ResetKeys,
     // Profiles tab
+    SavesFolder,
+    SavesDefault,
     ProfileNew,
     ProfileDuplicate,
     ProfileRename,
@@ -337,7 +351,42 @@ const fn button(
     }
 }
 
-const WIDGETS: [Widget; 57] = [
+const fn ctl_row(what: What, kind: Kind, label: &'static str, x: i32, y: i32, help: &'static str) -> Widget {
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Controls),
+        kind,
+        label,
+        help,
+        at: [x, y, 416, 44],
+    }
+}
+
+/// The key bindings grid of Settings â†’ Keyboard & Mouse: 3 columns of 8.
+const KEYS_TOP: i32 = 288;
+const KEYS_ROW_H: i32 = 32;
+const KEYS_COL_W: i32 = 285;
+
+/// The cell of `controls::ACTIONS[i]`: its whole row, and the key box in it.
+fn key_cell(i: usize) -> ([i32; 4], [i32; 4]) {
+    let (col, row) = ((i / 8) as i32, (i % 8) as i32);
+    let row_rect = [260 + col * KEYS_COL_W, KEYS_TOP + row * KEYS_ROW_H, KEYS_COL_W - 14, KEYS_ROW_H - 4];
+    let key = [row_rect[0] + row_rect[2] - 112, row_rect[1], 112, row_rect[3]];
+    (row_rect, key)
+}
+
+/// The action whose key box is at `(x, y)` on the Keyboard & Mouse page.
+fn key_cell_at(s: &State, x: i32, y: i32) -> Option<usize> {
+    if s.tab != Tab::Settings || s.settings_sub != SettingsSub::Controls {
+        return None;
+    }
+    (0..controls::ACTIONS.len()).find(|&i| {
+        let (_, k) = key_cell(i);
+        (k[0]..k[0] + k[2]).contains(&x) && (k[1]..k[1] + k[3]).contains(&y)
+    })
+}
+
+const WIDGETS: [Widget; 68] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget {
         what: What::TabPlay,
@@ -369,7 +418,15 @@ const WIDGETS: [Widget; 57] = [
         kind: Kind::GpuPill,
         label: "GPU",
         help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.",
-        at: [794, 0, 270, 46],
+        at: [794, 0, 216, 46],
+    },
+    Widget {
+        what: What::Language,
+        scope: Scope::Global,
+        kind: Kind::WinBtn,
+        label: "\u{4e2d}\u{6587}",
+        help: "Switch the launcher between English and Chinese.",
+        at: [1010, 0, 54, 46],
     },
     Widget {
         what: What::Minimize,
@@ -484,6 +541,63 @@ const WIDGETS: [Widget; 57] = [
         help: "Game executable location, startup options, shader translation, and pipeline warming.",
         at: [0, 206, 226, 40],
     },
+    Widget {
+        what: What::SubControls,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Keyboard & Mouse",
+        help: "Mouse sensitivity, inverted look, vehicle camera and key bindings.",
+        at: [0, 246, 226, 40],
+    },
+    // --- Settings -> Keyboard & Mouse (two columns of rows, then the key grid) ---
+    ctl_row(
+        What::ControlsMode,
+        Kind::Dropdown,
+        "Controls",
+        260,
+        106,
+        "Auto: a controller when one is in use, else mouse and keyboard. Mouse & keyboard keeps the bindings on even with a pad. Controller turns mouse and keyboard off.",
+    ),
+    ctl_row(
+        What::MouseSens,
+        Kind::Dropdown,
+        "Mouse sensitivity",
+        700,
+        106,
+        "How far the camera turns for a mouse movement. Also changeable in game (F10 â†’ Controls, or [ and ]).",
+    ),
+    ctl_row(What::InvertY, Kind::Switch, "Invert mouse Y", 260, 156, "Moving the mouse up looks down."),
+    ctl_row(
+        What::WheelInvert,
+        Kind::Switch,
+        "Invert scroll wheel",
+        700,
+        156,
+        "Reverses the scroll wheel's weapon and D-pad cycling.",
+    ),
+    ctl_row(
+        What::AutoCenter,
+        Kind::Switch,
+        "Vehicle camera auto-center",
+        260,
+        206,
+        "The camera swings back behind a vehicle after you stop turning it. Off keeps it where you left it.",
+    ),
+    ctl_row(
+        What::KeyboardDriving,
+        Kind::Switch,
+        "Keyboard driving",
+        700,
+        206,
+        "At the wheel: forward and back keys are gas and brake, Shift and Ctrl lean, right and left mouse buttons are LB and RB.",
+    ),
+    button(
+        What::ResetKeys,
+        Scope::Settings(SettingsSub::Controls),
+        "RESET KEYS",
+        [976, 254, 140, 28],
+        "Puts every key binding back to its default. Mouse settings stay.",
+    ),
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(
         What::Resolution,
@@ -540,14 +654,14 @@ const WIDGETS: [Widget; 57] = [
         Kind::Dropdown,
         "Upscaler engine",
         212,
-        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1).",
+        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 (sharper, heavier on RX 7000), or AMD FSR 3.1 (lighter).",
     ),
     upsc_row(
         What::Framegen,
         Kind::Switch,
         "Frame generation",
         158,
-        "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler.",
+        "Generated frames between real frames: NVIDIA DLSS FG + Reflex, or AMD FSR FG (2x; FSR 3.1 on RX 7000). Requires a PC upscaler.",
     ),
     upsc_row(
         What::FramegenVersion,
@@ -739,6 +853,20 @@ const WIDGETS: [Widget; 57] = [
     ),
     // --- Profiles tab ---
     button(
+        What::SavesFolder,
+        Scope::Tab(Tab::Profiles),
+        "SAVES FOLDER",
+        [636, 68, 140, 34],
+        "Where saves, save profiles, their backups and the game's settings are kept. Pick a folder to move them; the current ones can be copied there.",
+    ),
+    button(
+        What::SavesDefault,
+        Scope::Tab(Tab::Profiles),
+        "DEFAULT FOLDER",
+        [784, 68, 144, 34],
+        "Goes back to the default folder (%LOCALAPPDATA%\\revictory\\data). Nothing is deleted.",
+    ),
+    button(
         What::ProfileNew,
         Scope::Tab(Tab::Profiles),
         "+ NEW PROFILE",
@@ -870,6 +998,10 @@ struct State {
     pagefile: PagefileInfo,
     title_data_dir: Option<PathBuf>,
     profiles: Vec<ProfileInfo>,
+    /// The key binding (`controls::ACTIONS` index) waiting for a key press.
+    capturing: Option<usize>,
+    /// The key binding box under the pointer.
+    hot_key: Option<usize>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -923,10 +1055,10 @@ fn on_larp(what: What) -> bool {
 }
 
 fn widget_visible(w: &Widget, s: &State) -> bool {
-    // (DLSS or FSR, and whose frame generation: a choice on NVIDIA cards only;
-    // elsewhere larp runs FSR, 4 where the card has it.)
+    // (Whose frame generation: a choice on NVIDIA cards only; elsewhere it is
+    // FSR's, the version the card offers. The FSR version is a choice on every card.)
     if !on_larp(w.what)
-        || (matches!(w.what, What::FsrVersion | What::FramegenVersion) && !s.choices.nvidia)
+        || (w.what == What::FramegenVersion && !s.choices.nvidia)
     {
         return false;
     }
@@ -988,6 +1120,11 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
 fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<String>, usize) {
     let fixed = |names: &[&str], at: usize| (names.iter().map(|n| (*n).to_owned()).collect(), at);
     match what {
+        What::ControlsMode => fixed(&CONTROLS_MODES.map(|(_, name)| name), c.controls_mode.min(CONTROLS_MODES.len() - 1)),
+        What::MouseSens => {
+            let at = controls::SENSITIVITIES.iter().position(|v| *v == c.mouse.sensitivity).unwrap_or(3);
+            (controls::SENSITIVITIES.iter().map(|v| format!("{v}x")).collect(), at)
+        }
         What::Fsr => {
             let out = c.effective_output();
             if out == (3840, 2160) {
@@ -1139,6 +1276,12 @@ fn choose(what: What, at: usize, c: &mut Choices) {
 
 fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileInfo]) {
     match what {
+        What::ControlsMode => c.controls_mode = at.min(CONTROLS_MODES.len() - 1),
+        What::MouseSens => {
+            if let Some(v) = controls::SENSITIVITIES.get(at) {
+                c.mouse.sensitivity = (*v).to_owned();
+            }
+        }
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => match at {
             0 => {
@@ -1229,6 +1372,10 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::GpuOpt => &mut c.gpu_opt,
         What::Prepare => &mut c.prepare,
         What::SkipIntro => &mut c.skip_intro,
+        What::InvertY => &mut c.mouse.invert_y,
+        What::WheelInvert => &mut c.mouse.wheel_invert,
+        What::AutoCenter => &mut c.mouse.auto_center,
+        What::KeyboardDriving => &mut c.mouse.keyboard_driving,
         _ => return None,
     })
 }
@@ -1579,7 +1726,7 @@ impl Canvas {
             right: x + w,
             bottom: y + h,
         };
-        let mut line = wide(text);
+        let mut line = wide(i18n::tr(text));
         line.pop();
         // SAFETY: a font of ours, restored and deleted; `line` has `line.len()` UTF-16 units.
         unsafe {
@@ -1631,6 +1778,7 @@ fn sub_of(what: What) -> Option<SettingsSub> {
         What::SubUpscaling => Some(SettingsSub::Upscaling),
         What::SubEngine => Some(SettingsSub::Engine),
         What::SubGame => Some(SettingsSub::Game),
+        What::SubControls => Some(SettingsSub::Controls),
         _ => None,
     }
 }
@@ -1675,7 +1823,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
         let pill_idx = WIDGETS.iter().position(|w| w.what == What::GpuSelect);
         let hot = pill_idx.is_some() && s.hot == pill_idx;
         let multi = s.gpus.len() > 1;
-        let cell = [794, 0, 270, TOP_H];
+        let cell = [794, 0, 216, TOP_H];
         if hot && multi {
             c.fill_rect_argb(cell, 0xff14171f);
         }
@@ -1756,10 +1904,12 @@ fn draw_top_bar(c: &Canvas, s: &State) {
                     };
                     c.fill_rect_argb(w.at, bg);
                 }
+                // The language button names the other language.
+                let label = if w.what == What::Language && i18n::chinese() { "EN" } else { w.label };
                 c.text(
-                    w.label,
+                    label,
                     w.at,
-                    13,
+                    if w.what == What::Language { 11 } else { 13 },
                     600,
                     if hot { 0xffffff } else { DIM },
                     LINE | DT_CENTER,
@@ -2219,8 +2369,8 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             let fg = if s.choices.framegen {
                 match s.choices.dlss_fg {
                     2..=4 if s.choices.nvidia => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
-                    _ if s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
-                    _ => " \u{00b7} Frame Gen".into(),
+                    _ if s.choices.nvidia && s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
+                    _ => " \u{00b7} FSR FG 2x".into(),
                 }
             } else {
                 String::new()
@@ -2451,7 +2601,7 @@ fn draw_row_switch(c: &Canvas, w: &Widget, set: bool, on: bool, hot: bool) {
         );
     }
 
-    // Sharp rectangular `OFF | ON` segmented toggle (`96 Ã— 26`, 2px corner radius).
+    // Sharp rectangular `OFF | ON` segmented toggle (`96 Ãƒâ€” 26`, 2px corner radius).
     let seg_w = 96;
     let seg_h = 26;
     let seg = [x + wide - seg_w, y + (h - seg_h) / 2, seg_w, seg_h];
@@ -3239,6 +3389,49 @@ fn draw_settings(c: &Canvas, s: &State) {
                 );
             }
         }
+        SettingsSub::Controls => {
+            c.text("KEYBOARD & MOUSE", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text(
+                "Saved to controls.ini; the game's F10 Controls page edits the same file",
+                [560, 62, 556, 22],
+                11,
+                400,
+                DIM,
+                LINE | DT_RIGHT,
+            );
+            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+            c.line_argb(260, 248, 1116, 248, 1.0, HAIRLINE_ARGB);
+            c.text("KEY BINDINGS", [260, 254, 200, 28], 12, 700, ACCENT, LINE);
+            c.text(
+                "Click a key, then press the new one (Esc cancels). Left and right mouse buttons always shoot and aim.",
+                [420, 254, 548, 28],
+                10,
+                400,
+                DIM,
+                LINE,
+            );
+            for (i, (_, label, _)) in controls::ACTIONS.iter().enumerate() {
+                let (row, key) = key_cell(i);
+                c.text(label, [row[0], row[1], row[2] - key[2] - 8, row[3]], 12, 400, SUBTEXT, LINE);
+                let waiting = s.capturing == Some(i);
+                let hot = s.hot_key == Some(i);
+                c.slate_panel(
+                    key,
+                    if waiting { 0xff00_0000 | ACCENT } else if hot { PANEL_HOVER_ARGB } else { INPUT_BG_ARGB },
+                    if waiting || hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB },
+                );
+                let name = s.choices.mouse.keys.get(i).map(String::as_str).unwrap_or("");
+                let shown = if waiting { "PRESS A KEY...".to_owned() } else { controls::shown(name) };
+                c.text(
+                    &shown,
+                    key,
+                    if waiting { 10 } else { 12 },
+                    700,
+                    if waiting { INK_DARK } else { INK },
+                    LINE | DT_CENTER,
+                );
+            }
+        }
     }
 
     // Determine active widget for contextual help in the left rail.
@@ -3271,6 +3464,7 @@ fn draw_settings(c: &Canvas, s: &State) {
                     What::SubUpscaling => "7",
                     What::SubEngine => "9",
                     What::SubGame => "8",
+                    What::SubControls => "30",
                     _ => "",
                 };
                 if selected {
@@ -3365,7 +3559,7 @@ fn draw_profiles(c: &Canvas, s: &State) {
     c.text("SAVE PROFILES", [76, 66, 360, 22], 13, 700, ACCENT, LINE);
     c.text(
         "Isolated save folders for separate runs or testing \u{00b7} also switchable in-game via Account Picker (Y)",
-        [76, 90, 780, 18],
+        [76, 90, 550, 18],
         12,
         400,
         DIM,
@@ -3515,14 +3709,10 @@ fn draw_profiles(c: &Canvas, s: &State) {
             INK,
             LINE,
         );
-        let storage = if p.is_default {
-            "Legacy saves/ folder (protected)"
-        } else {
-            "Isolated save-profiles/ folder"
-        };
+        // Where its saves are (the saves folder chosen above, or the default).
         c.text(
-            storage,
-            [bar[0] + 18, bar[1] + 33, 420, 16],
+            &p.saves_dir.display().to_string(),
+            [bar[0] + 18, bar[1] + 33, 462, 16],
             11,
             400,
             DIM,
@@ -3904,6 +4094,88 @@ fn browse(window: HWND) {
         refresh_cache(window);
         again(window);
     }
+}
+
+/// Profiles → SAVES FOLDER: a folder picker, then [`set_saves_folder`].
+fn pick_saves_folder(window: HWND) {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+    use windows_sys::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+    };
+    let title = wide(i18n::tr("Choose the folder for saves, save profiles and the game's settings."));
+    let mut name = vec![0u16; 260];
+    let info = BROWSEINFOW {
+        hwndOwner: window,
+        pszDisplayName: name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    // SAFETY: COM for the dialog on this (the window's) thread; a filled
+    // description whose buffers outlive the call; the returned list freed.
+    let picked = unsafe {
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let list = SHBrowseForFolderW(&info);
+        if list.is_null() {
+            return;
+        }
+        let mut path = vec![0u16; 1024];
+        let ok = SHGetPathFromIDListW(list, path.as_mut_ptr()) != 0;
+        CoTaskMemFree(list as *const c_void);
+        if !ok {
+            return;
+        }
+        let n = path.iter().position(|&c| c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&path[..n])
+    };
+    set_saves_folder(window, picked);
+}
+
+/// Keeps `dir` as the data folder (`""`: the default). When the folder it
+/// leaves has saves and the new one has none, offers to copy them over
+/// (nothing is deleted).
+fn set_saves_folder(window: HWND, dir: String) {
+    let Result::Ok(old) = super::data_dir() else { return };
+    let new = if dir.trim().is_empty() {
+        match super::default_data_dir() {
+            Result::Ok(d) => d,
+            Err(_) => return,
+        }
+    } else {
+        PathBuf::from(dir.trim())
+    };
+    if old == new {
+        return;
+    }
+    let has = |p: &Path| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
+    if has(&old) && !has(&new) {
+        let prompt = format!(
+            "{}\n\n{}\n→ {}",
+            i18n::tr("Copy your current saves, save profiles and settings to the new folder?"),
+            old.display(),
+            new.display()
+        );
+        // SAFETY: a Yes/No box over our window.
+        let answer = unsafe {
+            MessageBoxW(window, wide(&prompt).as_ptr(), wide(i18n::tr("Saves folder")).as_ptr(), MB_YESNO | MB_ICONQUESTION)
+        };
+        if answer == IDYES
+            && let Err(e) = profiles::copy_dir_recursive(&old, &new)
+        {
+            say(window, &format!("{}: {e}", i18n::tr("Could not copy the saves")));
+            return;
+        }
+    }
+    let c = with(|s| {
+        s.choices.data_dir = dir.trim().to_owned();
+        s.status = format!("{} {}", i18n::tr("Saves folder:"), new.display());
+        s.choices.clone()
+    });
+    if let Some(c) = c {
+        let _ = keep(&c);
+    }
+    refresh_profiles(window);
+    again(window);
 }
 
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `s`.
@@ -4534,6 +4806,38 @@ fn act(window: HWND, what: What) {
             open_profile_folder(window);
             return;
         }
+        What::Language => {
+            let c = with(|s| {
+                s.choices.chinese = !s.choices.chinese;
+                i18n::set_chinese(s.choices.chinese);
+                s.choices.clone()
+            });
+            if let Some(c) = c {
+                let _ = keep(&c);
+            }
+            again(window);
+            return;
+        }
+        What::ResetKeys => {
+            with(|s| {
+                s.choices.mouse.keys = controls::Controls::default().keys;
+                s.capturing = None;
+                s.status = "Key bindings reset to their defaults.".to_owned();
+            });
+            if let Some(c) = with(|s| s.choices.clone()) {
+                let _ = keep(&c);
+            }
+            again(window);
+            return;
+        }
+        What::SavesFolder => {
+            pick_saves_folder(window);
+            return;
+        }
+        What::SavesDefault => {
+            set_saves_folder(window, String::new());
+            return;
+        }
         What::AdvancedToggle => {
             with(|s| s.advanced_engine = !s.advanced_engine);
             again(window);
@@ -4687,7 +4991,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 let prof_hot = profile_row_at(s, x, y);
                 let prev_prof = std::mem::replace(&mut s.hot_profile_row, prof_hot);
-                prev != now || prev_prof != prof_hot
+                let key_hot = key_cell_at(s, x, y);
+                let prev_key = std::mem::replace(&mut s.hot_key, key_hot);
+                prev != now || prev_prof != prof_hot || prev_key != key_hot
             })
             .unwrap_or(false);
             if changed {
@@ -4776,6 +5082,28 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         again(window);
                         return 0;
                     }
+                }
+            }
+
+            // A key binding box: wait for the key to bind (a second click on it
+            // cancels; a click elsewhere cancels too).
+            let key_hit = with(|s| {
+                let at = key_cell_at(s, x, y);
+                let was = s.capturing.take();
+                if let Some(i) = at
+                    && !back
+                    && was != Some(i)
+                {
+                    s.capturing = Some(i);
+                }
+                (at.is_some(), was.is_some())
+            });
+            if let Some((hit, was)) = key_hit
+                && (hit || was)
+            {
+                again(window);
+                if hit {
+                    return 0;
                 }
             }
 
@@ -4884,6 +5212,44 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 refresh_profiles(window);
             }
             0
+        }
+        // A key binding waiting for its key: the key pressed (Esc cancels), or
+        // the middle and side mouse buttons.
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            if with(|s| s.capturing.is_some()).unwrap_or(false) =>
+        {
+            let vk = match message {
+                WM_MBUTTONDOWN => 0x04,
+                WM_XBUTTONDOWN => {
+                    if (w >> 16) & 0xffff == 1 {
+                        0x05
+                    } else {
+                        0x06
+                    }
+                }
+                _ => w as u32,
+            };
+            let changed = with(|s| {
+                let i = s.capturing.take()?;
+                if vk == u32::from(VK_ESCAPE) {
+                    return None;
+                }
+                let name = controls::vk_name(vk)?;
+                // A key bound elsewhere moves here (no two actions share one).
+                for (j, k) in s.choices.mouse.keys.iter_mut().enumerate() {
+                    if j != i && *k == name {
+                        *k = "NONE".to_owned();
+                    }
+                }
+                s.choices.mouse.keys[i] = name;
+                Some(s.choices.clone())
+            })
+            .flatten();
+            if let Some(c) = changed {
+                let _ = keep(&c);
+            }
+            again(window);
+            if message == WM_XBUTTONDOWN { 1 } else { 0 }
         }
         WM_KEYDOWN if w == usize::from(VK_RETURN) => {
             if !BUSY.load(Ordering::Acquire) {
@@ -5148,6 +5514,8 @@ pub(super) fn run() -> Result<()> {
         pagefile: pf,
         title_data_dir,
         profiles,
+        capturing: None,
+        hot_key: None,
     });
     let class = wide(super::LAUNCHER_CLASS);
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
@@ -5232,6 +5600,8 @@ impl State {
             pagefile: self.pagefile.clone(),
             title_data_dir: self.title_data_dir.clone(),
             profiles: self.profiles.clone(),
+            capturing: None,
+            hot_key: None,
         }
     }
 }
@@ -5281,6 +5651,8 @@ mod tests {
             pagefile: low_pf,
             title_data_dir: None,
             profiles: Vec::new(),
+            capturing: None,
+            hot_key: None,
         }
     }
 
@@ -5535,6 +5907,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5557,6 +5931,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5579,6 +5955,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5601,6 +5979,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5623,6 +6003,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5645,6 +6027,8 @@ mod tests {
                     pagefile: pf_ok.clone(),
                     title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
                     profiles: sample_profiles.clone(),
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
             (
@@ -5675,6 +6059,8 @@ mod tests {
                     pagefile: pf_ok,
                     title_data_dir: None,
                     profiles: sample_profiles,
+                    capturing: None,
+                    hot_key: None,
                 },
             ),
         ];

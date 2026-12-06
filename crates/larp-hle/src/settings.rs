@@ -496,6 +496,23 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    // ReVictory: with LARP_ENV_START_ONLY=1 (the launcher sets it), the variables of
+    // the picture options (frame-rate cap, upscaler and its mode, frame generation
+    // and its generator) only start the run: each is taken as the option's choice,
+    // not fixed, so the F1 drawer and F10 can still change it while playing.
+    if std::env::var("LARP_ENV_START_ONLY").as_deref() == Ok("1") {
+        for o in &mut opts {
+            if !matches!(o.def.key, "frame_rate" | "upscaler" | "upscaler_mode" | "frame_generation" | "frame_generator") {
+                continue;
+            }
+            if let Some((_, v)) = &o.env
+                && let Some(i) = o.def.choices.iter().position(|c| (c.value - v).abs() < 5e-3)
+            {
+                o.wanted = Some(i);
+                o.env = None;
+            }
+        }
+    }
     for o in &mut opts {
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {

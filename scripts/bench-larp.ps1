@@ -81,7 +81,8 @@ while (-not $p.HasExited -and ((Get-Date) - $began).TotalSeconds -lt $WorldTimeo
 }
 if (-not $world) {
     Stop-Run
-    throw "[$Label] no world within $WorldTimeout s (exited: $($p.HasExited)); see $log"
+    $code = if ($p.HasExited) { ' with code {0} (0x{0:X8})' -f $p.ExitCode } else { '' }
+    throw "[$Label] no world within $WorldTimeout s (exited: $($p.HasExited)$code); see $log"
 }
 $worldAfter = [int]((Get-Date) - $began).TotalSeconds
 Write-Host "[$Label] world after $worldAfter s; settling $Settle s, measuring $Measure s"

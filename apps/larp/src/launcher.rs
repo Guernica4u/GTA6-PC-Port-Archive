@@ -7,6 +7,8 @@
 
 mod agility;
 mod choices;
+mod controls;
+mod i18n;
 mod pagefile;
 mod profile_dialog;
 mod window;
@@ -191,12 +193,24 @@ fn larp() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| here().join("ReVictory-RDNA3.exe"))
 }
 
-/// Where larp keeps the title's data (saves, its `settings.ini`): ReVictory's
-/// data folder, so ReVictory's saves carry over.
+/// Where larp keeps the title's data (saves, its `settings.ini`): the folder
+/// chosen in the launcher (Profiles → Saves folder, its `data_dir` line), else
+/// ReVictory's data folder, so ReVictory's saves carry over. `LARP_DATA_DIR`
+/// set outside wins over both.
 fn data_dir() -> Result<PathBuf> {
-    Ok(std::env::var_os("LARP_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map_or(home()?.join("data"), PathBuf::from))
+    if let Some(v) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(v));
+    }
+    let chosen = choices::lines(&read("launcher.txt")).get("data_dir").map(|v| v.trim().to_owned());
+    Ok(match chosen.filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => default_data_dir()?,
+    })
+}
+
+/// The data folder when none is chosen.
+fn default_data_dir() -> Result<PathBuf> {
+    Ok(home()?.join("data"))
 }
 
 /// Environment for a run: the parent's, less every `LARP_*` but the folders,
@@ -239,6 +253,12 @@ fn job_env(
     }
     for (k, v) in c.settings(false) {
         put(&k, v);
+    }
+    // Mouse & keyboard: the launcher's controls.ini, written before the run so
+    // the game finds what was chosen; the game's F10 Controls page saves to it.
+    if let Some(path) = controls::path() {
+        let _ = controls::save(&c.mouse);
+        put("LARP_CONTROLS_INI", path.to_string_lossy().into_owned());
     }
     // "Build pipelines": larp's preload run (`one`).
     if job == Job::Warm {
@@ -564,6 +584,7 @@ fn keep(c: &Choices) -> Result<()> {
     std::fs::create_dir_all(&home)?;
     std::fs::write(home.join("launcher.txt"), c.own())?;
     std::fs::write(home.join("overlay.txt"), c.menu(&read("overlay.txt")))?;
+    controls::save(&c.mouse)?;
     Ok(())
 }
 
@@ -606,6 +627,23 @@ pub(super) fn selected_gpu(adapter: &str) -> Option<crate::support::adapters::Ad
         .or_else(|| detected_gpus().first().cloned())
 }
 
+/// larp's `settings.ini` (the newest under the data folder's title folders),
+/// if it was written after the launcher's own file.
+fn newer_game_settings() -> Option<String> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let ours = modified(&home().ok()?.join("launcher.txt"));
+    let newest = std::fs::read_dir(data_dir().ok()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("settings.ini"))
+        .filter_map(|p| modified(&p).map(|t| (t, p)))
+        .max_by_key(|(t, _)| *t)?;
+    if ours.is_some_and(|o| o >= newest.0) {
+        return None;
+    }
+    std::fs::read_to_string(newest.1).ok()
+}
+
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let own = read("launcher.txt");
@@ -616,6 +654,13 @@ fn kept() -> Choices {
     let active_gpu = selected_gpu(&saved_adapter);
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
     let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    c.mouse = controls::load();
+    i18n::set_chinese(c.chinese);
+    // What the game's menus (F1, F10) changed since the launcher last kept its
+    // choices: larp's settings.ini, when newer than launcher.txt.
+    if let Some(ini) = newer_game_settings() {
+        c.take_game_settings(&ini);
+    }
     // If the saved adapter is no longer installed (e.g. a second GPU was
     // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
     // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.

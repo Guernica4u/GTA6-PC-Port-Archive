@@ -128,9 +128,34 @@ fn short_fps_cap_badge(capped: bool, ms: f32) -> String {
     format!("{:.0} FPS cap", (1000.0 / ms).round())
 }
 
+/// Windows' own fonts with Chinese, Japanese and Korean glyphs, the first one
+/// found is used (none is shipped): egui's built-in fonts have none, so larp's
+/// localized labels (zh-CN, zh-TW, ...) showed as boxes.
+const CJK_FONTS: [&str; 5] = ["msyh.ttc", "msjh.ttc", "Deng.ttf", "simhei.ttf", "malgun.ttf"];
+
+/// egui's fonts with a Windows CJK font after each family's own, so Latin text
+/// keeps its look and other characters fall back to it.
+fn add_cjk_fallback(ctx: &egui::Context) {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let fonts = std::path::Path::new(&windir).join("Fonts");
+    let Some((name, bytes)) = CJK_FONTS.iter().find_map(|f| std::fs::read(fonts.join(f)).ok().map(|b| (*f, b))) else {
+        tracing::warn!("overlay: no Windows CJK font found ({CJK_FONTS:?}); Chinese text shows as boxes");
+        return;
+    };
+    let mut defs = egui::FontDefinitions::default();
+    // The first face of a collection (.ttc): YaHei / JhengHei regular.
+    defs.font_data.insert("cjk".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        defs.families.entry(family).or_default().push("cjk".to_owned());
+    }
+    ctx.set_fonts(defs);
+    tracing::info!("overlay: CJK text falls back to {name}");
+}
+
 /// The overlay's look, put on a context once.
 pub(crate) fn apply_style(ctx: &egui::Context) {
     use egui::TextStyle;
+    add_cjk_fallback(ctx);
     ctx.set_visuals(egui::Visuals::dark());
     ctx.style_mut(|s| {
         s.text_styles
@@ -3814,5 +3839,20 @@ fn settings_tab(ui: &mut egui::Ui, inspector: &mut InspectorInfo) {
             }
             hairline(ui);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// larp's Chinese labels have glyphs in the overlay's fonts (a Windows CJK font).
+    #[test]
+    fn chinese_has_glyphs() {
+        let ctx = egui::Context::default();
+        super::apply_style(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(12.5);
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Frame generation")));
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "帧生成 超分辨率 设置")));
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&egui::FontId::monospace(11.5), "画面帧率上限")));
     }
 }
