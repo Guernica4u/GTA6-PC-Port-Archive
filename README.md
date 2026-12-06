@@ -1,7 +1,9 @@
 > **ReVictory on larp (branch `larp-base`).** This branch replaces ReVictory's engine with
-> [larp](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later, commit `0f03265`) and brings ReVictory's
+> [larp](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later, v1.1.6-amd) and brings ReVictory's
 > features over on top of it; what moves and in what order is in [docs/MIGRATION.md](docs/MIGRATION.md).
-> The text below is larp's own README. ReVictory's releases until v2.1 are on `main`.
+> Play: run `revictory.exe` (the launcher) from a release, or `scripts\play.ps1 -Exe <game exe>` with a build
+> of this repository (`cargo build --release -p larp`). The text below is larp's own README.
+> ReVictory's releases until v2.1 are on `main`.
 > Replacement shaders (`shaders/replace/`) are translations of the game's programs and are not in this
 > repository ([docs/asset-policy.md](docs/asset-policy.md)); put them there to build them in.
 

@@ -37,14 +37,23 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
       Engine tab's presets, threads, in-place memory and renderer flags, run logs, auto-warm and the
       Translate/Warm buttons; DLSS-or-FSR choices show on NVIDIA cards only. The resolution list has
       the title's own sizes only (what `LARP_RESOLUTION` takes). "Uncapped" leaves larp's own cap.
-- [ ] **Warm** (pipeline warming, `warm.rs`) and **Shaders** (translate everything up front): check what
-      larp's pipeline library and `translate` already cover; port only the gap.
-- [ ] **`rpf-scan`**, **`fsr-4k`** helpers, if larp lacks equivalents.
-- [ ] **Scripts**: `play.ps1`, `bench.ps1` (benchmark spots, `VICTORY_BENCH`), `pr-check.ps1`,
-      `rx7000-settings.ps1`, `shader-diff.ps1`, `shader-replace.ps1`, `portable\`.
-- [ ] **CI**: `.github/workflows/lint.yml` (clippy + black), `claude-pr.yml` (PR review and guarded
-      merge).
-- [ ] **Repository policy**: `docs/asset-policy.md`, `cargo xtask policy` (no game files in the repo).
+- [=] **Warm** and **Shaders**: not needed. larp makes pipelines from its own library as the game runs
+      and has `translate --pipelines` for translating up front; the launcher's buttons are hidden.
+- [ ] **`rpf-scan`** (inflating the title's RPF9 archives, a research tool on `victory-game` `rpf9`):
+      later, as a command of `revictory.exe`, if it is still wanted. (`fsr-4k` was a switch value,
+      `VICTORY_FSR_4K`, now `LARP_UPSCALER` / `LARP_UPSCALER_SCALE`.)
+- [~] **Scripts** (`scripts\`): `play.ps1` rewritten (runs `revictory.exe` with larp's switches, as the
+      launcher does); `shader-replace.ps1` (`LARP_SHADER_REPLACE`, copies `.views` and `.interface`),
+      `rx7000-settings.ps1` and `pr-check.ps1` ported. Not carried: `shader-diff.ps1` (tests ReVictory's
+      translator) and `portable\` (`victory-*.cmd`; larp's own `.cmd` files and the launcher do it).
+      `bench.ps1` waits for the benchmark spots (section 3).
+- [x] **CI**: `lint.yml` (clippy failing on correctness lints, black, and the asset policy) and
+      `claude-pr.yml`.
+- [x] **Repository policy**: `docs/asset-policy.md`, `cargo xtask policy` (and the pre-commit hook,
+      `cargo xtask install-hooks`), with larp's own C++ sources, examples and BCPack tables allowed and a
+      listed exception for larp's table of code addresses (`apps/larp/src/hud_virtual.rs`). The
+      documented-switches test lists two switches larp's documents name but its code does not read
+      (`LARP_DISPLAY_REFRESH`, `LARP_DS_TRIGGER_RUMBLE`).
 - [ ] **README / README.zh-CN / CHANGELOG**: community links (Discord, QQ group), star history, the
       DLSS 5 removal note, credits to larp and VIctory.
 - [ ] **Chinese setup video project** (`video-zh/`, kept out of git as before).
@@ -77,7 +86,7 @@ doing nothing.
 | Game: translate / warm used / warm all, auto-warm | `victory shaders`, `victory warm` | larp makes pipelines from its library at start: replaced by a "rebuild pipeline library" action if larp supports one, else removed |
 | Game: clear caches | ReVictory cache folders | larp's `LARP_CACHE_DIR` folders |
 | Profiles: save profiles | `VICTORY_SAVE_PROFILE` | `LARP_DATA_DIR` per profile (larp's saves live under it) |
-| Input: DualSense / DualShock | `VICTORY_DUALSENSE`, `_DUALSHOCK` | larp detects them (`LARP_DUALSENSE`, `LARP_DS_*`) |
+| Input: DualSense / DualShock | `VICTORY_DUALSENSE`, `_DUALSHOCK` | larp detects them (`LARP_DUALSENSE`, `LARP_DS_TRIGGERS`, `LARP_DS_LIGHTBAR`) |
 | (new) mods, trainer, HDR, language, sharpening, exposure, Reflex | - | `LARP_NO_MODS`, `LARP_TRAINER`, `LARP_HDR*`, `LARP_LANGUAGE`, `LARP_SHARPENING`, `LARP_EXPOSURE`, `LARP_REFLEX` |
 
 What the launcher's code needs from ReVictory's crates, rebuilt in the app: save profiles
@@ -89,7 +98,8 @@ What the launcher's code needs from ReVictory's crates, rebuilt in the app: save
 Each is checked against larp first; port only where larp lacks it.
 
 - [ ] Tester fixes: 6-core CPUs, 1440p UI offset, F1 quality settings applying and persisting.
-- [ ] AMD RX 9000: leave out the glass prepass program `cad3ecfdcdcf2a7d` (amdxc64 crash).
+- [=] AMD RX 9000: leave out the glass prepass program `cad3ecfdcdcf2a7d` (amdxc64 crash): larp does
+      it on AMD cards (`LARP_AMD_GLASS_PREPASS=1` keeps it).
 - [ ] RDNA 3 tuning (`rx7000-settings.ps1`, launcher presets): re-measure on larp before porting.
 - [ ] Commit valve with page-file growth (memory headroom on 32 GB PCs).
 - [ ] F1 overlay additions: cheats tabs (relationship, criminal profiles), benchmark tools (teleport,

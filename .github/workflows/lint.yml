@@ -29,6 +29,16 @@ jobs:
       # Checks every tracked .py file; passes when there are none.
       - run: black --check --diff .
 
+  policy:
+    name: Asset policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      # Nothing from the game in the repository (docs/asset-policy.md).
+      - run: cargo xtask policy
+
   clippy:
     name: Clippy (Rust lint)
     runs-on: windows-latest
