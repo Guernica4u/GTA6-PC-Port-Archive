@@ -14,6 +14,13 @@ pub fn lds_bounds_on() -> bool {
     *ON.get_or_init(|| lds_bounds_value(std::env::var("VICTORY_LDS_BOUNDS").ok().as_deref()))
 }
 
+/// `VICTORY_LDS_INIT=0` turns the thread-0 constant-LDS setup fix off (for bisecting a
+/// water-rendering difference); on by default as the console's tile programs need it.
+fn first_thread_init_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LDS_INIT").ok().is_none_or(|v| v.trim() != "0"))
+}
+
 
 impl<'a> Lower<'a> {
     /// The values of VGPRs `reg..reg + n` as `inst` reads them.
@@ -207,6 +214,114 @@ impl<'a> Lower<'a> {
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
+    ///
+    /// Before that, [`Lower::first_thread_init`]: thread (0,0) must do a tile's constant LDS
+    /// setup, or the water draws dark mosaic slabs (Darner's fix, via LARP 9a42871).
+    fn first_thread_init(
+        &mut self,
+        b: usize,
+        i: usize,
+        addr: Option<&Operand>,
+        data: &[Operand],
+        elements: &[(u32, u32)],
+    ) -> Option<(V, Vec<(u32, u32)>)> {
+        let StageIo::Cs(cs) = &self.x.native.io else {
+            return None;
+        };
+        let p = self.x.p;
+        let insts = &p.blocks[b].insts;
+        let j = (0..i).rev().find(|&j| insts[j].write(Reg::S(EXEC)).is_some())?;
+        let Fields::Valu(cmp) = &insts[j].fields else {
+            return None;
+        };
+        if insts[j].name() != "v_cmpx_eq_u32" {
+            return None;
+        }
+        let place = match cmp.src.as_slice() {
+            [Operand::Const(128), Operand::Vector { reg, .. }]
+            | [Operand::Vector { reg, .. }, Operand::Const(128)] => insts[j].read(Reg::V(*reg))?,
+            _ => return None,
+        };
+        let input = |v: Value| {
+            p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
+                Reg::V(c @ 0..=2) => Some(c),
+                _ => None,
+            })
+        };
+        let mut parts: Vec<u8> = Vec::new();
+        let mut open = vec![place];
+        while let Some(v) = open.pop() {
+            if let Some(c) = input(v) {
+                parts.push(c);
+                continue;
+            }
+            let made = p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .find(|k| k.writes.iter().any(|w| w.1 == v))?;
+            let Fields::Valu(or) = &made.fields else {
+                return None;
+            };
+            if made.name() != "v_or_b32" || or.sdwa.is_some() || or.dpp.is_some() {
+                return None;
+            }
+            for op in &or.src {
+                let Operand::Vector { reg, .. } = op else {
+                    return None;
+                };
+                open.push(made.read(Reg::V(*reg))?);
+            }
+            if parts.len() + open.len() > 3 {
+                return None;
+            }
+        }
+        if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
+            return None;
+        }
+        let constant = |op: &Operand| -> Option<u32> {
+            let Operand::Vector { reg, .. } = *op else {
+                return None;
+            };
+            let k = (j + 1..i)
+                .rev()
+                .find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
+            let Fields::Valu(mov) = &insts[k].fields else {
+                return None;
+            };
+            if insts[k].name() != "v_mov_b32" || mov.sdwa.is_some() || mov.dpp.is_some() {
+                return None;
+            }
+            match mov.src.as_slice() {
+                [Operand::Const(c)] => crate::resource::inline(*c),
+                [Operand::Literal(x)] => Some(*x),
+                _ => None,
+            }
+        };
+        let at = constant(addr?)?;
+        let mut out = Vec::new();
+        for (e, &(off, w)) in elements.iter().enumerate() {
+            if w != 1 {
+                return None;
+            }
+            let bytes = at.checked_add(off)?;
+            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+                return None;
+            }
+            out.push((bytes, constant(data.get(e)?)?));
+        }
+        let flat = if self.console_lanes {
+            self.s.flags |= flags::WAVE_OPS;
+            self.console_thread()
+        } else {
+            let (e, i32t) = (self.s.entry, self.s.t.i32);
+            self.s
+                .op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        let (c, zero) = (self.cur, self.s.m.i32(0));
+        Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))
+    }
+
     pub(super) fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
             dst,
@@ -339,21 +454,28 @@ impl<'a> Lower<'a> {
         // `VICTORY_LDS_BOUNDS`). A place outside is given as the last dword
         // inside: reads of it are replaced by 0, writes left out.
         let limit = if lds_bounds_on() { self.s.title_lds_dwords } else { 0 };
-        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
-            let c = l.cur;
+        let dword_index = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
+            let cur = l.cur;
             let o = l.s.m.i32(bytes);
-            let at = l.s.m.bin(c, Bin::Add, a, o);
+            let at = l.s.m.bin(cur, Bin::Add, a, o);
             let two = l.s.m.i32(2);
-            let index = l.s.m.bin(c, Bin::LShr, at, two);
-            let lds = l.s.lds();
+            let index = l.s.m.bin(cur, Bin::LShr, at, two);
             if limit == 0 {
-                return (l.s.m.element(c, lds, index), None);
+                return (index, None);
             }
             let end = l.s.m.i32(limit);
-            let inside = l.s.m.cmp(c, pred::IULT, index, end);
-            let last = l.s.m.i32(limit - 1);
-            let index = l.s.m.select(c, inside, index, last);
-            (l.s.m.element(c, lds, index), Some(inside))
+            let inside = l.s.m.cmp(cur, pred::IULT, index, end);
+            (index, Some(inside))
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
+            let (mut index, inside) = dword_index(l, bytes);
+            let cur = l.cur;
+            let lds = l.s.lds();
+            if let Some(in_bounds) = inside {
+                let last = l.s.m.i32(limit - 1);
+                index = l.s.m.select(cur, in_bounds, index, last);
+            }
+            (l.s.m.element(cur, lds, index), inside)
         };
         // (a guard and "inside" together; what a read gives outside)
         let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
@@ -404,7 +526,6 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -412,6 +533,7 @@ impl<'a> Lower<'a> {
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             let mask = self.s.m.i32((1u32 << bits) - 1);
             if name.starts_with("ds_read") {
+                let (p, inside) = dword(self, offset);
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
                 let w = read(self, w, inside);
@@ -445,6 +567,7 @@ impl<'a> Lower<'a> {
             } else {
                 // Clear, then set: two atomics, so lanes writing other
                 // bytes of the dword keep theirs.
+                let (index, inside) = dword_index(self, offset);
                 let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 if name != base {
                     // The data's high half.
@@ -459,6 +582,8 @@ impl<'a> Lower<'a> {
                 use super::super::bitcode::Rmw;
                 let guard = both(self, guard, inside);
                 let at = self.begin_guarded(guard);
+                let lds = self.s.lds();
+                let p = self.s.m.element(self.cur, lds, index);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -474,14 +599,62 @@ impl<'a> Lower<'a> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            let i32t = self.s.t.i32;
             let mut n = 0;
             for (off, w) in elements {
-                for k in 0..w {
-                    let (p, inside) = dword(self, off + 4 * k);
-                    let x = self.s.m.load(self.cur, p);
-                    let x = read(self, x, inside);
-                    self.write(inst, Reg::V(reg + n), x, guard);
-                    n += 1;
+                if limit != 0 && w >= 2 && limit >= w {
+                    let head = self.cur;
+                    let (idx0, _) = dword_index(self, off);
+                    let end = self.s.m.i32(limit - w);
+                    let all_in = self.s.m.cmp(head, pred::IULE, idx0, end);
+                    let (fast, slow, join) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    self.s.m.terminate(head, Term::CondBr(all_in, fast, slow));
+
+                    self.cur = fast;
+                    let lds = self.s.lds();
+                    let mut fast_vals = Vec::with_capacity(w as usize);
+                    for k in 0..w {
+                        let idx_k = if k == 0 {
+                            idx0
+                        } else {
+                            let kc = self.s.m.i32(k);
+                            self.s.m.bin(fast, Bin::Add, idx0, kc)
+                        };
+                        let p = self.s.m.element(fast, lds, idx_k);
+                        fast_vals.push(self.s.m.load(fast, p));
+                    }
+                    self.s.m.terminate(fast, Term::Br(join));
+
+                    self.cur = slow;
+                    let mut slow_vals = Vec::with_capacity(w as usize);
+                    for k in 0..w {
+                        let (p, inside) = dword(self, off + 4 * k);
+                        let x = self.s.m.load(slow, p);
+                        slow_vals.push(read(self, x, inside));
+                    }
+                    self.s.m.terminate(slow, Term::Br(join));
+
+                    self.cur = join;
+                    for k in 0..w as usize {
+                        let phi = self.s.m.phi(join, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(fast_vals[k], fast), (slow_vals[k], slow)]);
+                        self.write(inst, Reg::V(reg + n), phi, guard);
+                        n += 1;
+                    }
+                } else {
+                    for k in 0..w {
+                        let (p, inside) = dword(self, off + 4 * k);
+                        let x = self.s.m.load(self.cur, p);
+                        let x = read(self, x, inside);
+                        self.write(inst, Reg::V(reg + n), x, guard);
+                        n += 1;
+                    }
                 }
             }
             return Ok(());
@@ -494,20 +667,75 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
+            if first_thread_init_on()
+                && let Some((first, constants)) =
+                    self.first_thread_init(b, i, addr.as_ref(), data, &elements)
+            {
+                let at = self.begin_guarded(Some(first));
+                for (bytes, value) in constants {
+                    let index = self.s.m.i32(bytes / 4);
+                    let value = self.s.m.i32(value);
+                    let lds = self.s.lds();
+                    let ptr = self.s.m.element(self.cur, lds, index);
+                    self.s.m.store(self.cur, ptr, value);
+                }
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut stores = Vec::new();
             for (e, (off, w)) in elements.into_iter().enumerate() {
                 let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
-                for (k, x) in vals.into_iter().enumerate() {
-                    stores.push((off + 4 * k as u32, x));
-                }
+                stores.push((off, vals));
             }
             let at = self.begin_guarded(guard);
-            for (off, x) in stores {
-                let (p, inside) = dword(self, off);
-                let here = both(self, None, inside);
-                let at = self.begin_guarded(here);
-                self.s.m.store(self.cur, p, x);
-                self.end_guarded(at, &[]);
+            let lds = self.s.lds();
+            for (off, vals) in stores {
+                let w = vals.len() as u32;
+                if limit != 0 && w >= 2 && limit >= w {
+                    let head = self.cur;
+                    let (idx0, _) = dword_index(self, off);
+                    let end = self.s.m.i32(limit - w);
+                    let all_in = self.s.m.cmp(head, pred::IULE, idx0, end);
+                    let (fast, slow, join) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    self.s.m.terminate(head, Term::CondBr(all_in, fast, slow));
+
+                    self.cur = fast;
+                    for (k, &x) in vals.iter().enumerate() {
+                        let idx_k = if k == 0 {
+                            idx0
+                        } else {
+                            let kc = self.s.m.i32(k as u32);
+                            self.s.m.bin(fast, Bin::Add, idx0, kc)
+                        };
+                        let p = self.s.m.element(fast, lds, idx_k);
+                        self.s.m.store(fast, p, x);
+                    }
+                    self.s.m.terminate(fast, Term::Br(join));
+
+                    self.cur = slow;
+                    for (k, &x) in vals.iter().enumerate() {
+                        let (idx_k, inside) = dword_index(self, off + 4 * k as u32);
+                        let g = self.begin_guarded(inside);
+                        let p = self.s.m.element(self.cur, lds, idx_k);
+                        self.s.m.store(self.cur, p, x);
+                        self.end_guarded(g, &[]);
+                    }
+                    self.s.m.terminate(self.cur, Term::Br(join));
+
+                    self.cur = join;
+                } else {
+                    for (k, &x) in vals.iter().enumerate() {
+                        let (idx_k, inside) = dword_index(self, off + 4 * k as u32);
+                        let g = self.begin_guarded(inside);
+                        let p = self.s.m.element(self.cur, lds, idx_k);
+                        self.s.m.store(self.cur, p, x);
+                        self.end_guarded(g, &[]);
+                    }
+                }
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -542,7 +770,7 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let (p, inside) = dword(self, offset);
+        let (index, inside) = dword_index(self, offset);
         // (outside the memory nothing is done; a lane that runs gets 0 back,
         // as a read does)
         let outside = match inside {
@@ -563,6 +791,8 @@ impl<'a> Lower<'a> {
             _ => None,
         } {
             let at = self.begin_guarded(guard);
+            let lds = self.s.lds();
+            let p = self.s.m.element(self.cur, lds, index);
             let r = self.lds_float_min_max(p, v0, max);
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
@@ -571,6 +801,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = self.begin_guarded(guard);
+        let lds = self.s.lds();
+        let p = self.s.m.element(self.cur, lds, index);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
@@ -686,3 +918,4 @@ mod bounds_tests {
         assert!(!lds_bounds_value(Some(" 0 ")));
     }
 }
+

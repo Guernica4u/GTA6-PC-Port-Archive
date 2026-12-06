@@ -1018,17 +1018,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Moves a title texture's host copy to `state` in the list, if needed,
+/// returning the previous host state when a legacy transition was recorded.
+#[cfg(windows)]
+pub(crate) fn ensure_state_from(list: &crate::host::HostList, resource: This, state: u32) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let (texture, before) = list.transition(resource, state)?;
+    let state = crate::host::legal_state(texture, state);
+    let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+    // SAFETY: an open list and a live texture (the list's states hold
+    // it).
+    unsafe { list.list.barriers(&[barrier]) };
+    Some(before)
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture (the list's states hold
-        // it).
-        unsafe { list.list.barriers(&[barrier]) };
-    }
+    let _ = ensure_state_from(list, resource, state);
 }
 
 #[cfg(windows)]
@@ -2686,7 +2693,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // between UNORDERED_ACCESS and SHADER_READ when the title's enhanced
         // barrier requests those accesses/layouts so they do not stay stuck in
         // either state across ExecuteCommandLists.
-        if let Some(items) = items.as_deref() {
+        let mut split_items: Option<Vec<groups::Item>> = None;
+        if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
             const UNORDERED_ACCESS: u32 = 0x8;
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
@@ -2707,7 +2715,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
             };
             let yt_open = crate::phone_screen::is_youtube_open();
-            for item in items {
+            let split_depth = groups::on() && groups::targets() && enhanced();
+            let split_uav = groups::on() && enhanced();
+            for (i, item) in raw.iter().enumerate() {
                 if yt_open
                     && let groups::Item::Texture(tb) = item
                     && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
@@ -2727,7 +2737,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                         && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
                             || is_read_layout(tb.layout_after))
                     {
-                        ensure_state(list, tb.resource, SHADER_READ);
+                        let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                        if split_uav
+                            && prev == Some(UNORDERED_ACCESS)
+                            && texture_kind(tb.resource) == groups::Texture::Plain
+                            && tb.scopes.sync_before != groups::sync::NONE
+                            && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                            && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                            && tb.scopes.access_before
+                                & (groups::access::TARGET_WRITES | groups::access::COPY_DEST | groups::access::STREAM_OUTPUT)
+                                == 0
+                            && tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                        {
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes = groups::strip_uav_write(dst.scopes);
+                            }
+                        }
                     } else if tb.scopes.access_after & groups::access::TARGET_WRITES == 0
                         && (tb.scopes.access_after & groups::access::UNORDERED_ACCESS != 0
                             || is_uav_layout(tb.layout_after))
@@ -2736,9 +2762,30 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                         ensure_state(list, tb.resource, UNORDERED_ACCESS);
                     }
                 }
+                if split_depth
+                    && let groups::Item::Texture(tb) = item
+                    && tb.scopes.sync_before != groups::sync::NONE
+                    && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                    && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                    && tb.scopes.access_before & groups::access::DEPTH_STENCIL_WRITE != 0
+                    && matches!(
+                        texture_kind(tb.resource),
+                        groups::Texture::Plain | groups::Texture::Twin
+                    )
+                    && let Some(legacy_state) =
+                        groups::depth_after_state(tb.scopes.access_after, tb.scopes.sync_after, tb.layout_after)
+                    && crate::resource::made_copy(tb.resource)
+                        .is_some_and(|c| crate::host::legal_for(c.flags(), legacy_state) != 0)
+                {
+                    ensure_state(list, tb.resource, legacy_state);
+                    let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                    if let groups::Item::Texture(dst) = &mut edited[i] {
+                        dst.scopes = groups::strip_depth_write(dst.scopes);
+                    }
+                }
             }
         }
-        if groups::on() && precise(list, count, items.as_deref()) {
+        if groups::on() && precise(list, count, split_items.as_deref().or(items.as_deref())) {
             return;
         }
         groups::drained();
@@ -2751,24 +2798,30 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _ = (this, count, groups);
 }
 
+/// Whether `device` reports `D3D12_OPTIONS12::EnhancedBarriersSupported`.
+#[cfg(windows)]
+pub(crate) fn device_supports_enhanced(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of its size.
+    let known = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut o).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+        )
+    };
+    known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+}
+
 /// Whether the host takes enhanced barriers
 /// (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`).
 #[cfg(windows)]
-fn enhanced() -> bool {
-    use windows::Win32::Graphics::Direct3D12::*;
+pub(crate) fn enhanced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let Some(host) = crate::host::host() else { return false };
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-        // SAFETY: a feature structure of its size.
-        let known = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS12,
-                (&raw mut o).cast(),
-                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-            )
-        };
-        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        let on = device_supports_enhanced(&host.device);
         tracing::info!(enhanced = on, "the title's barrier groups are made precise (VICTORY_PRECISE_BARRIERS)");
         on
     })

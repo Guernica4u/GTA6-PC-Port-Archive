@@ -549,7 +549,18 @@ fn clamp_into(
 ) -> bool {
     list.time_tag("indirect_clamp");
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_rec(
+        c,
+        &list.list,
+        batch::join_barriers(),
+        crate::list::enhanced(),
+        (dst, before),
+        budget,
+        src,
+        count,
+        spec,
+        ahead,
+    );
     if recorded {
         list.indirect_readable(dst);
     }
@@ -562,9 +573,31 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    let rec = crate::host::rec::Rec::new(l.clone());
+    record_clamp_rec(c, &rec, false, false, dst, budget, src, count, spec, ahead)
+}
+
+/// Records the clamp into `dst` through [`crate::host::rec::Rec`] (which is in
+/// state `before`, left in `INDIRECT_ARGUMENT`) and coalesces pre/post
+/// barriers with adjacent enhanced global barriers when `join_barriers` and
+/// `use_enhanced` are enabled.
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_rec(
+    c: &Clamp,
+    rec: &crate::host::rec::Rec,
+    join_barriers: bool,
+    use_enhanced: bool,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -619,46 +652,50 @@ fn record_clamp_as(
     };
     let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving
-    // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
-    // earlier execution's reads of the scratch buffer; nothing else writes it.
-    // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
-    // waits for every earlier shader write out (the state changes stay).
+    // count, scratch destination, and budget buffers.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
+    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let skip = usize::from(!waits);
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if join_barriers {
+            if !waits || (use_enhanced && rec.global(&crate::host::rec::uav_global_barrier())) {
+                rec.barriers(&[trans]);
+            } else {
+                rec.barriers(&[uav_barrier(), trans]);
+            }
+        } else {
+            let first = [uav_barrier(), trans];
+            let skip = usize::from(!waits);
+            rec.ResourceBarrier(&first[skip..]);
+        }
         if records > 0 {
-            l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootUnorderedAccessView(4, budget);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            let s = rec.quiet();
+            s.SetComputeRootSignature(&c.root);
+            s.SetPipelineState(&c.pso);
+            s.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            s.SetComputeRootShaderResourceView(1, src_gpu);
+            s.SetComputeRootShaderResourceView(2, count_gpu);
+            s.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            s.SetComputeRootUnorderedAccessView(4, budget);
+            rec.Dispatch(records.div_ceil(64), 1, 1);
         }
         // Only `dst` is read before the next clamp pass (which starts with a UAV
         // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
         // suffices without a trailing global UAV drain.
-        l.ResourceBarrier(&[after]);
+        if join_barriers {
+            rec.barriers(&[after]);
+        } else {
+            rec.ResourceBarrier(&[after]);
+        }
     }
     true
 }
@@ -2452,6 +2489,69 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             assert_eq!(words, [spent, 0, 0, refused, big], "{left} left");
             assert_eq!(gone, left < BUDGET, "the small budget runs out, the whole one does not");
         }
+    }
+
+    #[test]
+    fn warp_record_clamp_rec_coalesced_and_zero_records() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let (src_buf, src_ptr, _) = warp.shared_buffer(256);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let dst_buf = warp.default_uav(4096);
+        let sig = warp.signature(2, 16);
+        // SAFETY: mapped buffers owned by this test.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+            for (w, val) in [2u32, 1, 1, 0].into_iter().enumerate() {
+                src_ptr.cast::<u32>().add(w).write_volatile(val);
+            }
+        }
+        let rec = crate::host::rec::Rec::new(warp.list.clone());
+        let enhanced = crate::list::device_supports_enhanced(&warp.device);
+        assert!(record_clamp_rec(
+            &warp.clamp,
+            &rec,
+            true,
+            enhanced,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (2, 16, 1),
+            false,
+        ));
+        // SAFETY: open list, live resources, valid worker root/PSO.
+        unsafe {
+            rec.SetComputeRootSignature(&warp.worker.root);
+            rec.SetPipelineState(&warp.worker.pso);
+            rec.SetComputeRootUnorderedAccessView(0, hits_gpu);
+            rec.ExecuteIndirect(&sig, 1, &dst_buf, 0, None, 0);
+            // Zero-record clamp leaves `dst` cleanly transitioned to INDIRECT_ARGUMENT without dispatching.
+            assert!(record_clamp_rec(
+                &warp.clamp,
+                &rec,
+                true,
+                enhanced,
+                (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                budget_gpu,
+                (&src_buf, 0),
+                None,
+                (2, 16, 0),
+                false,
+            ));
+            if enhanced {
+                let _ = rec.global(&crate::host::rec::uav_global_barrier());
+            }
+            rec.SetPipelineState(&warp.worker.pso);
+        }
+        drop(rec);
+        warp.submit_and_wait();
+        // SAFETY: mapped buffer read after `submit_and_wait`.
+        let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+        assert_eq!(hits, 2);
     }
 }
 

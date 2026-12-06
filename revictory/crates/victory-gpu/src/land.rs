@@ -637,11 +637,11 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
-    // From here until the piece is put the runtime changes no mapping: our
-    // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
+    // From here until the piece is put the runtime changes no mapping of its
+    // bytes: our view's address stays where the title sees `title`. Not waited
+    // for: if a change is under way, what the record of the views says now
+    // does ([`anytime`]), or the title's own address.
+    let reading = beside.then(|| crate::watch::title_memory_reading_now_of(title, end)).flatten();
     let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);

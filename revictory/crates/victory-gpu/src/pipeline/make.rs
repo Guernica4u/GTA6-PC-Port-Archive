@@ -143,7 +143,19 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                let ms = began.elapsed().as_millis() as u64;
+                super::library::note_time(&self.key, ms);
+                if slow_log_ms().is_some_and(|limit| ms >= limit) {
+                    // Timestamped like the presenter's fps lines, so a hitch
+                    // in play can be matched with the pipeline behind it.
+                    tracing::info!(
+                        key = self.key,
+                        ms,
+                        screen = self.screen,
+                        shaders = ?self.shaders,
+                        "host pipeline took long to make (VICTORY_PIPELINE_SLOW_LOG_MS)"
+                    );
+                }
                 made
             };
             let backed_on_disk = super::library::take_last_backed();
@@ -235,6 +247,22 @@ fn try_release_unasked(p: &Pending, queue: &mut Queue) -> (bool, bool) {
 static RELEASED_UNASKED: AtomicU64 = AtomicU64::new(0);
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+
+/// From how many ms making one host pipeline is logged
+/// (`VICTORY_PIPELINE_SLOW_LOG_MS`, 2000; `0` turns it off). Pipelines the
+/// driver compiles fresh take 0.2 to 50 s, and the frames that need one
+/// wait or leave its draws out meanwhile, so these lines name what was
+/// being made when play hitched.
+fn slow_log_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_SLOW_LOG_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2000);
+        (ms > 0).then_some(ms)
+    })
+}
 
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
@@ -960,7 +988,12 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count(
+                None,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+                crate::host::total_physical_ram_gib(),
+            ) / 4)
+            .max(1)
         }
     })
 }
@@ -1127,13 +1160,72 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+/// How many workers make pipelines: an asked count (`VICTORY_PIPELINE_WORKERS`,
+/// 1 to 64), else [`default_workers_for`] (the logical processors and the PC's
+/// installed RAM). An asked count is never capped by RAM. The workers run below
+/// the title's own threads, and a cold cache queues hundreds at once.
+///
+/// Upstream LARP `e168b47` also keeps a larger count while the title is held at
+/// its menu (`hold_workers_for`, leaving the extra workers when the hold ends).
+/// Our pipeline has no menu-hold signal to hook: its workers start on the
+/// title's first pipeline creation and take work as draws and dispatches ask
+/// for it, so there is no held count here (and no priority raise to go with it;
+/// the workers already run at or below below-normal, [`spawn_worker`]).
+fn worker_count(asked: Option<usize>, processors: usize, total_ram_gib: Option<u64>) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => default_workers_for(processors, total_ram_gib),
+    }
+}
+
+/// What `VICTORY_PIPELINE_WORKERS` asks for, if anything: a count (1 to 64,
+/// ours), or upstream LARP `e168b47`'s words for a share of the processors
+/// (`low`, `medium`/`med`, `high`, `max`/`full`, as `LARP_PRELOAD_THREADS`
+/// takes them). Words are relative to the processors alone, never to RAM: the
+/// switch is the caller saying it knows better. Anything else is no answer,
+/// and the default applies.
+fn asked_workers(value: Option<&str>, processors: usize) -> Option<usize> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some((processors / 4).max(1)),
+        Some("medium" | "med") => Some((processors / 2).max(2)),
+        Some("high") => Some((processors * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => Some(processors.clamp(2, 32)),
+        Some(n) => n.parse().ok().map(|n: usize| n.clamp(1, 64)),
+        None => None,
+    }
+}
+
+/// Default pipeline compiler worker count: our processor share (two thirds of
+/// the logical processors, 2 to 16) capped by physical RAM, so that concurrent
+/// D3D12 driver compiles (about 400-600 MB of working set each) do not exhaust
+/// memory or thrash the pagefile on a 16-32 GiB PC.
+///
+/// The processor share is ours as it was; the memory cap and the shape (the
+/// lower of the two, never below 2) follow upstream LARP `e168b47`'s
+/// `default_workers_for` and `memory_cap`. Upstream measured a 12-thread,
+/// 32 GiB PC: 12 workers made the whole set anew with 11.5 GB private at most
+/// and 13 GB of the PC's memory still free; the cap by installed memory is
+/// what lets that many compile at once.
+fn default_workers_for(logical: usize, total_ram_gib: Option<u64>) -> usize {
+    let processors = (logical * 2 / 3).clamp(2, 16);
+    processors.min(memory_cap(total_ram_gib)).max(2)
+}
+
+/// The most workers a PC's installed RAM lets compile at once, in GiB (rounded
+/// down by [`crate::host::total_physical_ram_gib`]): upstream LARP `e168b47`'s
+/// `memory_cap`, thresholds included.
+///
+/// An unreadable query counts as a modest PC (8), not as unlimited: the point
+/// of the cap is to keep a machine whose memory we cannot see from being
+/// over-committed. (A PC sold with n GiB reports a little under it, 31 for 32.)
+fn memory_cap(total_ram_gib: Option<u64>) -> usize {
+    match total_ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
     }
 }
 
@@ -1142,13 +1234,12 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
-        tracing::info!(workers, "pipeline workers");
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let total_ram_gib = crate::host::total_physical_ram_gib();
+        let asked_value = std::env::var("VICTORY_PIPELINE_WORKERS").ok();
+        let asked = asked_workers(asked_value.as_deref(), processors);
+        let workers = worker_count(asked, processors, total_ram_gib);
+        tracing::info!(workers, processors, total_ram_gib = ?total_ram_gib, asked = ?asked, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
         for i in 0..workers + screens {
@@ -1171,6 +1262,8 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+            // (Upstream `e168b47` raises the workers to normal while the title
+            // is held at its menu; we have no such hold signal, so no raise.)
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
             // SAFETY: a plain call on our own thread.
             unsafe {
@@ -1236,13 +1329,96 @@ fn drained() {
 mod tests {
     use super::*;
 
+    /// The count policy as a truth table: logical processors x installed GiB ->
+    /// workers. The default is the lower of our processor share (two thirds,
+    /// 2 to 16) and upstream `e168b47`'s memory cap, never below 2; RAM never
+    /// raises the count.
     #[test]
-    fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+    fn the_default_worker_count_is_a_truth_table_of_processors_and_ram() {
+        // (logical processors, installed GiB (None: unreadable), workers)
+        let cases = [
+            (1, Some(8), 2),    // the share alone is already 2
+            (4, Some(8), 2),    // 2 by the processors, 4 by the memory
+            (8, Some(8), 4),    // 5 by the processors, 4 by the memory
+            (8, Some(16), 4),   // 16 GiB or less: 4
+            (12, Some(15), 4),  // a 16 GiB PC reports 15
+            (12, Some(17), 6),  // 17-24 GiB: 6
+            (12, Some(24), 6),
+            (12, Some(25), 8),  // 25-32 GiB: 12, so the share (8) wins
+            (12, Some(31), 8),  // a 32 GiB PC reports 31
+            (12, Some(32), 8),
+            (12, Some(33), 8),  // 33-64 GiB: 16, the share (8) still wins
+            (12, Some(63), 8),
+            (12, Some(64), 8),
+            (12, Some(65), 8),  // above 64 GiB: 24, the share still wins
+            (20, Some(32), 12), // 13 by the processors, 12 by the memory
+            (24, Some(31), 12), // 16 by the processors, 12 by the memory
+            (24, Some(64), 16), // 16 by the processors, 16 by the memory
+            (32, Some(64), 16), // the share is 21, capped at 16
+            (32, Some(65), 16),
+            (64, Some(128), 16), // a big CPU keeps our 16, as before
+            (12, None, 8),       // unreadable: a modest PC, as upstream
+            (4, None, 2),
+            (24, Some(8), 4), // 16 by the processors, 4 by the memory
+        ];
+        for (logical, ram, workers) in cases {
+            assert_eq!(
+                default_workers_for(logical, ram),
+                workers,
+                "{logical} processors, {ram:?} GiB"
+            );
+            // The memory cap may lower the share but never raise it, and the
+            // count never falls below 2.
+            assert!(default_workers_for(logical, ram) >= 2);
+            assert!(default_workers_for(logical, ram) <= (logical * 2 / 3).clamp(2, 16));
+        }
+    }
+
+    /// Upstream `e168b47`'s `memory_cap` thresholds, and an unreadable query
+    /// treated as a modest PC rather than as unlimited.
+    #[test]
+    fn the_memory_cap_follows_upstreams_thresholds() {
+        assert_eq!(memory_cap(Some(0)), 4);
+        assert_eq!(memory_cap(Some(16)), 4);
+        assert_eq!(memory_cap(Some(17)), 6);
+        assert_eq!(memory_cap(Some(24)), 6);
+        assert_eq!(memory_cap(Some(25)), 12);
+        assert_eq!(memory_cap(Some(32)), 12);
+        assert_eq!(memory_cap(Some(33)), 16);
+        assert_eq!(memory_cap(Some(64)), 16);
+        assert_eq!(memory_cap(Some(65)), 24);
+        assert_eq!(memory_cap(Some(255)), 24);
+        assert_eq!(memory_cap(None), 8);
+    }
+
+    /// An asked count is never capped by RAM, and ours still goes to 64.
+    #[test]
+    fn an_asked_count_is_not_capped_by_ram() {
+        assert_eq!(worker_count(Some(20), 24, Some(8)), 20);
+        assert_eq!(worker_count(Some(64), 4, None), 64);
+        assert_eq!(worker_count(Some(0), 24, Some(8)), 1);
+        assert_eq!(worker_count(None, 24, Some(8)), 4);
+    }
+
+    /// `VICTORY_PIPELINE_WORKERS` takes a count (1 to 64) or upstream
+    /// `e168b47`'s `low|medium|high|max` words, the words as shares of the
+    /// processors alone.
+    #[test]
+    fn the_switch_takes_upstreams_words_or_a_count() {
+        assert_eq!(asked_workers(None, 24), None);
+        assert_eq!(asked_workers(Some("low"), 24), Some(6));
+        assert_eq!(asked_workers(Some("medium"), 24), Some(12));
+        assert_eq!(asked_workers(Some("med"), 12), Some(6));
+        assert_eq!(asked_workers(Some("high"), 24), Some(18));
+        assert_eq!(asked_workers(Some(" high "), 12), Some(9));
+        assert_eq!(asked_workers(Some("max"), 24), Some(24));
+        assert_eq!(asked_workers(Some("FULL"), 64), Some(32));
+        assert_eq!(asked_workers(Some("20"), 24), Some(20));
+        assert_eq!(asked_workers(Some("0"), 24), Some(1));
+        assert_eq!(asked_workers(Some("999"), 24), Some(64));
+        // Not a spelling or a number: no answer, so the default applies.
+        assert_eq!(asked_workers(Some("many"), 24), None);
+        assert_eq!(asked_workers(Some(""), 24), None);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

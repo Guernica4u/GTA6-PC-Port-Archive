@@ -602,7 +602,11 @@ pub(super) fn scatter_aside(wanted: &[(usize, usize)]) -> bool {
     let mut physical = super::physical();
     waited(0, began);
     let began = std::time::Instant::now();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages of the call and the views reaching out of each (`reach`),
+    // whose mapping changes: no read in place of them may meet it, and reads
+    // of other bytes go on.
+    let ranges: Vec<(usize, usize)> = wanted.iter().map(|&(at, _)| super::reach(&physical, at, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     waited(1, began);
     let (unmap, map) = apply_aside(&mut physical, slices);
     drop(changing);
@@ -930,7 +934,11 @@ pub(super) fn copies(ranges: &[(u64, u64, u64)]) -> Option<bool> {
     count(2, 1);
     let _costed = super::Costed::begin(None);
     let mut physical = super::physical();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages the copies change, and the views reaching out of each
+    // (`reach`): no read in place of them may meet the change, and reads of
+    // other bytes go on.
+    let ranges: Vec<(usize, usize)> = pages.iter().map(|&(to, _)| super::reach(&physical, to, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     let mut ok = true;
     // Each page's source as the copies before it in the call left it.
     let mut now: std::collections::HashMap<usize, Option<Slice>> = std::collections::HashMap::new();
@@ -982,7 +990,11 @@ pub(super) fn title_maps(wanted: &[(usize, usize)]) -> bool {
     }
     let _costed = super::Costed::begin(Some(wanted.len()));
     let mut physical = super::physical();
-    let changing = victory_gpu::title_memory_remapping();
+    // The pages of the call and the views reaching out of each (`reach`):
+    // no read in place of them may meet the change, and reads of other bytes
+    // go on.
+    let ranges: Vec<(usize, usize)> = wanted.iter().map(|&(at, _)| super::reach(&physical, at, PAGE)).collect();
+    let changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
     apply(&mut physical, slices);
     drop(changing);
     drop(physical);
@@ -1286,7 +1298,12 @@ pub(super) fn freed(base: usize, len: usize) {
         return;
     }
     let mut physical = super::physical();
-    let _changing = victory_gpu::title_memory_remapping();
+    // The bytes handed back to ordinary mapping: no read in place of these
+    // may meet the change, and reads of other bytes go on. Align to PAGE
+    // because `take()` unmaps full 64 KiB page entries covering `[base, base+len)`.
+    let first = base - base % PAGE;
+    let end = base.saturating_add(len).next_multiple_of(PAGE);
+    let _changing = victory_gpu::title_memory_remapping_of(first, end.saturating_sub(first));
     take(&mut physical, base, len);
 }
 

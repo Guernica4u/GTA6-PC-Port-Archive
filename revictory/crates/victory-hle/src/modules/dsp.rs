@@ -237,6 +237,9 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         };
                         // SAFETY: our own thread's pseudo handle.
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        // Windows' class for sound threads on top, when the
+                        // host has it (`audio_class`); reverted on exit.
+                        let _class = crate::audio_class::join();
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }

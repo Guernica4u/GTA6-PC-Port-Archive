@@ -11,6 +11,13 @@
 //! the title's imports of them to wrappers that count what each call asks
 //! and call the DLL as before: nothing it asks is changed.
 //!
+//! One thing more before a rehydration: the title memory its geometries
+//! point to (vertices, indices, transforms) is made ready for the card
+//! (`victory_gpu::title_memory_ready_ahead`). The builder's stages read it
+//! through those pointers, which none of their arguments show, and a page
+//! without a copy on the card reads 0: the structure kept those zeros for
+//! good (half of the rehydrated triangles in a test run).
+//!
 //! What it tells: how many bottom and top levels are built afresh and how
 //! many refitted (`PERFORM_UPDATE`) each frame, with how many geometries,
 //! triangles and instances, and the build flags; the copies by mode; the
@@ -147,6 +154,8 @@ struct Counts {
     copies: [u64; 3],
     rehydrate_calls: u64,
     rehydrated: u64,
+    /// Pages of the rehydrations' inputs given a copy before them.
+    ready_pages: u64,
 }
 
 impl Counts {
@@ -243,7 +252,8 @@ fn line(c: &Counts, frames: f64) -> String {
          top levels {:.1} built and {:.1} refitted ({:.1} refits from another structure); {:.1} geometries, {:.0} triangles \
          ({:.0} of them refitted, the largest level {} since the last line), {:.1} boxes, {:.0} instances; flags of the builds: \
          allow update {:.0}%, compaction {:.0}%, fast trace {:.0}%, fast build {:.0}%, least memory {:.0}%; {:.1} sizes asked; \
-         copies {:.1} clones, {:.1} compactions, {:.1} other; {:.2} rehydration batches of {:.1} structures",
+         copies {:.1} clones, {:.1} compactions, {:.1} other; {:.2} rehydration batches of {:.1} structures \
+         ({:.1} pages of their inputs made ready first)",
         per(c.calls),
         per(c.bottom),
         per(c.bottom_refits),
@@ -267,7 +277,39 @@ fn line(c: &Counts, frames: f64) -> String {
         per(c.copies[2]),
         per(c.rehydrate_calls),
         per(c.rehydrated),
+        per(c.ready_pages),
     )
+}
+
+/// `DXGI_FORMAT_R32G32_FLOAT`, as the title declares its 8-byte quantized
+/// positions, which keep their bias and scale in the 32 bytes in front of
+/// the first vertex.
+const QUANTIZED: u32 = 16;
+
+/// What the builder reads through a triangle geometry's pointers, as
+/// (address, length): the vertices (and the quantized format's header),
+/// the indices, the transform. Bit 15 of the stride, set by the title on
+/// some geometries, is not part of it.
+fn reads(g: &GeometryDesc) -> [(u64, u64); 3] {
+    let stride = (g.vertex_stride & 0x7FFF).max(1);
+    let head = if g.vertex_format == QUANTIZED {
+        0x20
+    } else {
+        0
+    };
+    let vertices = (
+        g.vertex_start.saturating_sub(head),
+        head + u64::from(g.vertex_count) * stride,
+    );
+    let index_size = match g.index_format {
+        NO_INDICES => 0,
+        // R16_TYPELESS to R16_SINT.
+        53..=59 => 2,
+        _ => 4,
+    };
+    let indices = (g.index_buffer, u64::from(g.index_count) * index_size);
+    let transform = (g.transform, if g.transform == 0 { 0 } else { 48 });
+    [vertices, indices, transform]
 }
 
 /// The geometry descriptions of a bottom-level build's inputs.
@@ -343,9 +385,27 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
 }
 
 extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const BuildDesc, sizes: *const u64) -> i32 {
+    let mut ranges = Vec::new();
+    if !descs.is_null() && count < 1 << 20 {
+        // SAFETY: the title passes `count` descriptions, valid for the call.
+        for d in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
+            // SAFETY: as above.
+            for g in unsafe { geometries(&d.inputs) }
+                .iter()
+                .filter(|g| g.kind == TRIANGLES)
+            {
+                ranges.extend(reads(g));
+            }
+        }
+    }
+    #[cfg(windows)]
+    let ready = victory_gpu::title_memory_ready_ahead(&ranges) as u64;
+    #[cfg(not(windows))]
+    let ready = 0;
     tally(|c, _| {
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
+        c.ready_pages += ready;
     });
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
@@ -464,6 +524,26 @@ mod tests {
         i.kind = TOP;
         // SAFETY: not read.
         assert!(unsafe { geometries(&i) }.is_empty());
+    }
+
+    #[test]
+    fn a_rehydrations_reads_cover_the_quantized_header_and_16_bit_indices() {
+        let mut g = triangles(53, 300, 100);
+        g.vertex_format = QUANTIZED;
+        g.vertex_start = 0x10_0020;
+        g.vertex_stride = 0x8008;
+        g.index_buffer = 0x20_0000;
+        g.transform = 0x30_0000;
+        assert_eq!(
+            reads(&g),
+            [(0x10_0000, 0x20 + 800), (0x20_0000, 600), (0x30_0000, 48)]
+        );
+        // Plain positions, 32-bit indices, no transform; then no indices.
+        let mut g = triangles(42, 30, 10);
+        g.vertex_start = 0x1000;
+        assert_eq!(reads(&g), [(0x1000, 120), (0, 120), (0, 0)]);
+        g.index_format = NO_INDICES;
+        assert_eq!(reads(&g)[1].1, 0);
     }
 
     #[test]

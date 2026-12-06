@@ -1821,7 +1821,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`).
+    // into that gap (`victory_gpu::title_memory_remapping_of`, the bytes
+    // `reach` gives); reads of other bytes go on.
     let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
@@ -1842,7 +1843,10 @@ pub extern "system" fn XMemMapPhysicalPages(
         SAME_MAPS.fetch_add(1, Ordering::Relaxed);
         return address;
     }
-    let _changing = victory_gpu::title_memory_remapping();
+    // The bytes whose mapping changes: these pages and the views reaching out
+    // of them (`reach`), so that no read in place of them meets the gap.
+    let (start, end) = reach(&physical, base, n * PAGE);
+    let _changing = victory_gpu::title_memory_remapping_of(start, end - start);
     // (Pages the table of streamed pages shows there: shown by it no longer.)
     soft::take(&mut physical, base, n * PAGE);
     unmap(&mut physical, base, n * PAGE);
@@ -1959,8 +1963,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     victory_gpu::title_memory_streamed(to, len);
     let _costed = Costed::begin(None);
     let mut physical = physical();
-    // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    // As in `XMemMapPhysicalPages`: no read in place meets the gap, and reads
+    // of other bytes go on.
+    let (start, end) = reach(&physical, to, len);
+    let _changing = victory_gpu::title_memory_remapping_of(start, end - start);
     // The sources first: the table may show them, and stops showing `to`.
     let sources: Vec<Option<Slice>> =
         (0..len).step_by(PAGE).map(|k| (from != 0).then(|| physical.shown_at(from + k)).flatten()).collect();
@@ -2488,7 +2494,8 @@ fn group_now(number: u64) -> usize {
 /// 2 microseconds they took in all, 3 the longest one's and 4 its pages,
 /// 6 small groups and 7 groups of [`GROUP`], 8 microseconds changing pages
 /// (`change`, the system calls and their notes), 9 waiting for the page lock
-/// and 10 for the mapping lock (`title_memory_remapping`), 11 the most copies
+/// and 10 for the changing of the group's ranges
+/// (`title_memory_remapping_of_ranges`), 11 the most copies
 /// queued at once, 12 status entries found held for copies while the copier
 /// had nothing to do.
 static COPIER: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
@@ -2716,8 +2723,12 @@ fn alias_mapper() {
             let asked = std::time::Instant::now();
             let mut physical = physical();
             COPIER[9].fetch_add(timed_us(asked), Ordering::Relaxed);
+            // The pages of the group, and the views reaching out of each
+            // (`reach`), whose mapping changes: no read in place of them may
+            // meet it, and reads of other bytes go on.
+            let ranges: Vec<(usize, usize)> = group.iter().map(|op| reach(&physical, op.at, PAGE)).collect();
             let asked = std::time::Instant::now();
-            let _changing = victory_gpu::title_memory_remapping();
+            let _changing = victory_gpu::title_memory_remapping_of_ranges(&ranges);
             COPIER[10].fetch_add(timed_us(asked), Ordering::Relaxed);
             let calls = std::time::Instant::now();
             ok &= if copy_outside_on() {
@@ -2970,8 +2981,8 @@ fn map_run(physical: &mut Physical, run: Vec<Op>) -> Result<(), Vec<Op>> {
 
 /// Does `ops`, each of another page, side by side: first what is noted of
 /// the pages goes, then the system calls, then what is there now is noted.
-/// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
+/// With [`PHYSICAL`] and the change of mapping
+/// (`title_memory_remapping_of_ranges`) held.
 fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
     let ops = prepare(physical, ops);
     let done = run_ops(ops);
@@ -3267,6 +3278,33 @@ fn commit_limit_message(
         "Close other applications or increase the Windows paging file size, then retry.\n",
     );
     message
+}
+
+/// Start and end of the bytes whose mapping `unmap(physical, base, len)` and
+/// a mapping of `[base, base + len)` again change: the range, and the whole
+/// of the views reaching out of it (`unmap` takes such a view away and maps
+/// what stays of it again).
+///
+/// Taken before the change, while the views are what it finds, and given to
+/// the GPU side ([`victory_gpu::title_memory_remapping_of`]): no read of
+/// those bytes in place may be under way across it.
+fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
+    let end = base.saturating_add(len);
+    if len == 0 {
+        return (base, end); // `unmap` changes nothing
+    }
+    let mut reach = (base, end);
+    // As `unmap` finds them: the view holding `base`, the last starting
+    // inside (views do not overlap).
+    if let Some((&at, &(size, _))) = physical.views.range(..=base).next_back()
+        && at + size > base
+    {
+        reach = (at, end.max(at + size));
+    }
+    if let Some((&at, &(size, _))) = physical.views.range(base + 1..end).next_back() {
+        reach.1 = reach.1.max(at + size);
+    }
+    reach
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it

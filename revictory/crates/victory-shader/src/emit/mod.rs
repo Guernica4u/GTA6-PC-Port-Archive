@@ -148,10 +148,11 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_va_cache_on, hdr_clamp_on, host_hw_bvh_active, host_hw_bvh_opcode, host_native_fp16,
-    host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key, mesh_split_on,
-    nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    bvh_va_cache_on, hdr_clamp_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
+    host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key,
+    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
+    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
+    set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -451,6 +452,10 @@ pub fn fast_math() -> u8 {
 /// 2x FP16 throughput (`v_pk_fma_f16`) and halving FP16 VGPR pressure on GPUs
 /// that report `Native16BitShaderOpsSupported`.
 pub fn native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_NATIVE_FP16.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
         && lower::host_native_fp16()

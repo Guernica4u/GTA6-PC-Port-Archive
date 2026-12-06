@@ -40,7 +40,12 @@
 //! - the page of each pair of root constants that is a title address and of
 //!   each root constant that is one in 256-byte units;
 //! - the first page of every structure a list's upload memory names
-//!   (a top-level build's instances).
+//!   (a top-level build's instances);
+//! - what a rehydration reads through pointers no dispatch argument shows:
+//!   the vertices, indices and transform of each geometry, from the
+//!   descriptions the title gives the builder when it asks for the
+//!   rehydration ([`ready_ahead`], `victory_hle::bvh_probe`). A structure is
+//!   rehydrated once: what it read as 0 stays in it for the rest of the run.
 //!
 //! **What comes back to title memory**: what the builder stores in title
 //! buffers of at most [`BACK`] bytes it names (the sizes the title reads to
@@ -1001,6 +1006,22 @@ impl Memory {
         }
     }
 
+    /// What is done at the first use of a frame ([`ready`], [`ready_ahead`]).
+    fn begin_frame(&mut self, frame: u64) {
+        if self.frame == frame {
+            return;
+        }
+        self.frame = frame;
+        self.refused.clear();
+        self.take_faults();
+        #[cfg(feature = "diagnostics")]
+        self.programs.clear();
+        self.look_again();
+        self.report();
+        #[cfg(feature = "diagnostics")]
+        self.trace.look(frame);
+    }
+
     /// [`Memory::map`] of the pages of `[address, address + len)`, up to the
     /// first that is not the title's, and what the title wrote there since
     /// they were taken goes into the arenas.
@@ -1620,6 +1641,46 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Makes ready the title memory of `ranges` (address, length): what a
+/// rehydration the title asks for will read (see the module). The pages
+/// given a copy here, which are only read, are given back like a read-only
+/// view's. How many got one. On unless `VICTORY_BVH_REHYDRATE_PREPARE=0`.
+pub fn ready_ahead(ranges: &[(u64, u64)]) -> usize {
+    if !crate::toggled!("VICTORY_BVH_REHYDRATE_PREPARE") {
+        return 0;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else { return 0 };
+    m.begin_frame(crate::frame::current());
+    let last = u64::from(MEMORY_PAGES) - 1;
+    let mut made = 0;
+    for &(address, len) in ranges {
+        let first = address / PAGE;
+        let end = (address.saturating_add(len.saturating_sub(1)) / PAGE).min(last);
+        if address == 0 || len == 0 || first > end {
+            continue;
+        }
+        while m.free.len() < spare_pages()
+            && m.pages.len() + m.free.len() < most_pages()
+            && m.another()
+        {}
+        let fresh: Vec<u64> = (first..=end).filter(|&p| m.copy_of(p).is_none()).collect();
+        m.ready(address, (end + 1) * PAGE - address);
+        for page in fresh {
+            if m.copy_of(page).is_some() {
+                made += 1;
+                if let Some(held) = m.pages.get_mut(&page) {
+                    held.loose = true;
+                }
+            }
+        }
+    }
+    made
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1641,17 +1702,7 @@ pub(crate) fn ready(
     }
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
-    if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.take_faults();
-        #[cfg(feature = "diagnostics")]
-        m.programs.clear();
-        m.look_again();
-        m.report();
-        #[cfg(feature = "diagnostics")]
-        m.trace.look(frame);
-    }
+    m.begin_frame(frame);
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);

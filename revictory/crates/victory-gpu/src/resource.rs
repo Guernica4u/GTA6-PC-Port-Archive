@@ -2187,6 +2187,7 @@ fn relaxed_format_casting() -> bool {
         };
         let supported = ok.is_ok()
             && o.RelaxedFormatCastingSupported.as_bool()
+            && o.EnhancedBarriersSupported.as_bool()
             && windows::core::Interface::cast::<ID3D12Device10>(&host.device).is_ok();
         tracing::info!(
             relaxed_format_casting = supported,
@@ -2434,16 +2435,32 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
 /// memory in use by this process is under the share of the budget the system
 /// gives it that [`crate::vram::room_percent`] says (`VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// sets a limit on those copies' bytes instead). On a small card run as one
+/// ([`crate::vram::small_card`]) the limit is a third of the budget, the
+/// preserved runs' line. Past the budget the system moves the card's memory
+/// into the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    static ENV_LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let limit = (*ENV_LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BUDGET_MB")
+            .ok()
+            .and_then(|mb| mb.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    }))
+    .or_else(|| {
+        let limit = crate::vram::small_card::texture_bytes(memory)?;
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                texture_budget_mb = limit >> 20,
+                "a small card (VICTORY_SMALL_CARD): host copies of the title's textures are held to a third of the budget \
+                 (VICTORY_TEXTURE_BUDGET_MB sets another number, VICTORY_SMALL_CARD=0 turns this off)"
+            );
+        });
+        Some(limit)
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
@@ -2563,7 +2580,12 @@ pub(crate) static ROOM_BY_HOLES: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// turned down for good (31 of 95 made: the frame 355 ms where 95 give
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
-/// loads and gets it back as the targets are made.
+/// loads and gets it back as the targets are made. At 720p (Series S,
+/// `VICTORY_OUTPUT=1280x720`, scales 0.85-1.0) the world's targets settle
+/// around 1.0-1.25 GiB, never reaching half of the 3,072 MiB kept; without
+/// the lower floor of [`settle_floor`] the whole ~1.8 GiB left stays counted
+/// as used for the session, keeping [`room`] closed and the plan in its
+/// urgent eviction mode.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2579,24 +2601,118 @@ pub(crate) fn targets_room_kept() -> u64 {
     if !crate::toggled!("VICTORY_TARGETS_ROOM_SETTLE") {
         return most.saturating_sub(targets);
     }
-    // When the targets first reached half of what is kept for them, plus
-    // one (0: they are under it).
-    static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = crate::host::now_ms();
-    let since = if targets >= most / 2 {
-        match SINCE.compare_exchange(0, now + 1, Relaxed, Relaxed) {
-            Ok(_) => now + 1,
-            Err(was) => was,
+    static ROOM: std::sync::Mutex<TargetsRoom> = std::sync::Mutex::new(TargetsRoom::new());
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    room.kept(most, targets, crate::frame::current(), crate::draw::drawn(), crate::host::now_ms())
+}
+
+/// Draws a frame on average that tell the world from a menu, a pause screen
+/// or a loading transition: ~7-85 a frame in menus, ~250-420 in pause/reload
+/// screens, and 1,050-7,500+ in gameplay.
+#[cfg(any(windows, test))]
+const WORLD_DRAWS_PER_FRAME: u64 = 1_000;
+/// Frames between draw-rate samples: one frame is too jittery to tell.
+#[cfg(any(windows, test))]
+const WORLD_SAMPLE_FRAMES: u64 = 10;
+/// How long the draw rate must stay at [`WORLD_DRAWS_PER_FRAME`] or more
+/// before the title counts as in the world.
+#[cfg(any(windows, test))]
+const WORLD_SETTLE_MS: u64 = 20_000;
+/// How long it must stay below that before the title counts as having left.
+#[cfg(any(windows, test))]
+const WORLD_LEAVE_MS: u64 = 5_000;
+/// The settle floor while the world is drawing: above the ~652 MiB pre-world
+/// footprint and below Series S 720p (~1.0-1.25 GiB) and Series X 1080p
+/// (~1.45-1.53 GiB) in-world footprints, neither of which reaches
+/// `most / 2` (1,536 MiB of the 3,072 kept).
+#[cfg(any(windows, test))]
+const TARGETS_WORLD_FLOOR: u64 = 768 << 20;
+
+/// The draw rate, sampled every [`WORLD_SAMPLE_FRAMES`] frames, that tells
+/// whether the title is in the world ([`TARGETS_WORLD_FLOOR`]) or in a menu,
+/// a pause screen or a load.
+#[cfg(any(windows, test))]
+struct WorldRate {
+    /// The frame and the draws at the last sample.
+    frames: u64,
+    drawn: u64,
+    /// When the rate first went to [`WORLD_DRAWS_PER_FRAME`] or more (none:
+    /// it has been below since), and when it first went below.
+    world_since: Option<u64>,
+    non_world_since: Option<u64>,
+    in_world: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WorldRate {
+    const fn new() -> Self {
+        Self { frames: 0, drawn: 0, world_since: None, non_world_since: None, in_world: false }
+    }
+
+    /// Notes the `drawn` draws run by `frames` frames at `now` (ms), samples
+    /// the rate every [`WORLD_SAMPLE_FRAMES`], and answers whether the title
+    /// is in the world.
+    fn world(&mut self, frames: u64, drawn: u64, now: u64) -> bool {
+        let ran = frames.saturating_sub(self.frames);
+        if ran >= WORLD_SAMPLE_FRAMES {
+            let per_frame = drawn.saturating_sub(self.drawn) / ran;
+            self.frames = frames;
+            self.drawn = drawn;
+            if per_frame >= WORLD_DRAWS_PER_FRAME {
+                self.non_world_since = None;
+                let since = *self.world_since.get_or_insert(now);
+                if now.saturating_sub(since) >= WORLD_SETTLE_MS {
+                    self.in_world = true;
+                }
+            } else {
+                self.world_since = None;
+                let since = *self.non_world_since.get_or_insert(now);
+                if now.saturating_sub(since) >= WORLD_LEAVE_MS {
+                    self.in_world = false;
+                }
+            }
         }
-    } else {
-        SINCE.store(0, Relaxed);
-        0
-    };
-    targets_kept(most, targets, since.checked_sub(1), now)
+        self.in_world
+    }
+}
+
+/// [`targets_kept`]'s floor: half of `most`, or [`TARGETS_WORLD_FLOOR`] while
+/// the world is drawing (never more than half). The world's 720p targets
+/// settle around 1.0-1.25 GiB, under the 1,536 MiB half of `most`, so they
+/// would keep that reserve for the whole session otherwise.
+#[cfg(any(windows, test))]
+fn settle_floor(most: u64, in_world: bool) -> u64 {
+    if in_world { TARGETS_WORLD_FLOOR.min(most / 2) } else { most / 2 }
+}
+
+/// [`targets_room_kept`]'s state: since when the targets have been at
+/// [`settle_floor`] or more, and the draw rate that sets that floor.
+#[cfg(any(windows, test))]
+struct TargetsRoom {
+    since: Option<u64>,
+    world: WorldRate,
+}
+
+#[cfg(any(windows, test))]
+impl TargetsRoom {
+    const fn new() -> Self {
+        Self { since: None, world: WorldRate::new() }
+    }
+
+    fn kept(&mut self, most: u64, targets: u64, frames: u64, drawn: u64, now: u64) -> u64 {
+        let floor = settle_floor(most, self.world.world(frames, drawn, now));
+        if targets >= floor {
+            let since = *self.since.get_or_insert(now);
+            targets_kept(most, targets, Some(since), now)
+        } else {
+            self.since = None;
+            targets_kept(most, targets, None, now)
+        }
+    }
 }
 
 /// [`targets_room_kept`] with `most` kept for the targets, `targets` bytes
-/// of them made, since `settled` (ms) at half of `most` or more, at `now`
+/// of them made, since `settled` (ms) at [`settle_floor`] or more, at `now`
 /// (`VICTORY_TARGETS_ROOM_SETTLE`, on; `0`: what is left of `most` always,
 /// as before).
 ///
@@ -2608,9 +2724,9 @@ pub(crate) fn targets_room_kept() -> u64 {
 /// 11,817 MB at that frame, 10,173 MB in use and 761 kept passed the line
 /// new textures stop at (10,635) where 10,173 alone did not, and 11,337
 /// textures were made small in the next ten seconds. Ten seconds after the
-/// targets reach half of `most` the world is up, and what is kept is the
-/// most they grew by in five seconds since, 256 MB; under half (a new
-/// world) all of it again.
+/// targets reach [`settle_floor`] the world is up, and what is kept is the
+/// most they grew by in five seconds since, 256 MB; under it (a new world)
+/// all of it again.
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, settled: Option<u64>, now: u64) -> u64 {
     const SETTLE_MS: u64 = 10_000;

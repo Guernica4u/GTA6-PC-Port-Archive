@@ -244,9 +244,12 @@ pub struct Module {
     /// for factors it finds finite once every join is known
     /// (`opt::Module::legacy`).
     pub legacy: std::collections::HashSet<u32>,
-    /// `rawBufferLoad` instructions that read immutable constant buffers
-    /// (`VICTORY_PORT_CBV=1`): treated as `Effect::Pure` by the optimiser so
-    /// constant loads CSE across UAV stores and loops just like `cbufferLoadLegacy`.
+    /// `rawBufferLoad` instructions that read a place no store in the shader
+    /// can change: immutable constant buffers read raw (`VICTORY_PORT_CBV=1`),
+    /// and the host's page directory a lowering reads title memory through
+    /// (`victory-shader`'s `Lower::memory_lookup`). Treated as `Effect::Pure`
+    /// by the optimiser so the loads CSE across stores, barriers and loops
+    /// just like `cbufferLoadLegacy`.
     pub pure_reads: std::collections::HashSet<u32>,
     /// With [`Module::legacy`]: what the program reads is taken to be finite
     /// (`Module::finite_data`).
@@ -258,6 +261,12 @@ pub struct Module {
     /// Metadata node `!{i32 1}` attached as `!dx.precise` when any instruction
     /// is marked precise ([`Module::mark_precise_output`]).
     precise_md: Option<Md>,
+    /// Thread-group dimensions `[x, y, z]` (`[numthreads]`) when known, used by
+    /// `opt` to bound `threadIdInGroup` and `flattenedThreadIdInGroup`.
+    pub threads: Option<[u32; 3]>,
+    /// Declared wave size (32 or 64) when known, used by `opt` to bound
+    /// `waveGetLaneIndex` and wave bit counts.
+    pub wave_size: Option<u32>,
     /// [`Module::nonfinite`], made once the joins are complete.
     nonfinite_cache: Option<Vec<bool>>,
 }
@@ -435,6 +444,16 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks `v`, if it is an instruction, as a read of a place no store in
+    /// the shader can change ([`Module::pure_reads`]): the optimiser gives it
+    /// the effect of an arithmetic operation and reuses it across stores,
+    /// barriers and loops.
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_reads.insert(i);
         }
     }
 

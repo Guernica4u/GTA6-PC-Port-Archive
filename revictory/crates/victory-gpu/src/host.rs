@@ -195,6 +195,24 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Installed physical RAM in GiB (rounded down), from `GlobalMemoryStatusEx`;
+/// `None` if the query fails.
+///
+/// Rounded down as upstream LARP's `total_ram_gib` does (`e168b47`): a PC sold
+/// with n GiB reports a little under it (31 for 32), and whole GiB keep the
+/// thresholds in [`crate::pipeline::make`]'s RAM cap readable. The cap itself
+/// was LARP PR #528's idea (issue #520); upstream's full policy is `e168b47`'s
+/// `memory_cap`.
+pub(crate) fn total_physical_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys >> 30)
+}
+
 /// What the PC can still give us, in bytes: the smaller of its free physical
 /// memory and the commit it has left (`GlobalMemoryStatusEx`'s
 /// `ullAvailPageFile`), for the caches of our own that hold committed memory
@@ -402,6 +420,16 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // This one recorded list is re-executed every time card memory is made.
+        // Handing the copy queue a list whose previous flight has not landed is
+        // what D3D12 rejects with "the command queue fence has not advanced"
+        // (id 553) and then removes the device for. A null event blocks until
+        // the fence reaches the value.
+        if a.value > 0 && a.fence.GetCompletedValue() < a.value {
+            // A null event waits instead of signalling; already inside this
+            // function's unsafe block.
+            a.fence.SetEventOnCompletion(a.value, windows::Win32::Foundation::HANDLE::default())?;
+        }
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
@@ -1378,6 +1406,7 @@ fn create() -> windows::core::Result<Host> {
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let amd = crate::indirect::amd(&device);
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
@@ -1385,8 +1414,19 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+        }
+        // AMD's driver makes a wrong address from a handle at a per-lane heap
+        // index inside a pixel program's divergent code (RDNA 2 loses the device
+        // some seconds into the world), so an index without the non-uniform
+        // mark is read as one value for the wave; `VICTORY_HEAP_FIRST_LANE=0`
+        // turns it off (see `victory_shader::emit::heap_first_lane`).
+        victory_shader::emit::set_host_amd(amd);
+        if amd {
+            tracing::info!(
+                heap_first_lane = victory_shader::emit::heap_first_lane(),
+                "host device: AMD GPU (heap indices read as one value for the wave)"
+            );
         }
         let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
         victory_shader::emit::set_host_nvidia(detected_nvidia);
@@ -1483,7 +1523,7 @@ fn create() -> windows::core::Result<Host> {
                  and only a newer D3D12 runtime (the Agility SDK) takes them"
             );
         }
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1507,7 +1547,17 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
             timestamp_freq: OnceLock::new(),
             _amd_ext: amd_ext,
-        })
+        };
+        // Said at startup, not on the first window or submission that wants
+        // the card's memory mapped (a minute in, and only with the launcher's
+        // Extra GPU optimizations or VICTORY_SEND_BAR=1): the log is where a
+        // player sees whether the ReBAR fast path is there. Not on the
+        // software adapter, which has no GPU upload heaps: "check the BIOS"
+        // would be wrong there.
+        if !warp {
+            let _ = host.mapped_card_memory();
+        }
+        Ok(host)
     }
 }
 
@@ -1696,9 +1746,32 @@ mod tests {
     }
 }
 
-/// The batches of clamped records in one scratch buffer
+/// The batches of clamped records per scratch buffer in each ping-pong pair
 /// ([`HostList::batch_place`]).
-const BATCHES: u32 = 32;
+const BATCHES: u32 = 16;
+
+/// Maps sequential batch `index` into `(buffer_index, slot_in_buffer, is_first_in_buffer)`
+/// alternating across pairs of buffers of capacity `per_buf` so consecutive
+/// batches avoid `INDIRECT_ARGUMENT -> UAV -> INDIRECT_ARGUMENT` hazards on
+/// the same resource.
+pub(crate) fn batch_slot(index: u32, per_buf: u32) -> (usize, u32, bool) {
+    let pair = (index / (2 * per_buf)) as usize;
+    let within = index % (2 * per_buf);
+    let buf = pair * 2 + (within as usize & 1);
+    let slot = within / 2;
+    (buf, slot, slot == 0)
+}
+
+/// Number of ping-pong scratch buffers touched by `total` sequential batches.
+pub(crate) fn batch_buffers_used(total: u32, per_buf: u32) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let last = total - 1;
+    let pair = (last / (2 * per_buf)) as usize;
+    let within_count = (last % (2 * per_buf)) + 1;
+    pair * 2 + within_count.min(2) as usize
+}
 
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
@@ -3112,6 +3185,51 @@ fn late_stage() -> u8 {
 /// the console too.
 fn late_exact() -> bool {
     late_stage() > 1
+}
+
+/// The frame each recent submission began in, by its number (a ring).
+const BEGAN_FRAMES: usize = 1024;
+static BEGAN_FRAME: [std::sync::atomic::AtomicU64; BEGAN_FRAMES] = [const { std::sync::atomic::AtomicU64::new(0) }; BEGAN_FRAMES];
+
+/// Whether every submission in the air began at most two frames ago (and
+/// none is so far behind that the ring no longer holds its frame).
+fn flights_young() -> bool {
+    let (started, finished) = submissions();
+    if started <= finished {
+        return true;
+    }
+    if started - finished >= BEGAN_FRAMES as u64 {
+        return false;
+    }
+    let oldest = BEGAN_FRAME[((finished + 1) as usize) % BEGAN_FRAMES].load(Ordering::Relaxed);
+    crate::frame::current().saturating_sub(oldest) <= 2
+}
+
+/// `VICTORY_SWEEP_IN_AIR` (on; `0`: off): with the present sent ahead, the
+/// sweep runs while young flights are in the air ([`flights_young`]) instead
+/// of settling every flight for it every 1.5 s ([`sweep_settle_ms`], left
+/// as the fallback when the flights are not young).
+fn sweep_in_air() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_IN_AIR").is_none_or(|v| v != "0"))
+}
+
+/// How often, with the present sent ahead ([`late_free_present`]), a
+/// submission settles every flight so the sweep can run
+/// (`VICTORY_SWEEP_SETTLE_MS`, 1500; `0`: never, the sweep runs only when
+/// nothing is in the air of itself). The settle waits for the card to run
+/// out of work: at 4K (RX 6800, ~36 ms frames) each one made a frame of
+/// 50-69 ms, a hitch in the frame graph every second and a half, and the
+/// card dropped from 100 to ~97 % busy.
+fn sweep_settle_ms() -> Option<u64> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1500)
+    });
+    (ms > 0).then_some(ms)
 }
 
 /// Stage 3 of [`late`] (`VICTORY_LATE_WAIT=3`: stage 2, and the present is
@@ -5158,6 +5276,184 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `VICTORY_SEGMENT_TIGHT`: the reaction to the card's shared (NON_LOCAL)
+/// aperture running short, strictly opt-in.
+///
+/// A card whose own memory is oversubscribed spills into the PC's memory
+/// shared with it; submissions sent ahead then hold command allocators and
+/// intermediate allocations that the title's own allocations need. Unset (or
+/// `0`) the reaction is off and nothing is sampled at all; set to a percent
+/// (1..=100) the aperture is looked at most every 100 ms, and while it is
+/// over that percent of its budget (it must fall below `pct - 10` to
+/// recover) submissions sent ahead trim the idle pools and are settled at
+/// most once per 250 ms — not on every submit, so the pipeline is not
+/// drained.
+///
+/// The state machine here has no clock, no DXGI query and no global state of
+/// its own: [`SegmentTight::sample`] takes the four numbers of
+/// `Host::video_memory` and the moment, and [`SegmentTight::react`] decides
+/// the rate limit from that moment and a submission number, so both are
+/// plain unit tests. [`state`] holds this process's state, `None` unless the
+/// variable arms it.
+mod segment_tight {
+    use std::sync::{Mutex, OnceLock};
+
+    /// How often the aperture is looked at while armed.
+    pub(super) const SAMPLE_MS: u64 = 100;
+
+    /// While tight, the flights are settled at most once in this many
+    /// milliseconds, and never twice for one submission: 250 ms, so a submit
+    /// is not drained on every one. The drain costs the pipeline; the title's
+    /// allocations are the things held up without it.
+    pub(super) const REACT_MS: u64 = 250;
+
+    /// The numbers [`super::Host::video_memory`] gives, in bytes: the card's
+    /// own budget and use, then the PC's memory shared with it. The reaction
+    /// looks at the last two.
+    pub(super) type VideoMemory = [u64; 4];
+
+    /// The `VICTORY_SEGMENT_TIGHT` percent from the variable's text: `None`
+    /// unless it is explicitly 1..=100. Unset, `0`, and anything else (a
+    /// negative, `92.0`, `101`, `abc`) leave the reaction off.
+    pub(super) fn pct(raw: Option<&str>) -> Option<u8> {
+        raw?.trim().parse::<u8>().ok().filter(|&pct| (1..=100).contains(&pct))
+    }
+
+    /// This process's state, `None` unless the variable arms it; the text is
+    /// parsed once, and then an off build does nothing else here.
+    pub(super) fn state() -> Option<&'static Mutex<SegmentTight>> {
+        static STATE: OnceLock<Option<Mutex<SegmentTight>>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                let raw = std::env::var("VICTORY_SEGMENT_TIGHT").ok();
+                pct(raw.as_deref()).map(|pct| Mutex::new(SegmentTight::new(pct)))
+            })
+            .as_ref()
+    }
+
+    /// The reaction's state: the percent it was armed at, whether the last
+    /// sample found the aperture tight, when it last sampled, and the last
+    /// submission it settled for with when it did.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct SegmentTight {
+        pct: u8,
+        tight: bool,
+        sampled: Option<u64>,
+        reacted: Option<(u64, u64)>,
+    }
+
+    impl SegmentTight {
+        pub(super) const fn new(pct: u8) -> Self {
+            Self { pct, tight: false, sampled: None, reacted: None }
+        }
+
+        /// The percent the variable named.
+        pub(super) const fn percent(&self) -> u8 {
+            self.pct
+        }
+
+        pub(super) const fn is_tight(&self) -> bool {
+            self.tight
+        }
+
+        /// Whether a sample is due at `now`: [`SAMPLE_MS`] after the last.
+        pub(super) fn due(&self, now: u64) -> bool {
+            self.sampled.is_none_or(|last| now >= last.saturating_add(SAMPLE_MS))
+        }
+
+        /// Takes the numbers [`super::Host::video_memory`] gave at `now` and
+        /// says whether the shared aperture is over its line, with hysteresis:
+        /// while it is tight it must fall below `pct - 10` of the budget to
+        /// recover, so one sample either way cannot flap it. `None` when no
+        /// sample is due (the last answer stands); a budget of zero, which
+        /// the adapter may not give, cannot recover it either.
+        pub(super) fn sample(&mut self, now: u64, [_, _, budget, used]: VideoMemory) -> Option<bool> {
+            if !self.due(now) {
+                return None;
+            }
+            self.sampled = Some(now);
+            if budget > 0 {
+                let line = if self.tight { self.pct.saturating_sub(10) } else { self.pct };
+                self.tight = u128::from(used) * 100 > u128::from(budget) * u128::from(line);
+            }
+            Some(self.tight)
+        }
+
+        /// Whether the tight reaction may settle the flights now, for the
+        /// submission numbered `batch`: only while tight, at most once per
+        /// [`REACT_MS`] window and never twice for the same submission. Takes
+        /// the slot when it says yes, so submissions between windows do not
+        /// pile up drains.
+        pub(super) fn react(&mut self, now: u64, batch: u64) -> bool {
+            if !self.tight {
+                return false;
+            }
+            if let Some((last_batch, last_at)) = self.reacted
+                && (batch == last_batch || now < last_at.saturating_add(REACT_MS))
+            {
+                return false;
+            }
+            self.reacted = Some((batch, now));
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{SegmentTight, pct};
+
+        /// The reaction is strictly opt-in: unset, `0`, or anything that is
+        /// not 1..=100 leaves it off; the documented 85 and 92 arm it.
+        #[test]
+        fn off_unless_set_to_a_percent() {
+            for raw in [None, Some(""), Some("0"), Some("00"), Some("101"), Some("-1"), Some("abc"), Some("92.0"), Some("92 %")] {
+                assert_eq!(pct(raw), None, "{raw:?} does not arm it");
+            }
+            for (raw, want) in [(Some("1"), 1), (Some("85"), 85), (Some("92"), 92), (Some(" 100 "), 100)] {
+                assert_eq!(pct(raw), Some(want), "{raw:?}");
+            }
+        }
+
+        /// The shared aperture is tight above 92% and recovers only below
+        /// 82% (`VICTORY_SEGMENT_TIGHT=92`), so one sample either way does
+        /// not flap it; samples are taken at most every 100 ms, and a budget
+        /// the adapter cannot give does not recover it.
+        #[test]
+        fn tightens_and_recovers_with_hysteresis() {
+            let budget = 1000;
+            let mut state = SegmentTight::new(92);
+            assert_eq!(state.sample(0, [0, 0, budget, 919]), Some(false));
+            assert_eq!(state.sample(50, [0, 0, budget, 999]), None, "not due yet");
+            assert_eq!(state.sample(100, [0, 0, budget, 921]), Some(true));
+            assert_eq!(state.sample(200, [0, 0, budget, 829]), Some(true), "above 82: still tight");
+            assert_eq!(state.sample(300, [0, 0, budget, 819]), Some(false), "below 82: recovered");
+            assert_eq!(state.sample(400, [0, 0, budget, 950]), Some(true));
+            assert_eq!(state.sample(500, [0, 0, 0, 0]), Some(true), "no budget: cannot recover");
+            assert_eq!(state.sample(600, [0, 0, budget, 919]), Some(true), "still latched down to 82");
+        }
+
+        /// The flights are settled at most once per reaction window and never
+        /// twice for one submission; it only happens while tight.
+        #[test]
+        fn the_reaction_is_rate_limited() {
+            let mut state = SegmentTight::new(92);
+            assert!(!state.react(0, 1), "not tight");
+            assert_eq!(state.sample(0, [0, 0, 1000, 921]), Some(true));
+            assert!(state.react(1_000, 7), "the first settle after the crossing");
+            assert!(!state.react(1_001, 8), "inside the window");
+            assert!(!state.react(1_249, 8), "inside the window");
+            assert!(state.react(1_250, 8), "the window has passed");
+            assert!(!state.react(2_000, 8), "never twice for one submission");
+            assert!(state.react(2_000, 9), "a newer submission after the window");
+            // Ten submissions in one window settle once, not ten times.
+            let mut state = SegmentTight::new(92);
+            assert_eq!(state.sample(0, [0, 0, 1000, 921]), Some(true));
+            let settled = (0..10).filter(|i| state.react(3_000 + i * 10, 100 + i)).count();
+            assert_eq!(settled, 1);
+        }
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -6540,7 +6836,71 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
+    /// Whether the adapter's shared (NON_LOCAL) aperture is tight, as
+    /// `VICTORY_SEGMENT_TIGHT` asks ([`segment_tight`]). A card whose own
+    /// memory is oversubscribed spills into that aperture, and submissions
+    /// sent ahead then hold command allocators and intermediate allocations
+    /// that the title's own allocations need.
+    ///
+    /// Strictly opt-in: unless the variable names a percent (1..=100) this
+    /// returns before the clock is read or the adapter is asked, so an unset
+    /// (or `0`) build samples nothing. Armed, the aperture is looked at most
+    /// every 100 ms ([`segment_tight::SAMPLE_MS`]); once tight, it stays so
+    /// until use falls below `pct - 10` of the budget ([`segment_tight`]'s
+    /// hysteresis), and a crossing either way is logged once with the shared
+    /// MB and budget. When tight, [`Host::send_late`] trims the idle lists
+    /// and preludes and settles the flights in the air, rate-limited by
+    /// [`Host::shared_tight_react`].
+    fn shared_tight(&self) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if !state.due(now) {
+            return state.is_tight();
+        }
+        let Some(vram) = self.video_memory() else {
+            return state.is_tight();
+        };
+        let was = state.is_tight();
+        let Some(tight) = state.sample(now, vram) else {
+            return state.is_tight();
+        };
+        if tight != was {
+            let line = if tight { state.percent() } else { state.percent().saturating_sub(10) };
+            tracing::info!(
+                tight,
+                shared_mb = vram[3] >> 20,
+                shared_budget_mb = vram[2] >> 20,
+                threshold_pct = line,
+                "shared GPU memory (NON_LOCAL) {} {line}% of budget",
+                if tight { "exceeded; trimming idle lists and settling flights" } else { "recovered; resuming ahead flights" }
+            );
+        }
+        tight
+    }
+
+    /// Whether the shared-aperture reaction should settle the flights now:
+    /// only while [`Host::shared_tight`] is tight, at most once per
+    /// [`segment_tight::REACT_MS`] (250 ms) and never twice for one
+    /// submission ([`segment_tight::SegmentTight::react`]), so submissions
+    /// between drains still build up in the air and the pipeline is not
+    /// drained on every one. Off by default, like the rest of the reaction.
+    fn shared_tight_react(&self, batch: u64) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.react(now_ms(), batch)
+    }
+
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
+        let tight = self.shared_tight();
+        if tight {
+            crate::list::trim_idle();
+            preludes::trim(FINISHED.load(Ordering::Acquire));
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
@@ -6590,6 +6950,14 @@ impl Host {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
+            self.settle(&mut submitted, WHY_MOST);
+        } else if tight && self.shared_tight_react(sent.number) {
+            // Shared memory tight (`VICTORY_SEGMENT_TIGHT`): settle what is
+            // in the air, so the title's next allocations are not held up by
+            // command allocators of flights sent ahead. `shared_tight_react`
+            // allows this at most every 250 ms and never twice for one
+            // submission, so submissions between drains still pipeline.
+            // Counted as `WHY_MOST`: what is settled is what is in the air.
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();
@@ -7115,7 +7483,14 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && sweep_in_air() && flights_young() {
+            // What the sweep lets go of was used by no list for at least
+            // `IDLE_FRAMES` (4) frames and seconds, and no list holds it;
+            // every flight in the air began at most two frames ago, so none
+            // can name it. No settle, no moment with the card run dry.
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && sweep_settle_ms().is_some_and(|every| now_ms() > SWEPT.load(Ordering::Relaxed) + every) {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -7128,6 +7503,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        BEGAN_FRAME[(this_submission as usize) % BEGAN_FRAMES].store(crate::frame::current(), Ordering::Relaxed);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9634,24 +10010,25 @@ impl HostList {
     pub(crate) fn batch_place(&self, jobs: u32) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::SLOT;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
+        let (buffer, slot, first) = batch_slot(args.1, BATCHES);
+        while args.0.len() <= buffer {
             let size = u64::from(BATCHES * jobs * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
         args.1 += 1;
-        // (Its first batch finds it as the recording before left it:
-        // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
+        // (Each buffer's first batch finds it as the recording before left
+        // it: `batches_common`.)
+        let state = if first { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        Some((args.0[buffer].clone(), slot * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let total = std::mem::take(&mut args.1);
+        let used = batch_buffers_used(total, BATCHES);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -10046,6 +10423,30 @@ pub(crate) use refresh::*;
 mod present;
 pub(crate) use present::*;
 
+/// The one-time startup line about [`Host::mapped_card_memory`]: what can be
+/// fast when the card's memory is mapped by the CPU, or what is off without
+/// it, and whether the line is a warning. `None` when `on` is false
+/// (`VICTORY_REBAR_WARN=0`).
+fn upload_heap_line(supported: bool, on: bool) -> Option<(&'static str, bool)> {
+    match (supported, on) {
+        (_, false) => None,
+        (true, true) => Some((
+            "the card's memory is mapped by the CPU (GPU upload heaps: Resizable BAR on): ReBAR \
+             mapped windows (VICTORY_WINDOWS_BAR_MB) and submission uploads through card memory \
+             (VICTORY_SEND_BAR=1) are available",
+            false,
+        )),
+        (false, true) => Some((
+            "the card's memory is not mapped by the CPU: GPU upload heaps are unavailable (they \
+             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer, and \
+             a driver that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of \
+             the launcher's Extra GPU optimizations) and submission uploads through card memory \
+             (VICTORY_SEND_BAR=1) are off, and windows and uploads go through card buffers and the \
+             upload heap as before",
+            true,
+        )),
+    }
+}
 
 impl Host {
     /// The card's memory as the system accounts it to this process, in
@@ -10221,14 +10622,15 @@ impl Host {
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, a Windows 11 24H2 or
+    /// newer runtime, and a driver that offers them); asked at startup, and
+    /// logged once ([`upload_heap_line`]). `VICTORY_REBAR_WARN=0`: no line.
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
+            let asked = unsafe {
                 self.device
                     .CheckFeatureSupport(
                         D3D12_FEATURE_D3D12_OPTIONS16,
@@ -10237,8 +10639,15 @@ impl Host {
                     )
                     .is_ok()
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
+            let supported = asked && options.GPUUploadHeapSupported.as_bool();
+            let on = crate::toggled!("VICTORY_REBAR_WARN");
+            if let Some((note, warning)) = upload_heap_line(supported, on) {
+                if warning {
+                    tracing::warn!(supported, "{note}");
+                } else {
+                    tracing::info!(supported, "{note}");
+                }
+            }
             supported
         })
     }

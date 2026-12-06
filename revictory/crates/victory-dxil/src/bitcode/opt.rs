@@ -137,12 +137,78 @@ fn opposite(p: u8) -> u8 {
     }
 }
 
+fn swap_int_pred(p: u8) -> u8 {
+    match p {
+        pred::IUGT => pred::IULT,
+        pred::IULT => pred::IUGT,
+        pred::IUGE => pred::IULE,
+        pred::IULE => pred::IUGE,
+        pred::SGT => pred::SLT,
+        pred::SLT => pred::SGT,
+        pred::SGE => pred::SLE,
+        pred::SLE => pred::SGE,
+        _ => p,
+    }
+}
+
+fn next_pow2_m1(u: u64) -> u64 {
+    if u == 0 {
+        0
+    } else {
+        u64::MAX >> u.leading_zeros()
+    }
+}
+
+fn low_zero_mask(bits: u32, tz: u32) -> u64 {
+    let tz = tz.min(bits);
+    let keep = if tz >= 64 { 0 } else { !((1u64 << tz) - 1) };
+    mask(bits) & keep
+}
+
+/// Sound unsigned upper bound and may-be-one bitmask for an integer value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IntRange {
+    max: u64,
+    may_one: u64,
+}
+
+impl IntRange {
+    fn new(bits: u32, max: u64, may_one: u64) -> Self {
+        let m = mask(bits);
+        let max = max.min(m);
+        let mut may_one = may_one & m & next_pow2_m1(max);
+        let max = max.min(may_one);
+        may_one &= next_pow2_m1(max);
+        Self { max, may_one }
+    }
+
+    fn top(bits: u32) -> Self {
+        let m = mask(bits);
+        Self { max: m, may_one: m }
+    }
+
+    fn exact(bits: u32, k: u64) -> Self {
+        let k = k & mask(bits);
+        Self { max: k, may_one: k }
+    }
+
+    fn clamp_max(self, bits: u32, cap: u64) -> Self {
+        Self::new(bits, self.max.min(cap), self.may_one)
+    }
+
+    fn join(bits: u32, a: Self, b: Self) -> Self {
+        Self::new(bits, a.max.max(b.max), a.may_one | b.may_one)
+    }
+}
+
 /// What holds in the block being walked: values that are a known bit there,
-/// and comparisons (by their operands) with a known outcome.
+/// comparisons (by their operands) with a known outcome, and unsigned upper
+/// bounds on integer instructions.
 #[derive(Default)]
 struct Facts {
     bits: HashMap<V, bool>,
     compares: HashMap<(u8, V, V), bool>,
+    max_u: HashMap<V, u64>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -150,6 +216,7 @@ struct Facts {
 struct Learned {
     bits: Vec<V>,
     compares: Vec<(u8, V, V)>,
+    max_u: Vec<(V, Option<u64>)>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -397,12 +464,45 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, learned, depth - 1);
             }
-            // The opposite comparison of the same operands.
+            // The opposite comparison of the same operands, plus any unsigned
+            // upper bound implied for integer comparisons against a constant.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
                     learned.compares.push(key);
+                }
+                if (pred::EQ..=pred::SLE).contains(&p) {
+                    let ep = if holds { p } else { opposite(p) };
+                    let bound = if let (V::Inst(_), Some((bits, k))) = (a, self.int_k(b)) {
+                        Some((a, bits, k, ep))
+                    } else if let (Some((bits, k)), V::Inst(_)) = (self.int_k(a), b) {
+                        Some((b, bits, k, swap_int_pred(ep)))
+                    } else {
+                        None
+                    };
+                    if let Some((x, bits, k, np)) = bound {
+                        let nonneg_pair = || {
+                            bits > 1
+                                && k < (1u64 << (bits - 1))
+                                && self
+                                    .int_range(x, facts)
+                                    .is_some_and(|(_, r)| r.max < (1u64 << (bits - 1)))
+                        };
+                        let cap = match np {
+                            pred::IULT => k.checked_sub(1),
+                            pred::IULE | pred::EQ => Some(k),
+                            pred::SLT if nonneg_pair() => k.checked_sub(1),
+                            pred::SLE if nonneg_pair() => Some(k),
+                            _ => None,
+                        };
+                        if let Some(cap) = cap
+                            && facts.max_u.get(&x).is_none_or(|&old| cap < old)
+                        {
+                            let prev = facts.max_u.insert(x, cap);
+                            learned.max_u.push((x, prev));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -442,6 +542,27 @@ impl Module {
             Const::Int(_) if cast => {
                 let (bits, x) = self.int_k(v)?;
                 (bits == 32).then_some(f32::from_bits(x as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// The bits of a 16-bit half float that is a constant, given as one or as a
+    /// cast of a 16-bit integer constant.
+    pub fn half_k(&self, v: V) -> Option<u16> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Half(bits) if !cast => Some(*bits),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 16).then_some(x as u16)
             }
             _ => None,
         }
@@ -1341,6 +1462,256 @@ impl Module {
         }
     }
 
+    /// Sound unsigned upper bound and may-one bitmask of integer value `v`.
+    fn int_range(&self, v: V, facts: &Facts) -> Option<(u32, IntRange)> {
+        let mut budget = 64u32;
+        self.int_range_in(v, facts, 10, &mut budget)
+    }
+
+    fn int_range_in(
+        &self,
+        v: V,
+        facts: &Facts,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<(u32, IntRange)> {
+        if let Some((bits, k)) = self.int_k(v) {
+            return Some((bits, IntRange::exact(bits, k)));
+        }
+        let bits = self.int_bits(self.type_of(v))?;
+        let apply_fact = |r: IntRange| match facts.max_u.get(&v) {
+            Some(&cap) => r.clamp_max(bits, cap),
+            None => r,
+        };
+        if depth == 0 || *budget == 0 {
+            return Some((bits, apply_fact(IntRange::top(bits))));
+        }
+        *budget -= 1;
+        let V::Inst(i) = v else {
+            return Some((bits, apply_fact(IntRange::top(bits))));
+        };
+        let next_depth = depth - 1;
+        let rec = |u: V, budget: &mut u32| self.int_range_in(u, facts, next_depth, budget);
+        let range = match &self.insts[i as usize].op {
+            Op::Cast(Cast::ZExt, x) => rec(*x, budget)
+                .map_or_else(|| IntRange::top(bits), |(_, rx)| IntRange::new(bits, rx.max, rx.may_one)),
+            Op::Cast(Cast::Trunc, x) => rec(*x, budget).map_or_else(
+                || IntRange::top(bits),
+                |(_, rx)| {
+                    let m = mask(bits);
+                    let may_one = rx.may_one & m;
+                    let max = if rx.max <= m { rx.max } else { may_one };
+                    IntRange::new(bits, max, may_one)
+                },
+            ),
+            Op::Bin(Bin::And, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => {
+                    IntRange::new(bits, ra.max.min(rb.max), ra.may_one & rb.may_one)
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => {
+                    IntRange::new(bits, ra.max.saturating_add(rb.max), ra.may_one | rb.may_one)
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::LShr, a, b) => match rec(*a, budget) {
+                Some((_, ra)) => match self.int_k(*b) {
+                    Some((_, sh)) if sh < u64::from(bits) => {
+                        IntRange::new(bits, ra.max >> sh, ra.may_one >> sh)
+                    }
+                    _ => IntRange::new(bits, ra.max, mask(bits)),
+                },
+                None => IntRange::top(bits),
+            },
+            Op::Bin(Bin::Shl, a, b) => match (self.int_k(*b), rec(*a, budget)) {
+                (Some((_, sh)), Some((_, ra))) if sh < u64::from(bits) => {
+                    let sh = sh as u32;
+                    let m = mask(bits);
+                    let may_one = ra.may_one.wrapping_shl(sh) & m;
+                    let shifted = u128::from(ra.max) << sh;
+                    let max = if shifted <= u128::from(m) {
+                        shifted as u64
+                    } else {
+                        may_one
+                    };
+                    IntRange::new(bits, max, may_one)
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::Add, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => {
+                    let m = mask(bits);
+                    let sum = u128::from(ra.max) + u128::from(rb.max);
+                    let max = if sum <= u128::from(m) { sum as u64 } else { m };
+                    let tz = (ra.may_one | rb.may_one).trailing_zeros();
+                    IntRange::new(bits, max, low_zero_mask(bits, tz))
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::Sub, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => {
+                    let tz = (ra.may_one | rb.may_one).trailing_zeros();
+                    IntRange::new(bits, mask(bits), low_zero_mask(bits, tz))
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::Mul, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => {
+                    let m = mask(bits);
+                    let prod = u128::from(ra.max) * u128::from(rb.max);
+                    let max = if prod <= u128::from(m) { prod as u64 } else { m };
+                    let tz = ra
+                        .may_one
+                        .trailing_zeros()
+                        .saturating_add(rb.may_one.trailing_zeros());
+                    IntRange::new(bits, max, low_zero_mask(bits, tz))
+                }
+                _ => IntRange::top(bits),
+            },
+            Op::Bin(Bin::UDiv, a, b) => match rec(*a, budget) {
+                Some((_, ra)) => match self.int_k(*b) {
+                    Some((_, k)) if k > 0 => IntRange::new(bits, ra.max / k, mask(bits)),
+                    _ => IntRange::new(bits, ra.max, mask(bits)),
+                },
+                None => IntRange::top(bits),
+            },
+            Op::Bin(Bin::URem, a, b) => match rec(*a, budget) {
+                Some((_, ra)) => match self.int_k(*b) {
+                    Some((_, k)) if k > 0 => IntRange::new(bits, ra.max.min(k - 1), mask(bits)),
+                    _ => match rec(*b, budget) {
+                        Some((_, rb)) => IntRange::new(bits, ra.max.min(rb.max), mask(bits)),
+                        None => IntRange::new(bits, ra.max, mask(bits)),
+                    },
+                },
+                None => IntRange::top(bits),
+            },
+            Op::Select(_, a, b) => match (rec(*a, budget), rec(*b, budget)) {
+                (Some((_, ra)), Some((_, rb))) => IntRange::join(bits, ra, rb),
+                _ => IntRange::top(bits),
+            },
+            Op::Phi(incoming)
+                if !incoming.is_empty() && !incoming.iter().any(|&(x, _)| x == v) =>
+            {
+                let mut joined: Option<IntRange> = None;
+                let mut ok = true;
+                for &(x, _) in incoming {
+                    // Incoming operands hold at their predecessor edges, not
+                    // under dominator branch facts that only hold at `v`.
+                    let Some((_, rx)) =
+                        self.int_range_in(x, &Facts::default(), next_depth, budget)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    joined = Some(match joined {
+                        None => rx,
+                        Some(cur) => IntRange::join(bits, cur, rx),
+                    });
+                }
+                if ok {
+                    joined.unwrap_or_else(|| IntRange::top(bits))
+                } else {
+                    IntRange::top(bits)
+                }
+            }
+            Op::Call(_, args) => {
+                if let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) {
+                    match (code, &args[1..]) {
+                        (95, [axis])
+                            if self.threads.is_some()
+                                && self.int_k(*axis).is_some_and(|(_, ax)| ax < 3) =>
+                        {
+                            let dim = self.threads.expect("checked")[self.int_k(*axis).expect("checked").1 as usize];
+                            if dim > 0 {
+                                IntRange::new(bits, u64::from(dim - 1), mask(bits))
+                            } else {
+                                IntRange::top(bits)
+                            }
+                        }
+                        (96, []) if self.threads.is_some() => {
+                            let [tx, ty, tz] = self.threads.expect("checked");
+                            let tot = u128::from(tx) * u128::from(ty) * u128::from(tz);
+                            match tot.checked_sub(1).and_then(|m| u64::try_from(m).ok()) {
+                                Some(max_id) => IntRange::new(bits, max_id, mask(bits)),
+                                None => IntRange::top(bits),
+                            }
+                        }
+                        (111, []) if self.wave_size.is_some_and(|w| w > 0) => {
+                            let w = self.wave_size.expect("checked");
+                            IntRange::new(bits, u64::from(w - 1), mask(bits))
+                        }
+                        (135, [_]) if self.wave_size.is_some_and(|w| w > 0) => {
+                            let w = self.wave_size.expect("checked");
+                            IntRange::new(bits, u64::from(w), mask(bits))
+                        }
+                        (136, [_]) if self.wave_size.is_some_and(|w| w > 0) => {
+                            let w = self.wave_size.expect("checked");
+                            IntRange::new(bits, u64::from(w - 1), mask(bits))
+                        }
+                        (40, [a, b]) => match (rec(*a, budget), rec(*b, budget)) {
+                            (Some((_, ra)), Some((_, rb))) => {
+                                IntRange::new(bits, ra.max.min(rb.max), ra.may_one | rb.may_one)
+                            }
+                            _ => IntRange::top(bits),
+                        },
+                        (39, [a, b]) => match (rec(*a, budget), rec(*b, budget)) {
+                            (Some((_, ra)), Some((_, rb))) => {
+                                IntRange::new(bits, ra.max.max(rb.max), ra.may_one | rb.may_one)
+                            }
+                            _ => IntRange::top(bits),
+                        },
+                        (31, [arg]) => self.int_bits(self.type_of(*arg)).map_or_else(
+                            || IntRange::top(bits),
+                            |abits| IntRange::new(bits, u64::from(abits), mask(bits)),
+                        ),
+                        (130, [_]) => IntRange::new(bits, 0xFFFF, 0xFFFF),
+                        _ => IntRange::top(bits),
+                    }
+                } else {
+                    IntRange::top(bits)
+                }
+            }
+            _ => IntRange::top(bits),
+        };
+        Some((bits, apply_fact(range)))
+    }
+
+    /// Reinterprets `v` as `dst_ty` without a new `Bitcast` when it already
+    /// has `dst_ty`, is a `Bitcast` from `dst_ty`, or is a scalar constant.
+    fn try_bitcast_value(&mut self, v: V, dst_ty: Ty) -> Option<V> {
+        let from = self.type_of(v);
+        if from == dst_ty {
+            return Some(v);
+        }
+        if let V::Inst(j) = v
+            && let Op::Cast(Cast::Bitcast, inner) = self.insts[j as usize].op
+            && self.type_of(inner) == dst_ty
+        {
+            return Some(inner);
+        }
+        let V::Const(c) = v else { return None };
+        let to_float = matches!(self.types[dst_ty.0 as usize], TypeDef::Float);
+        let to_half = matches!(self.types[dst_ty.0 as usize], TypeDef::Half);
+        let dst_int_bits = self.int_bits(dst_ty);
+        match self.consts[c as usize].1 {
+            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
+                Some(self.f32(bits as u32))
+            }
+            Const::Float(bits) if dst_int_bits == Some(32) => {
+                Some(self.int_const(dst_ty, i64::from(bits as i32)))
+            }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
+            Const::Half(bits) if dst_int_bits == Some(16) => {
+                Some(self.int_const(dst_ty, i64::from(bits as i16)))
+            }
+            _ => None,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -1350,7 +1721,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, facts: &Facts, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         if self.legacy.contains(&i)
             && let Some(v) = self.legacy_product(i, changed)
@@ -1400,9 +1771,17 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    // `And(ZExt(x: i16), 0xFFFF)` -> `ZExt(x: i16)`.
+                    // `And(ZExt(x: i16), 0xFFFF)` -> `ZExt(x: i16)`, plus sound bitmask elimination.
                     (Bin::And, None, Some(m)) | (Bin::And, Some(m), None) => {
                         let non_k = if ka.is_none() { a } else { b };
+                        if let Some((_, r)) = self.int_range(non_k, facts) {
+                            if (r.may_one & m) == 0 {
+                                return Some(self.k(ty, bits, 0));
+                            }
+                            if (r.may_one & !m) == 0 {
+                                return Some(non_k);
+                            }
+                        }
                         if let V::Inst(zi) = non_k
                             && let Op::Cast(Cast::ZExt, inner) = self.insts[zi as usize].op
                             && let Some(src_bits) = self.int_bits(self.type_of(inner))
@@ -1509,6 +1888,59 @@ impl Module {
                 {
                     return Some(x);
                 }
+                let cmp_const = if let Some((_, k)) = self.int_k(b) {
+                    Some((a, k, p))
+                } else if let Some((_, k)) = self.int_k(a) {
+                    Some((b, k, swap_int_pred(p)))
+                } else {
+                    None
+                };
+                if let Some((x, k, np)) = cmp_const
+                    && let Some((_, r)) = self.int_range(x, facts)
+                {
+                    let folded = match np {
+                        pred::IULT => {
+                            if k == 0 {
+                                Some(false)
+                            } else if r.max < k {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        }
+                        pred::IULE => (r.max <= k).then_some(true),
+                        pred::IUGE => {
+                            if k == 0 {
+                                Some(true)
+                            } else if r.max < k {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        pred::IUGT => (r.max <= k).then_some(false),
+                        pred::EQ => (r.max < k || (k & !r.may_one) != 0).then_some(false),
+                        pred::NE => (r.max < k || (k & !r.may_one) != 0).then_some(true),
+                        _ => None,
+                    };
+                    if let Some(res) = folded {
+                        return Some(self.bool(res));
+                    }
+                }
+                if let Some((x, 0x7F80_0000, np)) = cmp_const
+                    && matches!(np, pred::IUGT | pred::IULE)
+                    && self.int_bits(self.type_of(x)) == Some(32)
+                    && let V::Inst(ai) = x
+                    && let Op::Bin(Bin::And, u, v) = self.insts[ai as usize].op
+                    && let Some(src) = match (self.int_k(u), self.int_k(v)) {
+                        (None, Some((_, 0x7FFF_FFFF))) => Some(u),
+                        (Some((_, 0x7FFF_FFFF)), None) => Some(v),
+                        _ => None,
+                    }
+                    && self.bounded_late(src)
+                {
+                    return Some(self.bool(np == pred::IULE));
+                }
                 None
             }
             Op::Select(c, mut t, mut f) => {
@@ -1546,7 +1978,6 @@ impl Module {
                 None
             }
             Op::Cast(op, x) => {
-                let from = self.type_of(x);
                 let through = match x {
                     V::Inst(y) => match self.insts[y as usize].op {
                         Op::Cast(op2, z) => Some((op2, z)),
@@ -1556,46 +1987,21 @@ impl Module {
                 };
                 match op {
                     Cast::Bitcast => {
-                        if from == ty {
-                            return Some(x);
+                        if let Some(v) = self.try_bitcast_value(x, ty) {
+                            return Some(v);
                         }
-                        // There and back: the bits are the same.
-                        if let Some((Cast::Bitcast, z)) = through
-                            && self.type_of(z) == ty
-                        {
-                            return Some(z);
-                        }
-                        // `Bitcast(Select(c, Bitcast(a), Bitcast(b)))` -> `Select(c, a, b)`.
                         if let V::Inst(si) = x
                             && let Op::Select(c, ta, fb) = self.insts[si as usize].op
-                            && let (V::Inst(ai), V::Inst(bi)) = (ta, fb)
-                            && let (Op::Cast(Cast::Bitcast, a0), Op::Cast(Cast::Bitcast, b0)) =
-                                (self.insts[ai as usize].op.clone(), self.insts[bi as usize].op.clone())
-                            && self.type_of(a0) == ty
-                            && self.type_of(b0) == ty
+                            && let (Some(a0), Some(b0)) =
+                                (self.try_bitcast_value(ta, ty), self.try_bitcast_value(fb, ty))
                         {
+                            if a0 == b0 {
+                                return Some(a0);
+                            }
                             self.insts[i as usize].op = Op::Select(c, a0, b0);
                             *changed = true;
-                            return None;
                         }
-                        let V::Const(c) = x else { return None };
-                        let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
-                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
-                        match self.consts[c as usize].1 {
-                            Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
-                                Some(self.f32(bits as u32))
-                            }
-                            Const::Float(bits) if self.int_bits(ty) == Some(32) => {
-                                Some(self.int_const(ty, i64::from(bits as i32)))
-                            }
-                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
-                                Some(self.f16(bits as u16))
-                            }
-                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
-                                Some(self.int_const(ty, i64::from(bits as i16)))
-                            }
-                            _ => None,
-                        }
+                        None
                     }
                     Cast::ZExt | Cast::SExt | Cast::Trunc => {
                         let to = self.int_bits(ty)?;
@@ -1723,6 +2129,11 @@ impl Module {
                             (Some((bits, k)), None) => (b, bits, k),
                             _ => return None,
                         };
+                        if let Some((_, r)) = self.int_range(non_k, facts)
+                            && r.max <= k2
+                        {
+                            return Some(non_k);
+                        }
                         if let V::Inst(ui) = non_k
                             && let Op::Call(_, ref inner) = self.insts[ui as usize].op
                             && inner.len() == 3
@@ -2016,6 +2427,16 @@ impl Module {
                     for k in learned.compares {
                         facts.compares.remove(&k);
                     }
+                    for (v, prev) in learned.max_u.into_iter().rev() {
+                        match prev {
+                            Some(old) => {
+                                facts.max_u.insert(v, old);
+                            }
+                            None => {
+                                facts.max_u.remove(&v);
+                            }
+                        }
+                    }
                     continue;
                 }
             };
@@ -2084,7 +2505,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &facts, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;

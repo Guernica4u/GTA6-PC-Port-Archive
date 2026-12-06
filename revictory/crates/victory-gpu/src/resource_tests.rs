@@ -229,6 +229,58 @@ fn the_targets_room_settles_once_the_world_is_up() {
 }
 
 #[test]
+fn a_draw_rate_tells_the_world_from_a_menu() {
+    // 80 draws a frame in a menu, 3,500 in the world.
+    let mut rate = WorldRate::new();
+    assert!(!rate.world(100, 100 * 80, 1_000));
+    // Below the rate for 5 s: out of the world.
+    assert!(!rate.world(200, 200 * 80, 6_000));
+    // The world's rate for 19.999 s is not yet in it.
+    assert!(!rate.world(300, 300 * 80 + 100 * 3_500, 12_000));
+    assert!(!rate.world(400, 300 * 80 + 200 * 3_500, 31_999));
+    // At 20 s it is.
+    assert!(rate.world(500, 300 * 80 + 300 * 3_500, 32_000));
+    // One menu sample is not enough to leave, 5 s of them are.
+    assert!(rate.world(510, 300 * 80 + 300 * 3_500 + 10 * 80, 33_000));
+    assert!(!rate.world(520, 300 * 80 + 300 * 3_500 + 20 * 80, 38_000));
+    // Fewer than ten frames between calls is not sampled.
+    assert!(!rate.world(525, 300 * 80 + 300 * 3_500 + 25 * 80, 39_000));
+}
+
+#[test]
+fn the_targets_room_settles_at_720p_but_not_pre_world() {
+    const MB: u64 = 1 << 20;
+    let most = 3_072 * MB;
+    // Half of it, or a quarter while the world is drawing (never more than
+    // half of a smaller `most`).
+    assert_eq!(settle_floor(most, false), most / 2);
+    assert_eq!(settle_floor(most, true), 768 * MB);
+    assert_eq!(settle_floor(1_024 * MB, true), 512 * MB);
+    // 720p: the world's targets (1,260 MiB) are under half, so only the
+    // draw rate lets them settle.
+    let mut room = TargetsRoom::new();
+    // Before the world, 652 MiB and ~80 draws a frame: what is left.
+    assert_eq!(room.kept(most, 652 * MB, 100, 8_000, 1_000), most - 652 * MB);
+    // A menu of 1,100 MiB and ~80 draws a frame: still what is left.
+    assert_eq!(room.kept(most, 1_100 * MB, 200, 16_000, 6_000), most - 1_100 * MB);
+    // The world draws 3,500 a frame: 20 s of it makes the world, and the
+    // 1,260 MiB targets then reach the 768 MiB floor.
+    assert_eq!(room.kept(most, 1_260 * MB, 300, 366_000, 12_000), most - 1_260 * MB);
+    assert_eq!(room.kept(most, 1_260 * MB, 400, 716_000, 31_999), most - 1_260 * MB);
+    assert_eq!(room.kept(most, 1_260 * MB, 500, 1_066_000, 32_000), most - 1_260 * MB);
+    // Ten seconds after that: 256 MiB at most is kept.
+    assert_eq!(room.kept(most, 1_260 * MB, 600, 1_416_000, 42_000), 256 * MB);
+    // Back in a menu for 5 s: all of what is left again.
+    assert_eq!(room.kept(most, 1_260 * MB, 700, 1_424_000, 47_000), 256 * MB);
+    assert_eq!(room.kept(most, 1_260 * MB, 800, 1_432_000, 52_000), most - 1_260 * MB);
+    // 1080p/1440p targets are over half: they settle as before without the
+    // world having been seen.
+    let mut high = TargetsRoom::new();
+    assert_eq!(high.kept(most, 2_350 * MB, 0, 0, 1_000), most - 2_350 * MB);
+    assert_eq!(high.kept(most, 2_350 * MB, 0, 0, 11_000), 256 * MB);
+}
+
+#[test]
 fn a8_unorm_is_not_in_the_r8_typeless_family() {
     // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
     // 63 R8_SNORM, 64 R8_SINT, 65 A8_UNORM. The R8 typeless family is

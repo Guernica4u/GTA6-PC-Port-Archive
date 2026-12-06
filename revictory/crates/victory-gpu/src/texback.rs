@@ -262,9 +262,9 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let linear_capture = crate::resource::is_linear_2d_capture_rt(resource);
         // On the streaming path of 11:55 (`legacy`): the change of mapping
-        // under way is waited for, and held while the ticket is taken.
+        // under way is waited for, and held while the ticket is taken. Only
+        // the texture's own bytes are held against a change of mapping.
         if crate::soft::streaming_1155() {
-            let _mapping = crate::watch::title_memory_reading();
             let (layout, at, size) = crate::resource::title_texture(resource)?;
             let (write_size, packed_linear) = if linear_capture {
                 match packed_linear_size(&layout) {
@@ -275,6 +275,7 @@ impl Target {
                 (size, false)
             };
             let end = at.checked_add(write_size).filter(|&end| at != 0 && end > at)?;
+            let _mapping = crate::watch::title_memory_reading_of(at, end - at);
             let ticket = legacy::track(resource as usize, at, end);
             return Some(Self { copy, layout, ticket, packed_linear });
         }
@@ -292,14 +293,6 @@ impl Target {
         // such a ticket spent and left the copy out: 38,770 copies in
         // play-20261127-160407, nearly all, the page copier being at work
         // most of the time.)
-        let waits = !crate::toggled!("VICTORY_TEXBACK_NOWAIT");
-        let changes = crate::watch::changes();
-        let reading = crate::watch::title_memory_reading_now().or_else(|| {
-            waits.then(|| {
-                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapping);
-                crate::watch::title_memory_reading()
-            })
-        });
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let (write_size, packed_linear) = if linear_capture {
             match packed_linear_size(&layout) {
@@ -310,8 +303,16 @@ impl Target {
             (size, false)
         };
         let end = at.checked_add(write_size).filter(|&end| at != 0 && end > at)?;
+        let waits = !crate::toggled!("VICTORY_TEXBACK_NOWAIT");
+        let changes = crate::watch::changes();
+        let reading = crate::watch::title_memory_reading_now_of(at, end - at).or_else(|| {
+            waits.then(|| {
+                let _wait = crate::list::thin::timed(crate::list::thin::Cost::Mapping);
+                crate::watch::title_memory_reading_of(at, end - at)
+            })
+        });
         let ticket = track_by_at(resource as usize, at, end);
-        if reading.is_none() && (changes % 2 == 1 || crate::watch::changes() != changes) {
+        if reading.is_none() && (crate::watch::remapping_now() || crate::watch::changes() != changes) {
             AMID_CHANGE.fetch_add(1, Ordering::Relaxed);
         }
         if linear_capture {
@@ -356,7 +357,7 @@ impl Target {
         // `owner = 0` so releasing the source texture resource after
         // `CopyMemoryToMemoryX` does not invalidate landing into `dst`.
         let ticket = if crate::soft::streaming_1155() {
-            let _mapping = crate::watch::title_memory_reading();
+            let _mapping = crate::watch::title_memory_reading_of(dst, end - dst);
             legacy::track(0, dst, end)
         } else {
             track_by_at(0, dst, end)
@@ -535,18 +536,21 @@ pub(crate) fn land(back: &Back) {
         return legacy::land(back);
     }
     let Some(landing) = take(back).and_then(tile) else { return };
+    // The landing's own bytes: the copy's readback and what it writes are
+    // these (`landing.ticket`), not all of title memory.
+    let (at, end) = (landing.ticket.at, landing.ticket.end);
     // One-shot linear RT captures (e.g. phone photos / selfies) must land
     // immediately so the CPU encoder doesn't read stale zeros 2 frames later.
     if !aside() || landing.packed_linear {
         let asking = std::time::Instant::now();
-        let mapping = crate::watch::title_memory_reading();
+        let mapping = crate::watch::title_memory_reading_of(at, end - at);
         crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
         return land_now(&landing, mapping);
     }
     // In order: none goes ahead of those already waiting.
     let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     if waiting.is_empty()
-        && let Some(mapping) = crate::watch::title_memory_reading_now()
+        && let Some(mapping) = crate::watch::title_memory_reading_now_of(at, end - at)
     {
         drop(waiting);
         return land_now(&landing, mapping);
@@ -592,7 +596,9 @@ fn lander() {
             }
         };
         let asking = std::time::Instant::now();
-        let mapping = crate::watch::title_memory_reading();
+        // The landing's own bytes, as in [`land`].
+        let (at, end) = (landing.ticket.at, landing.ticket.end);
+        let mapping = crate::watch::title_memory_reading_of(at, end - at);
         crate::land::count(crate::land::stat::TEXBACK_WAIT_US, asking.elapsed().as_micros() as u64);
         land_now(&landing, mapping);
     }

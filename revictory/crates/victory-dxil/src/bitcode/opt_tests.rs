@@ -536,6 +536,54 @@ fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
     }
 }
 
+/// The page directory a title-memory access is lowered through
+/// (`victory-shader`'s `Lower::memory_lookup`) is the host's copy on the
+/// card: a store a shader makes cannot change an entry, so the lowering marks
+/// its read pure (`Module::mark_pure`) and one lookup serves the next across
+/// a store on a branch (the fault note of a page without a copy is such a
+/// store). PR #166 of `lobomfz/VIctory-xmem`, via the closed
+/// `xmem-windows-ports` branch.
+#[test]
+fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+    for marked in [true, false] {
+        let Diamond {
+            k:
+                Kit {
+                    mut m,
+                    b,
+                    reads,
+                    writes,
+                    ..
+                },
+            other,
+            join,
+            x,
+            y,
+            ..
+        } = diamond();
+        let first = m.call(b, reads, vec![x, y]);
+        m.call(other, writes, vec![x, y]);
+        let second = m.call(join, reads, vec![x, y]);
+        let elsewhere = m.call(join, reads, vec![y, x]);
+        if marked {
+            for v in [first, second, elsewhere] {
+                m.mark_pure(v);
+            }
+        }
+        m.call(join, writes, vec![first, second]);
+        m.call(join, writes, vec![first, elsewhere]);
+        m.optimise(REUSE | LOADS);
+        assert_eq!(
+            stores(&m, join),
+            [
+                vec![first, if marked { first } else { second }],
+                vec![first, elsewhere]
+            ]
+        );
+        m.write();
+    }
+}
+
 #[test]
 fn a_join_of_one_value_and_two_equal_joins() {
     let Diamond {
@@ -1214,4 +1262,487 @@ fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
         "expected 4 live blocks after trampoline contraction & linear merge, got {live_blocks}"
     );
     k.m.write();
+}
+
+#[test]
+fn int_range_prunes_provably_in_bounds_lds_branch() {
+    let mut k = kit();
+    k.m.threads = Some([64, 1, 1]);
+    let i32t = k.m.int(32);
+    let zero = k.m.i32(0);
+    let four = k.m.i32(4);
+    let end = k.m.i32(252);
+    let op95 = k.m.i32(95);
+    let tid_fn_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_fn = k.m.function("dx.op.threadIdInGroup.i32", tid_fn_ty, Some(Attr::ReadNone), false);
+    let lds_ty = k.m.array(256, i32t);
+    let lds = k.m.global("lds", lds_ty, 3);
+
+    let tid_x = k.m.call(k.b, tid_fn, vec![op95, zero]);
+    let idx0 = k.m.bin(k.b, Bin::Mul, tid_x, four);
+    let all_in = k.m.cmp(k.b, pred::IULE, idx0, end);
+    let fast = k.m.new_block();
+    let slow = k.m.new_block();
+    let join = k.m.new_block();
+    k.m.terminate(k.b, Term::CondBr(all_in, fast, slow));
+
+    let p_fast = k.m.element(fast, lds, idx0);
+    let v_fast = k.m.load(fast, p_fast);
+    k.m.terminate(fast, Term::Br(join));
+
+    let p_slow = k.m.element(slow, lds, zero);
+    let v_slow = k.m.load(slow, p_slow);
+    k.m.terminate(slow, Term::Br(join));
+
+    let phi = k.m.phi(join, i32t);
+    k.m.set_phi(phi, vec![(v_fast, fast), (v_slow, slow)]);
+    k.m.call(join, k.writes, vec![phi, zero]);
+    k.m.terminate(join, Term::Ret);
+
+    k.m.optimise(ALL);
+    let live_blocks = k.m.reached().iter().filter(|&&r| r).count();
+    assert_eq!(live_blocks, 1, "bounded idx0 <= 252 should fold and collapse into 1 block");
+    k.m.write();
+}
+
+#[test]
+fn int_range_overflow_stays_sound() {
+    let mut k = kit();
+    k.m.threads = Some([64, 1, 1]);
+    let i32t = k.m.int(32);
+    let tid_fn_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_fn = k.m.function("dx.op.threadIdInGroup.i32", tid_fn_ty, Some(Attr::ReadNone), false);
+    let (k0, k1, k30, k95, k100, k_max_m1) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(30),
+        k.m.i32(95),
+        k.m.i32(100),
+        k.m.i32(0xFFFF_FFFE),
+    );
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let tid = k.m.call(k.b, tid_fn, vec![k95, k0]);
+    // Shift left by 30 on [0..63] may overflow u32 -> must NOT assume bound.
+    let overflow_shl = k.m.bin(k.b, Bin::Shl, tid, k30);
+    let overflow_add = k.m.bin(k.b, Bin::Add, raw, k1);
+    let cmp_shl = k.m.cmp(k.b, pred::IULT, overflow_shl, k100);
+    let cmp_add = k.m.cmp(k.b, pred::IULE, overflow_add, k_max_m1);
+    k.m.call(k.b, k.writes, vec![cmp_shl, cmp_add]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    assert_eq!(body(&k.m, k.b), 7, "potentially overflowing ops must not fold comparisons");
+    k.m.write();
+}
+
+#[test]
+fn int_range_known_zero_low_bits_and_umin() {
+    let mut k = kit();
+    k.m.threads = Some([64, 1, 1]);
+    k.m.wave_size = Some(64);
+    let i32t = k.m.int(32);
+    let fty = k.m.func_ty(i32t, vec![i32t]);
+    let tid_fn_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+    let tid_fn = k.m.function("dx.op.threadIdInGroup.i32", tid_fn_ty, Some(Attr::ReadNone), false);
+    let lane_fn = k.m.function("dx.op.waveGetLaneIndex", fty, Some(Attr::ReadOnly), false);
+    let (k0, k1, k2, k3, k4, k31, k40, k63, k95, k111, kff) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(2),
+        k.m.i32(3),
+        k.m.i32(4),
+        k.m.i32(31),
+        k.m.i32(40),
+        k.m.i32(63),
+        k.m.i32(95),
+        k.m.i32(111),
+        k.m.i32(0xFF),
+    );
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+
+    // `(raw << 1) + 4` has bit 0 == 0, so `& 3 == 3` is impossible (`false`).
+    let sh1 = k.m.bin(k.b, Bin::Shl, raw, k1);
+    let addr = k.m.bin(k.b, Bin::Add, sh1, k4);
+    let within = k.m.bin(k.b, Bin::And, addr, k3);
+    let straddles = k.m.cmp(k.b, pred::EQ, within, k3);
+
+    // `(raw << 2) & 3` folds to 0.
+    let sh2 = k.m.bin(k.b, Bin::Shl, raw, k2);
+    let low2 = k.m.bin(k.b, Bin::And, sh2, k3);
+
+    // `tid & 0xFF` and `UMin(lane, 63)` fold to their operands.
+    let tid = k.m.call(k.b, tid_fn, vec![k95, k0]);
+    let tid_masked = k.m.bin(k.b, Bin::And, tid, kff);
+    let lane = k.m.call(k.b, lane_fn, vec![k111]);
+    let umin_63 = k.m.call(k.b, k.pure, vec![k40, lane, k63]);
+    let umin_31 = k.m.call(k.b, k.pure, vec![k40, lane, k31]);
+
+    k.m.call(k.b, k.writes, vec![straddles, low2]);
+    k.m.call(k.b, k.writes, vec![tid_masked, umin_63]);
+    k.m.call(k.b, k.writes, vec![umin_31, lane]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    // `raw` itself becomes dead once both bit-pattern checks fold;
+    // remaining: tid, lane, umin_31, plus 3 writes = 6 ops.
+    let straddles_folded = matches!(
+        k.m.insts[k.m.blocks[k.b].body[k.m.blocks[k.b].body.len() - 3] as usize].op,
+        Op::Call(_, ref args) if k.m.int_k(args[0]) == Some((1, 0)) && k.m.int_k(args[1]) == Some((32, 0))
+    );
+    assert!(straddles_folded, "aligned low-bit check and zero mask should fold to false/0");
+    assert_eq!(body(&k.m, k.b), 6);
+    k.m.write();
+}
+
+#[test]
+fn int_range_dominator_facts_are_scoped() {
+    let mut k = kit();
+    let i1t = k.m.int(1);
+    let (k0, k1, k4, k16, k60, b_false) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(4),
+        k.m.i32(16),
+        k.m.i32(60),
+        k.m.bool(false),
+    );
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let in_guard = k.m.cmp(k.b, pred::IULT, raw, k16);
+    let then_b = k.m.new_block();
+    let else_b = k.m.new_block();
+    let join_b = k.m.new_block();
+    k.m.terminate(k.b, Term::CondBr(in_guard, then_b, else_b));
+
+    let scaled_then = k.m.bin(then_b, Bin::Mul, raw, k4);
+    let check_then = k.m.cmp(then_b, pred::IULE, scaled_then, k60);
+    k.m.terminate(then_b, Term::Br(join_b));
+
+    k.m.terminate(else_b, Term::Br(join_b));
+
+    let joined_check = k.m.phi(join_b, i1t);
+    k.m.set_phi(joined_check, vec![(check_then, then_b), (b_false, else_b)]);
+    // Outside `then_b`, `raw` is NOT guaranteed < 16!
+    let scaled_after = k.m.bin(join_b, Bin::Mul, raw, k4);
+    let check_after = k.m.cmp(join_b, pred::IULE, scaled_after, k60);
+    k.m.call(join_b, k.writes, vec![joined_check, check_after]);
+    k.m.terminate(join_b, Term::Ret);
+
+    k.m.optimise(ALL);
+    // Inside `then_b`, `check_then` folded to `true` (so `scaled_then` became dead);
+    // `join_b` must keep `check_after`.
+    assert!(body(&k.m, then_b) == 0, "then_b check should fold to true and leave no body");
+    assert!(body(&k.m, join_b) >= 3, "join_b must preserve check_after outside dominated branch");
+    k.m.write();
+}
+
+#[test]
+fn int_range_phi_backedge_ignores_loop_body_facts() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k4, k7, k8, k40) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(4),
+        k.m.i32(7),
+        k.m.i32(8),
+        k.m.i32(40),
+    );
+    let raw0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let init = k.m.call(k.b, k.pure, vec![k40, raw0, k4]);
+    let loop_hdr = k.m.new_block();
+    let then_b = k.m.new_block();
+    let else_b = k.m.new_block();
+    let exit_b = k.m.new_block();
+    k.m.terminate(k.b, Term::Br(loop_hdr));
+
+    let p = k.m.phi(loop_hdr, i32t);
+    let step = k.m.call(loop_hdr, k.reads, vec![k0, k1]);
+    let stop = k.m.call(loop_hdr, k.reads, vec![k1, k0]);
+    let step_lt8 = k.m.cmp(loop_hdr, pred::IULT, step, k8);
+    k.m.terminate(loop_hdr, Term::CondBr(step_lt8, then_b, else_b));
+
+    // Inside `then_b`, `step < 8` holds (`max_u[step] = 7`), but `p` may have
+    // arrived from `else_b` on the previous iteration with `step >= 8`.
+    let check_p = k.m.cmp(then_b, pred::IULE, p, k7);
+    let check_u32 = k.m.cast(then_b, Cast::ZExt, check_p, i32t);
+    k.m.call(then_b, k.writes, vec![check_u32, k0]);
+    let done_then = k.m.cmp(then_b, pred::EQ, stop, k0);
+    k.m.terminate(then_b, Term::CondBr(done_then, exit_b, loop_hdr));
+
+    let done_else = k.m.cmp(else_b, pred::EQ, stop, k0);
+    k.m.terminate(else_b, Term::CondBr(done_else, exit_b, loop_hdr));
+
+    k.m.set_phi(p, vec![(init, k.b), (step, then_b), (step, else_b)]);
+    k.m.terminate(exit_b, Term::Ret);
+
+    k.m.optimise(ALL);
+    // `check_p` and `check_u32` must stay alive in `then_b`; the write's first arg must not become const 1.
+    let write_call = k.m.blocks[then_b].body.iter().find_map(|&id| match &k.m.insts[id as usize].op {
+        Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.bufferStore.i32" => Some(args[0]),
+        _ => None,
+    });
+    assert_eq!(k.m.int_k(write_call.expect("write call")), None, "loop phi must not inherit loop-body branch fact on backedge");
+    k.m.write();
+}
+
+#[test]
+fn int_range_wave_bit_counts_use_opcodes_135_and_136_and_i64_countbits() {
+    let mut k = kit();
+    k.m.wave_size = Some(64);
+    let i1t = k.m.int(1);
+    let i32t = k.m.int(32);
+    let i64t = k.m.int(64);
+    let wave_ty = k.m.func_ty(i32t, vec![i32t, i1t]);
+    let all_fn = k.m.function("dx.op.waveAllOp", wave_ty, Some(Attr::NoUnwind), false);
+    let pfx_fn = k.m.function("dx.op.wavePrefixOp", wave_ty, Some(Attr::NoUnwind), false);
+    let cb64_ty = k.m.func_ty(i32t, vec![i32t, i64t]);
+    let cb64_fn = k.m.function("dx.op.unaryBits.i64", cb64_ty, Some(Attr::ReadNone), false);
+    let (k0, k1, k31, k32, k63, k64, k135, k136) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(31),
+        k.m.i32(32),
+        k.m.i32(63),
+        k.m.i32(64),
+        k.m.i32(135),
+        k.m.i32(136),
+    );
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let flag = k.m.cmp(k.b, pred::NE, raw, k0);
+    let all_bc = k.m.call(k.b, all_fn, vec![k135, flag]);
+    let pfx_bc = k.m.call(k.b, pfx_fn, vec![k136, flag]);
+    let all_le_64 = k.m.cmp(k.b, pred::IULE, all_bc, k64);
+    let all_lt_64 = k.m.cmp(k.b, pred::IULT, all_bc, k64);
+    let pfx_lt_64 = k.m.cmp(k.b, pred::IULT, pfx_bc, k64);
+    let pfx_lt_63 = k.m.cmp(k.b, pred::IULT, pfx_bc, k63);
+    let raw64 = k.m.cast(k.b, Cast::ZExt, raw, i64t);
+    let cb64 = k.m.call(k.b, cb64_fn, vec![k31, raw64]);
+    let cb64_le_32 = k.m.cmp(k.b, pred::IULE, cb64, k32);
+    let cb64_le_64 = k.m.cmp(k.b, pred::IULE, cb64, k64);
+    k.m.call(k.b, k.writes, vec![all_le_64, all_lt_64]);
+    k.m.call(k.b, k.writes, vec![pfx_lt_64, pfx_lt_63]);
+    k.m.call(k.b, k.writes, vec![cb64_le_32, cb64_le_64]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let calls: Vec<(Option<(u32, u64)>, Option<(u32, u64)>)> = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter_map(|&id| match &k.m.insts[id as usize].op {
+            Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.bufferStore.i32" => {
+                Some((k.m.int_k(args[0]), k.m.int_k(args[1])))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0], (Some((1, 1)), None), "waveAllOp(135) is bounded to 0..=64");
+    assert_eq!(calls[1], (Some((1, 1)), None), "wavePrefixOp(136) is bounded to 0..=63");
+    assert_eq!(calls[2], (None, Some((1, 1))), "i64 countbits(31) is bounded to 0..=64, not 32");
+    k.m.write();
+}
+
+#[test]
+fn bitcast_select_mixed_const_folds() {
+    let mut k = kit();
+    let f32t = k.m.float();
+    let (k0, k1, fzero) = (k.m.i32(0), k.m.i32(1), k.m.f32(0));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let cond = k.m.cmp(k.b, pred::IULT, raw, k1);
+    let as_f = k.m.cast(k.b, Cast::Bitcast, raw, f32t);
+    let sel_f = k.m.select(k.b, cond, as_f, fzero);
+    let i32t = k.m.int(32);
+    let back_i = k.m.cast(k.b, Cast::Bitcast, sel_f, i32t);
+    k.m.call(k.b, k.writes, vec![back_i, k0]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let has_bitcast = k.m.blocks[k.b]
+        .body
+        .iter()
+        .any(|&i| matches!(k.m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)));
+    assert!(!has_bitcast, "Bitcast(Select(c, Bitcast(raw), f32(0))) should fold without Bitcast");
+    let has_select = k.m.blocks[k.b]
+        .body
+        .iter()
+        .any(|&i| matches!(k.m.insts[i as usize].op, Op::Select(_, a, b) if a == raw && b == k0));
+    assert!(has_select, "expected folded integer Select(cond, raw, 0)");
+    k.m.write();
+}
+
+#[test]
+fn is_nan_f32_folds_for_finite_med3() {
+    // Part A: strictly bounded float (without `finite_reads`) folds `is_nan_f32`
+    // in both operand orders (`abs > inf` -> false, `inf < abs` -> false).
+    let mut k = kit();
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let (k0, k1, kabs, kinf) = (k.m.i32(0), k.m.i32(1), k.m.i32(0x7FFF_FFFF), k.m.i32(0x7F80_0000));
+    let raw_int = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let bounded_f = k.m.cast(k.b, Cast::UiToFp, raw_int, f32t);
+    let bits = k.m.cast(k.b, Cast::Bitcast, bounded_f, i32t);
+    let abs = k.m.bin(k.b, Bin::And, bits, kabs);
+    let is_nan = k.m.cmp(k.b, pred::IUGT, abs, kinf);
+    let is_nan_comm = k.m.cmp(k.b, pred::IULT, kinf, abs);
+    k.m.call(k.b, k.writes, vec![is_nan, is_nan_comm]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(ALL);
+    let b_false = k.m.bool(false);
+    let folded_false = k.m.blocks[k.b].body.iter().any(|&i| {
+        matches!(&k.m.insts[i as usize].op, Op::Call(_, args) if args[0] == b_false && args[1] == b_false)
+    });
+    assert!(folded_false, "strictly bounded float must fold is_nan_f32 to false in both operand orders");
+    k.m.write();
+
+    // Part B: arbitrary data reads are NEVER proven finite for `is_nan_f32`
+    // (must stay unfolded even when `finite_reads = true`, since BVH boxes,
+    // NAN_SCRUB, and HDR_CLAMP depend on catching loaded NaNs).
+    for finite_reads in [false, true] {
+        let mut m = Module { finite_reads, ..Module::default() };
+        let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let p_i8 = m.ptr(i8t);
+        let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+        let raw_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+        let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        let writes = m.function("dx.op.bufferStore.i32", write_ty, Some(Attr::NoUnwind), false);
+        let h_ty = m.func_ty(hty, vec![i32t]);
+        let get_h = m.function("dx.op.createHandleFromHeap", h_ty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (k0, k139, m1, k4, iu, kabs, kinf) = (
+            m.i32(0),
+            m.i32(139),
+            m.i8(1),
+            m.i32(4),
+            m.undef(i32t),
+            m.i32(0x7FFF_FFFF),
+            m.i32(0x7F80_0000),
+        );
+        let h = m.call(b, get_h, vec![k0]);
+        let ret = m.call(b, raw_load, vec![k139, h, k0, iu, m1, k4]);
+        let fval = m.extract(b, ret, 0);
+        let bits = m.cast(b, Cast::Bitcast, fval, i32t);
+        let abs = m.bin(b, Bin::And, bits, kabs);
+        let is_nan = m.cmp(b, pred::IUGT, abs, kinf);
+        m.call(b, writes, vec![is_nan, k0]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        let cmp_left = m.blocks[b]
+            .body
+            .iter()
+            .any(|&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)));
+        assert!(cmp_left, "rawBufferLoad is_nan_f32 must remain unfolded for finite_reads={finite_reads}");
+        m.write();
+    }
+}
+
+#[test]
+fn is_nan_f32_preserved_for_nonfinite() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let (k0, k1, kabs, kinf, knan_bits) = (
+        k.m.i32(0),
+        k.m.i32(1),
+        k.m.i32(0x7FFF_FFFF),
+        k.m.i32(0x7F80_0000),
+        k.m.i32(0x7FC0_0000),
+    );
+    let r1 = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let r2 = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let f1 = k.m.cast(k.b, Cast::UiToFp, r1, f32t);
+    let f2 = k.m.cast(k.b, Cast::UiToFp, r2, f32t);
+    // Unguarded division may produce Inf or NaN -> must NOT fold is_nan_f32.
+    let q = k.m.bin(k.b, Bin::SDiv, f1, f2);
+    let q_bits = k.m.cast(k.b, Cast::Bitcast, q, i32t);
+    let q_abs = k.m.bin(k.b, Bin::And, q_bits, kabs);
+    let q_nan = k.m.cmp(k.b, pred::IUGT, q_abs, kinf);
+    // Pure integer arithmetic that may yield NaN bit-patterns must NOT fold either.
+    let int_pat = k.m.bin(k.b, Bin::Add, r1, knan_bits);
+    let int_abs = k.m.bin(k.b, Bin::And, int_pat, kabs);
+    let int_nan = k.m.cmp(k.b, pred::IUGT, int_abs, kinf);
+    k.m.call(k.b, k.writes, vec![q_nan, int_nan]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(ALL);
+    let cmps = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 2, "nonfinite division and integer bit math must keep is_nan_f32 checks");
+    k.m.write();
+}
+
+#[test]
+fn is_nan_f16_preserved_for_data_loads_and_nonfinite() {
+    let mut m = Module { finite_reads: true, ..Module::default() };
+    let (i32t, i16t, i8t, f32t, f16t, void) = (
+        m.int(32),
+        m.int(16),
+        m.int(8),
+        m.float(),
+        m.half(),
+        m.void(),
+    );
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let raw_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+    let cvt_ty = m.func_ty(i32t, vec![i32t, f32t]);
+    let cvt_f16 = m.function("dx.op.legacyF32ToF16", cvt_ty, Some(Attr::ReadNone), false);
+    let h_ty = m.func_ty(hty, vec![i32t]);
+    let get_h = m.function("dx.op.createHandleFromHeap", h_ty, Some(Attr::ReadNone), false);
+    let write_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", write_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+    let (k0, k130, k139, m1, k4, iu) = (
+        m.i32(0),
+        m.i32(130),
+        m.i32(139),
+        m.i8(1),
+        m.i32(4),
+        m.undef(i32t),
+    );
+    let (k16_mask, k16_inf) = (m.int_const(i16t, 0x7FFF), m.int_const(i16t, 0x7C00));
+    let h = m.call(b, get_h, vec![k0]);
+    let ret = m.call(b, raw_load, vec![k139, h, k0, iu, m1, k4]);
+    let f0 = m.extract(b, ret, 0);
+    let i0 = m.cast(b, Cast::Bitcast, f0, i32t);
+    let t0 = m.cast(b, Cast::Trunc, i0, i16t);
+    let h0 = m.cast(b, Cast::Bitcast, t0, f16t);
+    let bits_fin = m.cast(b, Cast::Bitcast, h0, i16t);
+    let abs_fin = m.bin(b, Bin::And, bits_fin, k16_mask);
+    let nan_fin = m.cmp(b, pred::IUGT, abs_fin, k16_inf);
+
+    // Nonfinite f32 division converted via legacyF32ToF16 must stay un-folded.
+    let ret1 = m.call(b, raw_load, vec![k139, h, k4, iu, m1, k4]);
+    let f1 = m.extract(b, ret1, 0);
+    let div = m.bin(b, Bin::SDiv, f0, f1);
+    let pk = m.call(b, cvt_f16, vec![k130, div]);
+    let t_bad = m.cast(b, Cast::Trunc, pk, i16t);
+    let h_bad = m.cast(b, Cast::Bitcast, t_bad, f16t);
+    let bits_bad = m.cast(b, Cast::Bitcast, h_bad, i16t);
+    let abs_bad = m.bin(b, Bin::And, bits_bad, k16_mask);
+    let nan_bad = m.cmp(b, pred::IUGT, abs_bad, k16_inf);
+
+    let z_fin = m.cast(b, Cast::ZExt, nan_fin, i32t);
+    let z_bad = m.cast(b, Cast::ZExt, nan_bad, i32t);
+    m.call(b, writes, vec![z_fin, z_bad]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+    let cmps = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 2, "both rawBufferLoad+Trunc and nonfinite-derived is_nan_f16 checks must remain");
+    m.write();
 }

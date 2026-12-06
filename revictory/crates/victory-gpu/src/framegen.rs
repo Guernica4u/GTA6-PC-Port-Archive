@@ -17,9 +17,13 @@
 //! - [`prepare`], called by the upscaler bridge right after it recorded the
 //!   title's upscaling on the title's list: the same depth and motion
 //!   vectors in the same states, the jitter, the frame time and the camera
-//!   values go to FFX's prepare pass on that list. The frame generation
-//!   context is made at the first one, for the swap chain's size and format
-//!   and the upscaler's flags and largest render size.
+//!   values go to FFX's prepare pass on that list. FSR 4's ML generation
+//!   wants the camera's position and axes too, which the title's upscaling
+//!   gives none of: they come from its velocity pass's constant buffer
+//!   ([`camera`]), or the fixed ones stand in where that does not validate.
+//!   The frame generation context is made at the first one, for the swap
+//!   chain's size and format and the upscaler's flags and largest render
+//!   size.
 //! - Per present ([`Swap::before_present`]): the configuration (on or off,
 //!   the frame number, the picture's rectangle in the buffer); generation
 //!   runs for a present only when a prepare was recorded for it (the title's
@@ -50,6 +54,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
+
+/// The title's world camera from its velocity pass, for FSR 4's ML
+/// generation (`PrepareV2`).
+pub(crate) mod camera;
 
 /// The DLL frame generation needs, next to the upscaler's.
 pub const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -88,6 +96,9 @@ mod ffi {
     pub const SWAPCHAIN_DX12_VERSION: u32 = 4 << 22;
 
     // Creation flags of frame generation (bits 1 to 4 are the upscaler's).
+    /// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: the context may
+    /// run generation on async compute when a configuration allows it.
+    pub const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
     pub const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
     pub const MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1 << 2;
     pub const DEPTH_INVERTED: u32 = 1 << 3;
@@ -102,6 +113,7 @@ mod ffi {
     pub const TEXTURE_2D: u32 = 2;
     pub const USAGE_RENDER_TARGET: u32 = 1;
     pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
+    pub const STATE_COMPUTE_READ: u32 = 0x4;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -301,8 +313,9 @@ struct Api {
     destroy: Destroy,
     configure: Call,
     dispatch: Call,
-    /// The frame generation provider asked for (the newest FSR 3.1), and
-    /// its name; `None`: the DLL's default.
+    /// The frame generation provider asked for (the newest 4.x, ML, where
+    /// offered; else the newest FSR 3.1), and its name; `None`: the DLL's
+    /// default.
     provider: Option<(u64, String)>,
 }
 
@@ -471,16 +484,17 @@ fn load(path: &Path) -> Result<Api, String> {
         offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
         "FidelityFX: frame generation versions the SDK offers this adapter"
     );
-    // (FSR 4's generation where the SDK offers it for the card, with a fixed
-    // camera in place of the one the title's upscaling does not give: seen
+    // (FSR 4's generation where the SDK offers it for the card, with the
+    // title's own camera from its velocity pass when that validates: seen
     // from above, 3.1 left a faint second copy of cars and people on the road
-    // beside them. `VICTORY_FRAMEGEN_VERSION=3`: 3.1.)
+    // beside them. `VICTORY_FRAMEGEN_VERSION=3`: 3.1, no camera needed.)
     let four = std::env::var_os("VICTORY_FRAMEGEN_VERSION").is_none_or(|v| v != "3");
     let newest = offered.iter().position(|(_, name)| name.starts_with("4.")).filter(|_| four);
     let provider = newest.or_else(|| choose(&offered)).map(|at| offered[at].clone());
     if newest.is_some() {
         PREPARE_V2.store(true, Relaxed);
     }
+    ML_ACTIVE.store(newest.is_some(), Relaxed);
     if provider.is_none() {
         tracing::warn!(
             "FidelityFX: no FSR 3.1 frame generation offered; the DLL's default is used, without the camera position it may want (the upscaler's dispatch has none)"
@@ -547,7 +561,7 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
 
 /// The newest FSR 3.1 frame generation offered: it works from the depth and
 /// motion vectors the upscaler has; FSR 4's wants the camera's position and
-/// axes, which the title's upscaling does not give.
+/// axes too (read from the title's velocity pass, [`camera`]).
 fn choose(offered: &[(u64, String)]) -> Option<usize> {
     offered
         .iter()
@@ -583,7 +597,10 @@ fn create_flags(upscaler: u32, format: DXGI_FORMAT) -> u32 {
     } else {
         0
     };
-    (upscaler & shared) | hdr
+    // Made able to run on async compute, so that the menu's switch
+    // (`live::FRAMEGEN_ASYNC`) can move generation there from one present to
+    // the next; with the switch off it runs in line as before.
+    (upscaler & shared) | hdr | ffi::ASYNC_WORKLOAD_SUPPORT
 }
 
 /// What a frame generation context is made for.
@@ -661,6 +678,21 @@ pub(crate) fn submitted_prepare(id: u64) {
 /// The prepare pass is sent with the camera vectors (the DLL refused the
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
+/// The generator is the driver's ML one (FSR 4.x): it wants the real camera.
+static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the ML generator (FSR FG 4.x) is the one this run's prepare passes
+/// are for: only then is the title's camera read and given to `PrepareV2`
+/// (FSR 3.1 needs none of it).
+pub(crate) fn ml_active() -> bool {
+    ML_ACTIVE.load(Relaxed)
+}
+
+/// Whether the velocity pass's camera is taken this frame: the ML generator
+/// is live and generation is switched on (`crate::live::FRAMEGEN`).
+pub(crate) fn wanted_camera() -> bool {
+    ml_active() && crate::live::FRAMEGEN.get()
+}
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -824,8 +856,38 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         depth: inputs.depth,
         motion: inputs.motion,
     };
+    // FSR 4's ML generation wants the title's camera, read from the velocity
+    // pass while the title records its list (`camera::record`), so it is
+    // here if that pass ran before this upscale. Without a match the fixed
+    // camera stands in, exactly as before the pose was read.
+    let pose = if ml_active() {
+        let matched = camera::take_matching(inputs.render_size, inputs.jitter);
+        static MISSING: Mutex<camera::MissingCameraWarning> = Mutex::new(camera::MissingCameraWarning {
+            misses: 0,
+            warned: false,
+        });
+        if MISSING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(matched.is_some())
+        {
+            tracing::warn!(
+                upscales = camera::WARNING_AFTER_UPSCALES,
+                "FidelityFX frame generation: no camera from the title's velocity pass; the fixed camera stands in (the shader pair and the buffer layout were checked on one build of the title)"
+            );
+        }
+        if matched.is_some() {
+            once!(
+                info,
+                "FidelityFX frame generation: the camera comes from the title's velocity pass"
+            );
+        }
+        camera::or_fixed(matched)
+    } else {
+        camera::FIXED
+    };
     let code = if PREPARE_V2.load(Relaxed) {
-        prepare_v2(api, generator, v1)
+        prepare_v2(api, generator, v1, pose)
     } else {
         let mut v1 = v1;
         // SAFETY: a prepare description on a live context, recording on the
@@ -834,10 +896,10 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
             tracing::warn!(
                 code,
-                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with fixed ones (the upscaler's dispatch has no camera position), which may cost quality"
+                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with ones the title's upscaling does not give (fixed when its velocity pass has none), which may cost quality"
             );
             PREPARE_V2.store(true, Relaxed);
-            prepare_v2(api, generator, v1)
+            prepare_v2(api, generator, v1, pose)
         } else {
             code
         }
@@ -868,6 +930,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             fov = inputs.fov,
             meters = inputs.meters,
             v2 = PREPARE_V2.load(Relaxed),
+            camera = ?pose,
             depth = ?inputs.depth.description,
             motion = ?inputs.motion.description,
             "FidelityFX frame generation: what a prepare pass is given"
@@ -877,14 +940,14 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     true
 }
 
-fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare) -> u32 {
+fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare, pose: camera::Pose) -> u32 {
     v1.header.kind = ffi::PREPARE_V2;
     let mut v2 = ffi::PrepareV2 {
         v1,
-        position: [0.0; 3],
-        up: [0.0, 1.0, 0.0],
-        right: [1.0, 0.0, 0.0],
-        forward: [0.0, 0.0, 1.0],
+        position: pose.position,
+        up: pose.up,
+        right: pose.right,
+        forward: pose.forward,
     };
     // SAFETY: as for the first form.
     serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
@@ -983,6 +1046,11 @@ fn debug_flags() -> u32 {
     }
 }
 
+/// HUD-less copies kept in turn: one per back buffer of the swap chain
+/// (`host::present::BUFFERS`), so the one a generation still reads is not
+/// written while that frame is in flight.
+const HUDLESS_SLOTS: usize = 3;
+
 fn configuration(
     swap_chain: usize,
     context: *mut c_void,
@@ -998,7 +1066,8 @@ fn configuration(
         generate: Some(generate),
         generate_context: context,
         enabled,
-        allow_async: false,
+        // (Never async for a generator being turned off: `quiet`.)
+        allow_async: enabled && crate::live::FRAMEGEN_ASYNC.get(),
         hudless: Resource::EMPTY,
         flags: debug_flags(),
         only_generated: false,
@@ -1042,8 +1111,11 @@ pub(crate) struct Swap {
     /// Generated frames given a HUD-less picture since the last rate.
     with_hudless: u32,
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
-    /// and format, the title's picture where the presenter puts it.
-    hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    /// and format, the title's picture where the presenter puts it. Two, one
+    /// a present in turn: on async compute FFX reads one while the next frame
+    /// fills the other.
+    hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; HUDLESS_SLOTS],
+    hudless_turn: usize,
 }
 
 impl Swap {
@@ -1139,7 +1211,8 @@ impl Swap {
                 statistics: None,
                 rate: None,
                 with_hudless: 0,
-                hudless_full: None,
+                hudless_full: [None, None, None],
+                hudless_turn: 0,
             },
             swap_chain,
         ))
@@ -1370,6 +1443,10 @@ impl Swap {
         if on && !state.was_on {
             // History from before the pause is stale.
             RESET.store(true, Relaxed);
+            if ml_active() {
+                // So is any camera recorded since the last prepare pass.
+                camera::clear();
+            }
         }
         state.was_on = on;
         let Some(g) = state.current.as_mut() else {
@@ -1494,20 +1571,18 @@ impl Swap {
             };
             (title, size, D3D12_RESOURCE_STATE_COMMON)
         };
-        if self
-            .hudless_full
-            .as_ref()
-            .is_none_or(|(_, s, f)| (*s, *f) != (buffer, format))
-        {
-            self.hudless_full = texture(&host.device, buffer, format, Self::OVERLAY_STATE, true)
+        self.hudless_turn = (self.hudless_turn + 1) % HUDLESS_SLOTS;
+        let slot = &mut self.hudless_full[self.hudless_turn];
+        if slot.as_ref().is_none_or(|(_, s, f)| (*s, *f) != (buffer, format)) {
+            *slot = texture(&host.device, buffer, format, Self::HUDLESS_STATE, true)
                 .map(|t| (t, buffer, format));
         }
-        let Some((full, ..)) = &self.hudless_full else {
+        let Some((full, ..)) = &*slot else {
             return Resource::EMPTY;
         };
         list.keep(&title);
         list.keep(full);
-        let read = Self::OVERLAY_STATE;
+        let read = Self::HUDLESS_STATE;
         let l = &list.list;
         // SAFETY: an open list; our two textures, the title's copy kept in
         // the common state between uses and ours in `read`.
@@ -1575,9 +1650,15 @@ impl Swap {
         Resource {
             resource: full.as_raw(),
             description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
-            state: ffi::STATE_PIXEL_COMPUTE_READ,
+            state: ffi::STATE_COMPUTE_READ,
         }
     }
+
+    /// The HUD-less picture's state between uses: read by compute shaders
+    /// only. With generation on async compute FFX moves it on a compute list,
+    /// where a state with pixel-shader reads in it is an invalid call (the
+    /// device went at the first such present).
+    const HUDLESS_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     /// The rates for the overlay.
     pub(crate) fn rate(&self) -> Option<crate::overlay::ui::Generation> {
@@ -1906,15 +1987,15 @@ mod tests {
         // motion vectors at display resolution.
         assert_eq!(
             create_flags(0x29, DXGI_FORMAT_R8G8B8A8_UNORM),
-            ffi::DEPTH_INVERTED
+            ffi::DEPTH_INVERTED | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(
             create_flags(0x2b, DXGI_FORMAT_R10G10B10A2_UNORM),
-            ffi::DEPTH_INVERTED | ffi::DISPLAY_RESOLUTION_MOTION_VECTORS
+            ffi::DEPTH_INVERTED | ffi::DISPLAY_RESOLUTION_MOTION_VECTORS | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(
             create_flags(0x14, DXGI_FORMAT_R16G16B16A16_FLOAT),
-            ffi::DEPTH_INFINITE | ffi::MOTION_VECTORS_JITTER_CANCELLATION | ffi::HIGH_DYNAMIC_RANGE
+            ffi::DEPTH_INFINITE | ffi::MOTION_VECTORS_JITTER_CANCELLATION | ffi::HIGH_DYNAMIC_RANGE | ffi::ASYNC_WORKLOAD_SUPPORT
         );
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(10));
         assert_eq!(surface_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(14));

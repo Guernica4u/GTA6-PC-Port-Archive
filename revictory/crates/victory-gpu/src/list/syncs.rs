@@ -39,7 +39,7 @@
 //! copies of the title's copies read what compute wrote).
 
 //!
-//! **Indirect arguments** (`VICTORY_BATCH_PFP=1`, off). On the console the
+//! **Indirect arguments** (`VICTORY_BATCH_PFP`, on; `0`: off). On the console the
 //! prefetch parser reads an indirect command's arguments, and it runs ahead
 //! of the micro-engine: a partial flush or a barrier holds the micro-engine
 //! alone, unless it holds the parser too (the GDK: `WaitX` blocks the parser
@@ -93,15 +93,10 @@ pub(crate) fn groups_hold_parser(items: Option<&[super::groups::Item]>) -> bool 
 }
 
 /// Whether the argument clamps' batch stays open across waits that do not
-/// hold the parser (`VICTORY_BATCH_PFP=1`, off; A/B-able).
+/// hold the parser (`VICTORY_BATCH_PFP`, on by default; `0`: off; A/B-able).
 #[cfg(windows)]
 pub(crate) fn batch_pfp() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_BATCH_PFP") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_BATCH_PFP"))
+    crate::toggled!("VICTORY_BATCH_PFP")
 }
 
 /// Since the last line: waits of the title (syncs and barrier groups) that

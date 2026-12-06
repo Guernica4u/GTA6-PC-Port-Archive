@@ -56,7 +56,9 @@ pub(super) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let asking = std::time::Instant::now();
-    let _mapping = crate::watch::title_memory_reading();
+    // The landing's own bytes (the ticket's), not all of title memory.
+    let (at, end) = back.range();
+    let _mapping = crate::watch::title_memory_reading_of(at, end - at);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     // (The relay's: a mapping change of the runtime's, or a ticket taken by
     // a recording thread, holds it up.)
@@ -68,7 +70,6 @@ pub(super) fn land(back: &Back) {
         }
         return;
     }
-    let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
     if !back.packed_linear {

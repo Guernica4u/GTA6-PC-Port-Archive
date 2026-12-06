@@ -2433,6 +2433,25 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// As [`view`], for a handle in title memory the runtime may be remapping at
+/// the moment it is read (`crate::host::read_into`; the safe reader, pieces
+/// where a whole read fails); `None` where the handle is not there.
+#[cfg(windows)]
+pub(crate) fn checked_view(handle: u64) -> Option<View> {
+    if handle == 0 {
+        return None;
+    }
+    let mut bytes = [0; 12];
+    if !crate::host::read_into(handle as *const u8, &mut bytes) {
+        return None;
+    }
+    let [tag, index, generation] =
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    (tag == VIEW_TAG)
+        .then(|| view_at(index, generation))
+        .flatten()
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

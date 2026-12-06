@@ -251,9 +251,9 @@ pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(
         && let Some(chunk) = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(alloc)
     {
         let data = chunk.data as *mut u8;
-        if zero && size > 0 {
-            // SAFETY: persistent mapping of `alloc >= size` bytes owned exclusively here.
-            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+        if zero && alloc > 0 {
+            // SAFETY: persistent mapping of `alloc` bytes owned exclusively here.
+            unsafe { std::ptr::write_bytes(data, 0, alloc as usize) };
         }
         return Some((chunk.buffer, data));
     }

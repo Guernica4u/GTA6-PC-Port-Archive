@@ -1122,11 +1122,137 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     }
 }
 
+/// The small-card (8 GB) policy (`VICTORY_SMALL_CARD`; off unless asked for).
+///
+/// A card with little memory is run "as one" (from VIctory-8GB, 2026-11-30):
+/// host copies of the title's textures are held to a third of the budget,
+/// windows of title memory get 1 GiB of the card's own, texture pool blocks
+/// are 16 MiB, and the title's buffers take their place on the card before
+/// textures do. Cards with more memory are not touched, and nothing changes
+/// unless the switch names them:
+///
+/// - `VICTORY_SMALL_CARD=1` runs any card this way;
+/// - `VICTORY_SMALL_CARD=auto` only if the adapter's dedicated video memory is
+///   8 GiB or less;
+/// - unset or `0`: never (the defaults of every other card).
+///
+/// The decision is taken once, the first time the policy is looked at, and
+/// logged with what it turns on. An explicit `VICTORY_TEXTURE_BUDGET_MB`,
+/// `VICTORY_CARD_WINDOWS_MB`, `VICTORY_POOL_BLOCK_MB` or
+/// `VICTORY_CARD_BUFFERS_FIRST` is kept: the policy only fills in what the
+/// player did not set.
+pub(crate) mod small_card {
+    use std::sync::OnceLock;
+
+    /// The most dedicated video memory, in MiB, that `auto` runs as a small
+    /// card: 8 GiB. (The WDDM budget an 8 GB card gives the process is a
+    /// little under it, 6.5 to 7.2 GiB, which is what the preserved runs were
+    /// made on.)
+    pub(crate) const MOST_DEDICATED_MB: u64 = 8 * 1024;
+    /// The windows of title memory a small card gives room in its own memory,
+    /// in MiB (the preserved runs put 1 GiB of them on an RTX 4060).
+    pub(crate) const WINDOW_MB: u64 = 1024;
+    /// The texture pool block of a small card, in MiB (a block goes back only
+    /// when nothing of it is in use: smaller blocks empty sooner).
+    pub(crate) const BLOCK_MB: u64 = 16;
+
+    /// What the policy sets for a card whose WDDM budget is `budget` bytes,
+    /// the numbers the preserved runs were made with: host copies of the
+    /// title's textures `budget`/3 (2.3 GB of a 7 GiB budget), 1 GiB of
+    /// windows of title memory in the card's memory, 16 MiB pool blocks, and
+    /// the title's buffers taking their place on the card before textures.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Policy {
+        /// Bytes host copies of the title's textures are held to (`None` when
+        /// the budget is not known).
+        pub(crate) texture_bytes: Option<u64>,
+        /// Bytes of the card's memory windows of title memory may take.
+        pub(crate) window_bytes: u64,
+        /// Bytes of a texture pool block.
+        pub(crate) block_bytes: u64,
+    }
+
+    /// [`Policy`] for a card of `budget` bytes.
+    pub(crate) fn policy_for(budget: u64) -> Policy {
+        Policy {
+            texture_bytes: (budget >= 3).then_some(budget / 3),
+            window_bytes: WINDOW_MB << 20,
+            block_bytes: BLOCK_MB << 20,
+        }
+    }
+
+    /// Whether a small card's policy is on for the setting `asked` (the
+    /// `VICTORY_SMALL_CARD` value, `None` when unset) and dedicated video
+    /// memory `dedicated_mb` (0: unknown): `1` yes whatever the card, `auto`
+    /// only up to 8 GiB.
+    pub(crate) fn asked(asked: Option<&str>, dedicated_mb: u64) -> bool {
+        match asked.map(str::trim) {
+            Some("1") => true,
+            Some("auto") => (1..=MOST_DEDICATED_MB).contains(&dedicated_mb),
+            _ => false,
+        }
+    }
+
+    /// Whether the small card's policy is on, decided once and logged.
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let setting = std::env::var("VICTORY_SMALL_CARD").ok();
+            let dedicated_mb = crate::host::dedicated_vram_mb();
+            let on = asked(setting.as_deref(), dedicated_mb);
+            match setting.as_deref().map(str::trim) {
+                Some("1") => tracing::info!(
+                    dedicated_vram_mb = dedicated_mb,
+                    "a small card's policy on (VICTORY_SMALL_CARD=1): host copies of textures to a third of the budget, \
+                     1 GiB of windows of title memory on the card, 16 MiB pool blocks, the title's buffers before textures"
+                ),
+                Some("auto") => tracing::info!(
+                    dedicated_vram_mb = dedicated_mb,
+                    on,
+                    "VICTORY_SMALL_CARD=auto: {} (dedicated video memory of 8192 MiB or less runs the card as one)",
+                    if on { "on" } else { "off" }
+                ),
+                Some("0") | None => {}
+                Some(other) => tracing::warn!(value = other, "VICTORY_SMALL_CARD takes 0, 1 or auto; off"),
+            }
+            on
+        })
+    }
+
+    /// The card's WDDM budget now, bytes (0: not known yet).
+    fn budget() -> u64 {
+        crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget)
+    }
+
+    /// [`Policy::texture_bytes`] now: `None` when the policy is off or
+    /// `memory` does not name a budget.
+    pub(crate) fn texture_bytes(memory: Option<[u64; 4]>) -> Option<u64> {
+        if !on() {
+            return None;
+        }
+        policy_for(memory?[0]).texture_bytes
+    }
+
+    /// [`Policy::window_bytes`] now (0 when the policy is off).
+    pub(crate) fn window_bytes() -> u64 {
+        if !on() {
+            return 0;
+        }
+        policy_for(budget()).window_bytes
+    }
+
+    /// [`Policy::block_bytes`] now, if the policy is on.
+    pub(crate) fn block_bytes() -> Option<u64> {
+        on().then(|| policy_for(budget()).block_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
 
     #[test]
     fn levels_are_given_up_when_two_looks_a_second_apart_agree() {
@@ -1511,6 +1637,51 @@ mod tests {
         assert_eq!(reservation_target(7500 * MB, 8000 * MB), Some(7500 * MB));
         // Grew by >= 64 MiB: grow reservation.
         assert_eq!(reservation_target(8200 * MB, 8000 * MB), Some(8200 * MB));
+    }
+
+    /// `VICTORY_SMALL_CARD=auto` runs a card of 8 GiB or less as one; `1`
+    /// runs any card; unset, `0` and anything else never.
+    #[test]
+    fn a_small_card_is_asked_for_or_auto_up_to_eight_gib() {
+        assert!(!small_card::asked(None, 6 * 1024));
+        assert!(!small_card::asked(Some("0"), 6 * 1024));
+        assert!(!small_card::asked(Some("false"), 6 * 1024));
+        assert!(!small_card::asked(Some(""), 6 * 1024));
+        // `auto` is on up to 8 GiB of dedicated memory, off past it and when
+        // the adapter does not say.
+        for (dedicated, on) in [
+            (4u64, true),
+            (6 * 1024, true),
+            (8 * 1024, true),
+            (8 * 1024 + 1, false),
+            (12 * 1024, false),
+            (16 * 1024, false),
+            (24 * 1024, false),
+            (0, false),
+        ] {
+            assert_eq!(small_card::asked(Some("auto"), dedicated), on, "{dedicated} MiB");
+            assert_eq!(small_card::asked(Some(" auto "), dedicated), on, "{dedicated} MiB");
+        }
+        // `=1` runs any card as one, said or not by the adapter.
+        assert!(small_card::asked(Some("1"), 0));
+        assert!(small_card::asked(Some("1"), 24 * 1024));
+        assert!(small_card::asked(Some(" 1 "), 24 * 1024));
+    }
+
+    /// The policy table: textures to a third of the budget, windows of 1 GiB
+    /// on the card, pool blocks of 16 MiB.
+    #[test]
+    fn a_small_card_holds_textures_to_a_third_and_gives_windows_one_gib() {
+        let policy = small_card::policy_for(6900 * MB);
+        assert_eq!(policy.texture_bytes, Some(2300 * MB));
+        assert_eq!(policy.window_bytes, 1024 * MB);
+        assert_eq!(policy.block_bytes, 16 * MB);
+        // A 6 GB card, a 16 GB one asked for by `=1`, and no budget known.
+        assert_eq!(small_card::policy_for(6144 * MB).texture_bytes, Some(2048 * MB));
+        assert_eq!(small_card::policy_for(16 * GIB).texture_bytes, Some(16 * GIB / 3));
+        assert_eq!(small_card::policy_for(0).texture_bytes, None);
+        assert_eq!(small_card::policy_for(0).window_bytes, 1024 * MB);
+        assert_eq!(small_card::policy_for(0).block_bytes, 16 * MB);
     }
 
     #[test]

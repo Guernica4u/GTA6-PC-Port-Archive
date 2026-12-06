@@ -6,6 +6,11 @@
 //! the scissor of its clip rectangle; colours are premultiplied sRGB and are
 //! blended as they are (gamma space, as egui expects), and turned to linear
 //! light for a floating-point target.
+//!
+//! On an HDR10 back buffer the colours are encoded to PQ / BT.2020 at the
+//! paper white instead (as LARP's SDR panel over an HDR10 buffer does).
+//! Ported from gamingwithhomie/larp `dfb445b` (`crates/larp-gpu/src/overlay.rs`)
+//! (GPL-3.0-or-later).
 
 use std::collections::HashMap;
 
@@ -21,12 +26,17 @@ use windows::core::{PCSTR, s};
 use crate::host::{Host, HostList, transition};
 
 const SOURCE: &str = r#"
-#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
-cbuffer Screen : register(b0) { float2 size; uint linear_out; uint unused; };
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=5, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
+cbuffer Screen : register(b0) { float2 size; uint linear_out; uint pq; float paper_white; };
 Texture2D<float4> image : register(t0);
 SamplerState smooth_ : register(s0);
 struct In { float2 at : POSITION; float2 uv : TEXCOORD0; float4 color : COLOR0; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; };
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
 [RootSignature(RS)]
 V vs(In i) {
     V v;
@@ -38,10 +48,19 @@ V vs(In i) {
 float3 linear_from_gamma(float3 c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
+// SDR interface colours at the paper white on a PQ / BT.2020 back buffer.
+float3 pq_from_srgb(float3 c) {
+    float3 lin = mul(BT709_TO_BT2020, pow(saturate(c), 2.2)) * (paper_white / 10000.0);
+    float3 p = pow(saturate(lin), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 c = v.color * image.Sample(smooth_, v.uv);
-    if (linear_out != 0 && c.a > 0.0) c.rgb = linear_from_gamma(saturate(c.rgb / c.a)) * c.a;
+    if (c.a > 0.0) {
+        if (linear_out != 0) c.rgb = linear_from_gamma(saturate(c.rgb / c.a)) * c.a;
+        else if (pq != 0) c.rgb = pq_from_srgb(saturate(c.rgb / c.a)) * c.a;
+    }
     return c;
 }
 "#;
@@ -470,7 +489,16 @@ impl Painter {
         }
         list.keep(&upload.buffer);
         let points = [width as f32 / pixels_per_point, height as f32 / pixels_per_point];
-        let constants = [points[0].to_bits(), points[1].to_bits(), u32::from(linear(format)), 0];
+        // The HUD and menu are SDR colours; on an HDR10 back buffer each is
+        // converted to PQ at the paper white, as the title's interface plane is.
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let constants = [
+            points[0].to_bits(),
+            points[1].to_bits(),
+            u32::from(linear(format)),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+        ];
         let l = &list.list;
         // SAFETY: an open list; live resources it keeps; views made for
         // textures we hold.
@@ -481,7 +509,7 @@ impl Painter {
             l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             l.SetGraphicsRootSignature(&self.root);
             l.SetPipelineState(&pso);
-            l.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             l.IASetVertexBuffers(
                 0,

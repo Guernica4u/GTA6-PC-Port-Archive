@@ -1503,7 +1503,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1517,8 +1517,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId, HTCLIENT,
-        PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        HTCLIENT, PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
@@ -1570,6 +1570,10 @@ mod host {
         mouse_locked: bool,
         /// The last locked poll read raw device counts (not cursor deltas).
         raw_live: bool,
+        /// Screen-coordinate client rect currently passed to `ClipCursor` so
+        /// Raw Input mouse clicks cannot escape the window in windowed /
+        /// multi-monitor play and steal focus.
+        clipped_rect: Option<(i32, i32, i32, i32)>,
         just_locked: bool,
         toggle_was_down: bool,
         anchor: (i32, i32),
@@ -1578,7 +1582,38 @@ mod host {
         mouse_buttons: MouseButtons,
     }
 
+    impl Drop for Host {
+        fn drop(&mut self) {
+            self.unclip_cursor();
+        }
+    }
+
     impl Host {
+        fn clip_cursor(&mut self, rect: (i32, i32, i32, i32)) {
+            if rect.2 <= rect.0 || rect.3 <= rect.1 || self.clipped_rect == Some(rect) {
+                return;
+            }
+            let r = RECT {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            };
+            // SAFETY: valid pointer to an initialized RECT in screen coordinates.
+            if unsafe { ClipCursor(&r) } != 0 {
+                self.clipped_rect = Some(rect);
+            }
+        }
+
+        fn unclip_cursor(&mut self) {
+            if self.clipped_rect.take().is_some() {
+                // SAFETY: NULL releases any cursor confinement.
+                unsafe {
+                    let _ = ClipCursor(std::ptr::null());
+                }
+            }
+        }
+
         fn set_mouse_locked(&mut self, locked: bool, hwnd: Option<HWND>) {
             if self.mouse_locked == locked {
                 return;
@@ -1588,6 +1623,7 @@ mod host {
                 rawmouse::begin();
             } else {
                 rawmouse::end();
+                self.unclip_cursor();
             }
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if let Some(hwnd) = hwnd {
@@ -1616,6 +1652,7 @@ mod host {
         }
 
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
+            self.unclip_cursor();
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
@@ -1748,6 +1785,7 @@ mod host {
                 || victory_gpu::overlay::feed::freecam_enabled()
                 || victory_gpu::phone_screen::is_capturing_input()
             {
+                self.unclip_cursor();
                 // Raw look leaves the hidden pointer where the device moved
                 // it; hand it back to the client centre once, as the cursor
                 // path kept it, before the menu or Free-Cam uses it.
@@ -1832,6 +1870,7 @@ mod host {
             };
             let mut raw = (0, 0);
             let (mut right_x, mut right_y) = if self.mouse_locked {
+                self.clip_cursor((c_left, c_top, c_right, c_bottom));
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
                 let (dx, dy) = if self.just_locked {

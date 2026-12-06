@@ -179,12 +179,20 @@ pub(super) fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::super::shader::view_heap_limit(), super::super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what it
+/// writes for the console's own hardware, and whether heap indices are read as
+/// one value for the wave ([`heap_first_lane`]).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::super::shader::view_heap_limit(),
+        super::super::shader::raw_views(),
+        host_rdna(),
+        u32::from(heap_first_lane()),
+    ]
 }
 
+pub(super) static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -266,6 +274,53 @@ pub fn set_host_nvidia(on: bool) {
 /// Whether the host GPU was detected as NVIDIA (`0x10de`).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator that the host GPU is an AMD adapter, whatever its
+/// generation ([`heap_first_lane`]).
+pub fn set_host_amd(on: bool) {
+    HOST_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU was detected as an AMD adapter (`0x1002`).
+pub fn host_amd() -> bool {
+    HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a heap index without the non-uniform mark is read as one value for
+/// the wave (`WaveReadLaneFirst`) before its handle is made: on by default on
+/// AMD hosts, else off; `VICTORY_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver makes a wrong address from `createHandleFromHeap`
+/// when the index is loaded per lane inside a pixel program's divergent code.
+/// RDNA 2 loses the device some seconds into the world; RX 7000/9000 cards fail
+/// the same way in a few programs and one got past it with this on (measured by
+/// `iceboerg00/larp-amd`). A handle made from a wave-uniform index is right, and
+/// an index without the non-uniform mark is what the console treats as uniform
+/// too, so reading it once for the wave changes nothing a program can observe.
+///
+/// Ported from iceboerg00/larp-amd (`LARP_HEAP_FIRST_LANE`, GPL-3.0-or-later).
+pub fn heap_first_lane() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        match std::env::var("VICTORY_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(host_amd)
+}
+
+/// [`heap_first_lane`] without the process environment: `1`/`on`/`true` forces
+/// it on, `0`/`off`/`false` off, anything else (or unset) follows `host_amd`.
+/// Pure helper for testing.
+pub fn resolve_heap_first_lane(env: Option<&str>, host_amd: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => host_amd,
+    }
 }
 
 /// Resolves `VICTORY_NVIDIA` (`"1"` = force on, `"0"` = force off, unset /
@@ -454,3 +509,27 @@ pub(crate) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 }
 
 
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::resolve_heap_first_lane;
+
+    /// The switch forces the workaround either way; unset (or anything that is
+    /// neither on nor off) follows the host: AMD reads the index for the wave,
+    /// everyone else does not.
+    #[test]
+    fn the_switch_or_the_host_decides() {
+        let asked = |env, amd| resolve_heap_first_lane(env, amd);
+        assert!(asked(Some("1"), false));
+        assert!(asked(Some("on"), false));
+        assert!(asked(Some("true"), false));
+        assert!(!asked(Some("0"), true));
+        assert!(!asked(Some("off"), true));
+        assert!(!asked(Some("false"), true));
+        assert!(asked(None, true));
+        assert!(!asked(None, false));
+        assert!(asked(Some("auto"), true), "an unknown value follows the host");
+        assert!(!asked(Some("auto"), false));
+        assert!(asked(Some(" 1 "), false), "the value is trimmed");
+    }
+}

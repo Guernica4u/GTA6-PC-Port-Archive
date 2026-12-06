@@ -915,10 +915,11 @@ fn a_slot_shows_on_what_can_stand_for_its_new_texture() {
 
 #[test]
 fn texture_queue_reserves_fresh_slots_under_again_backlog() {
-    let again: Vec<(u64, u32, u64)> = (0..100).map(|i| (0, i, i as u64)).collect();
-    let fresh: Vec<(u64, u32, u64)> = (100..120).map(|i| (0, i, i as u64)).collect();
-    let picked = TextureQueue::in_order([again, fresh], 16);
+    let again: Vec<(u64, u32, u64, Option<Checked>)> = (0..100).map(|i| (0, i, i as u64, None)).collect();
+    let fresh: Vec<(u64, u32, u64, Option<Checked>)> = (100..120).map(|i| (0, i, i as u64, None)).collect();
+    let (picked, known) = TextureQueue::in_order([again, fresh], 16);
     assert_eq!(picked.len(), 16);
+    assert_eq!(known.len(), 16);
     let fresh_count = picked.iter().filter(|&&(idx, _)| idx >= 100).count();
     assert_eq!(fresh_count, 8, "fresh textures must get at least half of max under an again backlog");
 }
@@ -1285,8 +1286,8 @@ fn the_texture_queue_serves_the_newest_writes_first() {
 /// uploads and slots held for lack of room.
 #[test]
 fn the_texture_queue_in_shards_serves_as_one_queue() {
-    let queued = std::sync::Arc::new(Queued::new(4096));
-    let shards = TextureShards::with_bits(&queued, TextureShards::BITS);
+    let marks = std::sync::Arc::new(QueueMarks::new(4096));
+    let shards = TextureShards::with_bits(&marks, TextureShards::BITS);
     let mut one = TextureQueue::default();
     // Slots side by side and far apart, written in turns over frames.
     let slots: Vec<u32> = (0..40u32).map(|i| if i % 2 == 0 { 100 + i } else { 3000 - 7 * i }).collect();
@@ -1329,7 +1330,152 @@ fn the_texture_queue_in_shards_serves_as_one_queue() {
     assert_eq!(back, one.room(30));
     assert_eq!(shards.due(30, 1000), (one.due(30, 1000), one.census(30)));
     // Every slot in the queue is known to be there, wherever its shard.
-    assert!(slots.iter().all(|&s| queued.may(s) == one.slots.contains_key(&s)));
+    assert!(slots.iter().all(|&s| marks.may(s) == one.slots.contains_key(&s)));
+}
+
+/// The queue's marks say which slots it holds, and which write of each,
+/// without its lock; a slot out of the queue says 0, a slot past the marks is
+/// not known here, and slots held back for lack of card room are seen without
+/// the shards' locks too.
+#[test]
+fn the_marks_say_what_the_queue_holds_without_its_lock() {
+    let marks = std::sync::Arc::new(QueueMarks::new(4096));
+    let shards = TextureShards::with_bits(&marks, TextureShards::BITS);
+    shards.of(7).written(7, 1, 1, false);
+    shards.of(3000).written(3000, 1, 1, false);
+    let due = shards.due(1, 100);
+    let write = |slot: u32| due.0.iter().find(|d| d.0 == slot).unwrap().1;
+    assert_eq!(marks.get(7), Some(write(7)));
+    assert_eq!(marks.get(3000), Some(write(3000)));
+    assert_eq!(marks.get(8), Some(0), "not in the queue");
+    // A slot written again holds the write of the new entry.
+    shards.of(7).written(7, 2, 0, false);
+    assert_eq!(marks.get(7), Some(shards.writes()));
+    // Out of the queue: 0, and the lock it would have taken is spared.
+    shards.of(3000).done(3000, write(3000));
+    assert_eq!(marks.get(3000), Some(0));
+    // Slots held back for lack of card room are known without the locks.
+    assert!(!marks.has_held());
+    let (slot, write) = (7, marks.get(7).unwrap());
+    shards.of(slot).hold(slot, write, 100);
+    assert!(marks.has_held());
+    shards.each(|textures| {
+        textures.room(100);
+    });
+    assert!(!marks.has_held());
+    // A slot past the marks (or with no marks at all): not known here.
+    assert_eq!(marks.get(9000), None);
+    let none = QueueMarks::default();
+    assert_eq!(none.get(0), None);
+    assert!(none.may(0), "unknown: taken to be in the queue");
+}
+
+/// The pass's results told to the queue in a batch (one take of each shard's
+/// lock) leave it exactly as telling them one at a time: same slots due, same
+/// census, same slots held back until there is room.
+#[test]
+fn the_texture_queue_told_in_batches_serves_as_told_one_by_one() {
+    let one_at_a_time_marks = std::sync::Arc::new(QueueMarks::new(4096));
+    let one_at_a_time = TextureShards::with_bits(&one_at_a_time_marks, TextureShards::BITS);
+    let batched_marks = std::sync::Arc::new(QueueMarks::new(4096));
+    let batched = TextureShards::with_bits(&batched_marks, TextureShards::BITS);
+    let slots: Vec<u32> = (0..40u32).map(|i| if i % 2 == 0 { 100 + i } else { 3000 - 7 * i }).collect();
+    for (k, &slot) in slots.iter().enumerate() {
+        let frame = 1 + k as u64 / 4;
+        one_at_a_time.of(slot).written(slot, frame, 0, false);
+        batched.of(slot).written(slot, frame, 0, false);
+    }
+    assert_eq!(one_at_a_time.due(20, 1000), batched.due(20, 1000));
+    // What the pass found: a look that found nothing, an upload in part, one
+    // whole, a slot held back, told one at a time and in a batch.
+    let due = one_at_a_time.due(20, 1000).0;
+    let mut told = Vec::with_capacity(due.len());
+    for (n, &(slot, write)) in due.iter().enumerate() {
+        let what = match n % 4 {
+            0 => {
+                one_at_a_time.of(slot).later(slot, write, 20, 8);
+                Told::Later(20, 8)
+            }
+            1 => {
+                one_at_a_time.of(slot).partly(slot, write, 22, 4096);
+                Told::Done(Some((22, 4096)))
+            }
+            2 => {
+                one_at_a_time.of(slot).done(slot, write);
+                Told::Done(None)
+            }
+            _ => {
+                one_at_a_time.of(slot).hold(slot, write, 100);
+                Told::Held(100)
+            }
+        };
+        told.push((slot, write, what));
+    }
+    batched.told(&mut told);
+    assert!(told.is_empty(), "the batch is left empty");
+    for frame in [20, 21, 22, 30] {
+        assert_eq!(one_at_a_time.due(frame, 1000), batched.due(frame, 1000), "frame {frame}");
+    }
+    // A tell of a write the queue no longer holds is dropped, where it is
+    // batched and where it is told at once.
+    let (slot, old) = one_at_a_time.due(u64::MAX, 1000).0[0];
+    one_at_a_time.of(slot).written(slot, 21, 0, false);
+    batched.of(slot).written(slot, 21, 0, false);
+    let mut stale = vec![(slot, old, Told::Done(None))];
+    batched.told(&mut stale);
+    one_at_a_time.of(slot).done(slot, old);
+    assert_eq!(one_at_a_time.due(u64::MAX, 1000), batched.due(u64::MAX, 1000));
+    // The card has room again: the slots held back come back in both.
+    let mut back_one = 0;
+    one_at_a_time.each(|textures| back_one += textures.room(30));
+    let mut back_batched = 0;
+    batched.each(|textures| back_batched += textures.room(30));
+    assert_eq!(back_one, back_batched);
+    assert_eq!(back_one, due.len() / 4);
+    assert_eq!(one_at_a_time.due(30, 1000), batched.due(30, 1000));
+}
+
+/// What a slot looked at again came with, read when the slots due are taken
+/// in one take of the lock, is what asking the queue slot by slot says; it is
+/// gone when the slot is written again, and a slot out of the queue is not
+/// handed out.
+#[test]
+fn the_slots_due_come_with_what_the_queue_knew_of_them() {
+    let marks = std::sync::Arc::new(QueueMarks::new(4096));
+    let shards = TextureShards::with_bits(&marks, TextureShards::BITS);
+    shards.of(11).written(11, 1, 1, false);
+    shards.of(12).written(12, 1, 1, false);
+    let (order, known, _) = shards.due_known(1, 100);
+    assert_eq!(order.len(), 2);
+    assert_eq!(known, [None, None], "nothing looked at again yet");
+    // Slot 11 uploaded whole: looked at again from frame 5, with what the
+    // queue wants for it.
+    let write = order.iter().find(|d| d.0 == 11).unwrap().1;
+    let checked = (0x1000, 0x40, 0xabcd, 0, 1);
+    shards.of(11).recheck(11, write, 5, (checked.0, checked.1), checked.2, checked.3, checked.4);
+    assert_eq!(shards.of(11).checked(11), Some(checked));
+    let (order, known, _) = shards.due_known(5, 100);
+    let at = order.iter().position(|d| d.0 == 11).unwrap();
+    assert_eq!(order[at], (11, write));
+    assert_eq!(known[at], Some(checked), "the look-again data comes with the slots due");
+    assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
+    // Uploaded with part of its memory there: nothing to look at again for.
+    let write = shards.due(5, 100).0.iter().find(|d| d.0 == 12).unwrap().1;
+    shards.of(12).partly(12, write, 7, 4096);
+    let (order, known, _) = shards.due_known(7, 100);
+    let at = order.iter().position(|d| d.0 == 12).unwrap();
+    assert_eq!(known[at], None);
+    // The title writes slot 11 again: the new write is taken as itself, with
+    // nothing of the old look.
+    shards.of(11).written(11, 6, 0, false);
+    let (order, known, _) = shards.due_known(6, 100);
+    let at = order.iter().position(|d| d.0 == 11).unwrap();
+    assert_eq!(order[at].1, shards.writes());
+    assert_eq!(known[at], None);
+    // Out of the queue: not handed out.
+    let write = shards.due(100, 100).0.iter().find(|d| d.0 == 12).unwrap().1;
+    shards.of(12).done(12, write);
+    assert!(!shards.due_known(100, 100).0.iter().any(|d| d.0 == 12));
 }
 
 /// Slots held back for lack of room on the card are not handed out

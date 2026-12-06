@@ -1,8 +1,9 @@
 //! The overlay's input: the title's window procedure asks [`message`] first
 //! (`victory_hle::modules::lifecycle`, and the window of ours when the title
-//! made none). F1 and F3 are taken there; while the menu is open every
-//! keyboard and mouse message is kept from the title and queued for egui,
-//! and the cursor is the arrow (or what egui asks for).
+//! made none). F1 and F3 (and, in diagnostics builds, F10) are taken there;
+//! while the menu is open every keyboard and mouse message is kept from the
+//! title and queued for egui, and the cursor is the arrow (or what egui asks
+//! for).
 //!
 //! Without a window procedure of ours in front (no message seen yet) the
 //! presenting thread looks at the keys and the cursor itself ([`poll`]).
@@ -117,6 +118,14 @@ fn point(lparam: isize) -> (i32, i32) {
     (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16))
 }
 
+/// Whether `vk` is the F10 mark: a fresh press (`repeat`: held down) with the
+/// overlay on. [`crate::capture::request_mark`] says whether there is a mark
+/// folder; where there is none the title sees F10, as before.
+#[cfg(any(feature = "diagnostics", test))]
+fn marks_issue(vk: u16, key_down: bool, repeat: bool) -> bool {
+    vk == VK_F10 && key_down && !repeat
+}
+
 /// What our window procedure does with `msg` before the title's: `Some`
 /// with the answer if the title is not to see it. `hwnd` is the window's
 /// handle as an integer.
@@ -132,6 +141,13 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
     if key_down || key_up {
         let vk = wparam as u16;
         let repeat = lparam & (1 << 30) != 0;
+        // F10 marks a visible render issue: the next presented frame is saved
+        // before the HUD is drawn over it (diagnostics builds, and only with
+        // a mark folder: the title keeps F10 otherwise).
+        #[cfg(feature = "diagnostics")]
+        if marks_issue(vk, key_down, repeat) && crate::capture::request_mark() {
+            return Some(0);
+        }
         if vk == VK_F1 || vk == VK_F3 {
             if key_down && !repeat {
                 if vk == VK_F1 {
@@ -378,6 +394,15 @@ pub(crate) fn key(vk: u16) -> Option<egui::Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f10_marks_only_a_fresh_press() {
+        assert!(marks_issue(VK_F10, true, false));
+        assert!(!marks_issue(VK_F10, true, true), "held down");
+        assert!(!marks_issue(VK_F10, false, false), "released");
+        assert!(!marks_issue(VK_F1, true, false));
+        assert!(!marks_issue(VK_F11, true, false));
+    }
 
     #[test]
     fn keys_by_name() {

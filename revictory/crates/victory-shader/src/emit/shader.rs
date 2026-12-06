@@ -673,6 +673,21 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // On an AMD host (`super::lower::heap_first_lane`): an index without the
+        // non-uniform mark is read as one value for the wave first, ahead of the
+        // clamps below, so the driver makes the handle from a scalar. AMD's
+        // Windows driver makes a wrong address from a per-lane index inside a
+        // pixel program's divergent code - RDNA 2 loses the device some seconds
+        // into the world, RX 7000/9000 fail the same way in a few programs -
+        // while a wave-uniform one is right. A constant index has nothing to
+        // read, and a per-lane one is the program's own non-uniform access.
+        let index = if !nonuniform && !matches!(index, V::Const(_)) && super::lower::heap_first_lane() {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -746,6 +761,8 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.fast_math = super::fast_math();
+            self.m.threads = self.threads;
+            self.m.wave_size = self.wave_size;
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

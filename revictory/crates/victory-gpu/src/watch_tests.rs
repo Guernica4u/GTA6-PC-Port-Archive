@@ -1424,6 +1424,324 @@ mod mapping_tests {
 }
 
 #[cfg(test)]
+mod mapping_range_tests {
+    use super::super::{
+        BLOCK, active_remaps, again_after_change, changes, changing_left_alone, note_changing_range,
+        one_test_at_a_time, remapping_now, spans, title_memory_reading, title_memory_reading_now,
+        title_memory_reading_of, title_memory_reading_now_of, title_memory_remapping,
+        title_memory_remapping_of, title_memory_remapping_of_ranges, PAGE,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    /// Addresses only these tests hold, each test its own (nothing is read
+    /// there: the journal is only told of them).
+    const HERE: usize = 0x7e00_0000_0000;
+
+    /// A read of some bytes and a change of mapping that touches them wait
+    /// for each other; each begins as soon as the other lets go.
+    #[test]
+    fn reads_and_remappings_of_the_same_bytes_wait_for_each_other() {
+        let _one = one_test_at_a_time();
+        let at = HERE + 40 * PAGE;
+        // A read holds; the change does not begin until it lets go.
+        let reading = title_memory_reading_of(at + PAGE / 2, PAGE);
+        let (began, wait) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let change = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            let _changing = title_memory_remapping_of(at + PAGE, PAGE);
+            done.send(()).unwrap();
+        });
+        wait.recv().unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the mapping changed under a read in place"
+        );
+        drop(reading);
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        change.join().unwrap();
+        // A change holds; the read does not begin until it is done.
+        let (began, wait) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let changing = title_memory_remapping_of(at, PAGE);
+        let reader = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            let _reading = title_memory_reading_of(at + PAGE / 2, PAGE);
+            done.send(()).unwrap();
+        });
+        wait.recv().unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a read in place began during a change of mapping"
+        );
+        drop(changing);
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        reader.join().unwrap();
+    }
+
+    /// Reads and changes whose bytes do not meet do not wait for each other,
+    /// and a change waiting for a read keeps new reads of its bytes out (but
+    /// not of others).
+    #[test]
+    fn reads_and_remappings_of_other_bytes_go_on() {
+        let _one = one_test_at_a_time();
+        let at = HERE + 16 * PAGE;
+        let reading = title_memory_reading_of(at, PAGE);
+        // Another page changes while the read is under way, and another read
+        // goes on while that change is.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let changing = title_memory_remapping_of(at + PAGE, PAGE);
+            let (read, was_read) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _reading = title_memory_reading_of(at + 2 * PAGE, PAGE);
+                read.send(()).unwrap();
+            });
+            let other = was_read.recv_timeout(Duration::from_secs(10)).is_ok();
+            drop(changing);
+            done.send(other).unwrap();
+        });
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "kept apart though their bytes do not meet"
+        );
+        // A change of the read's page waits, and keeps a new read of its
+        // bytes out meanwhile; a read elsewhere is not kept out.
+        let changed = Arc::new(AtomicBool::new(false));
+        let change = {
+            let changed = changed.clone();
+            std::thread::spawn(move || {
+                let _changing = title_memory_remapping_of(at, PAGE);
+                changed.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut waiting = false;
+        for _ in 0..1_000_000 {
+            if spans().changes.iter().any(|c| c.ranges.iter().any(|&(start, stop)| start == at && stop == at + PAGE)) {
+                waiting = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(waiting, "the change never began waiting for the read");
+        assert!(
+            title_memory_reading_now_of(at + 8, 8).is_none(),
+            "a read began over a change that waits"
+        );
+        assert!(title_memory_reading_now_of(at + 3 * PAGE, 8).is_some(), "a read of other bytes was kept out");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!changed.load(Ordering::SeqCst), "the mapping changed under a read in place");
+        drop(reading);
+        change.join().unwrap();
+        assert!(changed.load(Ordering::SeqCst));
+    }
+
+    /// A change of many ranges at once holds all of them: a read meeting any
+    /// waits for it, one meeting none does not.
+    #[test]
+    fn a_change_of_many_ranges_holds_all_of_them() {
+        let _one = one_test_at_a_time();
+        let at = HERE + 100 * PAGE;
+        let changing = title_memory_remapping_of_ranges(&[(at, at + PAGE), (at + 2 * PAGE, at + 3 * PAGE)]);
+        assert!(title_memory_reading_now_of(at + 8, 8).is_none(), "a read began over the change's bytes");
+        assert!(title_memory_reading_now_of(at + 2 * PAGE + 8, 8).is_none(), "a read began over the change's other bytes");
+        assert!(title_memory_reading_now_of(at + PAGE, PAGE).is_some(), "a read of other bytes was kept out");
+        drop(changing);
+        assert!(title_memory_reading_now_of(at + 8, 8).is_some(), "the change's bytes stayed held");
+        // The transaction ends in one go: a change of the same bytes now
+        // begins, and none of its ranges stays in the journal.
+        let changing = title_memory_remapping_of_ranges(&[(at, at + PAGE), (at + 2 * PAGE, at + 3 * PAGE)]);
+        let held = spans().changes.iter().filter(|c| c.under_way).count();
+        drop(changing);
+        assert!(held >= 1);
+        assert!(!spans().changes.iter().any(|c| c.ranges.iter().any(|&(start, _)| start == at)), "a change outlived its guard");
+    }
+
+    /// A read's and a change's places in the journal go when their guards
+    /// drop, whatever the way out ([`Drop`]): bytes read before may be
+    /// changed again, and the journal holds nothing of them.
+    #[test]
+    fn places_go_when_their_guards_drop() {
+        let _one = one_test_at_a_time();
+        let at = HERE + 80 * PAGE;
+        {
+            let _first = title_memory_reading_of(at, PAGE);
+            let _second = title_memory_reading_of(at + PAGE, PAGE);
+            let _changing = title_memory_remapping_of_ranges(&[(at + 2 * PAGE, at + 3 * PAGE)]);
+            assert!(spans().reads.iter().any(|r| r.1 == at), "the read was not in the journal");
+            assert!(spans().changes.iter().any(|c| c.ranges.iter().any(|&(start, _)| start == at + 2 * PAGE)));
+        }
+        assert!(!spans().reads.iter().any(|r| r.1 == at), "the read outlived its guard");
+        assert!(
+            !spans().changes.iter().any(|c| c.ranges.iter().any(|&(start, _)| start == at + 2 * PAGE)),
+            "the change outlived its guard"
+        );
+        // And a change of those bytes begins at once, with no one waiting.
+        let (done, finished) = mpsc::channel();
+        let change = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(at, 3 * PAGE);
+            done.send(()).unwrap();
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(()), "a read outlived its guard");
+        change.join().unwrap();
+    }
+
+    /// Two changes of disjoint bytes may be under way at once, and both count:
+    /// `came_back` must see one. (The old parity was even for two, and a title
+    /// thread's fault was not recovered.)
+    #[test]
+    fn two_disjoint_remaps_are_two_active_remaps() {
+        let _one = one_test_at_a_time();
+        let (a, b) = (HERE + 40 * BLOCK, HERE + 50 * BLOCK);
+        let (go_a, go_a_rx) = mpsc::channel::<()>();
+        let (go_b, go_b_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready) = mpsc::channel();
+        let (ready_a, ready_b) = (ready_tx.clone(), ready_tx.clone());
+        let first = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(a, PAGE);
+            ready_a.send(()).unwrap();
+            go_a_rx.recv().unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(b, PAGE);
+            ready_b.send(()).unwrap();
+            go_b_rx.recv().unwrap();
+        });
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        assert_eq!(active_remaps(), 2, "two changes under way are two");
+        assert!(remapping_now(), "two changes under way looked like none");
+        assert_eq!(changes() % 2, 0, "the old parity of two changes under way is even");
+        go_a.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(active_remaps(), 1, "one of the two ended");
+        assert!(remapping_now(), "a change under way looked like none");
+        go_b.send(()).unwrap();
+        second.join().unwrap();
+        assert_eq!(active_remaps(), 0, "both ended");
+        assert!(!remapping_now(), "no change under way is none");
+    }
+
+    /// What a title thread's fault is recovered by ([`again_after_change`],
+    /// `came_back`): with two changes under way, the retry waits for both and
+    /// goes on, rather than being told no change was.
+    #[test]
+    fn recovery_sees_two_remaps_under_way() {
+        let _one = one_test_at_a_time();
+        let (a, b) = (HERE + 60 * BLOCK, HERE + 70 * BLOCK);
+        let (go_a, go_a_rx) = mpsc::channel::<()>();
+        let (go_b, go_b_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready) = mpsc::channel();
+        let (ready_a, ready_b) = (ready_tx.clone(), ready_tx.clone());
+        let first = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(a, PAGE);
+            ready_a.send(()).unwrap();
+            go_a_rx.recv().unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(b, PAGE);
+            ready_b.send(()).unwrap();
+            go_b_rx.recv().unwrap();
+        });
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        assert_eq!(active_remaps(), 2, "the two changes are under way");
+        // (As a fault: looked at before it, then tried again.)
+        let before = changes();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            go_a.send(()).unwrap();
+            go_b.send(()).unwrap();
+        });
+        let began = Instant::now();
+        let recovered = again_after_change(before, || active_remaps() == 0);
+        let waited = began.elapsed();
+        releaser.join().unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(recovered, "a fault taken with two changes under way was not recovered");
+        assert!(waited >= Duration::from_millis(50), "the retry did not wait for the changes ({waited:?})");
+        assert_eq!(active_remaps(), 0, "the changes ended after the retry");
+    }
+
+    /// A change gives up only the blocks it unmapped when it ends: another
+    /// change under way keeps its own, so a refresh does not guard a block
+    /// that change still has away.
+    #[test]
+    fn a_change_gives_up_only_its_own_changing_blocks() {
+        let _one = one_test_at_a_time();
+        let (a, b) = (HERE + 200 * BLOCK, HERE + 300 * BLOCK);
+        let (go_a, go_a_rx) = mpsc::channel::<()>();
+        let (go_b, go_b_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready) = mpsc::channel();
+        let (ready_a, ready_b) = (ready_tx.clone(), ready_tx.clone());
+        let first = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(a, PAGE);
+            note_changing_range(a / BLOCK, a / BLOCK + 1);
+            ready_a.send(()).unwrap();
+            go_a_rx.recv().unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            let _changing = title_memory_remapping_of(b, PAGE);
+            note_changing_range(b / BLOCK, b / BLOCK + 1);
+            ready_b.send(()).unwrap();
+            go_b_rx.recv().unwrap();
+        });
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        assert!(changing_left_alone(a / BLOCK), "the first change's block was not noted");
+        assert!(changing_left_alone(b / BLOCK), "the second change's block was not noted");
+        go_a.send(()).unwrap();
+        first.join().unwrap();
+        assert!(!changing_left_alone(a / BLOCK), "a change that ended kept its block");
+        assert!(changing_left_alone(b / BLOCK), "a change under way lost a block of another's");
+        assert!(remapping_now(), "the second change is still under way");
+        go_b.send(()).unwrap();
+        second.join().unwrap();
+        assert!(!changing_left_alone(b / BLOCK), "the last change kept its block");
+        assert!(!remapping_now(), "no change under way");
+    }
+
+    /// The whole-address-space entry points remain for a caller that holds all
+    /// of title memory: a read of all of it waits for a change of any bytes,
+    /// and a change of all of it keeps every read out.
+    #[test]
+    fn whole_space_helpers_hold_all_of_it() {
+        let _one = one_test_at_a_time();
+        let at = HERE + 140 * PAGE;
+        // A read of all of it; a change of one page elsewhere waits for it.
+        let reading = title_memory_reading();
+        let (began, wait) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let change = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            let _changing = title_memory_remapping_of(at + PAGE, PAGE);
+            done.send(()).unwrap();
+        });
+        wait.recv().unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a change began under a whole-space read"
+        );
+        drop(reading);
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        change.join().unwrap();
+        // A whole-space change; a read of one page waits for it.
+        let changing = title_memory_remapping();
+        assert!(title_memory_reading_now_of(at, PAGE).is_none(), "a read began under a whole-space change");
+        assert!(title_memory_reading_now().is_none(), "a read of all of it began under a whole-space change");
+        drop(changing);
+        assert!(title_memory_reading_now_of(at, PAGE).is_some(), "the whole-space change's bytes stayed held");
+    }
+}
+
+#[cfg(test)]
 mod many_askers_tests {
     use super::{PAGE, writes};
     use windows_sys::Win32::System::Memory::*;
@@ -2898,7 +3216,7 @@ mod kernel_write_tests {
         // Per-block phase jitter spreads a saturated hot block's expiry across [750ms, 1250ms)
         // so blocks opened on the same frame do not expire simultaneously in one frame.
         let rest = std::time::Duration::from_millis(3);
-        let opened = super::Opened { at: std::time::Instant::now(), hot: 10 };
+        let opened = super::Opened { at: std::time::Instant::now(), hot: 10, late: 0 };
         let mut min_ms = u128::MAX;
         let mut max_ms = 0u128;
         let mut distinct = std::collections::HashSet::new();
@@ -2912,17 +3230,54 @@ mod kernel_write_tests {
         assert!(distinct.len() > 32, "expected wide expiry spread, got {} distinct ms values", distinct.len());
         assert!(max_ms - min_ms >= 350, "expected >= 350 ms spread, got {}..{}", min_ms, max_ms);
 
-        // A hot block written again after a 110 ms hitch (previously > 53 ms reset it to hot=0)
-        // stays hot instead of falling into a per-frame VirtualProtect death spiral.
+        // A hot block written again 110 ms after its rest ended (a hitch; previously > 53 ms reset
+        // it to hot=0) keeps its heat instead of falling into a per-frame VirtualProtect death spiral.
         let g = super::guards();
         let block = 0x7_7777usize;
+        let hot5 = super::Opened { at: std::time::Instant::now(), hot: 5, late: 0 }.rest(block, rest);
         {
             let mut map = g.opened.lock().unwrap();
-            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0 });
+            map.insert(
+                block,
+                super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 0 },
+            );
         }
         g.opened(block);
         let after_hitch = g.opened.lock().unwrap().get(&block).copied().unwrap();
-        assert!(after_hitch.hot >= 2, "expected hot promotion after 110ms hitch, got hot={}", after_hitch.hot);
+        assert_eq!(after_hitch.hot, 5, "expected the heat kept after a 110ms hitch");
+        assert_eq!(after_hitch.late, 1);
+
+        // Late for the third time in a row, it is no hitch: the block is written every few frames,
+        // and goes cold.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(
+                block,
+                super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 2 },
+            );
+        }
+        g.opened(block);
+        let third = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!((third.hot, third.late), (0, 0), "expected a block late three times in a row to go cold");
+
+        // A cold block written again 110 ms later (every third frame or so) stays cold: resting it
+        // would refresh every copy over it at every asking for one write in three frames.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0, late: 0 });
+        }
+        g.opened(block);
+        let cold = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(cold.hot, 0, "expected a cold block to stay cold after 110ms");
+
+        // A cold block written again 20 ms later (the next frame) grows hot.
+        {
+            let mut map = g.opened.lock().unwrap();
+            map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(20), hot: 0, late: 0 });
+        }
+        g.opened(block);
+        let entered = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        assert_eq!(entered.hot, 2, "expected hot promotion on a next-frame write");
 
         // After a longer pause (> HOT_GRACE past rest, < HOT_COOLDOWN), step down gently instead of snapping to 0.
         {
@@ -2932,6 +3287,7 @@ mod kernel_write_tests {
                 super::Opened {
                     at: std::time::Instant::now() - std::time::Duration::from_millis(1700),
                     hot: 8,
+                    late: 0,
                 },
             );
         }

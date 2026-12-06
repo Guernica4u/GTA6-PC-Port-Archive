@@ -508,6 +508,43 @@ pub(crate) fn translate_here(on: bool) {
     TRANSLATOR.set(on);
 }
 
+/// Where a take of a heap's queue of textures picked by index was spared by
+/// its marks ([`queue_not_taken`]): what the place would have changed in it
+/// (`crate::descriptor::host`, `VICTORY_QUEUE_MARKS`).
+pub(crate) mod queue_site {
+    /// A table read of a slot the queue does not hold.
+    pub(crate) const TABLE: usize = 0;
+    /// A slot's record that leaves a slot the queue does not hold, or keeps
+    /// one it holds (`seen`).
+    pub(crate) const WRITE: usize = 1;
+    /// The pass asking for the slots held back when none are.
+    pub(crate) const ROOM: usize = 2;
+    pub(crate) const COUNT: usize = 3;
+}
+
+/// Since the last line: takes of the queue's lock its marks spared, by place.
+static QUEUE_NOT_TAKEN: [AtomicU64; queue_site::COUNT] = [const { AtomicU64::new(0) }; queue_site::COUNT];
+
+/// A take of a heap's queue of textures picked by index that its marks spared
+/// (`VICTORY_QUEUE_MARKS`), at place `site` ([`queue_site`]): counted by the
+/// thread in batches (these happen hundreds of thousands of times in five
+/// seconds, on many threads at once).
+pub(crate) fn queue_not_taken(site: usize) {
+    const BATCH: u32 = 64;
+    thread_local! {
+        static NOT_TAKEN: std::cell::Cell<[u32; queue_site::COUNT]> = const { std::cell::Cell::new([0; queue_site::COUNT]) };
+    }
+    NOT_TAKEN.with(|n| {
+        let mut counts = n.get();
+        counts[site] += 1;
+        if counts[site] >= BATCH {
+            QUEUE_NOT_TAKEN[site].fetch_add(u64::from(counts[site]), Relaxed);
+            counts[site] = 0;
+        }
+        n.set(counts);
+    });
+}
+
 /// The costs' part of the line, per frame.
 fn costs_line(frames: f64) -> String {
     const NAMES: [&str; 11] = [
@@ -536,6 +573,11 @@ fn costs_line(frames: f64) -> String {
             most as f64 / 1000.0
         ));
     }
+    let not_taken: u64 = QUEUE_NOT_TAKEN.iter().map(|n| n.swap(0, Relaxed)).sum();
+    out.push_str(&format!(
+        ", texture queue locks not taken {:.1} a frame (VICTORY_QUEUE_MARKS)",
+        not_taken as f64 / frames
+    ));
     out
 }
 static WORK: Condvar = Condvar::new();

@@ -594,13 +594,18 @@ pub(super) fn record_rec(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if join_first {
-            rec.barriers(&first);
+            if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
+                rec.barriers(&[trans]);
+            } else {
+                rec.barriers(&[uav_barrier(), trans]);
+            }
         } else {
+            let first = [uav_barrier(), trans];
             rec.ResourceBarrier(&first);
         }
         let s = rec.quiet();

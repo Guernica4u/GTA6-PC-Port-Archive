@@ -704,6 +704,9 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // Windows' class for sound threads, like LARP's XMA
+                    // decoder (LARP #654); reverted on exit.
+                    let _class = crate::audio_class::join();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

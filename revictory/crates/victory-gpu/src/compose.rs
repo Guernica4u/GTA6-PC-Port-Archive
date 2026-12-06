@@ -4,6 +4,12 @@
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
 //! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//!
+//! The same pass also applies the live exposure offset (`VICTORY_EXPOSURE`,
+//! [`crate::live::EXPOSURE`]) to the finished picture, in SDR and in HDR10,
+//! and converts the title's SDR interface plane to PQ when
+//! [`crate::hdr::hdr_active`] presents HDR10. Ported from
+//! gamingwithhomie/larp `dfb445b` (`crates/larp-gpu/src/planes.rs`) (GPL-3.0-or-later).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -13,11 +19,25 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
+/// What the pass draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The title's second (interface) plane over the first (scene).
+    Compose,
+    /// Only the first plane, with the live exposure applied to it.
+    Adjust,
+}
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Params : register(b0) {
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+}
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -26,13 +46,55 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+// BT.2100 PQ, nits to code values and back (ST 2084).
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float3 c = s.rgb;
+    // flags & 1: the scene is PQ (HDR10); the exposure is applied in linear light.
+    if ((flags & 1u) != 0u) {
+        if (exposure_mul != 1.0) c = linear_to_pq(pq_to_linear(c) * exposure_mul);
+    } else if (exposure_mul != 1.0) {
+        c = pow(saturate(pow(max(c, 0.0), 2.2) * exposure_mul), 1.0 / 2.2);
+    }
+    // flags & 4: no interface plane (exposure adjustment of the picture alone).
+    if ((flags & 4u) != 0u) return float4(c, 1);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    float3 u = o.rgb;
+    // flags & 2: the title's interface plane is SDR while the scene is PQ: its
+    // SDR white goes where the paper white is on the HDR output.
+    if ((flags & 2u) != 0u) {
+        float alpha = saturate(o.a);
+        float3 straight = saturate(u / max(alpha, 1e-6));
+        float3 lin = mul(BT709_TO_BT2020, pow(straight, 2.2)) * paper_white_nits;
+        u = linear_to_pq(lin) * alpha;
+    }
+    return float4(saturate(u + c * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// Whether a non-zero live exposure offset is in effect
+/// (`VICTORY_EXPOSURE`, set in the F1 menu's Post-Processing rows).
+pub(crate) fn exposure_active() -> bool {
+    crate::live::EXPOSURE.get().abs() > 1e-4
+}
+
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -129,6 +191,7 @@ impl Composer {
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
     /// chain may have several outstanding presents; the slot is selected by
     /// the completion fence, and its descriptors are only overwritten on reuse.
+    #[allow(clippy::too_many_arguments)] // the pass's own arguments
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -137,6 +200,8 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        at: (u32, u32),
+        mode: Mode,
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -151,6 +216,20 @@ impl Composer {
             self.views.push(heap);
         }
         let views = &self.views[slot];
+        // flags: bit 0 the picture is PQ (HDR10), bit 1 the interface plane is
+        // SDR (composed HDR10), bit 2 no interface plane (exposure alone).
+        let hdr = crate::hdr::hdr_active();
+        let mut flags = u32::from(hdr);
+        if mode == Mode::Adjust {
+            flags |= 4;
+        } else if hdr {
+            flags |= 2;
+        }
+        let constants = [
+            crate::live::EXPOSURE.get().exp2().to_bits(),
+            crate::hdr::paper_white().to_bits(),
+            flags,
+        ];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
@@ -159,7 +238,7 @@ impl Composer {
                 views.GetGPUDescriptorHandleForHeapStart(),
             );
             for (i, plane) in planes.iter().enumerate() {
-                let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                let desc_at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: cpu.ptr + (i * self.step as usize),
                 };
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -174,28 +253,31 @@ impl Composer {
                     },
                 };
                 host.device
-                    .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
+                    .CreateShaderResourceView(Some(plane.0), Some(&desc), desc_at);
             }
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: at.0 as f32,
+                TopLeftY: at.1 as f32,
                 Width: width as f32,
                 Height: height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]);
             list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                left: at.0 as i32,
+                top: at.1 as i32,
+                right: (at.0 + width) as i32,
+                bottom: (at.1 + height) as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
@@ -306,6 +388,8 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
+                    (0, 0),
+                    Mode::Compose,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(
