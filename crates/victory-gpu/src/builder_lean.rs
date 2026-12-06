@@ -31,7 +31,9 @@
 //! kept or skipped, never single stages, and a kept stage reads only what a
 //! kept one wrote ([`Lean::real`]).
 
+#[cfg(test)]
 use std::collections::BTreeSet;
+use crate::hwrt::lean_real::LeanReal;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -108,7 +110,7 @@ enum Verdict {
 /// as the title's calls came.
 #[derive(Default)]
 struct Lean {
-    real: BTreeSet<u64>,
+    real: LeanReal,
 }
 
 impl Lean {
@@ -156,11 +158,7 @@ impl Lean {
 
     /// Forget real builder outputs when their title allocation is freed.
     fn forget(&mut self, lo: u64, hi: u64) -> usize {
-        if lo >= hi { return 0; }
-        let keys: Vec<_> = self.real.range(lo..hi).copied().collect();
-        let n = keys.len();
-        for key in keys { self.real.remove(&key); }
-        n
+        self.real.forget(lo, hi)
     }
 
     /// A copy of the structure at `src` to `dest`: kept if the source is
@@ -401,7 +399,7 @@ mod tests {
         );
         // Every request is in one run, once.
         assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), batch.len());
-        assert_eq!(l.real, BTreeSet::from([0x200, 0x300, 0x600]));
+        assert_eq!(l.real.snapshot(), BTreeSet::from([0x200, 0x300, 0x600]));
         // A call that asks nothing is one skipped run; an empty one, none.
         assert_eq!(l.plan(&[blas(0x700, false), tlas(0x800, false)]).0, [Run { start: 0, len: 2, keep: false }]);
         assert_eq!(l.plan(&[]).0, []);
@@ -452,6 +450,6 @@ mod tests {
         let (runs, lost) = l.plan(&[blas(0x400, true), update(0x400, 0x400, true), update(0x500, 0x400, true)]);
         assert_eq!(lost, 0);
         assert_eq!(runs, [Run { start: 0, len: 3, keep: true }]);
-        assert_eq!(l.real, BTreeSet::from([0x400, 0x500]));
+        assert_eq!(l.real.snapshot(), BTreeSet::from([0x400, 0x500]));
     }
 }

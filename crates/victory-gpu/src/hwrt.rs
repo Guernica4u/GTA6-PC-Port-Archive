@@ -89,6 +89,7 @@ use crate::object::This;
 
 mod freed;
 mod remap;
+pub(crate) mod lean_real;
 use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's

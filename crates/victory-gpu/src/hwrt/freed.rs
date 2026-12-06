@@ -247,9 +247,13 @@ fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
 /// need entropy in both the bucket bits and the control-byte fingerprint.
 /// Keep the ordinary flat and overflow tables on RandomState.
 #[derive(Clone, Copy)]
-struct DirectHashBuilder(u64);
+pub(super) struct DirectHashBuilder(u64);
 
-struct DirectHash(u64);
+pub(super) struct DirectHash(u64);
+
+impl DirectHashBuilder {
+    pub(super) fn seeded() -> Self { Self(RandomState::new().hash_one(0u64)) }
+}
 
 impl BuildHasher for DirectHashBuilder {
     type Hasher = DirectHash;
