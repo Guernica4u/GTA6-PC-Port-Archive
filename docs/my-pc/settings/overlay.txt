@@ -1,4 +1,0 @@
-fsr_profile=performance
-fsr_version=4
-fsr_framegen=1
-frame_interval_ms=0.000

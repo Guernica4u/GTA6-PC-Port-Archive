@@ -1,2 +1,13 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The C and C++ runtimes linked into the program (no vcruntime140.dll or
+# msvcp140.dll beside it): `/MT` for the C++ that `cc` builds too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
