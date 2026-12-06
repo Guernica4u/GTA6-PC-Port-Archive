@@ -601,6 +601,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Live background pipeline compile counters: `(waiting, total_queued, total_done)`.
+#[cfg(windows)]
+pub(crate) fn compile_progress() -> (u64, u64, u64) {
+    make::progress()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -254,6 +254,102 @@ fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
     Some(f64::from(times[at]))
 }
 
+/// Tracks a background pipeline compilation burst for the top-center progress
+/// banner so it starts cleanly at `0 / N`, glides smoothly to `100%`, and fades
+/// out once compilation finishes.
+struct CompileBannerState {
+    active: bool,
+    batch_start_done: u64,
+    last_total: u64,
+    display_frac: f32,
+    finished_at: Option<Instant>,
+    last_sample: Instant,
+    snapshot: Option<ui::PipelineBanner>,
+}
+
+impl CompileBannerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            active: false,
+            batch_start_done: 0,
+            last_total: 0,
+            display_frac: 0.0,
+            finished_at: None,
+            last_sample: now,
+            snapshot: None,
+        }
+    }
+
+    fn update(&mut self, now: Instant, began: Instant, enabled: bool) -> Option<ui::PipelineBanner> {
+        let dt = now.saturating_duration_since(self.last_sample).as_secs_f32().clamp(0.0, 0.25);
+        self.last_sample = now;
+        if !enabled {
+            self.active = false;
+            self.finished_at = None;
+            self.snapshot = None;
+            return None;
+        }
+        let (waiting, _total_queued, total_done) = crate::pipeline::compile_progress();
+        if waiting > 0 {
+            if !self.active {
+                self.active = true;
+                self.batch_start_done = total_done;
+                self.display_frac = 0.0;
+            }
+            self.finished_at = None;
+            let done = total_done.saturating_sub(self.batch_start_done);
+            let total = (done + waiting).max(1);
+            self.last_total = total;
+            let target = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let blend = 1.0 - (-dt * 12.0).exp();
+            self.display_frac += (target - self.display_frac) * blend;
+            let banner = ui::PipelineBanner {
+                done,
+                total,
+                remaining: waiting,
+                frac: self.display_frac.clamp(0.0, 1.0),
+                alpha: 1.0,
+                anim_t: now.saturating_duration_since(began).as_secs_f32(),
+            };
+            self.snapshot = Some(banner);
+            return self.snapshot;
+        }
+        if !self.active {
+            self.snapshot = None;
+            return None;
+        }
+        let finished_at = *self.finished_at.get_or_insert(now);
+        let since_done = now.saturating_duration_since(finished_at).as_secs_f32();
+        // Hold at 100% ("PIPELINES READY") for 0.45s, then fade out over 0.45s.
+        const HOLD_SECS: f32 = 0.45;
+        const FADE_SECS: f32 = 0.45;
+        if since_done >= HOLD_SECS + FADE_SECS {
+            self.active = false;
+            self.finished_at = None;
+            self.display_frac = 0.0;
+            self.snapshot = None;
+            return None;
+        }
+        let alpha = if since_done <= HOLD_SECS {
+            1.0
+        } else {
+            (1.0 - (since_done - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0)
+        };
+        let total = total_done.saturating_sub(self.batch_start_done).max(self.last_total).max(1);
+        self.display_frac = 1.0;
+        let banner = ui::PipelineBanner {
+            done: total,
+            total,
+            remaining: 0,
+            frac: 1.0,
+            alpha,
+            anim_t: now.saturating_duration_since(began).as_secs_f32(),
+        };
+        self.snapshot = Some(banner);
+        self.snapshot
+    }
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     log_hitches: bool,
@@ -277,7 +373,7 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool),
     speedo_seq: u64,
     speedo_metric: bool,
     menu: MenuState,
@@ -286,6 +382,8 @@ pub(super) struct Panel {
     generation: Option<ui::Generation>,
     /// The frame recording's mark drawn (`crate::flashrec`).
     mark: Option<String>,
+    /// Live top-center pipeline compilation progress banner state.
+    compile_banner: CompileBannerState,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -309,10 +407,15 @@ impl Panel {
     /// Whether anything of the overlay is to be drawn this frame (nothing
     /// shown, the last meshes go).
     pub(super) fn showing(&mut self) -> bool {
+        let banner_on = self
+            .compile_banner
+            .update(Instant::now(), self.began, overlay::pipeline_banner_enabled())
+            .is_some();
         let shown = overlay::menu_open()
             || overlay::picker::is_open()
             || overlay::hud_shown()
             || overlay::speedo_shown()
+            || banner_on
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
@@ -341,13 +444,14 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false, false),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false),
             speedo_seq: 0,
             speedo_metric: false,
             menu: MenuState::default(),
             actions: Vec::new(),
             generation: None,
             mark: None,
+            compile_banner: CompileBannerState::new(now),
         }
     }
 
@@ -590,11 +694,15 @@ impl Panel {
         let state = &mut self.menu;
         let actions = &mut self.actions;
         let mark = self.mark.as_deref();
+        let banner = self.compile_banner.snapshot;
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
             if hud {
                 ui::hud(ctx, stats);
+            }
+            if let Some(ref b) = banner {
+                ui::pipeline_compile_banner(ctx, b, hud);
             }
             if speedo {
                 let telemetry = overlay::feed::vehicle_telemetry();
@@ -692,13 +800,22 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, picker, hud, speedo);
+        let banner_visible = self.compile_banner.snapshot.is_some();
+        let drawn_for = (pixels_per_point, (width, height), menu, picker, hud, speedo, banner_visible);
         let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
         let speedo_metric = overlay::speedo_metric();
         let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || picker || self.fresh || speedo_dirty || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        if menu
+            || picker
+            || self.fresh
+            || speedo_dirty
+            || banner_visible
+            || self.primitives.is_empty()
+            || self.drawn_for != drawn_for
+            || marked
+        {
             self.mark = mark;
             self.speedo_seq = speedo_seq;
             self.speedo_metric = speedo_metric;

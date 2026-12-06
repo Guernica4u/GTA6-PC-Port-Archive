@@ -163,6 +163,9 @@ pub enum Cheat {
     RepairVehicle,
     /// Native vehicle invincibility (`ENTITY_EnableInvincibility`) + auto-repair.
     VehicleGodMode(bool),
+    /// Strip anti-theft GPS trackers from current & nearby vehicles so WAiNK, Pay 'n' Spray,
+    /// and police see no tracker and speed-threshold pings never trigger.
+    NoVehicleTracker(bool),
     /// Instant forward rocket boost on the player's current vehicle.
     VehicleBoost,
     /// Instant zero-velocity super brake on the player's current vehicle.
@@ -416,7 +419,7 @@ pub enum TunableEdit {
 
 impl Cheat {
     /// Each kind of cheat once (parameterized variants carry default values).
-    pub const ALL: [Cheat; 46] = [
+    pub const ALL: [Cheat; 47] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
@@ -425,6 +428,7 @@ impl Cheat {
         Cheat::UnlockSixStar(false),
         Cheat::RepairVehicle,
         Cheat::VehicleGodMode(false),
+        Cheat::NoVehicleTracker(false),
         Cheat::VehicleBoost,
         Cheat::VehicleSuperBrake,
         Cheat::VehicleJump,
@@ -472,6 +476,7 @@ impl Cheat {
             Cheat::NeverWanted(_) => Cheat::NeverWanted(false),
             Cheat::UnlockSixStar(_) => Cheat::UnlockSixStar(false),
             Cheat::VehicleGodMode(_) => Cheat::VehicleGodMode(false),
+            Cheat::NoVehicleTracker(_) => Cheat::NoVehicleTracker(false),
             Cheat::SetWeather { .. } => Cheat::SetWeather { index: 0, lock: false },
             Cheat::ForceLightning(_) => Cheat::ForceLightning(false),
             Cheat::CityBlackout(_) => Cheat::CityBlackout(false),
@@ -516,6 +521,7 @@ impl Cheat {
             Cheat::UnlockSixStar(_) => "6-Star max wanted",
             Cheat::RepairVehicle => "Repair vehicle",
             Cheat::VehicleGodMode(_) => "Vehicle god mode",
+            Cheat::NoVehicleTracker(_) => "No vehicle tracker",
             Cheat::VehicleBoost => "Vehicle rocket boost",
             Cheat::VehicleSuperBrake => "Vehicle super brake",
             Cheat::VehicleJump => "Vehicle jump",
@@ -589,6 +595,7 @@ static SUPER_JUMP: AtomicU8 = AtomicU8::new(0);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static SIX_STAR_UNLOCK: AtomicBool = AtomicBool::new(false);
 static VEHICLE_GOD_MODE: AtomicBool = AtomicBool::new(false);
+static NO_VEHICLE_TRACKER: AtomicBool = AtomicBool::new(false);
 static FREEZE_TIME: AtomicBool = AtomicBool::new(false);
 static SNOW_MODE: AtomicU8 = AtomicU8::new(0);
 static CITY_BLACKOUT: AtomicBool = AtomicBool::new(false);
@@ -698,6 +705,14 @@ pub fn set_vehicle_god_mode(on: bool) {
 
 pub fn vehicle_god_mode() -> bool {
     VEHICLE_GOD_MODE.load(Relaxed)
+}
+
+pub fn set_no_vehicle_tracker(on: bool) {
+    NO_VEHICLE_TRACKER.store(on, Relaxed);
+}
+
+pub fn no_vehicle_tracker() -> bool {
+    NO_VEHICLE_TRACKER.load(Relaxed)
 }
 
 pub fn set_freeze_time(on: bool) {

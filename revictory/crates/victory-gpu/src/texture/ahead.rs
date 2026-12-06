@@ -247,6 +247,53 @@ pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
     true
 }
 
+/// Waits only until the specific host-texture `serials` are no longer pending
+/// in [`ON_THEIR_WAY`] (promoting any still queued to the front of [`QUEUE`]),
+/// or until `until`. Avoids stalling an exact decoration bake behind up to
+/// 96 MiB of unrelated world texture uploads.
+pub(crate) fn wait_for_serials(serials: &[u64], until: std::time::Instant) -> bool {
+    if serials.is_empty() {
+        return true;
+    }
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if !way.iter().any(|(s, _)| serials.contains(s)) {
+        return true;
+    }
+    drop(way);
+    // Promote any matching queued jobs to the front so upload workers pick them
+    // up immediately ahead of unrelated world textures.
+    {
+        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() > 1 {
+            let mut urgent = Vec::new();
+            let mut i = 0;
+            while i < queue.len() {
+                if serials.contains(&queue[i].copy.serial) {
+                    if let Some(job) = queue.remove(i) {
+                        urgent.push(job);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for job in urgent.into_iter().rev() {
+                queue.push_front(job);
+            }
+            QUEUE.1.notify_all();
+        }
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while way.iter().any(|(s, _)| serials.contains(s)) {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {

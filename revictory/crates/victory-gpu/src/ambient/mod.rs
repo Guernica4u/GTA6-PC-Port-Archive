@@ -155,12 +155,12 @@ pub fn role(container: &[u8]) -> Option<Role> {
     } else if has(b"CS_TemporalResolveOpaque") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED_PLAIN, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Alpha") {
-        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+        Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: ALPHA_DEPTH }))
     } else if has(b"CS_TemporalResolveAlpha") {
         Some(Role::Reflect(ReflectKind {
             target: ReflectTarget::Glass,
             slots: REFLECTED_ALPHA_PLAIN,
-            depth: REFLECT_DEPTH,
+            depth: ALPHA_DEPTH,
         }))
     } else if has(b"CS_TemporalResolve2_Water") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Water, slots: REFLECTED, depth: WATER_DEPTH }))
@@ -204,6 +204,9 @@ pub(crate) const REFLECTED_PLAIN: [(u8, u32); 2] = [(1, 120), (1, 136)];
 pub(crate) const REFLECTED_ALPHA_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
 pub(crate) const REFLECTED_WATER_PLAIN: [(u8, u32); 2] = [(1, 80), (1, 88)];
 pub const REFLECT_DEPTH: (u8, u32) = (0, 752);
+/// Alpha/glass depth SRV (`t58`, reversed-Z glass depth in channel `.y`) in
+/// `CS_TemporalResolve1_Alpha` and `CS_TemporalResolveAlpha`.
+pub(crate) const ALPHA_DEPTH: (u8, u32) = (0, 936);
 pub(crate) const WATER_DEPTH: (u8, u32) = (1, 32);
 /// Sky probe cube SRV (`R9G9B9E5`, 6 slices) in `CS_RayMiss`.
 pub const SKY_PROBE: (u8, u32) = (0, 832);
@@ -988,6 +991,10 @@ pub(crate) struct Views {
     pub(crate) probe: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// `[near, tan_y]` read from the title's view constants buffer.
     pub(crate) camera: Option<[f32; 2]>,
+    /// Extra per-dispatch flags forwarded to `extra_u` (`words[15]`):
+    /// - `Role::RayMiss`: `reflect_type` (`0 = Opaque`, `1 = Glass`, `2 = Water`)
+    /// - `Role::Reflect`: bit 2 (`4`) = read depth from `.y` channel (`ALPHA_DEPTH` `t58`)
+    pub(crate) flags: u32,
 }
 
 /// Runs the appropriate no-RT stand-in pass(es) immediately after the title's
@@ -1207,6 +1214,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     );
                     let mut words = [0u32; 16];
                     words[..15].copy_from_slice(&base);
+                    words[15] = views.flags;
                     uav_barrier(l);
                     bind_ext(&words, views.depth, meta, view_buf, views.image, views.image);
                     dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1511,6 +1519,12 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
             }
             Role::Reflect(k) => {
+                let target_bits = match k.target {
+                    ReflectTarget::Opaque => 0u32,
+                    ReflectTarget::Glass => 1u32,
+                    ReflectTarget::Water => 2u32,
+                };
+                let extra_u = target_bits | (views.flags & 4);
                 if k.target == ReflectTarget::Opaque {
                     bind_main();
                     dispatch(&pass.sky_bands, 1, 1, 1);
@@ -1522,6 +1536,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     if reflect > 0.0 {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
+                        ewords[15] = extra_u;
                         uav_barrier(l);
                         bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                         dispatch(&pass.mirror_ext, w, h, 1);
@@ -1534,6 +1549,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 } else {
                     let mut ewords = [0u32; 16];
                     ewords[..15].copy_from_slice(&words);
+                    ewords[15] = extra_u;
                     uav_barrier(l);
                     bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                     dispatch(&pass.mirror_ext, w, h, 1);
@@ -1600,14 +1616,14 @@ mod tests {
         );
         assert_eq!(
             role(b"CS_TemporalResolve1_Alpha_34992f2b"),
-            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: REFLECT_DEPTH }))
+            Some(Role::Reflect(ReflectKind { target: ReflectTarget::Glass, slots: REFLECTED_1, depth: ALPHA_DEPTH }))
         );
         assert_eq!(
             role(b"CS_TemporalResolveAlpha_894cc1c8"),
             Some(Role::Reflect(ReflectKind {
                 target: ReflectTarget::Glass,
                 slots: REFLECTED_ALPHA_PLAIN,
-                depth: REFLECT_DEPTH,
+                depth: ALPHA_DEPTH,
             }))
         );
         assert_eq!(

@@ -1361,6 +1361,135 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
         });
 }
 
+/// Live state for the top-center pipeline compilation progress banner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PipelineBanner {
+    /// Pipelines completed in the current compile burst.
+    pub(crate) done: u64,
+    /// Total pipelines in the current compile burst (`done + remaining`).
+    pub(crate) total: u64,
+    /// Pipelines still queued or actively compiling (`0` during completion hold/fade).
+    pub(crate) remaining: u64,
+    /// Smoothed fill fraction in `0.0..=1.0`.
+    pub(crate) frac: f32,
+    /// Overall opacity multiplier in `0.0..=1.0` for smooth completion fade-out.
+    pub(crate) alpha: f32,
+    /// Monotonic animation time in seconds for the subtle compiling pulse & shimmer.
+    pub(crate) anim_t: f32,
+}
+
+fn fade_color(c: Color32, alpha: f32) -> Color32 {
+    let a = ((f32::from(c.a()) * alpha.clamp(0.0, 1.0)).round() as u32).min(255) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Top-center pipeline compilation progress pill with live count and animated
+/// progress bar. Automatically drops below the F3 Ticker bar if both occupy
+/// top-center.
+pub(crate) fn pipeline_compile_banner(ctx: &egui::Context, banner: &PipelineBanner, hud_shown: bool) {
+    let alpha = banner.alpha.clamp(0.0, 1.0);
+    if alpha <= 0.01 {
+        return;
+    }
+    let top_ticker = hud_shown
+        && crate::live::hud_style() == HudStyle::Ticker
+        && matches!(crate::live::hud_corner(), HudCorner::TopLeft | HudCorner::TopRight);
+    let top_y = if top_ticker { 56.0 } else { 14.0 };
+    let compiling = banner.remaining > 0;
+    let accent = fade_color(if compiling { AMBER } else { TEAL }, alpha);
+    let bg = rgba_f(11, 12, 15, 0.90 * alpha);
+    let border = fade_color(BORDER_GLASS, alpha);
+    let text_col = fade_color(TEXT, alpha);
+    let dim_col = fade_color(DIM, alpha);
+
+    egui::Area::new(egui::Id::new("victory pipeline compile banner"))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, top_y))
+        .interactable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let resp = egui::Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0f32, border))
+                .corner_radius(2.5)
+                .inner_margin(Margin { left: 14, right: 12, top: 7, bottom: 8 })
+                .show(ui, |ui| {
+                    ui.set_width(284.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    // Header row: pulsing indicator + status title on left, count + % on right.
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                        let p = ui.painter();
+                        let center = dot_rect.center();
+                        if compiling {
+                            let pulse = 0.5 + 0.5 * (banner.anim_t * 5.2).sin();
+                            let halo = rgba_f(AMBER.r(), AMBER.g(), AMBER.b(), (0.16 + 0.24 * pulse) * alpha);
+                            p.circle_filled(center, 4.6 + 1.1 * pulse, halo);
+                        }
+                        p.circle_filled(center, 3.0, accent);
+
+                        let title = if compiling { "COMPILING PIPELINES" } else { "PIPELINES READY" };
+                        ui.label(RichText::new(title).size(10.5).strong().monospace().color(accent));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let pct = if compiling {
+                                ((banner.frac * 100.0).floor() as u32).min(99)
+                            } else {
+                                100
+                            };
+                            ui.label(RichText::new(format!("{pct}%")).size(10.5).strong().monospace().color(accent));
+                            ui.label(RichText::new("·").size(10.5).monospace().color(dim_col));
+                            ui.label(
+                                RichText::new(format!("{} / {}", banner.done, banner.total.max(1)))
+                                    .size(10.5)
+                                    .strong()
+                                    .monospace()
+                                    .color(text_col),
+                            );
+                        });
+                    });
+
+                    // Progress bar track + smooth fill + active shimmer sweep.
+                    let (bar_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.5), Sense::hover());
+                    let p = ui.painter();
+                    let radius = 2.0;
+                    p.rect_filled(bar_rect, radius, rgba_f(255, 255, 255, 0.09 * alpha));
+
+                    let fill_frac = if compiling {
+                        banner.frac.clamp(0.02, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let fill_w = (bar_rect.width() * fill_frac).clamp(4.0, bar_rect.width());
+                    let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
+                    p.rect_filled(fill_rect, radius, accent);
+
+                    if compiling && fill_w > 12.0 {
+                        // Subtle bright sweep gliding across the filled portion so stalls on a
+                        // single heavy shader still visibly animate.
+                        let sweep_t = (banner.anim_t * 0.95).fract();
+                        let band_w = (bar_rect.width() * 0.22).min(fill_w * 0.75);
+                        let band_x = fill_rect.left() + (fill_w + band_w) * sweep_t - band_w;
+                        let x0 = band_x.max(fill_rect.left());
+                        let x1 = (band_x + band_w).min(fill_rect.right());
+                        if x1 > x0 + 1.0 {
+                            let sweep = Rect::from_min_max(pos2(x0, fill_rect.top()), pos2(x1, fill_rect.bottom()));
+                            p.rect_filled(sweep, radius, rgba_f(255, 244, 210, 0.32 * alpha));
+                        }
+                        // Crisp bright leading edge tick.
+                        let edge = Rect::from_min_size(
+                            pos2((fill_rect.right() - 2.0).max(fill_rect.left()), fill_rect.top()),
+                            vec2(2.0, fill_rect.height()),
+                        );
+                        p.rect_filled(edge, 1.0, rgba_f(255, 246, 218, 0.80 * alpha));
+                    }
+                })
+                .response;
+            ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, accent);
+        });
+}
+
 /// Draws crisp text with a dark outline and subtle drop shadow matching the
 /// in-game HUD typography (e.g. cash readout and map clock).
 #[allow(clippy::too_many_arguments)]
@@ -2448,6 +2577,31 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HUD_CPU_RAM", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_DEV", Some(("Submit ms & Late command lists", DIM)), inspector);
 
+    section_label(ui, "Pipeline Compile Progress");
+
+    let mut pso_banner_on = super::pipeline_banner_enabled();
+    let pso_banner_active = glass_row(
+        ui,
+        state,
+        "overlay.pipeline_banner",
+        "Show Pipeline Compile Bar",
+        Some(("Top-center progress bar shown automatically while pipelines compile", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        pso_banner_on,
+        |ui| {
+            if vice_toggle(ui, &mut pso_banner_on).changed() {
+                super::set_pipeline_banner(pso_banner_on);
+            }
+        },
+    );
+    if pso_banner_active {
+        *inspector = InspectorInfo {
+            title: "Pipeline Compile Progress Bar".to_owned(),
+            body: "Displays a compact top-center progress bar with live pipeline counts whenever background workers are compiling host D3D12 pipelines, even if the F3 HUD is hidden. Automatically fades away once compilation finishes. Saved in overlay.txt (VICTORY_PIPELINE_BANNER=0 disables).".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, "Vehicle Speedometer");
 
     let mut speedo_on = super::speedo_enabled();
@@ -2594,6 +2748,7 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::UnlockSixStar(_) => "Unlocks 6-star maximum wanted level via WANTED_SetMaxWantedLevel(6) (restores 5-star vanilla when off).",
         Cheat::RepairVehicle => "Restores the current vehicle's body, panels, and engine health.",
         Cheat::VehicleGodMode(_) => "Enables native engine invincibility (ENTITY_EnableInvincibility) on your current vehicle and auto-repairs on switch.",
+        Cheat::NoVehicleTracker(_) => "Removes anti-theft GPS trackers (basic, advanced, military, aircraft) from your current vehicle and nearby vehicles so WAiNK, Pay 'n' Spray, and police see no tracker and speed-threshold pings never trigger.",
         Cheat::VehicleBoost => "Applies an instant +45 m/s forward rocket boost to your current vehicle (VEH_SetForwardSpeed).",
         Cheat::VehicleSuperBrake => "Brings your current vehicle to an instant dead stop (VEH_SetForwardSpeed + PHYS_SetEntityLinearVelocity).",
         Cheat::VehicleJump => "Launches your current vehicle upward (+14 m/s Z via PHYS_SetEntityLinearVelocity).",
@@ -3098,7 +3253,10 @@ fn cheat_subtab_active_count(sub: CheatSubTab) -> usize {
                 + usize::from(super::feed::infinite_ammo())
                 + usize::from(super::feed::infinite_stamina())
         }
-        CheatSubTab::Vehicles => usize::from(super::feed::vehicle_god_mode()),
+        CheatSubTab::Vehicles => {
+            usize::from(super::feed::vehicle_god_mode())
+                + usize::from(super::feed::no_vehicle_tracker())
+        }
         CheatSubTab::Weapons => usize::from(super::feed::infinite_ammo()),
         CheatSubTab::Npcs | CheatSubTab::Wardrobe => 0,
         CheatSubTab::World => {
@@ -3150,6 +3308,9 @@ fn reset_all_active_cheats(allowed_of: &impl Fn(super::feed::Cheat) -> Result<()
     }
     if super::feed::vehicle_god_mode() {
         send(Cheat::VehicleGodMode(false));
+    }
+    if super::feed::no_vehicle_tracker() {
+        send(Cheat::NoVehicleTracker(false));
     }
     if super::feed::snow_mode() > 0 {
         send(Cheat::SetSnow(0));
@@ -3266,6 +3427,16 @@ fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspect
             }
         });
     }
+    if matches("pipeline compile progress bar pso shader banner hud") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut pso_banner = super::pipeline_banner_enabled();
+        glass_row(ui, state, "gsearch.pipeline_banner", "Show Pipeline Compile Bar", Some(("Top-center progress bar while pipelines compile", DIM)), None, pso_banner, |ui| {
+            if vice_toggle(ui, &mut pso_banner).changed() {
+                super::set_pipeline_banner(pso_banner);
+            }
+        });
+    }
     if matches("speedometer speedo rpm gear mph kmh vehicle hud") {
         hits += 1;
         show_sys_header(ui, &mut sys_matched);
@@ -3336,6 +3507,7 @@ fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspect
             ("Infinite ammo clip", "Bottomless clip & reserve", super::feed::infinite_ammo(), Cheat::InfiniteAmmo(false), Cheat::InfiniteAmmo),
             ("Infinite stamina sprint", "Unlimited sprint stamina", super::feed::infinite_stamina(), Cheat::InfiniteStamina(false), Cheat::InfiniteStamina),
             ("Vehicle god mode car", "Full vehicle invincibility", super::feed::vehicle_god_mode(), Cheat::VehicleGodMode(false), Cheat::VehicleGodMode),
+            ("No vehicle tracker gps anti theft stolen", "Strip vehicle trackers & police pings", super::feed::no_vehicle_tracker(), Cheat::NoVehicleTracker(false), Cheat::NoVehicleTracker),
             ("City blackout power lights", "Cut all city power-grid zones", super::feed::city_blackout(), Cheat::CityBlackout(false), Cheat::CityBlackout),
             ("Freeze time clock pause", "Pause in-game clock", super::feed::freeze_time(), Cheat::FreezeTime(false), Cheat::FreezeTime),
             ("Reveal full map fog of war", "Disable map Fog-of-War", super::feed::reveal_map(), Cheat::RevealMap(false), Cheat::RevealMap),
@@ -3704,6 +3876,32 @@ fn cheats_subtab_vehicles(
         };
     }
 
+    let ntrk_ok = allowed_of(Cheat::NoVehicleTracker(false)).is_ok();
+    let mut ntrk = super::feed::no_vehicle_tracker();
+    let ntrk_active = glass_row(
+        ui,
+        state,
+        "cheat.no_veh_tracker",
+        "No vehicle tracker",
+        Some(("Strip GPS trackers from current & nearby vehicles", DIM)),
+        None,
+        ntrk,
+        |ui| {
+            ui.add_enabled_ui(ntrk_ok, |ui| {
+                if vice_toggle(ui, &mut ntrk).changed() {
+                    super::feed::request_cheat(Cheat::NoVehicleTracker(ntrk));
+                }
+            });
+        },
+    );
+    if ntrk_active {
+        *inspector = InspectorInfo {
+            title: "No Vehicle Tracker".to_owned(),
+            body: cheat_description(Cheat::NoVehicleTracker(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
     let boost_ok = allowed_of(Cheat::VehicleBoost).is_ok();
     let brake_ok = allowed_of(Cheat::VehicleSuperBrake).is_ok();
     let vjump_ok = allowed_of(Cheat::VehicleJump).is_ok();
@@ -3766,21 +3964,32 @@ fn cheats_subtab_vehicles(
 
     let spawn_ok = allowed_of(Cheat::SpawnVehicle { hash: 0, warp_in: false }).is_ok();
     let mut veh_classes: Vec<String> = Vec::new();
+    let mut has_hidden = false;
     for v in vehicles {
-        if !v.class_name.is_empty() && !veh_classes.contains(&v.class_name) {
+        if v.class_name == "Hidden" {
+            has_hidden = true;
+        } else if !v.class_name.is_empty() && !veh_classes.contains(&v.class_name) {
             veh_classes.push(v.class_name.clone());
         }
     }
     veh_classes.sort();
+    if has_hidden {
+        veh_classes.push("Hidden".to_owned());
+    }
 
     let needle = state.veh_search.trim().to_ascii_lowercase();
     let filtered: Vec<&super::feed::VehicleEntry> = vehicles
         .iter()
         .filter(|v| {
-            let class_ok = state.veh_class.is_empty() || v.class_name == state.veh_class;
+            let class_ok = if state.veh_class.is_empty() {
+                !needle.is_empty() || v.class_name != "Hidden"
+            } else {
+                v.class_name == state.veh_class
+            };
             let text_ok = needle.is_empty()
                 || v.display_label().to_ascii_lowercase().contains(&needle)
-                || v.class_name.to_ascii_lowercase().contains(&needle);
+                || v.class_name.to_ascii_lowercase().contains(&needle)
+                || format!("{:#010x}", v.hash as u32).contains(&needle);
             class_ok && text_ok
         })
         .collect();
@@ -3848,7 +4057,7 @@ fn cheats_subtab_vehicles(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                        let shown_vehs = &filtered[..filtered.len().min(400)];
+                        let shown_vehs = &filtered[..filtered.len().min(1500)];
                         adaptive_two_col(ui, 380.0, shown_vehs, |ui, v| {
                             let is_sel = state.veh_selected_hash == v.hash;
                             let sub = if !v.make.is_empty() && !v.class_name.is_empty() {
@@ -3858,7 +4067,12 @@ fn cheats_subtab_vehicles(
                             } else {
                                 v.make.clone()
                             };
-                            if vehicle_spawner_card(ui, &v.name, &sub, &v.class_name, is_sel, spawn_ok).clicked() && spawn_ok {
+                            let icon_class = if v.class_name == "Hidden" && !v.make.is_empty() {
+                                v.make.as_str()
+                            } else {
+                                v.class_name.as_str()
+                            };
+                            if vehicle_spawner_card(ui, &v.name, &sub, icon_class, is_sel, spawn_ok).clicked() && spawn_ok {
                                 state.veh_selected_hash = v.hash;
                                 super::feed::request_cheat(Cheat::SpawnVehicle {
                                     hash: v.hash,

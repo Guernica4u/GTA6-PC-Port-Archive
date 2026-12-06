@@ -834,20 +834,40 @@ fn view_sizes_count_the_bytes_of_the_views_elements() {
     assert_eq!(table[VIEW_SIZES as usize / 4 + 5], 8000);
 }
 
-/// Typed buffer views of integer formats are marked in the table of
-/// strides; float, normalized, raw and structured ones are not.
+/// Typed buffer and texture views of integer formats, and UAVs, are marked
+/// in the table of strides; float, normalized, raw and structured SRVs are not.
 #[test]
 fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_UAV};
     // Format, dimension (buffer), first element, count, stride, counter, flags.
     let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
-    assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
-    assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
-    assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
-    assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
-    assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
-    assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
+    assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_UAV | VIEW_INTEGER, "R16G16B16A16_UINT");
+    assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_UAV | VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+    assert_eq!(view_kind(&uav(10, 0, 0)), VIEW_UAV, "R16G16B16A16_FLOAT");
+    assert_eq!(view_kind(&uav(58, 0, 0)), VIEW_UAV, "R16_SNORM");
+    assert_eq!(view_kind(&uav(39, 0, 1)), VIEW_UAV, "raw");
+    assert_eq!(view_kind(&uav(0, 16, 0)), VIEW_UAV, "structured");
     assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+
+    // Texture SRVs and UAVs (e.g. terrain indirection R16_UINT = 57, feedback R32_UINT = 42).
+    let tex_srv = |format| View::Shader(0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+    let tex_uav = |format| View::Unordered(0, 0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(view_kind(&tex_srv(57)), VIEW_INTEGER, "Texture2D R16_UINT SRV");
+    assert_eq!(view_kind(&tex_srv(43)), VIEW_INTEGER | VIEW_SIGNED, "Texture2D R32_SINT SRV");
+    assert_eq!(view_kind(&tex_srv(28)), 0, "Texture2D R8G8B8A8_UNORM SRV");
+    assert_eq!(view_kind(&tex_uav(57)), VIEW_UAV | VIEW_INTEGER, "RWTexture2D R16_UINT UAV");
+    assert_eq!(view_kind(&tex_uav(42)), VIEW_UAV | VIEW_INTEGER, "RWTexture2D R32_UINT UAV");
+    assert_eq!(view_kind(&tex_uav(59)), VIEW_UAV | VIEW_INTEGER | VIEW_SIGNED, "RWTexture2D R16_SINT UAV");
+    assert_eq!(view_kind(&tex_uav(28)), VIEW_UAV, "RWTexture2D R8G8B8A8_UNORM UAV");
+
+    // Placed textures inherit resource[8] when desc[0] == 0.
+    let mut res = [0u32; 14];
+    res[0] = 3; // TEXTURE2D
+    res[8] = 57; // R16_UINT
+    let placed_srv = View::Placed(false, res, [0; 16]);
+    let placed_uav = View::Placed(true, res, [0; 16]);
+    assert_eq!(view_kind(&placed_srv), VIEW_INTEGER, "Placed Texture2D R16_UINT SRV");
+    assert_eq!(view_kind(&placed_uav), VIEW_UAV | VIEW_INTEGER, "Placed Texture2D R16_UINT UAV");
 }
 
 /// What may stand for a texture that is not there yet: one of its kind in

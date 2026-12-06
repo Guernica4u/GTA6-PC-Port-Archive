@@ -3310,7 +3310,7 @@ impl State {
             host.texture_slots_flip();
             if slots_ready(slots)
                 && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
-                && !host.texture_news().1
+                && !host.texture_news_touches_slots(slots)
             {
                 if let crate::bake::Picks::These(_, read) = picks {
                     list.defer_host(move || crate::bake::submitted(&read));
@@ -3333,16 +3333,46 @@ impl State {
         let held = (aside && bake).then(|| {
             let held = crate::host::aside::texture_pass_here();
             host.texture_slots_flip();
-            let need_ahead = match &picks {
-                crate::bake::Picks::These(slots, _) => !slots_ready(slots),
-                _ => true,
-            };
-            if need_ahead {
-                let until = began + std::time::Duration::from_millis(budget.0);
-                let landed = crate::texture::ahead::wait_idle(until);
-                host.texture_slots_flip();
-                if !landed {
-                    once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+            match &picks {
+                crate::bake::Picks::These(slots, _) => {
+                    let serials: Vec<u64> = slots
+                        .iter()
+                        .filter_map(|&s| {
+                            let h = heap.handle(s)?;
+                            if host.texture_slot_made_from(s, h) {
+                                return None;
+                            }
+                            let texture = match crate::descriptor::view(h)? {
+                                View::Placed(false, resource, desc) if resource[0] != 1 => {
+                                    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                                    crate::resource::placed_known(address, &resource)?
+                                }
+                                View::Shader(object, _)
+                                    if object != 0 && crate::resource::title_fills(object as This) =>
+                                {
+                                    object as This
+                                }
+                                _ => return None,
+                            };
+                            crate::resource::made_copy(texture).map(|c| c.serial)
+                        })
+                        .collect();
+                    if !serials.is_empty() {
+                        let until = began + std::time::Duration::from_millis(budget.0);
+                        let landed = crate::texture::ahead::wait_for_serials(&serials, until);
+                        host.texture_slots_flip();
+                        if !landed {
+                            once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+                        }
+                    }
+                }
+                _ => {
+                    let until = began + std::time::Duration::from_millis(budget.0);
+                    let landed = crate::texture::ahead::wait_idle(until);
+                    host.texture_slots_flip();
+                    if !landed {
+                        once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+                    }
                 }
             }
             held
@@ -4460,8 +4490,8 @@ impl State {
             AIR, ALPHA, DEPTH, GBUF_NORMAL, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS,
             LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,
             PROBE_RAY_RAD, PROBE_RAYDIRS, RADIANCE, RAW_LIGHT, RAW_LIGHT_CB, RAYMISS_DEPTH, RAYMISS_META,
-            RAYMISS_OUT, ROUGH_SPEC, ROUGH_SPEC_CB, Role, SECONDARY_F32, SECONDARY_U32, SKY_PROBE, STENCIL,
-            VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE, VIEW_SECONDARY, Views,
+            RAYMISS_OUT, ROUGH_SPEC, ROUGH_SPEC_CB, ReflectKind, ReflectTarget, Role, SECONDARY_F32, SECONDARY_U32,
+            SKY_PROBE, STENCIL, VIEW_LIGHTS, VIEW_PROBE_RAYMISS, VIEW_RAYMISS, VIEW_RESOLVE, VIEW_SECONDARY, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
@@ -4520,6 +4550,7 @@ impl State {
                     slices: 1,
                     probe: None,
                     camera,
+                    flags: 0,
                 });
             }
             Role::RayMiss => {
@@ -4545,6 +4576,12 @@ impl State {
                         .get()
                         .then(|| self.table_camera(t, VIEW_RAYMISS))
                         .flatten();
+                    // Root constant slot 2, dword 0 carries `reflect_type`
+                    // (`0 = Opaque`, `1 = Alpha/Glass`, `2 = Water`).
+                    let reflect_type = match self.roots_ref(true).get(2) {
+                        Some(Root::Constants(c)) => c.first().copied().unwrap_or(0),
+                        _ => 0,
+                    };
                     return crate::ambient::after(list, role, &Views {
                         image: out_h,
                         depth: dep_h,
@@ -4558,6 +4595,7 @@ impl State {
                         slices: 1,
                         probe,
                         camera,
+                        flags: reflect_type,
                     });
                 }
                 let Some(probe) = probe else {
@@ -4577,6 +4615,7 @@ impl State {
                     slices: 6,
                     probe: Some(probe),
                     camera: None,
+                    flags: 0,
                 });
             }
             Role::Secondary => {
@@ -4618,6 +4657,7 @@ impl State {
                     slices: 1,
                     probe: None,
                     camera,
+                    flags: 0,
                 });
             }
             Role::Lights => {
@@ -4642,6 +4682,7 @@ impl State {
                     slices: 1,
                     probe: None,
                     camera: None,
+                    flags: 0,
                 });
             }
             Role::Laser => {
@@ -4666,6 +4707,7 @@ impl State {
                     slices: 1,
                     probe: None,
                     camera: None,
+                    flags: 0,
                 });
             }
             Role::Particle => {
@@ -4694,6 +4736,7 @@ impl State {
                     slices: 1,
                     probe: None,
                     camera: None,
+                    flags: 0,
                 });
             }
             _ => {}
@@ -4704,7 +4747,9 @@ impl State {
             Role::Radiance => entry(ResourceType::Uav, RADIANCE),
             Role::Air => entry(ResourceType::Uav, AIR),
             Role::Alpha => entry(ResourceType::Uav, ALPHA),
-            Role::Reflect(kind) => kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at)),
+            Role::Reflect(kind) => {
+                kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at).filter(|(d, _)| d.Format.0 == 42))
+            }
             Role::ProbeRayMiss
             | Role::RayMiss
             | Role::Secondary
@@ -4730,13 +4775,19 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve { .. } | Role::Reflect(_)) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format
-            || (seen.Width, seen.Height) != (of.Width, of.Height)
-            || volume != matches!(role, Role::Air | Role::Alpha)
-        {
+        let is_glass = matches!(role, Role::Reflect(ReflectKind { target: ReflectTarget::Glass, .. }));
+        let size_ok = if is_glass {
+            seen.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && seen.Width > 0 && seen.Height > 0
+        } else {
+            (seen.Width, seen.Height) == (of.Width, of.Height)
+        };
+        if of.Format.0 != format || !size_ok || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        // Alpha Depth (`t58`) stores reversed-Z glass depth in channel `.y` on
+        // multi-channel formats; single-channel depth formats use `.x`.
+        let flags = if is_glass && !matches!(seen.Format.0, 20 | 41 | 46 | 54 | 56) { 4 } else { 0 };
         let camera = role
             .view_slot()
             .filter(|_| crate::live::AMBIENT_CAMERA.get())
@@ -4801,6 +4852,7 @@ impl State {
             slices: u32::from(of.DepthOrArraySize),
             probe: None,
             camera,
+            flags,
         })
     }
 

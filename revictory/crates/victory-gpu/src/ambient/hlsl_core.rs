@@ -44,6 +44,11 @@ pub(super) const SOURCE: &str = r#"
 // Stats slot storing the share of the 64x36 cells that are interior this
 // frame (`mean`), read by the volume passes for `VICTORY_AMBIENT_WINDOW_AIR`.
 #define INDOOR_AT 48
+// Stats slot storing the near-camera weighted interior share (`1 / (z^2 + 2)`
+// over non-sky cells) so glass reflections and storefront froxels know whether
+// the camera itself is indoors or outdoors even when looking straight through
+// a large window or storefront.
+#define CAM_INDOOR_AT 52
 
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
@@ -200,6 +205,7 @@ groupshared float4 gs_msum[64];
 groupshared float4 gs_mbsum[64];
 groupshared float4 gs_isum[64];
 groupshared uint4 gs_icnt[64];
+groupshared float2 gs_near_int[64];
 
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -234,7 +240,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
         gs_mcap = robust ? max(max(p90, 4.0 * med), 1e-6) : 3.4e38;
         float imed = quantile(ibins, 0.5);
         float ip90 = quantile(ibins, 0.9);
-        gs_int_cap = max(max(ip90, 3.0 * imed), 0.04);
+        gs_int_cap = max(max(ip90, 4.0 * imed), 0.08);
     }
     GroupMemoryBarrierWithGroupSync();
     float cap = gs_mcap;
@@ -246,6 +252,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float3 isum = 0;
     float iwsum = 0;
     uint3 cnts = uint3(0u, 0u, 0u);
+    float2 near_int = float2(0.0, 0.0);
     for (uint j = tid; j < CELLS; j += 64u) {
         float3 c = cells[j].rgb;
         float l = energy(c);
@@ -270,17 +277,21 @@ void mean(uint3 gtid : SV_GroupThreadID) {
         } else if (z_prev > 0.05) {
             cnts.y += 1u;
         }
-        // Track a warm/neutral multi-bounce estimate from non-sky surfaces.
+        // Track a warm/neutral multi-bounce estimate from non-sky surfaces and
+        // a near-camera weighted indoor ratio (player, floor, nearby walls).
         if (!is_sky && z_prev > 0.05) {
             float3 bc = c * min(1.0, (cell_cap * 2.5) / max(l, 1e-6));
             bsum += bc;
             bwsum += 1.0;
+            float wn = rcp(z_prev * z_prev + 2.0);
+            near_int += float2(is_int ? wn : 0.0, wn);
         }
     }
     gs_msum[tid] = float4(sum, wsum);
     gs_mbsum[tid] = float4(bsum, bwsum);
     gs_isum[tid] = float4(isum, iwsum);
     gs_icnt[tid] = uint4(cnts, 0u);
+    gs_near_int[tid] = near_int;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 32u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
@@ -288,6 +299,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
             gs_mbsum[tid] += gs_mbsum[tid + stride];
             gs_isum[tid] += gs_isum[tid + stride];
             gs_icnt[tid] += gs_icnt[tid + stride];
+            gs_near_int[tid] += gs_near_int[tid + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -298,7 +310,10 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     uint int_cnt = gs_icnt[0].x;
     uint ext_cnt = gs_icnt[0].y;
     uint sky_cnt = gs_icnt[0].z;
-    stats.Store(INDOOR_AT, asuint(float(int_cnt) / float(CELLS)));
+    float indoor_share = float(int_cnt) / float(CELLS);
+    stats.Store(INDOOR_AT, asuint(indoor_share));
+    float cam_indoor = gs_near_int[0].y > 1e-6 ? saturate(gs_near_int[0].x / gs_near_int[0].y) : indoor_share;
+    stats.Store(CAM_INDOOR_AT, asuint(cam_indoor));
     bool in_room = robust && int_cnt >= (CELLS / 8u);
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     float eff_jump = in_room && jump > 0.0 ? max(jump, 12.0) : jump;
@@ -334,7 +349,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
         wmem = init_int ? frame_portal : lerp(prev_im.a, frame_portal, saturate(1.0 - exp(-step_dt / wtau)));
         int_scale = clamp(max(dot(slow_int, LUMA), 1e-5) / ai, 0.55, 1.45);
     } else {
-        float3 seed = min(now, 0.35);
+        float3 seed = min(now, 0.65);
         float alpha_o = prev_il <= 1e-6 ? 1.0 : saturate(1.0 - exp(-step_dt / 1.5));
         slow_int = lerp(prev_im.rgb, seed, alpha_o);
         wmem = lerp(prev_im.a, 1.0, saturate(1.0 - exp(-step_dt / 0.5)));

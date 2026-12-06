@@ -98,6 +98,27 @@ const REPAIR_VEHICLE: usize = 0x1d1_b1c0;
 const VEHICLE_PARTS: usize = 0x505_72a0;
 const REPAIR_PART: usize = 0x3d2_e580;
 
+// Vehicle Anti-Theft Tracker Removal (mod slot "tracker" / ECS components 0x1e, 0x63, security)
+/// `FUN_144e68150(veh_entity_id) -> CVehicleCustomizationComponent*` (vehicle ECS slot `0x1e`).
+const VEH_GET_MOD_COMPONENT: usize = 0x4e6_8150;
+/// `FUN_141244dc0(out_hash: *mut u32, veh_entity_id: u32, slot_hash: u32)`: reads installed mod hash for a slot.
+const VEH_GET_MOD_BY_SLOT: usize = 0x124_4dc0;
+/// `FUN_143d1e200(mod_comp, mod_hash, suppress_notify)`: queues official engine removal of a vehicle mod.
+const VEH_REMOVE_MOD_BY_HASH: usize = 0x3d1_e200;
+/// `ECS_GetDynamicComponentKind63(veh_entity_id) -> comp63*` (`+0x14` bit `0x20` = has-tracker flag).
+const ECS_GET_DYNAMIC_KIND_63: usize = 0x4eb_3780;
+/// `FUN_144fc0920(veh_entity_id) -> secComp*` (`+0x140` = active tracker timer/alert sub-object).
+const VEH_GET_SECURITY_COMPONENT: usize = 0x4fc_0920;
+/// `FUN_14301d080(tracker_state)`: clears active tracker alarm/ping bits (`+0x28 &= 0x7f`, `+0x29 &= 0xfc`).
+const VEH_TRACKER_RESET_STATE: usize = 0x301_d080;
+/// `FUN_14179e7d0`: tracker-state initializer referencing `DAT_14abbe7d0` (`VEHICLE_POOL`).
+const VEH_TRACKER_INIT_POOL_REF: usize = 0x179_e7d0;
+/// `DAT_14abbe7d0`: global `CVehicle` entity pool pointer (`[0]=array, +8=stride, +0xc=cap, +0x28=flags, +0x30=active_mask`).
+const VEHICLE_POOL: usize = 0xabb_e7d0;
+/// `joaat("tracker")`: vehicle customization slot hash holding `basic_tracker`, `advanced_tracker`,
+/// `military_tracker`, `aircraft_tracker`, etc. (verified in `FUN_141b32940` & `0x142b23422`).
+const VEHICLE_MOD_SLOT_TRACKER: u32 = 0x8c57_0222;
+
 // Weather, Lightning, Power-Grid Blackout & Timecycle Visual Modes
 const NEXT_WEATHER: usize = 0x237_20a0;
 const WEATHER_SET_IMMEDIATE: usize = 0x237_1e60;
@@ -311,8 +332,21 @@ const FOG_REVEAL_DRAW: usize = 0x745_7cd0;
 const FOG_DRAW_CHECK: usize = 0x10d_d0f8;
 const FOG_SYNC_CHECK: usize = 0x096_3960;
 
-// Live Camera FOV & Free-Cam hook
+// Live Camera FOV, Free-Cam hook & Streaming/LOD Focus (`CFocusEntityMgr`)
 const CAMERA_VIEWPORT_UPDATE: usize = 0x4a2_47e0;
+/// `FUN_14275ff60(pos: *const AlignedVec4, vel: *const AlignedVec4)`:
+/// sets `CFocusEntityMgr` position-override mode (`DAT_14ab56f20 = 2`, `_DAT_14ab56f30`, `_DAT_14ab56f40`).
+const FOCUS_SET_POS_AND_VEL: usize = 0x275_ff60;
+/// `FUN_14275ff90(pos: *const AlignedVec4, vel: *const AlignedVec4, priority: i32)`:
+/// sets high-priority streaming/LOD focus override (`DAT_14ab56f70 = priority`, `_DAT_14ab56f50`, `_DAT_14ab56f60`),
+/// read directly by `CAM_SyncActiveCameraViewport` (`0x140a81940`), `FUN_145118d60`, `FUN_144f8c540`, and map/LOD streamers.
+const FOCUS_SET_POP_OVERRIDE: usize = 0x275_ff90;
+/// `FUN_14275ffc0(priority: i32)`: clears `DAT_14ab56f70 = 0` when it matches `priority`.
+const FOCUS_CLEAR_POP_OVERRIDE: usize = 0x275_ffc0;
+/// `FUN_145885500()`: clears `DAT_14ab56f20 = 0` to restore default player streaming focus.
+const FOCUS_CLEAR_DEFAULT: usize = 0x588_5500;
+/// Priority level (`3`) used by the game's own remote-camera / scene streamers (`FUN_142650800`, `FUN_14264f0f0`).
+const FREECAM_FOCUS_PRIORITY: i32 = 3;
 
 // Live Tunable Manager (`DAT_14875b708` + `parStructure` reflection)
 const TUNABLE_MGR: usize = 0x875_b708;
@@ -379,7 +413,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 153] = [
+const CHECKS: [Check; 164] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -859,11 +893,31 @@ const CHECKS: [Check; 153] = [
         at: FOG_SYNC_CHECK,
         hex: "5c43af068a054743af0688056043af064863057143af064885c07e1b488b0d5d",
     },
-    // Live Camera FOV & Free-Cam hook
+    // Live Camera FOV, Free-Cam hook & Streaming/LOD Focus
     Check {
         what: "camera viewport update",
         at: CAMERA_VIEWPORT_UPDATE,
         hex: "41565657534883ec48c5f8297424304c89c64889d34889cf4885d2740b488b034889d9ff5020eb0231c04889f1488986",
+    },
+    Check {
+        what: "focus set pos and vel",
+        at: FOCUS_SET_POS_AND_VEL,
+        hex: "c705b66f3f0802000000c5f82801c5f82905ba6f3f08c5f82802c5f82905be6f",
+    },
+    Check {
+        what: "focus set pop override",
+        at: FOCUS_SET_POP_OVERRIDE,
+        hex: "443905d96f3f087f1f448905d06f3f08c5f82801c5f82905a46f3f08c5f82802",
+    },
+    Check {
+        what: "focus clear pop override",
+        at: FOCUS_CLEAR_POP_OVERRIDE,
+        hex: "390daa6f3f08750ac7059e6f3f0800000000c3cccccccccc",
+    },
+    Check {
+        what: "focus clear default",
+        at: FOCUS_CLEAR_DEFAULT,
+        hex: "c705161a2d0500000000c3cccccccccc",
     },
     // Live Tunable Manager
     Check {
@@ -1099,6 +1153,42 @@ const CHECKS: [Check; 153] = [
         at: TIMECYCLE_CLEAR_MODIFIER,
         hex: "48b8ffffffff0000803fb903000000488905ae5bf106c705ac5bf106ffffffffc605b15bf10600e98479f401",
     },
+    // Vehicle anti-theft tracker removal
+    Check {
+        what: "vehicle mod component",
+        at: VEH_GET_MOD_COMPONENT,
+        hex: "89c82500003e003d00000400753a81e1ffff01000faf0d795ed505488b057e5ed50583c11e0fb70448483dffff000074",
+    },
+    Check {
+        what: "vehicle get mod by slot",
+        at: VEH_GET_MOD_BY_SLOT,
+        hex: "41574156415541545657534883ec304889ce89d14489c7e8f433c20331c94885c07449448bb0040300004d85f6743d4c",
+    },
+    Check {
+        what: "vehicle remove mod by hash",
+        at: VEH_REMOVE_MOD_BY_HASH,
+        hex: "41574156565755534883ec684889ce488b49084489c389d5e863031b014885c00f84490200008b8e04030000488b9608",
+    },
+    Check {
+        what: "ecs dynamic kind 63",
+        at: ECS_GET_DYNAMIC_KIND_63,
+        hex: "b811050000488d1524bcd005c4e278f7c14c69c038020000418b44101485c074414c01c2440fb642774181f8ff000000",
+    },
+    Check {
+        what: "vehicle security component",
+        at: VEH_GET_SECURITY_COMPONENT,
+        hex: "b811050000488d1584eabf05c4e278f7c14c69c038020000418b44101485c0742e4c01c2440fb642564181f8ff000000",
+    },
+    Check {
+        what: "vehicle tracker reset state",
+        at: VEH_TRACKER_RESET_STATE,
+        hex: "8061287f806129fcc3",
+    },
+    Check {
+        what: "vehicle tracker init pool ref",
+        at: VEH_TRACKER_INIT_POOL_REF,
+        hex: "5657534883ec604885d27406807a300274084883c4605b5f5ec34c8b05dfff41094889d04889d331d2488d7424284889cf492b00458b480849f7f1498b502825",
+    },
 ];
 
 /// Checks required for live Vehicle Speedometer telemetry.
@@ -1172,6 +1262,16 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "entity ensure proofs component",
             "entity get proofs component",
         ],
+        Cheat::NoVehicleTracker(_) => &[
+            "vehicle repair cheat",
+            "vehicle mod component",
+            "vehicle get mod by slot",
+            "vehicle remove mod by hash",
+            "ecs dynamic kind 63",
+            "vehicle security component",
+            "vehicle tracker reset state",
+            "vehicle tracker init pool ref",
+        ],
         Cheat::VehicleBoost => &["vehicle repair cheat", "ecs dynamic kind 52", "entity velocity", "vehicle set forward speed"],
         Cheat::VehicleSuperBrake => &["vehicle repair cheat", "ecs dynamic kind 52", "vehicle set forward speed", "physics set linear velocity"],
         Cheat::VehicleJump => &["vehicle repair cheat", "ecs dynamic kind 52", "entity velocity", "physics set linear velocity"],
@@ -1223,7 +1323,13 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "vehicle set world pos",
         ],
         Cheat::RevealMap(_) => &["fog draw", "fog sync"],
-        Cheat::FreeCam(_) => &["camera viewport update"],
+        Cheat::FreeCam(_) => &[
+            "camera viewport update",
+            "focus set pos and vel",
+            "focus set pop override",
+            "focus clear pop override",
+            "focus clear default",
+        ],
         Cheat::TeleportToFreeCam => &["camera viewport update", "entity set world pos", "vehicle set world pos"],
         Cheat::RefreshTunables => &["tunable register", "tunable par struct", "par obf name lookup", "at hash namespace find"],
         Cheat::ApplyTunableEdit => &["tunable register", "tunable par struct"],
@@ -1983,6 +2089,9 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 static SIX_STAR: AtomicBool = AtomicBool::new(false);
 static VEH_GOD: AtomicBool = AtomicBool::new(false);
 static LAST_GOD_VEH: AtomicUsize = AtomicUsize::new(0);
+static NO_VEH_TRACKER: AtomicBool = AtomicBool::new(false);
+static LAST_TRACKER_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+static TRACKER_SCAN_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CITY_BLACKOUT: AtomicBool = AtomicBool::new(false);
 static LAST_BLACKOUT_RESCAN_MS: AtomicU64 = AtomicU64::new(0);
 static VISUAL_MODE_ACTIVE: AtomicU32 = AtomicU32::new(0);
@@ -2028,6 +2137,7 @@ fn any_ticking() -> bool {
         || SUPER_JUMP_LEVEL.load(Relaxed) > 0
         || NEVER_WANTED.load(Relaxed)
         || VEH_GOD.load(Relaxed)
+        || NO_VEH_TRACKER.load(Relaxed)
         || CITY_BLACKOUT.load(Relaxed)
         || INF_AMMO.load(Relaxed)
         || INF_STAMINA.load(Relaxed)
@@ -2258,6 +2368,11 @@ fn point(on_update: bool) {
             feed::set_vehicle_god_mode(false);
             turned_off = true;
         }
+        if NO_VEH_TRACKER.swap(false, Relaxed) {
+            TRACKER_SCAN_CURSOR.store(0, Relaxed);
+            feed::set_no_vehicle_tracker(false);
+            turned_off = true;
+        }
         if CITY_BLACKOUT.swap(false, Relaxed) {
             if base != 0 {
                 let _ = set_city_blackout(base, false);
@@ -2294,6 +2409,7 @@ fn point(on_update: bool) {
             feed::set_freecam_enabled(false);
             if base != 0 {
                 unfreeze_player_if_needed(base);
+                clear_freecam_streaming_focus(base);
             }
         }
         if feed::camera_fov_override() > 0.0 {
@@ -2649,6 +2765,113 @@ fn vehicle_godmode_needs_refresh(base: usize, vehicle: usize) -> bool {
     false
 }
 
+/// Strips any installed anti-theft GPS tracker (`basic_tracker`, `advanced_tracker`,
+/// `military_tracker`, `aircraft_tracker`, etc.) from a single `CVehicle` via the engine's
+/// native vehicle-mod removal pipeline (`FUN_143d1e200`), immediately clearing the ECS
+/// dynamic kind `0x63` has-tracker bit (`+0x14 & 0x20`) and active security-tracker alert
+/// state (`FUN_14301d080`). Returns `true` if a tracker was found and queued for removal.
+fn strip_vehicle_tracker(base: usize, vehicle: usize) -> bool {
+    if vehicle == 0 || peek(vehicle + 0x30, 1) != Some(2) {
+        return false;
+    }
+    let Some(id_raw) = peek(vehicle + ENTITY_ID, 4) else {
+        return false;
+    };
+    let veh_id = id_raw as u32;
+
+    type GetModBySlot = unsafe extern "system" fn(*mut u32, u32, u32);
+    type RemoveModByHash = unsafe extern "system" fn(usize, u32, u8);
+    type ResetTrackerState = unsafe extern "system" fn(usize);
+
+    let mut tracker_hash: u32 = 0;
+    // SAFETY: `VEH_GET_MOD_BY_SLOT` (`FUN_141244dc0`) verified in `CHECKS`; writes installed
+    // mod hash for slot `0x8c570222` ("tracker") into `tracker_hash` (or 0 if none).
+    unsafe { game::<GetModBySlot>(base, VEH_GET_MOD_BY_SLOT)(&mut tracker_hash, veh_id, VEHICLE_MOD_SLOT_TRACKER) };
+
+    let mut stripped = false;
+    if tracker_hash != 0 {
+        // SAFETY: `VEH_GET_MOD_COMPONENT` (`FUN_144e68150`) verified in `CHECKS`.
+        let mod_comp = unsafe { game::<EntityToComponent>(base, VEH_GET_MOD_COMPONENT)(veh_id) };
+        if mod_comp != 0 {
+            // Skip if a pending removal batch is already queued on this vehicle (`mod_comp + 0x290` / `param_1[0x52]`)
+            // so we never double-queue or pressure `DAT_1492e1398` while the async rebuild runs.
+            let pending_remove = peek(mod_comp + 0x290, 8).unwrap_or(0) as usize;
+            if pending_remove == 0 {
+                // SAFETY: `VEH_REMOVE_MOD_BY_HASH` (`FUN_143d1e200`) verified in `CHECKS`;
+                // official engine mod removal invoked by `FUN_144aa5360` & `FUN_144abba30`.
+                unsafe { game::<RemoveModByHash>(base, VEH_REMOVE_MOD_BY_HASH)(mod_comp, tracker_hash, 0) };
+                stripped = true;
+            }
+        }
+    }
+
+    // Immediately clear ECS dynamic component `0x63` bit `0x20` (`has_tracker` checked by
+    // `FUN_145925330` & `FUN_140f4e290`) and silence any active security tracker alert state
+    // (`FUN_14301d080` on `sec_comp + 0x140`) without waiting for the async mod rebuild frame.
+    let comp63 = unsafe { game::<EntityToComponent>(base, ECS_GET_DYNAMIC_KIND_63)(veh_id) };
+    if comp63 != 0
+        && let Some(flags) = peek(comp63 + 0x14, 4)
+        && (flags as u32 & 0x20) != 0
+    {
+        unsafe { std::ptr::write_volatile((comp63 + 0x14) as *mut u32, (flags as u32) & !0x20) };
+    }
+
+    if stripped {
+        let sec_comp = unsafe { game::<EntityToComponent>(base, VEH_GET_SECURITY_COMPONENT)(veh_id) };
+        if sec_comp != 0 {
+            // SAFETY: `VEH_TRACKER_RESET_STATE` (`FUN_14301d080`) verified in `CHECKS`; clears
+            // active alarm/ping flags at `sec_comp + 0x168` (`& 0x7f`) and `+0x169` (`& 0xfc`).
+            unsafe { game::<ResetTrackerState>(base, VEH_TRACKER_RESET_STATE)(sec_comp + 0x140) };
+        }
+    }
+
+    stripped
+}
+
+/// Scans the live `CVehicle` entity pool (`DAT_14abbe7d0`) in bounded batches and strips
+/// anti-theft trackers from spawned world vehicles so WAiNK scans, stealing, and Pay 'n' Spray
+/// see no tracker. Caps removals per tick to `max_batch` so the mod-removal pool is never stressed.
+fn strip_world_vehicle_trackers(base: usize, max_batch: usize) -> usize {
+    let Some(pool) = peek(base + VEHICLE_POOL, 8).map(|v| v as usize).filter(|&p| p != 0) else {
+        return 0;
+    };
+    let Some(array_base) = peek(pool, 8).map(|v| v as usize).filter(|&p| p != 0) else {
+        return 0;
+    };
+    let stride = peek(pool + 8, 4).unwrap_or(0) as usize;
+    let cap = peek(pool + 0xc, 4).unwrap_or(0) as usize;
+    let flags_ptr = peek(pool + 0x28, 8).unwrap_or(0) as usize;
+    let active_mask = peek(pool + 0x30, 4).unwrap_or(0) as u32;
+
+    if flags_ptr == 0 || active_mask == 0 || !(0x100..=0x20_000).contains(&stride) || cap == 0 || cap > 0x20_000 {
+        return 0;
+    }
+
+    let mut stripped = 0usize;
+    let start = TRACKER_SCAN_CURSOR.load(Relaxed) % cap;
+    let mut visited = 0usize;
+    let mut idx = start;
+
+    while visited < cap && stripped < max_batch {
+        if let Some(slot_flags) = peek(flags_ptr + idx * 4, 4)
+            && (slot_flags as u32 & active_mask) == active_mask
+        {
+            let veh = array_base.wrapping_add(idx * stride);
+            if strip_vehicle_tracker(base, veh) {
+                stripped += 1;
+            }
+        }
+        idx += 1;
+        if idx >= cap {
+            idx = 0;
+        }
+        visited += 1;
+    }
+
+    TRACKER_SCAN_CURSOR.store(idx, Relaxed);
+    stripped
+}
+
 /// Returns true if a script or mission cleared our invincibility / proof flags on `entity`.
 fn entity_godmode_needs_refresh(base: usize, entity: usize) -> bool {
     let Some(id) = peek(entity + ENTITY_ID, 4) else {
@@ -2813,6 +3036,29 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
                 }
                 LAST_GOD_VEH.store(0, Relaxed);
                 Ok("Vehicle god mode disabled.".to_owned())
+            }
+        }
+        Cheat::NoVehicleTracker(on) => {
+            NO_VEH_TRACKER.store(on, Relaxed);
+            feed::set_no_vehicle_tracker(on);
+            sync_ticking();
+            if on {
+                LAST_TRACKER_SCAN_MS.store(0, Relaxed);
+                TRACKER_SCAN_CURSOR.store(0, Relaxed);
+                let mut removed = 0usize;
+                let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+                if vehicle != 0 && strip_vehicle_tracker(base, vehicle) {
+                    removed += 1;
+                }
+                removed += strip_world_vehicle_trackers(base, 4);
+                if removed > 0 {
+                    Ok(format!("No vehicle tracker enabled (stripped {removed} vehicle tracker{}).", if removed == 1 { "" } else { "s" }))
+                } else {
+                    Ok("No vehicle tracker enabled (trackers will be stripped automatically).".to_owned())
+                }
+            } else {
+                TRACKER_SCAN_CURSOR.store(0, Relaxed);
+                Ok("No vehicle tracker disabled (newly spawned vehicles keep default trackers).".to_owned())
             }
         }
         Cheat::VehicleBoost => vehicle_rocket_boost(base),
@@ -3018,6 +3264,17 @@ fn periodic_tick(base: usize) {
         if vehicle != 0 && (LAST_GOD_VEH.swap(vehicle, Relaxed) != vehicle || vehicle_godmode_needs_refresh(base, vehicle)) {
             set_vehicle_godmode(base, vehicle, true);
             let _ = repair_vehicle_ptr(base, vehicle);
+        }
+    }
+
+    if NO_VEH_TRACKER.load(Relaxed) {
+        let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+        if vehicle != 0 {
+            let _ = strip_vehicle_tracker(base, vehicle);
+        }
+        if now_ms.saturating_sub(LAST_TRACKER_SCAN_MS.load(Relaxed)) >= 250 {
+            LAST_TRACKER_SCAN_MS.store(now_ms, Relaxed);
+            let _ = strip_world_vehicle_trackers(base, 4);
         }
     }
 
@@ -4395,9 +4652,49 @@ static FREECAM_STATE: Mutex<FreeCamState> = Mutex::new(FreeCamState {
     cursor_hidden: false,
 });
 
+/// 16-byte aligned Vec4 required by AVX `vmovaps` loads in `FOCUS_SET_POS_AND_VEL` / `FOCUS_SET_POP_OVERRIDE`.
+#[repr(C, align(16))]
+struct AlignedVec4([f32; 4]);
+
 /// Tracks whether Free-Cam set `ENTITY_FROZEN_BYTE` bit 0 on the player ped so we
 /// cleanly unfreeze when Free-Cam turns off.
 static FREECAM_FROZE_PLAYER: AtomicBool = AtomicBool::new(false);
+/// Tracks whether Free-Cam overrode `CFocusEntityMgr` so we cleanly restore default player streaming focus on exit.
+static FREECAM_SET_FOCUS: AtomicBool = AtomicBool::new(false);
+
+fn set_freecam_streaming_focus(base: usize, pos: [f32; 3], vel: [f32; 3]) {
+    if base == 0 || !pos.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let pos4 = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+    let vel4 = AlignedVec4([
+        vel[0].clamp(-250.0, 250.0),
+        vel[1].clamp(-250.0, 250.0),
+        vel[2].clamp(-250.0, 250.0),
+        0.0,
+    ]);
+    type SetFocusPosVel = unsafe extern "system" fn(*const AlignedVec4, *const AlignedVec4);
+    type SetPopOverride = unsafe extern "system" fn(*const AlignedVec4, *const AlignedVec4, i32);
+    // SAFETY: byte-verified `FUN_14275ff60` & `FUN_14275ff90` with 16-byte aligned `AlignedVec4` args.
+    unsafe {
+        game::<SetFocusPosVel>(base, FOCUS_SET_POS_AND_VEL)(&pos4, &vel4);
+        game::<SetPopOverride>(base, FOCUS_SET_POP_OVERRIDE)(&pos4, &vel4, FREECAM_FOCUS_PRIORITY);
+    }
+    FREECAM_SET_FOCUS.store(true, Relaxed);
+}
+
+fn clear_freecam_streaming_focus(base: usize) {
+    if !FREECAM_SET_FOCUS.swap(false, Relaxed) || base == 0 {
+        return;
+    }
+    type ClearDefault = unsafe extern "system" fn();
+    type ClearPopOverride = unsafe extern "system" fn(i32);
+    // SAFETY: byte-verified `FUN_145885500` & `FUN_14275ffc0`.
+    unsafe {
+        game::<ClearDefault>(base, FOCUS_CLEAR_DEFAULT)();
+        game::<ClearPopOverride>(base, FOCUS_CLEAR_POP_OVERRIDE)(FREECAM_FOCUS_PRIORITY);
+    }
+}
 
 fn unfreeze_player_if_needed(base: usize) {
     if !FREECAM_FROZE_PLAYER.swap(false, Relaxed) {
@@ -4427,10 +4724,11 @@ fn toggle_freecam(base: usize, on: bool) -> Result<String, String> {
                 FREECAM_FROZE_PLAYER.store(true, Relaxed);
             }
         }
-        Ok("Free-Cam enabled (Mouse aim, WASD move, E/Space up, Q/Ctrl down, Shift fast, Alt slow).".to_owned())
+        Ok("Free-Cam enabled with live LOD streaming (Mouse aim, WASD move, E/Space up, Q/Ctrl down, Shift fast, Alt slow).".to_owned())
     } else {
         unfreeze_player_if_needed(base);
-        Ok("Free-Cam disabled; camera returned to game.".to_owned())
+        clear_freecam_streaming_focus(base);
+        Ok("Free-Cam disabled; camera and streaming focus returned to game.".to_owned())
     }
 }
 
@@ -4572,6 +4870,10 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
                     unsafe { std::ptr::write_volatile((viewport + 0x8a0) as *mut u8, (flags as u8) & !0x08) };
                 }
             }
+            let game_base = BASE.load(Relaxed);
+            if game_base != 0 {
+                clear_freecam_streaming_focus(game_base);
+            }
             return;
         }
 
@@ -4661,6 +4963,8 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             }
         }
 
+        let prev_pos = st.pos;
+
         // Process flight keys when the F1 drawer is closed or Move passthrough is ON,
         // so menu navigation and search boxes never fight with Free-Cam movement.
         if (!menu_open || feed::menu_passthrough()) && fg_hwnd.is_some() {
@@ -4745,6 +5049,15 @@ pub(crate) fn camera_point(cam_frame: *mut u8, _cam_mgr: usize, viewport: usize)
             std::ptr::write_volatile(dst.add(1), fwd);
             std::ptr::write_volatile(dst.add(2), up);
             std::ptr::write_volatile(dst.add(3), pos);
+        }
+        let vel = [
+            (st.pos[0] - prev_pos[0]) / dt,
+            (st.pos[1] - prev_pos[1]) / dt,
+            (st.pos[2] - prev_pos[2]) / dt,
+        ];
+        let game_base = BASE.load(Relaxed);
+        if game_base != 0 {
+            set_freecam_streaming_focus(game_base, st.pos, vel);
         }
         feed::set_freecam_pos(st.pos);
     });
@@ -6829,14 +7142,30 @@ fn vehicle_class_by_id(base: usize, class_id: u8) -> String {
         .map_or_else(|| "Other".to_owned(), |s| (*s).to_owned())
 }
 
+const HIDDEN_VEHICLE_CLASS: &str = "Hidden";
+
 fn refresh_vehicle_catalog(base: usize) -> usize {
+    struct HiddenVehicleRaw {
+        hash: u64,
+        info_name_hash: u32,
+        meta_disp_hash: u32,
+        meta_b4_hash: u32,
+        make: String,
+        orig_class: String,
+        localized_name: Option<String>,
+    }
+
     let mut localized_out: Vec<VehicleEntry> = Vec::new();
-    let mut fallback_out: Vec<VehicleEntry> = Vec::new();
+    let mut hidden_raw: Vec<HiddenVehicleRaw> = Vec::new();
+    let mut seen_normal: HashSet<u64> = HashSet::new();
+    let mut seen_hidden: HashSet<u64> = HashSet::new();
+    let mut needed_hashes: HashSet<u32> = HashSet::new();
     let store = peek(base + VEHMETA_STORE, 8).unwrap_or(0) as usize;
     let pool_base = peek(base + METADATA_POOL_BASE, 8).unwrap_or(0) as usize;
     let mut store_count = 0usize;
     let mut valid_entries = 0usize;
     let mut registered_entries = 0usize;
+    let mut modelinfo_hidden = 0usize;
     let mut samples: Vec<String> = Vec::new();
 
     if store != 0 && pool_base != 0 {
@@ -6846,7 +7175,7 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
             && let Some(raw_offsets) = read(offsets_ptr, store_count * 4)
         {
             type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
-            let mut seen = std::collections::HashSet::with_capacity(store_count);
+            let mut seen_store = HashSet::with_capacity(store_count);
             for chunk in raw_offsets.chunks_exact(4) {
                 let off = u32::from_le_bytes(chunk.try_into().unwrap_or_default()) as usize;
                 if off == 0 {
@@ -6854,18 +7183,21 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                 }
                 let entry = pool_base.wrapping_add(off);
                 let Some(header) = read(entry, 0x48) else { continue };
-                if header[0x19] != 1 {
-                    continue;
+                let is_active = header[0x19] == 1;
+                if is_active {
+                    valid_entries += 1;
                 }
-                valid_entries += 1;
                 let model_hash = u64::from_le_bytes(header[0x20..0x28].try_into().unwrap_or_default());
-                if model_hash == 0 || !seen.insert(model_hash) {
+                if model_hash == 0 || !seen_store.insert(model_hash) {
                     continue;
                 }
                 // Look up `CVehicleModelInfo*` in the live model hash table.
                 let mut idx = NO_MODEL;
                 let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(model_hash, &mut idx, 0) };
                 if (idx & NO_MODEL) == NO_MODEL || info == 0 {
+                    continue;
+                }
+                if peek(info + 0x99, 1).map_or(0, |v| (v as u8) & 7) != 5 {
                     continue;
                 }
                 registered_entries += 1;
@@ -6881,17 +7213,19 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                 let info_name = localized_string(base, info_name_hash);
 
                 let meta = u64::from_le_bytes(header[0x10..0x18].try_into().unwrap_or_default()) as usize;
-                let (meta_disp, meta_make, meta_b4) = if meta != 0 {
+                let (h18, hb4, meta_disp, meta_make, meta_b4) = if meta != 0 {
                     let h18 = peek(meta + 0x18, 4).unwrap_or(0) as u32;
                     let h1c = peek(meta + 0x1c, 4).unwrap_or(0) as u32;
                     let hb4 = peek(meta + 0xb4, 4).unwrap_or(0) as u32;
                     (
+                        h18,
+                        hb4,
                         localized_string(base, h18),
                         localized_string(base, h1c),
                         localized_string(base, hb4),
                     )
                 } else {
-                    (None, None, None)
+                    (0, 0, None, None, None)
                 };
 
                 let name = info_name
@@ -6916,31 +7250,170 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
 
                 if samples.len() < 5 {
                     samples.push(format!(
-                        "{model_hash:#x}: name={name:?} make={make:?} cls_id={class_id}({class_name}) info118={info_name_hash:#x} b4={meta_b4:?}"
+                        "{model_hash:#x}: name={name:?} make={make:?} cls_id={class_id}({class_name}) info118={info_name_hash:#x} b4={meta_b4:?} active={is_active}"
                     ));
                 }
 
-                if !name.is_empty() {
+                if is_active && !name.is_empty() {
+                    seen_normal.insert(model_hash);
                     localized_out.push(VehicleEntry {
                         hash: model_hash,
                         name,
                         make,
                         class_name,
                     });
-                } else {
-                    let label = if !make.is_empty() {
-                        format!("{make} ({model_hash:#010x})")
-                    } else {
-                        format!("Vehicle #{:03} ({model_hash:#010x})", fallback_out.len() + 1)
-                    };
-                    fallback_out.push(VehicleEntry {
+                } else if seen_hidden.insert(model_hash) {
+                    for h in [info_name_hash, h18, hb4, model_hash as u32, (model_hash >> 32) as u32] {
+                        if h != 0 {
+                            needed_hashes.insert(h);
+                        }
+                    }
+                    hidden_raw.push(HiddenVehicleRaw {
                         hash: model_hash,
-                        name: label,
-                        make: String::new(),
-                        class_name,
+                        info_name_hash,
+                        meta_disp_hash: h18,
+                        meta_b4_hash: hb4,
+                        make,
+                        orig_class: class_name,
+                        localized_name: (!name.is_empty()).then_some(name),
                     });
                 }
             }
+        }
+    }
+
+    // Pass 2: Scan the live `CModelInfo` hash buckets (`MODEL_HASH_BUCKETS_BASE`) for any
+    // registered `CVehicleModelInfo` (`(*(u8*)(info + 0x99) & 7) == 5`, verified in `FUN_144ab2a70`)
+    // that was not listed in `VEHMETA_STORE` (e.g., trains, trailers, mission/cutscene/prototype vehicles).
+    let bucket_count = (peek(base + MODEL_HASH_BUCKET_COUNT, 4).unwrap_or(0) as usize).min(65536);
+    if bucket_count > 0 {
+        type GetBaseInfo = unsafe extern "system" fn(u32) -> usize;
+        for b in 0..bucket_count {
+            let bucket = base + MODEL_HASH_BUCKETS_BASE + b * 0x58;
+            let count = (peek(bucket + 0x0c, 4).unwrap_or(0) as usize).min(4096);
+            if count == 0 {
+                continue;
+            }
+            let hashes_ptr = peek(bucket + 0x10, 8).unwrap_or(0) as usize;
+            let indices_ptr = peek(bucket + 0x20, 8).unwrap_or(0) as usize;
+            if hashes_ptr == 0 || indices_ptr == 0 {
+                continue;
+            }
+            let Some(raw_hashes) = read(hashes_ptr, count * 8) else { continue };
+            let Some(raw_indices) = read(indices_ptr, count * 4) else { continue };
+            for i in 0..count {
+                let model_hash = u64::from_le_bytes(raw_hashes[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+                if model_hash == 0 || seen_normal.contains(&model_hash) || !seen_hidden.insert(model_hash) {
+                    continue;
+                }
+                let idx = u32::from_le_bytes(raw_indices[i * 4..i * 4 + 4].try_into().unwrap_or_default()) & NO_MODEL;
+                if idx == NO_MODEL {
+                    continue;
+                }
+                // SAFETY: verified `MODEL_GET_BASE_INFO` (`0x144e929d0`).
+                let info = unsafe { game::<GetBaseInfo>(base, MODEL_GET_BASE_INFO)(idx) };
+                if info == 0 || peek(info + 0x99, 1).map_or(0, |v| (v as u8) & 7) != 5 {
+                    continue;
+                }
+                modelinfo_hidden += 1;
+                let class_id = peek(info + 0x3da, 1).map_or(0xff, |b| (b as u8) & 0x1f);
+                let orig_class = vehicle_class_by_id(base, class_id);
+                let info_name_hash = peek(info + 0x118, 4).unwrap_or(0) as u32;
+                let loc = localized_string(base, info_name_hash)
+                    .or_else(|| localized_string(base, model_hash as u32));
+                for h in [info_name_hash, model_hash as u32, (model_hash >> 32) as u32] {
+                    if h != 0 {
+                        needed_hashes.insert(h);
+                    }
+                }
+                hidden_raw.push(HiddenVehicleRaw {
+                    hash: model_hash,
+                    info_name_hash,
+                    meta_disp_hash: 0,
+                    meta_b4_hash: 0,
+                    make: String::new(),
+                    orig_class,
+                    localized_name: loc,
+                });
+            }
+        }
+    }
+
+    // Resolve internal identifier names for hidden vehicles via game hash tables + `.rdata` scan.
+    let mut hidden_out: Vec<VehicleEntry> = Vec::with_capacity(hidden_raw.len());
+    if !hidden_raw.is_empty() {
+        type FindObf = unsafe extern "system" fn(u32) -> usize;
+        type FindNs = unsafe extern "system" fn(u32, u32) -> usize;
+        let ns_ready = peek(base + AT_HASH_NS_TABLES, 8).is_some_and(|v| v != 0)
+            && peek(base + AT_HASH_NS_INFO, 8).is_some_and(|v| v != 0);
+        let harvested = harvest_image_identifiers(base, &needed_hashes);
+        let mut name_cache: HashMap<u32, Option<String>> = HashMap::with_capacity(needed_hashes.len());
+        let mut resolve_h32 = |h: u32| -> Option<String> {
+            if h == 0 {
+                return None;
+            }
+            if let Some(hit) = name_cache.get(&h) {
+                return hit.clone();
+            }
+            let resolved = localized_string(base, h)
+                .or_else(|| {
+                    let obf = unsafe { game::<FindObf>(base, PAR_FIND_OBF_NAME)(h) };
+                    decode_par_obf_name(obf)
+                })
+                .or_else(|| {
+                    if !ns_ready {
+                        return None;
+                    }
+                    for ns in [0x00u32, 0x1e, 0x01] {
+                        let ptr = unsafe { game::<FindNs>(base, AT_HASH_NS_FIND)(ns, h) };
+                        if let Some(s) = read_cstr(ptr, 96) {
+                            return Some(s);
+                        }
+                    }
+                    None
+                })
+                .or_else(|| harvested.get(&h).cloned());
+            name_cache.insert(h, resolved.clone());
+            resolved
+        };
+
+        for hv in hidden_raw {
+            let resolved = hv
+                .localized_name
+                .or_else(|| resolve_h32(hv.info_name_hash))
+                .or_else(|| resolve_h32(hv.hash as u32))
+                .or_else(|| resolve_h32((hv.hash >> 32) as u32))
+                .or_else(|| resolve_h32(hv.meta_disp_hash))
+                .or_else(|| resolve_h32(hv.meta_b4_hash));
+            let name = match resolved {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let nice = title_case_identifier(raw.trim());
+                    if nice.is_empty() { raw.trim().to_owned() } else { nice }
+                }
+                _ => {
+                    let hint = if !hv.make.is_empty() {
+                        hv.make.as_str()
+                    } else if !hv.orig_class.is_empty() && hv.orig_class != "Other" {
+                        hv.orig_class.as_str()
+                    } else {
+                        "Hidden Vehicle"
+                    };
+                    format!("{hint} ({:#010x})", hv.hash as u32)
+                }
+            };
+            let make = if !hv.make.is_empty() {
+                hv.make
+            } else if !hv.orig_class.is_empty() && hv.orig_class != "Other" {
+                hv.orig_class
+            } else {
+                String::new()
+            };
+            hidden_out.push(VehicleEntry {
+                hash: hv.hash,
+                name,
+                make,
+                class_name: HIDDEN_VEHICLE_CLASS.to_owned(),
+            });
         }
     }
 
@@ -6951,15 +7424,15 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
         valid_entries,
         registered_entries,
         localized = localized_out.len(),
-        fallback = fallback_out.len(),
+        hidden = hidden_out.len(),
+        modelinfo_hidden,
         samples = %samples.join(" | "),
         "title cheats: vehicle metadata scan"
     );
 
-    let mut out = if !localized_out.is_empty() {
+    let mut out = if !localized_out.is_empty() || !hidden_out.is_empty() {
+        localized_out.extend(hidden_out);
         localized_out
-    } else if !fallback_out.is_empty() {
-        fallback_out
     } else {
         FALLBACK_VEHICLES
             .iter()
@@ -8186,6 +8659,9 @@ mod tests {
         assert_eq!(target(POWERGRID_GET_ZONE_POWER, 24, 28), POWERGRID_ZONES);
         assert_eq!(target(TIMECYCLE_SET_MODIFIER, 20, 24), TIMECYCLE_ACTIVE_MOD_IDX);
         assert_eq!(target(TIMECYCLE_CLEAR_MODIFIER, 18, 22), TIMECYCLE_ACTIVE_MOD_IDX);
+        // Vehicle tracker pool global (`FUN_14179e7d0` loads `DAT_14abbe7d0` at +26..+33)
+        assert_eq!(target(VEH_TRACKER_INIT_POOL_REF, 29, 33), VEHICLE_POOL);
+        assert_eq!(joaat("tracker"), VEHICLE_MOD_SLOT_TRACKER);
     }
 
     #[test]

@@ -2461,21 +2461,33 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    /// Whether the typed buffer view `src` names is one of an integer format,
-    /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
-    /// program does not pick from the heap).
-    pub(super) fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    /// Whether the view `src` names is one of an integer format, whether a
+    /// signed one, and whether it is a UAV, as [`Self::slot_stride`] (`None`:
+    /// a view the program does not pick from the heap).
+    pub(super) fn image_view_flags(&mut self, src: &Source) -> Result<Option<(V, V, V)>, Why> {
         let Some(word) = self.slot_word(src)? else {
             return Ok(None);
         };
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let [int, signed] = [super::super::shader::VIEW_INTEGER, super::super::shader::VIEW_SIGNED].map(|bit| {
+        let [int, signed, uav] = [
+            super::super::shader::VIEW_INTEGER,
+            super::super::shader::VIEW_SIGNED,
+            super::super::shader::VIEW_UAV,
+        ]
+        .map(|bit| {
             let bit = self.s.m.i32(bit);
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
         });
-        Ok(Some((int, signed)))
+        Ok(Some((int, signed, uav)))
+    }
+
+    /// Whether the typed buffer view `src` names is one of an integer format,
+    /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
+    /// program does not pick from the heap).
+    pub(super) fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        Ok(self.image_view_flags(src)?.map(|(int, signed, _)| (int, signed)))
     }
 
     /// The host's word for the buffer view `src` names: its stride and

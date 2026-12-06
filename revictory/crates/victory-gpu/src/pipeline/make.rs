@@ -405,6 +405,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+    TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -468,10 +469,23 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of pipelines queued for background compilation.
+static TOTAL_QUEUED: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of background pipeline compiles completed (succeeded, skipped, or lost).
+static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Live background compile progress counters: `(waiting, total_queued, total_done)`.
+pub(crate) fn progress() -> (u64, u64, u64) {
+    (
+        WAITING.load(Ordering::Relaxed),
+        TOTAL_QUEUED.load(Ordering::Relaxed),
+        TOTAL_DONE.load(Ordering::Relaxed),
+    )
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -764,6 +778,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
             && let Some(new) = queue.push(p, priority)
         {
             if new {
+                TOTAL_QUEUED.fetch_add(1, Ordering::Relaxed);
                 PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             }
             // (One woken could be a worker that takes passes over the screen
@@ -869,6 +884,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     queue.slow_now = queue.slow_now.saturating_sub(1);
                     AVAILABLE.notify_all();
                 }
+                TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {

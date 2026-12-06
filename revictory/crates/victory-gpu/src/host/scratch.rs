@@ -216,6 +216,7 @@ pub(super) fn trim_spare_chunks() {
         std::mem::take(&mut spare.kept)
     };
     drop(freed_shared);
+    crate::shared_pool::trim_empty();
     for pool in &LIST_UPLOAD_SPARE {
         let freed_up = {
             let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,7 +237,7 @@ pub(super) fn shared_spare_limit(limited: bool) -> u64 {
     if limited { SHARED_SPARE_MOST_LIMITED } else { SHARED_SPARE_MOST }
 }
 
-pub(super) fn shared_bucket_for(size: u64) -> u64 {
+pub(crate) fn shared_bucket_for(size: u64) -> u64 {
     if size > 0 && size <= SHARED_SPARE_MAX_ONE {
         size.max(SHARED_SPARE_MIN_BUCKET).next_power_of_two()
     } else {
@@ -255,6 +256,9 @@ pub(crate) fn take_shared_buffer(host: &Host, size: u64, zero: bool) -> Option<(
             unsafe { std::ptr::write_bytes(data, 0, size as usize) };
         }
         return Some((chunk.buffer, data));
+    }
+    if let Some(placed) = crate::shared_pool::buffer(host, alloc, zero) {
+        return Some(placed);
     }
     host.shared_buffer(alloc)
 }

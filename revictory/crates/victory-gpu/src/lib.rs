@@ -89,6 +89,7 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod card_pool;
+mod shared_pool;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -7947,7 +7947,7 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             );
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
-        shadow.shared_cap = size;
+        shadow.shared_cap = crate::host::shared_bucket_for(size);
         shadow.card = card;
         Arc::new(shadow)
     };
@@ -8536,7 +8536,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
                 );
                 let mut shadow = Shadow::new(buffer, data, gpu, start, len);
                 shadow.window = true;
-                shadow.shared_cap = len;
+                shadow.shared_cap = crate::host::shared_bucket_for(len);
                 shadow.card = card;
                 Arc::new(shadow)
             }

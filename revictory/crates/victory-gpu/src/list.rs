@@ -2679,14 +2679,33 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         } else {
             with_state(this, |_, state| state.waited_without_parser());
         }
-        // Bindless-only textures (e.g. the 512x512 GPU HZB pyramid written via
-        // UAV and then sampled only through the descriptor heap by compute
-        // culling) never hit `draw.rs::readable()`. Transition any plain host
-        // texture out of UNORDERED_ACCESS when the title's barrier asks for a
-        // shader-resource read layout so it does not stay stuck in UAV state
-        // across ExecuteCommandLists.
+        // Bindless-only textures (e.g. the 512x512 GPU HZB pyramid and the
+        // terrain virtual-texture indirection/feedback maps written via
+        // bindless UAVs and read only through the descriptor heap) never hit
+        // `draw.rs::readable()`. Transition plain host textures symmetrically
+        // between UNORDERED_ACCESS and SHADER_READ when the title's enhanced
+        // barrier requests those accesses/layouts so they do not stay stuck in
+        // either state across ExecuteCommandLists.
         if let Some(items) = items.as_deref() {
+            use windows::Win32::Graphics::Direct3D12::*;
+            const UNORDERED_ACCESS: u32 = 0x8;
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            let is_uav_layout = |layout: u32| {
+                layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32
+            };
+            let is_read_layout = |layout: u32| {
+                layout == D3D12_BARRIER_LAYOUT_COMMON.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32
+                    || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
+            };
             let yt_open = crate::phone_screen::is_youtube_open();
             for item in items {
                 if yt_open
@@ -2698,16 +2717,24 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     crate::phone_screen::maybe_blit_after_rt(list, tb.resource, "barrier_group");
                 }
                 if let groups::Item::Texture(tb) = item
-                    && tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
-                    && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
-                    && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
-                        || matches!(tb.layout_after, 0 | 2 | 5 | 17 | 20 | 23 | 26))
                     && !tb.resource.is_null()
                     && crate::resource::is_resource(tb.resource)
-                    && crate::resource::made_copy(tb.resource).is_some()
                     && crate::resource::twin(tb.resource).is_none()
+                    && let Some(copy) = crate::resource::made_copy(tb.resource)
                 {
-                    ensure_state(list, tb.resource, SHADER_READ);
+                    if tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
+                        && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
+                        && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                            || is_read_layout(tb.layout_after))
+                    {
+                        ensure_state(list, tb.resource, SHADER_READ);
+                    } else if tb.scopes.access_after & groups::access::TARGET_WRITES == 0
+                        && (tb.scopes.access_after & groups::access::UNORDERED_ACCESS != 0
+                            || is_uav_layout(tb.layout_after))
+                        && copy.flags() & 0x4 != 0
+                    {
+                        ensure_state(list, tb.resource, UNORDERED_ACCESS);
+                    }
                 }
             }
         }

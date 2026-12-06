@@ -25,13 +25,18 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
-/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
-/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// In a [`SLOT_STRIDES`] dword: a view of an integer format (`UINT` or
+/// `SINT`) — typed buffer or texture — whose loads and stores must use
+/// integer DXIL ops (`0x405`/`0x404`) rather than float (`0x409`), and
+/// whose 16-bit accesses (`_d16`) pass integer bits. (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: an unordered access view (`UAV`), so
+/// heap-indexed `image_load` / `image_get_resinfo` annotate it as
+/// `RWTexture*` (`kind | 0x1000`, `mip = undef`) rather than `Texture*`.
+pub const VIEW_UAV: u32 = 1 << 29;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;

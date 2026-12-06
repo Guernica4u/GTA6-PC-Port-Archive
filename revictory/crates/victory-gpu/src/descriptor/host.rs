@@ -2741,15 +2741,42 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
-fn view_kind(view: &View) -> u32 {
+/// Integer format flags (`VIEW_INTEGER`, `VIEW_SIGNED`) for a PC DXGI format.
+fn format_integer_kind(format: u32) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
     }
+}
+
+/// What else the table of strides says of a view: whether a typed buffer or
+/// texture view has an integer format (`VIEW_INTEGER`, `VIEW_SIGNED`), and
+/// whether a view is a UAV (`VIEW_UAV`).
+fn view_kind(view: &View) -> u32 {
+    use victory_shader::emit::VIEW_UAV;
+    let uav = match view {
+        View::Unordered(..) | View::Placed(true, ..) => VIEW_UAV,
+        _ => 0,
+    };
+    if let Some((stride, raw, format)) = view_elements(view) {
+        let int = if stride == 0 && !raw { format_integer_kind(format) } else { 0 };
+        return uav | int;
+    }
+    let format = match view {
+        View::Shader(r, desc) | View::Unordered(r, _, desc) => match desc {
+            Some(d) if d[0] != 0 => crate::resource::pc_format(d[0]),
+            _ => crate::resource::default_view_kind(*r as crate::object::This)
+                .map_or(0, |(f, _)| crate::resource::pc_format(f)),
+        },
+        View::Placed(_, resource, desc) if resource[0] != 1 => {
+            let raw = if desc[0] != 0 { desc[0] } else { resource[8] };
+            crate::resource::pc_format(raw)
+        }
+        _ => 0,
+    };
+    uav | format_integer_kind(format)
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -3672,6 +3699,41 @@ impl HostHeap {
         let writes = self.textures.writes();
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+    }
+
+    /// Whether any pending `REMAPPED` or `PAGE_WRITTEN` range overlaps the
+    /// title memory of any slot in `slots`. Lets exact decoration bakes skip
+    /// blocking on `aside::texture_pass_here()` when unrelated world textures
+    /// are streaming in.
+    pub(crate) fn texture_news_touches_slots(&self, slots: &[u32]) -> bool {
+        if slots.is_empty() {
+            return false;
+        }
+        let slot_ranges: Vec<(u64, u64)> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .filter_map(|&slot| {
+                    let &start = placed.by_slot.get(&slot)?;
+                    let end = placed
+                        .first
+                        .get(&slot)
+                        .map(|&(_, end)| end)
+                        .or_else(|| placed.by_start.get(&start).map(|&(end, _)| end))?;
+                    (end > start).then_some((start, end))
+                })
+                .collect()
+        };
+        if slot_ranges.is_empty() {
+            return false;
+        }
+        let overlaps = |ranges: &Mutex<Vec<(u64, u64)>>| {
+            let guard = ranges.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .any(|&(r_start, r_end)| slot_ranges.iter().any(|&(s_start, s_end)| r_start < s_end && s_start < r_end))
+        };
+        overlaps(&REMAPPED) || overlaps(&PAGE_WRITTEN)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether

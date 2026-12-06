@@ -476,7 +476,7 @@ impl<'a> Lower<'a> {
                 _ => return Err("an image atomic data mask"),
             };
             let iu = self.s.m.undef(self.s.t.i32);
-            let mut cs = vec![iu; 3];
+            let mut cs = [iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
@@ -561,7 +561,7 @@ impl<'a> Lower<'a> {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
-            let mut cs = vec![iu; 3];
+            let mut cs = [iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
@@ -596,28 +596,96 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
+            let mut raw_vs = Vec::with_capacity(4);
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
-                    let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
-                        let k16 = self.s.m.i32(16);
-                        x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
-                    }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    self.scrub_nan_stored(f)
-                } else {
-                    let known = self.floats.contains_key(&v);
-                    let f = self.float_of(v)?;
-                    if known { self.scrub_nan_stored(f) } else { self.scrub_nan_bits(f) }
-                });
+                raw_vs.push(inst.read(Reg::V(reg + r)).ok_or("image store data")?);
             }
+            let emit_flt_vals = |l: &mut Self| -> Result<Vec<V>, Why> {
+                let mut vals = Vec::with_capacity(4);
+                for (k, &v) in raw_vs.iter().enumerate() {
+                    vals.push(if *d16 {
+                        let mut x = l.i32_of(v)?;
+                        if k % 2 == 1 {
+                            let k16 = l.s.m.i32(16);
+                            x = l.s.m.bin(l.cur, Bin::LShr, x, k16);
+                        }
+                        let f32t = l.s.t.f32;
+                        let f = l
+                            .s
+                            .op(l.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                        l.scrub_nan_stored(f)
+                    } else {
+                        let known = l.floats.contains_key(&v);
+                        let f = l.float_of(v)?;
+                        if known { l.scrub_nan_stored(f) } else { l.scrub_nan_bits(f) }
+                    });
+                }
+                Ok(vals)
+            };
+            let view_flags = self.image_view_flags(src)?;
+            if let Some((is_int, is_signed, _)) = view_flags {
+                let at = self.begin_guarded(guard);
+                let head = self.cur;
+                let int_bb = self.s.m.new_block();
+                let sint_bb = self.s.m.new_block();
+                let uint_bb = self.s.m.new_block();
+                let flt_bb = self.s.m.new_block();
+                let join_bb = self.s.m.new_block();
+                self.s.m.terminate(head, Term::CondBr(is_int, int_bb, flt_bb));
+
+                // Integer texture store (`UINT` = 0x405, `SINT` = 0x404): pass
+                // raw integer values directly so subnormal f32 values (e.g. all
+                // R16_UINT values 0..65535) are never flushed to zero and NaN
+                // bit patterns in R32_UINT are never scrubbed.
+                self.cur = int_bb;
+                let mut int_vals = Vec::with_capacity(4);
+                for (k, &v) in raw_vs.iter().enumerate() {
+                    let mut x = self.i32_of(v)?;
+                    if *d16 {
+                        if k % 2 == 1 {
+                            let k16 = self.s.m.i32(16);
+                            x = self.s.m.bin(int_bb, Bin::LShr, x, k16);
+                        }
+                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        let zero_ext = self.s.m.bin(int_bb, Bin::And, x, low);
+                        let up = self.s.m.bin(int_bb, Bin::Shl, x, k16);
+                        let sign_ext = self.s.m.bin(int_bb, Bin::AShr, up, k16);
+                        x = self.s.m.select(int_bb, is_signed, sign_ext, zero_ext);
+                    }
+                    int_vals.push(x);
+                }
+                self.s.m.terminate(int_bb, Term::CondBr(is_signed, sint_bb, uint_bb));
+
+                let void = self.s.t.void;
+                for (bb, comp) in [(sint_bb, 0x404), (uint_bb, 0x405)] {
+                    self.cur = bb;
+                    let h = self.handle(site, src, false, (kind | 0x1000 | rov, comp))?;
+                    let mut args = vec![h];
+                    args.extend(&cs);
+                    args.extend(&int_vals);
+                    args.push(self.s.m.i8(0xF));
+                    self.s
+                        .op(bb, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+                    self.s.m.terminate(bb, Term::Br(join_bb));
+                }
+
+                self.cur = flt_bb;
+                let flt_vals = emit_flt_vals(self)?;
+                let h = self.handle(site, src, false, props)?;
+                let mut args = vec![h];
+                args.extend(&cs);
+                args.extend(flt_vals);
+                args.push(self.s.m.i8(0xF));
+                self.s
+                    .op(flt_bb, "textureStore.f32", Attr::NoUnwind, void, 67, &args);
+                self.s.m.terminate(flt_bb, Term::Br(join_bb));
+
+                self.cur = join_bb;
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
+            let vals = emit_flt_vals(self)?;
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -656,17 +724,8 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.handle(site, src, false, props)?;
-            let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
-            } else {
-                addr_val(self, 0)?
-            };
             let i32t = self.s.t.i32;
             let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-            let d = self
-                .s
-                .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
             let one = self.s.m.i32(1);
             let present = match kind {
                 1 => [true, false, false, true],
@@ -676,11 +735,76 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("an image result");
             };
-            for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
+            let channels: Vec<u32> = (0..4u32).filter(|ch| dmask >> ch & 1 != 0).collect();
+            if !uav
+                && kind != 5
+                && kind != 9
+                && let Some((_, _, is_uav)) = self.image_view_flags(src)?
+            {
+                let srv_mip = addr_val(self, 0)?;
+                let iu = self.s.m.undef(i32t);
+                let head = self.cur;
+                let uav_bb = self.s.m.new_block();
+                let srv_bb = self.s.m.new_block();
+                let join_bb = self.s.m.new_block();
+                self.s.m.terminate(head, Term::CondBr(is_uav, uav_bb, srv_bb));
+
+                self.cur = uav_bb;
+                let h_uav = self.handle(site, src, false, (kind | 0x1000, 0x409))?;
+                let d_uav = self
+                    .s
+                    .op(uav_bb, "getDimensions", Attr::ReadOnly, dims, 72, &[h_uav, iu]);
+                let uav_xs: Vec<V> = channels
+                    .iter()
+                    .map(|&ch| {
+                        if ch == 3 || !present[ch as usize] {
+                            one
+                        } else {
+                            self.s.m.extract(uav_bb, d_uav, ch)
+                        }
+                    })
+                    .collect();
+                self.s.m.terminate(uav_bb, Term::Br(join_bb));
+
+                self.cur = srv_bb;
+                let h_srv = self.handle(site, src, false, props)?;
+                let d_srv = self
+                    .s
+                    .op(srv_bb, "getDimensions", Attr::ReadOnly, dims, 72, &[h_srv, srv_mip]);
+                let srv_xs: Vec<V> = channels
+                    .iter()
+                    .map(|&ch| {
+                        if !present[ch as usize] {
+                            one
+                        } else {
+                            self.s.m.extract(srv_bb, d_srv, ch)
+                        }
+                    })
+                    .collect();
+                self.s.m.terminate(srv_bb, Term::Br(join_bb));
+
+                self.cur = join_bb;
+                for (k, (u_val, s_val)) in uav_xs.into_iter().zip(srv_xs).enumerate() {
+                    let phi = self.s.m.phi(join_bb, i32t);
+                    self.s.m.set_phi(phi, vec![(u_val, uav_bb), (s_val, srv_bb)]);
+                    self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                }
+                return Ok(());
+            }
+            let h = self.handle(site, src, false, props)?;
+            let mip = if uav {
+                self.s.m.undef(i32t)
+            } else {
+                addr_val(self, 0)?
+            };
+            let d = self
+                .s
+                .op(self.cur, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            for (k, ch) in channels.into_iter().enumerate() {
                 let x = if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
-                    self.s.m.extract(c, d, ch)
+                    self.s.m.extract(self.cur, d, ch)
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -689,12 +813,203 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let Operand::Vector { reg, .. } = *data else {
+            return Err("an image result");
+        };
+        let channels: Vec<u32> = if op == 73 {
+            vec![0, 1, 2, 3]
+        } else {
+            (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
+        };
+        if !sample {
+            let mut cs = [iu; 3];
+            for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                *slot = addr_val(self, k)?;
+            }
+            let mip_arg = if name == "image_load_mip" {
+                Some(addr_val(self, coords)?)
+            } else {
+                None
+            };
+            let mut xs: Vec<V> = if let Some((is_int, is_signed, is_uav)) = self.image_view_flags(src)? {
+                let is_mip = mip_arg.is_some();
+                let uav_rov = if !is_mip {
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    if self.ordered.contains(&site) {
+                        self.s.flags |= flags::ROVS;
+                        0x2000
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let i32t = self.s.t.i32;
+                let res_ret_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let join_bb = self.s.m.new_block();
+                let emit_leaf = |l: &mut Self, bb: usize, leaf_uav: bool, comp: u32| -> Result<Vec<V>, Why> {
+                    l.cur = bb;
+                    let prop_kind = if leaf_uav { kind | 0x1000 | uav_rov } else { kind };
+                    let h = l.handle(site, src, false, (prop_kind, comp))?;
+                    let mip = if let Some(m) = mip_arg {
+                        m
+                    } else if leaf_uav {
+                        iu
+                    } else {
+                        l.s.m.i32(0)
+                    };
+                    let args = [h, mip, cs[0], cs[1], cs[2], iu, iu, iu];
+                    let out = if comp == 0x409 {
+                        let r = l.s.op(
+                            bb,
+                            "textureLoad.f32",
+                            Attr::ReadOnly,
+                            l.s.t.res_ret,
+                            66,
+                            &args,
+                        );
+                        channels
+                            .iter()
+                            .map(|&ch| {
+                                let x = l.s.m.extract(bb, r, ch);
+                                if *d16 {
+                                    l.s.op(bb, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                                } else {
+                                    l.as_int(x)
+                                }
+                            })
+                            .collect()
+                    } else {
+                        let r = l.s.op(
+                            bb,
+                            "textureLoad.i32",
+                            Attr::ReadOnly,
+                            res_ret_i32,
+                            66,
+                            &args,
+                        );
+                        let low = l.s.m.i32(0xFFFF);
+                        channels
+                            .iter()
+                            .map(|&ch| {
+                                let x = l.s.m.extract(bb, r, ch);
+                                if *d16 {
+                                    l.s.m.bin(bb, Bin::And, x, low)
+                                } else {
+                                    x
+                                }
+                            })
+                            .collect()
+                    };
+                    l.s.m.terminate(bb, Term::Br(join_bb));
+                    Ok(out)
+                };
+                let head = self.cur;
+                let int_bb = self.s.m.new_block();
+                let flt_bb = self.s.m.new_block();
+                self.s.m.terminate(head, Term::CondBr(is_int, int_bb, flt_bb));
+
+                let mut leaves: Vec<(usize, Vec<V>)> = Vec::with_capacity(if is_mip { 3 } else { 6 });
+                if is_mip {
+                    let sint_bb = self.s.m.new_block();
+                    let uint_bb = self.s.m.new_block();
+                    self.s.m.terminate(int_bb, Term::CondBr(is_signed, sint_bb, uint_bb));
+                    leaves.push((sint_bb, emit_leaf(self, sint_bb, false, 0x404)?));
+                    leaves.push((uint_bb, emit_leaf(self, uint_bb, false, 0x405)?));
+                    leaves.push((flt_bb, emit_leaf(self, flt_bb, false, 0x409)?));
+                } else {
+                    let int_uav_bb = self.s.m.new_block();
+                    let int_srv_bb = self.s.m.new_block();
+                    let sint_uav_bb = self.s.m.new_block();
+                    let uint_uav_bb = self.s.m.new_block();
+                    let sint_srv_bb = self.s.m.new_block();
+                    let uint_srv_bb = self.s.m.new_block();
+                    let flt_uav_bb = self.s.m.new_block();
+                    let flt_srv_bb = self.s.m.new_block();
+                    self.s.m.terminate(int_bb, Term::CondBr(is_uav, int_uav_bb, int_srv_bb));
+                    self.s.m.terminate(int_uav_bb, Term::CondBr(is_signed, sint_uav_bb, uint_uav_bb));
+                    self.s.m.terminate(int_srv_bb, Term::CondBr(is_signed, sint_srv_bb, uint_srv_bb));
+                    self.s.m.terminate(flt_bb, Term::CondBr(is_uav, flt_uav_bb, flt_srv_bb));
+                    leaves.push((sint_uav_bb, emit_leaf(self, sint_uav_bb, true, 0x404)?));
+                    leaves.push((uint_uav_bb, emit_leaf(self, uint_uav_bb, true, 0x405)?));
+                    leaves.push((sint_srv_bb, emit_leaf(self, sint_srv_bb, false, 0x404)?));
+                    leaves.push((uint_srv_bb, emit_leaf(self, uint_srv_bb, false, 0x405)?));
+                    leaves.push((flt_uav_bb, emit_leaf(self, flt_uav_bb, true, 0x409)?));
+                    leaves.push((flt_srv_bb, emit_leaf(self, flt_srv_bb, false, 0x409)?));
+                }
+
+                self.cur = join_bb;
+                (0..channels.len())
+                    .map(|k| {
+                        let phi = self.s.m.phi(join_bb, i32t);
+                        let incoming = leaves.iter().map(|(bb, vals)| (vals[k], *bb)).collect();
+                        self.s.m.set_phi(phi, incoming);
+                        phi
+                    })
+                    .collect()
+            } else {
+                let h = self.handle(site, src, false, props)?;
+                let mip = if let Some(m) = mip_arg {
+                    m
+                } else if uav {
+                    // Our declarations have four channels.
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    iu
+                } else {
+                    self.s.m.i32(0)
+                };
+                let args = [h, mip, cs[0], cs[1], cs[2], iu, iu, iu];
+                let r = self.s.op(
+                    self.cur,
+                    "textureLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    66,
+                    &args,
+                );
+                channels
+                    .iter()
+                    .map(|&ch| {
+                        let x = self.s.m.extract(self.cur, r, ch);
+                        if *d16 {
+                            let i32t = self.s.t.i32;
+                            self.s
+                                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                        } else {
+                            self.as_int(x)
+                        }
+                    })
+                    .collect()
+            };
+            if *d16 {
+                let k16 = self.s.m.i32(16);
+                let cur = self.cur;
+                xs = xs
+                    .chunks(2)
+                    .map(|p| match *p {
+                        [lo, hi] => {
+                            let hi = self.s.m.bin(cur, Bin::Shl, hi, k16);
+                            self.s.m.bin(cur, Bin::Or, lo, hi)
+                        }
+                        _ => p[0],
+                    })
+                    .collect();
+            }
+            if name == "image_load_mip" && super::super::zero_mip_loads() {
+                let zero = self.s.m.i32(0);
+                xs.iter_mut().for_each(|x| *x = zero);
+            }
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        let h = self.handle(site, src, false, props)?;
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
-        let r = if sample {
+        let r = {
             let ss = self
                 .descriptors
                 .get(&(site, true))
@@ -1119,39 +1434,6 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-        } else {
-            let mut cs = vec![iu; 3];
-            for (k, slot) in cs.iter_mut().enumerate().take(coords) {
-                *slot = addr_val(self, k)?;
-            }
-            let mip = if name == "image_load_mip" {
-                addr_val(self, coords)?
-            } else if uav {
-                // Our declarations have four channels.
-                self.s.flags |= flags::TYPED_UAV_LOADS;
-                iu
-            } else {
-                self.s.m.i32(0)
-            };
-            let mut args = vec![h, mip];
-            args.extend(&cs);
-            args.extend([iu, iu, iu]);
-            self.s.op(
-                c,
-                "textureLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                66,
-                &args,
-            )
-        };
-        let Operand::Vector { reg, .. } = *data else {
-            return Err("an image result");
-        };
-        let channels: Vec<u32> = if op == 73 {
-            vec![0, 1, 2, 3]
-        } else {
-            (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
         let mut xs = Vec::new();
         for ch in channels {
@@ -1182,12 +1464,6 @@ impl<'a> Lower<'a> {
                     _ => p[0],
                 })
                 .collect();
-        }
-        // A diagnostic (`super::super::zero_mip_loads`): the program's level reads
-        // give zeros, as if the texture read held nothing.
-        if name == "image_load_mip" && super::super::zero_mip_loads() {
-            let zero = self.s.m.i32(0);
-            xs.iter_mut().for_each(|x| *x = zero);
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
