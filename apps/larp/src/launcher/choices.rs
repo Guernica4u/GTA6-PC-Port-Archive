@@ -458,7 +458,7 @@ impl Choices {
         out
     }
 
-    /// `larp.exe run` flags after `<game> --execute`: the console the title
+    /// `run` flags after `<game> --execute`: the console the title
     /// sees, and the title's own arguments after `--` (`-skipToIIS` skips the
     /// intro video, as larp's `launch.ps1` passes it).
     pub(super) fn run_arguments(&self) -> Vec<String> {

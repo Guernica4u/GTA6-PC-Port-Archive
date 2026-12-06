@@ -1,5 +1,6 @@
-//! The launcher: `revictory.exe`, beside `larp.exe`. It chooses what a run
-//! gets ([`choices`]) and starts the game as `larp.exe run <game> --execute`,
+//! The launcher: what `revictory.exe` shows when started without arguments
+//! (from Explorer). It chooses what a run gets ([`choices`]) and starts the game
+//! as this same program's `run <game> --execute`,
 //! with the choices as larp's settings (`LARP_*`), as larp's own
 //! `launch.ps1` does. larp builds its pipelines from its own library as the
 //! game runs, so there is nothing to translate or warm beforehand.
@@ -185,9 +186,9 @@ fn read(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `larp.exe`, beside us.
+/// This program: its `run` command plays the game.
 fn larp() -> PathBuf {
-    here().join("larp.exe")
+    std::env::current_exe().unwrap_or_else(|_| here().join("revictory.exe"))
 }
 
 /// Where larp keeps the title's data (saves, its `settings.ini`): ReVictory's
@@ -390,20 +391,14 @@ fn run_in_new_console(
     }
 }
 
-/// `larp.exe run <game> --execute`, with what is chosen.
+/// `run <game> --execute` of this program, with what is chosen.
 fn play_command(
     c: &Choices,
     game: &Path,
     env: &BTreeMap<String, (String, String)>,
     here: &Path,
 ) -> Result<Command> {
-    let larp = larp();
-    anyhow::ensure!(
-        larp.is_file(),
-        "larp.exe was not found next to the launcher ({}).",
-        larp.display()
-    );
-    let mut cmd = Command::new(larp);
+    let mut cmd = Command::new(larp());
     cmd.args(Job::Play.arguments()).arg(game).arg("--execute");
     cmd.args(c.run_arguments());
     cmd.env_clear();

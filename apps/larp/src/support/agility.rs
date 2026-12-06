@@ -1,4 +1,4 @@
-//! The Agility SDK runtime larp needs beside it: `larp.exe` exports
+//! The Agility SDK runtime larp needs beside it: this program exports
 //! `D3D12SDKVersion` = [`SDK_VERSION`] and makes no device without
 //! `D3D12\D3D12Core.dll` of that version next to it (`apps/larp` `agility.rs`).
 //! The launcher sits in the same folder, so this checks that folder.
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// The minor version larp exports (`Microsoft.Direct3D.D3D12` 1.620.2 → 620).
 pub(crate) const SDK_VERSION: u32 = 620;
 
-/// What is in `D3D12\` next to the launcher (and `larp.exe`).
+/// What is in `D3D12\` next to this program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Local {
     /// No `D3D12\D3D12Core.dll`: larp makes no device.

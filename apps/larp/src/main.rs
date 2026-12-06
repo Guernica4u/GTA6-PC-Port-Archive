@@ -22,6 +22,11 @@ mod shader;
 mod subrender;
 mod translate;
 mod ziplogs;
+// ReVictory's launcher, shown when the program is started without arguments.
+#[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
+mod support;
 
 use std::path::PathBuf;
 
@@ -169,6 +174,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Started without arguments, as from Explorer: the launcher.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
+        return launcher::run();
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

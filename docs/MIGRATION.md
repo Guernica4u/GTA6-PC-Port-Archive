@@ -26,12 +26,13 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
 
 ## 2. Port: ReVictory's front end and tooling (independent of the GPU core)
 
-- [~] **Launcher** (`apps/revictory`, `revictory.exe`, beside `larp.exe`): ported with the same window,
-      tabs and look; builds, clippy-clean, its tests pass. Play starts `larp.exe run <game> --execute`
+- [~] **Launcher** (`apps/larp/src/launcher*`): ported with the same window,
+      tabs and look, inside the one program, `revictory.exe` (larp's front end, renamed): started
+      without arguments it is the launcher, with them larp's commands. Play starts `run <game> --execute`
       with larp's switches, as larp's `launch.ps1` does (`LARP_DATA_DIR` = ReVictory's data folder, so
       saves carry over; `LARP_FSR_PATH`/`LARP_DLSS_PATH` = `fsr\`/`dlss\` beside it; trainer and
       DualSense triggers on). Save profiles work through `LARP_SAVES_DIR` (a one-line addition to
-      larp-hle `runtime.rs`). Agility check: SDK 1.620.2 beside `larp.exe`, needed on every Windows.
+      larp-hle `runtime.rs`). Agility check: SDK 1.620.2 beside the program, needed on every Windows.
       Controls with nothing on larp are hidden: ultrawide, ray tracing (both), PC High quality, the
       Engine tab's presets, threads, in-place memory and renderer flags, run logs, auto-warm and the
       Translate/Warm buttons; DLSS-or-FSR choices show on NVIDIA cards only. The resolution list has

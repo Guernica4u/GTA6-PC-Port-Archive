@@ -1,6 +1,6 @@
 //! D3D12 Agility SDK check and one-click installer.
 //!
-//! `larp.exe` exports `D3D12SDKVersion` = 620 and makes no device without
+//! This program (larp's `agility.rs`) exports `D3D12SDKVersion` = 620 and makes no device without
 //! `D3D12\D3D12Core.dll` of that version beside it (on Windows 10 and 11
 //! alike: the exports name that folder). The launcher sits in the same
 //! folder, so it checks there and offers to fetch the runtime from
@@ -27,12 +27,12 @@ const NUGET_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D1
 const REQUIRED_DLL: &str = "D3D12Core.dll";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Target `D3D12` folder beside `larp.exe` (and the launcher).
+/// Target `D3D12` folder beside this program.
 pub(super) fn dll_dir() -> PathBuf {
     here().join("D3D12")
 }
 
-/// True when `D3D12\D3D12Core.dll` is beside `larp.exe` AND is of the SDK
+/// True when `D3D12\D3D12Core.dll` is beside this program AND is of the SDK
 /// version larp asks for. A DLL of another version makes the runtime refuse
 /// to create any device (`0x887E0003`), so it counts as not installed.
 pub(super) fn local_dll_installed() -> bool {
@@ -57,7 +57,7 @@ fn mismatch_note() -> String {
 }
 
 /// True when no `D3D12\D3D12Core.dll` of the right version is beside
-/// `larp.exe` yet: larp needs it on every Windows.
+/// this program yet: larp needs it on every Windows.
 pub(super) fn needs_install() -> bool {
     !local_dll_installed()
 }
@@ -76,7 +76,7 @@ pub(super) fn prompt_on_startup(owner: HWND) -> bool {
     let title = wide("D3D12 Agility SDK Required");
     let body = wide(&format!(
         "larp needs the Microsoft D3D12 Agility SDK ({SDK_VERSION}) in a D3D12 folder beside \
-         larp.exe; without it no graphics device is made and the game does not start.\n\n\
+         revictory.exe; without it no graphics device is made and the game does not start.\n\n\
          Would you like ReVIctory to automatically download (~34 MB from Microsoft NuGet) \
          and install D3D12Core.dll into:\n{}\n\n\
          {}Click Yes to install automatically, or No to skip for now.",
@@ -101,7 +101,7 @@ pub(super) fn prompt_before_launch(owner: HWND) -> PromptChoice {
     let title = wide("D3D12 Agility SDK Missing");
     let body = wide(&format!(
         "larp makes no graphics device without the Microsoft D3D12 Agility SDK \
-         ({SDK_VERSION}) beside larp.exe.\n\n\
+         ({SDK_VERSION}) beside revictory.exe.\n\n\
          Download and install D3D12Core.dll into:\n{}\n\n\
          {}Yes = Download & install automatically (~34 MB)\n\
          No = Continue anyway\n\
@@ -169,7 +169,7 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     let target = dll_dir();
     std::fs::create_dir_all(&target).map_err(|e| {
         format!(
-            "Could not create {} ({e}). Move the launcher and larp.exe to a writable folder or run as administrator.",
+            "Could not create {} ({e}). Move revictory.exe to a writable folder or run as administrator.",
             target.display()
         )
     })?;
@@ -178,7 +178,7 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     let probe = target.join(".write-test.tmp");
     std::fs::write(&probe, b"").map_err(|e| {
         format!(
-            "Folder {} is not writable ({e}). Move the launcher and larp.exe to a writable folder or run as administrator.",
+            "Folder {} is not writable ({e}). Move revictory.exe to a writable folder or run as administrator.",
             target.display()
         )
     })?;
