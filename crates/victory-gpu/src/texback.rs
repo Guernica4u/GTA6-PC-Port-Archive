@@ -54,6 +54,26 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     })
 }
 
+/// Diagnostic (`VICTORY_TEXTURE_BACK_WATCH=1`; off): the kinds of
+/// shader-written textures `wanted` turns away, named once each — the
+/// read census that found the water kinds, run again for whatever it
+/// missed (a kind here the title CPU-reads is a copy-back bug report).
+fn watch_missed(kind: Option<(u64, u32, u32)>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_WATCH").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let Some(kind) = kind else { return };
+    static SEEN: Mutex<std::collections::BTreeSet<(u64, u32, u32)>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(kind) {
+        tracing::info!(
+            "a texture shaders write is not of a kind copied back ({:?} = {}x{}f{}): if the title's CPU reads it, VICTORY_TEXTURE_BACK wants it",
+            kind, kind.0, kind.1, kind.2
+        );
+    }
+}
+
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
@@ -62,6 +82,7 @@ pub(crate) fn wanted(resource: This) -> bool {
     }
     let linear_rt = crate::resource::is_linear_2d_capture_rt(resource);
     if !linear_rt && !crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)) {
+        watch_missed(crate::resource::texture_kind(resource));
         return false;
     }
     // Surgical recomp [mem]: skip readback when the title explicitly allocated
