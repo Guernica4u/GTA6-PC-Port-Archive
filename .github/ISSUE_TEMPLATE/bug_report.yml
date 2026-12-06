@@ -79,6 +79,7 @@ body:
       description: |
         Drag and drop the zip created by `bin\larp.exe zip-logs` (or `logs\play.log` + `data\<title_id>\crashes.log`).
         For GPU hangs (`0x887A0005` / `0x887A0006` / `-2005270523`), please run once with `LARP_D3D12_DRED=1` and attach that log.
+        For stutters/hitches, run once with `LARP_SPIKE_MS=50` (see https://github.com/gamingwithhomie/larp/blob/main/docs/hitch-reports.md) and attach the zip; say whether it was at startup, in play, or after how long.
       placeholder: "Drag and drop zip-logs archive or play.log here"
     validations:
       required: true

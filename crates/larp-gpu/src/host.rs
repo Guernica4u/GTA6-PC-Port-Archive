@@ -1204,9 +1204,22 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// Microseconds in the one-second sweep, since the start: the hitch record
+/// reads it (`crate::spike`).
+static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
+    if !crate::spike::on() {
+        return sweep_inner();
+    }
+    let started = std::time::Instant::now();
+    sweep_inner();
+    SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+fn sweep_inner() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
@@ -2214,6 +2227,32 @@ fn busy_text(busy: Option<f64>) -> String {
     match busy {
         Some(busy) => format!("the card about {busy:.0}% busy"),
         None => "the card's busy share unknown (no card clock)".to_owned(),
+    }
+}
+
+/// The counters the hitch record (`crate::spike`) reads at each present,
+/// before the one-second lines take them.
+fn spike_counters() -> crate::spike::Counters {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::spike::Counters {
+        card: CARD_CLOCK_US.each_ref().map(|c| c.load(Relaxed)),
+        submissions: SUBMISSION_US.each_ref().map(|c| c.load(Relaxed)),
+        preparing: PREPARING.each_ref().map(|c| c.load(Relaxed)),
+        copy_back: COPY_BACK.each_ref().map(|c| c.load(Relaxed)),
+        pipelines: crate::pipeline::spike_counts(),
+        translations: crate::pipeline::TRANSLATION_NS.each_ref().map(|c| c.load(Relaxed)),
+        heap: [
+            crate::draw::HEAP_BUFFER_PASSES.load(Relaxed),
+            crate::draw::HEAP_BUFFER_MICROS.load(Relaxed),
+        ],
+        pager: crate::pager::snapshot(),
+        work: [
+            crate::draw::drawn(),
+            crate::draw::dispatched(),
+            STARTED.load(Relaxed),
+        ],
+        sweep_us: SWEEP_US.load(Relaxed),
+        card_clock: CARD_CLOCK_WATCHED.iter().all(|w| w.load(Relaxed)),
     }
 }
 
@@ -14068,6 +14107,9 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The per-frame hitch record (`crate::spike`): why a frame took as
+    /// long as it did, when it was long enough to say.
+    spike: crate::spike::Recorder,
 }
 
 impl Meter {
@@ -14084,6 +14126,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            spike: crate::spike::Recorder::new(),
         }
     }
 
@@ -14129,7 +14172,36 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let interval = now - before;
+            self.intervals.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
+            if self.spike.enabled() {
+                match self.spike.frame(
+                    interval,
+                    crate::frame::current(),
+                    crate::queue::presented(),
+                    spike_counters(),
+                ) {
+                    Some((mut spike, log)) => {
+                        if log {
+                            spike.submitting = submitting_now();
+                        }
+                        self.spike.note(&spike);
+                        if log {
+                            tracing::info!("{}", spike.line());
+                        }
+                    }
+                    None => {}
+                }
+            }
+        } else if self.spike.enabled() {
+            // The first present has no interval: it only sets the counters
+            // the second interval is measured against.
+            let _ = self.spike.frame(
+                std::time::Duration::ZERO,
+                crate::frame::current(),
+                crate::queue::presented(),
+                spike_counters(),
+            );
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14320,6 +14392,9 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            if let Some(line) = self.spike.report() {
+                tracing::info!("{line}");
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -14462,6 +14537,7 @@ impl Meter {
                 }
             }
         }
+        self.spike.taken();
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -14945,6 +15021,62 @@ mod meter_tests {
     fn from_the_frame_line(lines: &[String]) -> &[String] {
         let at = lines.iter().position(|l| l.starts_with("10.0 fps, "));
         &lines[at.unwrap_or_else(|| panic!("no frame line in {lines:#?}"))..]
+    }
+
+    #[test]
+    fn a_long_frame_is_said_as_a_hitch() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(10, 8);
+            meter.frame(hwnd);
+            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
+            meter.frame(hwnd);
+        });
+        let lines = lines.lock().unwrap();
+        let hitch = line(&lines, "hitch: ");
+        assert!(hitch.contains("ms (previous "), "{hitch}");
+        assert!(
+            hitch.contains("card clock unknown") || hitch.contains("card busy"),
+            "{hitch}"
+        );
+        assert!(hitch.contains("pipelines"), "{hitch}");
+        assert_eq!(hitch.lines().count(), 3, "{hitch}");
+        assert!(hitch.lines().all(|l| l.chars().count() <= 300), "{hitch}");
+    }
+
+    #[test]
+    fn a_short_frame_is_not_a_hitch() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(50, 8);
+            meter.frame(hwnd);
+            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(5));
+            meter.frame(hwnd);
+        });
+        let lines = lines.lock().unwrap();
+        assert!(!lines.iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
+    }
+
+    #[test]
+    fn hitch_lines_are_off_when_the_record_is() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            meter.spike = crate::spike::Recorder::with(0, 8);
+            meter.frame(hwnd);
+            meter.presented = Some(std::time::Instant::now() - Duration::from_millis(100));
+            meter.frame(hwnd);
+        });
+        let lines = lines.lock().unwrap();
+        assert!(!lines.iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
     }
 
     #[test]
