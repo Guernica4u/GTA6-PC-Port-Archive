@@ -145,12 +145,6 @@ impl ReplacementHash {
     }
 }
 
-impl std::fmt::Display for ReplacementHash {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:016x}", self.0)
-    }
-}
-
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -403,11 +397,7 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(
-    dir: &Path,
-    files: &mut HashMap<(String, &'static str), File>,
-    refused: &mut u64,
-) {
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -433,15 +423,8 @@ fn attach_variants(
 fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| {
-            hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .and_then(|(hash, stage)| {
-            STAGES
-                .iter()
-                .find(|s| s.0 == stage)
-                .map(|s| (hash.to_owned(), s.0, s.1))
-        })
+        .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
+        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -1067,7 +1050,6 @@ pub(crate) fn report() {
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
-
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
         assert_eq!(
@@ -1076,7 +1058,7 @@ mod tests {
         );
         let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
         assert_eq!(hash.0, 0x191ecaed66eea3b1);
-        assert_eq!(hash.to_string(), "191ecaed66eea3b1");
+
         assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
         assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
         assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
