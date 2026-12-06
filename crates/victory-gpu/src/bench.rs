@@ -24,6 +24,7 @@ struct Run {
     /// The first frame presented, while waiting for the route.
     first: Option<Instant>,
     started: Option<Instant>,
+    world_started: Option<Instant>,
     last: Option<Instant>,
     sampled: Option<Instant>,
     frames: Recorder,
@@ -107,10 +108,36 @@ fn with<T>(f: impl FnOnce(&mut Run) -> T) -> T {
     f(run.get_or_insert_with(Run::default))
 }
 
+fn target_world_seconds() -> Option<u64> {
+    static WORLD_SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *WORLD_SECONDS.get_or_init(bench::world_seconds)
+}
+
+/// Marks the first in-world frame (`draws >= 500`) for world-anchored runs.
+pub(crate) fn mark_world_start() {
+    if !bench::running() {
+        return;
+    }
+    let now = Instant::now();
+    with(|r| {
+        if r.world_started.is_none() {
+            r.world_started = Some(now);
+            r.frames.mark_world_start();
+        }
+    });
+}
+
 /// Whether the frame being presented is the run's last.
 pub(crate) fn due() -> bool {
     if !bench::running() {
         return false;
+    }
+    if let Some(secs) = target_world_seconds() {
+        let time = Duration::from_secs(secs);
+        if bench::route().is_some() {
+            return with(|r| r.started.is_some_and(|s| s.elapsed() >= time));
+        }
+        return with(|r| r.world_started.is_some_and(|s| s.elapsed() >= time));
     }
     let time = Duration::from_secs(60 * bench::minutes());
     with(|r| r.started.is_some_and(|s| s.elapsed() >= time))
@@ -278,6 +305,8 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
         }
         let summary = if accounting.ran {
             r.frames.summary_between(accounting.skip, accounting.end)
+        } else if let Some(secs) = target_world_seconds() {
+            r.frames.summary_world(secs)
         } else {
             r.frames.summary()
         };

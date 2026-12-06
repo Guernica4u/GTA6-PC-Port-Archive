@@ -164,6 +164,9 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_BENCH_WORLD_SECONDS` | Optional world-anchored benchmark length in seconds (`15` to `14400`). Starts the countdown on the first in-world frame (`draws >= 500`, or route start with `VICTORY_BENCH_ROUTE`) and excludes menu/loading frames from the summary |
+| `VICTORY_BENCH_FAST_ENTER=1` | Taps Enter at 2.5 Hz from `1.0 s` (instead of 1 Hz from `5.0 s`) to get past start screens faster during automated benchmarks. Off by default |
+| `VICTORY_READ_WC` | `streaming:<mb_s>` or `movsb:<mb_s>`: skips the 2 MiB startup BAR read calibration when the host's optimal mode is already known. Off by default |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |

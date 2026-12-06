@@ -722,6 +722,22 @@ fn calibrate_reads(um: &Um) {
     let Some((kind, _)) = um.vram else {
         return;
     };
+    if let Ok(raw) = std::env::var("VICTORY_READ_WC") {
+        if let Some((streaming, mb_s)) = crate::safecopy::parse_read_wc_env(&raw) {
+            crate::safecopy::set_streaming(streaming);
+            crate::pull::CARD_READ_MB_S.store(mb_s, Ordering::Relaxed);
+            tracing::info!(
+                mode = if streaming { "streaming" } else { "movsb" },
+                card_read_mb_s = mb_s,
+                "unified memory: BAR read calibration skipped via VICTORY_READ_WC"
+            );
+            return;
+        }
+        tracing::warn!(
+            value = %raw,
+            "unified memory: ignoring invalid VICTORY_READ_WC (expected streaming:<mb_s> or movsb:<mb_s>)"
+        );
+    }
     let Some((memory, window)) = um.memory_of(BYTES as u64, kind) else {
         return;
     };

@@ -7906,6 +7906,8 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    last_frame_drawn: u64,
+    world_started: bool,
     logged: crate::clock::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -7914,6 +7916,7 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = crate::clock::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             occluded: crate::switch::on("VICTORY_METER_OCCLUDED"),
@@ -7921,7 +7924,9 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
+            world_started: false,
             logged: now,
             caption: None,
         }
@@ -7963,6 +7968,18 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+        }
+        let now_drawn = crate::draw::drawn();
+        let frame_draws = now_drawn.saturating_sub(self.last_frame_drawn);
+        self.last_frame_drawn = now_drawn;
+        if !self.world_started && frame_draws >= 500 {
+            static WORLD_STARTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            self.world_started = true;
+            if !WORLD_STARTED.swap(true, Ordering::Relaxed) {
+                tracing::info!("benchmark: world_start draws={}", frame_draws);
+                crate::bench::mark_world_start();
+            }
         }
         long_frame();
         let elapsed = self.since.elapsed();

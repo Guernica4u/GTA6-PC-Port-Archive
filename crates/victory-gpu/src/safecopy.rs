@@ -219,6 +219,25 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// 24-28: the streaming loads of several threads stall each other.
 static STREAMING: AtomicBool = AtomicBool::new(true);
 
+/// Sets whether [`read_wc`] uses streaming loads (`movntdqa`) directly,
+/// allowing callers to skip [`calibrate`] when `VICTORY_READ_WC` supplies
+/// the host's known mode.
+pub(crate) fn set_streaming(streaming: bool) {
+    STREAMING.store(streaming, Ordering::Relaxed);
+}
+
+/// Parses `VICTORY_READ_WC` (`streaming:<mb_s>` or `movsb:<mb_s>`).
+pub(crate) fn parse_read_wc_env(raw: &str) -> Option<(bool, u64)> {
+    let (mode, speed) = raw.trim().split_once(':')?;
+    let streaming = match mode.trim().to_ascii_lowercase().as_str() {
+        "streaming" => true,
+        "movsb" => false,
+        _ => return None,
+    };
+    let mb_s: u64 = speed.trim().parse().ok()?;
+    (mb_s > 0).then_some((streaming, mb_s))
+}
+
 /// Times both ways of reading `len` bytes of the card's memory mapped at
 /// `window` (four threads at once, each a quarter, best of three rounds) and
 /// keeps the faster for [`read_wc`], streaming loads only if clearly so.
@@ -577,5 +596,14 @@ mod tests {
         // SAFETY: the destination is a guard page of our allocation; the source is ours.
         assert!(!unsafe { copy(at as *mut u8, src.as_ptr(), 4096) });
         assert!(guarded(at), "the copy's fault cleared the guard flag");
+    }
+
+    #[test]
+    fn parse_read_wc_env_accepts_valid_modes_and_rejects_bad_input() {
+        assert_eq!(parse_read_wc_env("streaming:17"), Some((true, 17)));
+        assert_eq!(parse_read_wc_env(" MOVSB : 87 "), Some((false, 87)));
+        assert_eq!(parse_read_wc_env("streaming:0"), None);
+        assert_eq!(parse_read_wc_env("unknown:50"), None);
+        assert_eq!(parse_read_wc_env("streaming"), None);
     }
 }
