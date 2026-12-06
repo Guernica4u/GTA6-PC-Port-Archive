@@ -3488,7 +3488,83 @@ struct BatchOut {
     /// The tickets of its rehydrates, by console address: of each
     /// address, the last build's only ([`ticket_of_build`]).
     tickets: Vec<(u64, Arc<Ticket>)>,
+    /// scratch held by this list, reusable only after a wave's UAV barrier
+    wave_scratch: Option<(u64, u64)>,
 }
+
+fn reuse_wave_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SCRATCH").is_some_and(|v| v == "1"))
+}
+
+// (address, capacity); allocation owns a list-held lease, not this cache.
+fn wave_scratch_at(
+    cached: &mut Option<(u64, u64)>,
+    bytes: u64,
+    reuse: bool,
+    allocate: impl FnOnce(u64) -> Option<(u64, u64)>,
+) -> Option<(u64, bool)> {
+    if reuse && let Some((at, _)) = cached.filter(|&(_, cap)| cap >= bytes) {
+        return Some((at, true));
+    }
+    let piece = allocate(bytes)?;
+    if reuse {
+        *cached = Some(piece);
+    }
+    Some((piece.0, false))
+}
+
+// avoided list-held leases and their bucket bytes, cumulative
+static WAVE_SCRATCH_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn batch_wave_sizes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SIZES").is_some_and(|v| v == "1"))
+}
+
+// (size page, readback page, byte offset, destination GPU VA)
+// never merge across a page, a gap or a repeated slot
+fn wave_size_runs<T>(
+    slots: &[T],
+    key: impl Fn(&T) -> (usize, usize, u64, u64),
+) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < slots.len() {
+        let mut end = start + 1;
+        while end < slots.len() {
+            let (page, readback, off, at) = key(&slots[end - 1]);
+            let (next_page, next_readback, next_off, next_at) = key(&slots[end]);
+            if page != next_page
+                || readback != next_readback
+                || off.checked_add(8) != Some(next_off)
+                || at.checked_add(8) != Some(next_at)
+            {
+                break;
+            }
+            end += 1;
+        }
+        runs.push(start..end);
+        start = end;
+    }
+    runs
+}
+
+// A duplicated output slot must keep its original write order. Never sort
+// such a set, even if a future allocator or aliased view produces it.
+fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
+    let mut gpu = std::collections::HashSet::with_capacity(slots.len());
+    let mut pages = std::collections::HashSet::with_capacity(slots.len());
+    let mut readback = std::collections::HashSet::with_capacity(slots.len());
+    slots.iter().all(|slot| {
+        let (page, rb, off, at) = key(slot);
+        off % 8 == 0 && at % 8 == 0
+            && gpu.insert(at) && pages.insert((page,off)) && readback.insert((rb,off))
+    })
+}
+
+// saved postbuild queries and readback copies, cumulative
+static WAVE_SIZE_SAVED: AtomicU64 = AtomicU64::new(0);
 
 /// A host structure's buffer: made once, when its TLAS identity is fixed at
 /// the tap, or at the first translation that needs a BLAS's
@@ -5654,6 +5730,19 @@ pub(crate) fn report_line(frames: f64) {
             gone[2],
             gone[3] >> 20,
             LEASE_SPARE >> 20,
+        );
+    }
+    if batch_wave_sizes() {
+        tracing::info!(
+            "hardware RT wave sizes: avoided {} postbuild queries and as many readback copies",
+            WAVE_SIZE_SAVED.load(Ordering::Relaxed),
+        );
+    }
+    if reuse_wave_scratch() {
+        tracing::info!(
+            "hardware RT wave scratch: avoided {} list-held leases ({} MiB of cumulative bucket capacity)",
+            WAVE_SCRATCH_SAVED[0].load(Ordering::Relaxed),
+            WAVE_SCRATCH_SAVED[1].load(Ordering::Relaxed) >> 20,
         );
     }
     tracing::info!(
@@ -8218,9 +8307,15 @@ impl HwRtManager {
         if wave.is_empty() {
             return;
         }
-        // The wave's own scratch: no other list, nor another execution of
-        // this one in flight, builds in it.
-        let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
+        // Scratch slices within a wave remain disjoint. A preceding wave
+        // ended with a global UAV barrier; no later command reads its scratch.
+        // The original list-held lease also covers repeated list execution.
+        let Some((scratch_base, reused)) = wave_scratch_at(
+            &mut out.wave_scratch,
+            wave_scratch,
+            reuse_wave_scratch(),
+            |bytes| self.lease(list, bytes).map(|(_, at)| (at, LeasePool::<ID3D12Resource>::bucket(bytes))),
+        ) else {
             tracing::error!(n = wave.len(), "hwrt: no scratch for a wave of BLAS builds (a bug; not built, counted)");
             NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
             wave.clear();
@@ -8231,6 +8326,10 @@ impl HwRtManager {
             wave.clear();
             return;
         };
+        if reused {
+            WAVE_SCRATCH_SAVED[0].fetch_add(1, Ordering::Relaxed);
+            WAVE_SCRATCH_SAVED[1].fetch_add(LeasePool::<ID3D12Resource>::bucket(wave_scratch), Ordering::Relaxed);
+        }
         for r in wave.iter() {
             list.hold(Box::new(r.dest_buf.clone()));
             if let Some(ref src) = r.src_buf {
@@ -8261,8 +8360,10 @@ impl HwRtManager {
         // SAFETY: an open list.
         unsafe { l.ResourceBarrier(&[uav_barrier()]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
-        // The size slots written for this wave: page, readback, offset.
-        let mut sized: Vec<(ID3D12Resource, ID3D12Resource, u64)> = Vec::new();
+        // All builds in this wave have ended. Their size slots are
+        // independent: contiguous slots can share a postbuild query and copy.
+        let batch_sizes = batch_wave_sizes();
+        let mut sized: Vec<(ID3D12Resource, ID3D12Resource, u64, u64, u64)> = Vec::new();
         for r in wave.drain(..) {
             let i = if r.is_refit {
                 1
@@ -8291,20 +8392,21 @@ impl HwRtManager {
                 slot.map(|(slot, buffer, readback, at, off)| {
                     list.keep(&buffer);
                     list.keep(&readback);
-                    // SAFETY: an open list; the structure built above, its
-                    // build ended by the barrier, with `ALLOW_COMPACTION`,
-                    // live and kept on the list; the slot's page in
-                    // unordered access, kept on it.
-                    unsafe {
-                        l.EmitRaytracingAccelerationStructurePostbuildInfo(
-                            &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                                DestBuffer: at,
-                                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                            },
-                            &[r.dest_gpu_va],
-                        );
+                    // Default path: preserve each original query.
+                    if !batch_sizes {
+                        // SAFETY: the build ended by the barrier; the structure
+                        // and the UAV size page are live and kept on the list.
+                        unsafe {
+                            l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                                    DestBuffer: at,
+                                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                                },
+                                &[r.dest_gpu_va],
+                            );
+                        }
                     }
-                    sized.push((buffer, readback, off));
+                    sized.push((buffer, readback, off, at, r.dest_gpu_va));
                     let ticket = Arc::new(Ticket {
                         va: r.dest_va,
                         clone: r.dest_as.clone(),
@@ -8339,6 +8441,52 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
+        let can_batch = batch_sizes && wave_sizes_unique(&sized, |(buffer, readback, off, at, _)| {
+            (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
+        });
+        if batch_sizes && !can_batch {
+            // Queries were deferred, but aliases/duplicate slots forbid
+            // reordering. Emit exactly the original sequence.
+            for (_, _, _, at, source) in &sized {
+                unsafe {
+                    l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                        &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer:*at,
+                            InfoType:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        }, &[*source]);
+                }
+            }
+        }
+        let runs = if can_batch {
+            // Ticket and ledger order are unchanged. Only independent
+            // postbuild writes are sorted; no intervening build or copy.
+            sized.sort_unstable_by_key(|(buffer, readback, off, ..)| {
+                (buffer.as_raw() as usize, readback.as_raw() as usize, *off)
+            });
+            let runs = wave_size_runs(&sized, |(buffer, readback, off, at, _)| {
+                (buffer.as_raw() as usize, readback.as_raw() as usize, *off, *at)
+            });
+            let sources: Vec<u64> = sized.iter().map(|slot| slot.4).collect();
+            for run in &runs {
+                // SAFETY: every source build ended at the wave barrier,
+                // all sources and size pages are held; one 8-byte compacted
+                // size per address, in order, within the same page.
+                unsafe {
+                    l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                        &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer: sized[run.start].3,
+                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        },
+                        &sources[run.clone()],
+                    );
+                }
+            }
+            WAVE_SIZE_SAVED.fetch_add((sized.len() - runs.len()) as u64, Ordering::Relaxed);
+            runs
+        } else {
+            Vec::new()
+        };
+
         // The sizes copied back (the transitions wait for their writes):
         // each page once, whatever number of its slots was written.
         let mut pages: Vec<&ID3D12Resource> = Vec::new();
@@ -8354,8 +8502,15 @@ impl HwRtManager {
         // kept on it, each slot 8 bytes inside both.
         unsafe {
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-            for (buffer, readback, off) in &sized {
-                l.CopyBufferRegion(readback, *off, buffer, *off, 8);
+            if can_batch {
+                for run in &runs {
+                    let (buffer, readback, off, ..) = &sized[run.start];
+                    l.CopyBufferRegion(readback, *off, buffer, *off, run.len() as u64 * 8);
+                }
+            } else {
+                for (buffer, readback, off, ..) in &sized {
+                    l.CopyBufferRegion(readback, *off, buffer, *off, 8);
+                }
             }
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
@@ -8596,7 +8751,7 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas> = Vec::with_capacity(builds.len().min(64));
-        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new() };
+        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new(), wave_scratch: None };
 
         for p in builds {
             let b = &p.req;
@@ -10119,6 +10274,41 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
+
+    #[test]
+    fn wave_size_runs_do_not_overwrite_gaps_or_cross_pages() {
+        let slots = [
+            (1, 2, 0, 0x1000),
+            (1, 2, 8, 0x1008),
+            (1, 2, 24, 0x1018),
+            (1, 3, 32, 0x1020),
+            (4, 5, 0, 0x2000),
+            (4, 5, 8, 0x2008),
+            (4, 5, 8, 0x2008),
+            (4, 5, 16, 0x3000),
+        ];
+        assert_eq!(wave_size_runs(&slots, |v| *v), [0..2, 2..3, 3..4, 4..6, 6..7, 7..8]);
+        assert!(wave_size_runs(&slots[..0], |v| *v).is_empty());
+        assert_eq!(wave_size_runs(&slots[..1], |v| *v), [0..1]);
+        assert!(!wave_sizes_unique(&slots, |v| *v));
+        assert!(!wave_sizes_unique(&[(1,2,0,0x1000),(3,4,0,0x1000)], |v| *v));
+        assert!(!wave_sizes_unique(&[(1,2,0,0x1000),(3,2,0,0x2000)], |v| *v));
+        let packed = [(1, 2, 0, 0x1000), (1, 2, 8, 0x1008), (1, 2, 16, 0x1010)];
+        assert!(wave_sizes_unique(&packed, |v| *v));
+        assert_eq!(wave_size_runs(&packed, |v| *v), [0..3]);
+    }
+
+    #[test]
+    fn wave_scratch_reuse_keeps_capacity_and_falls_back_to_new_lease() {
+        let mut cache = None;
+        assert_eq!(wave_scratch_at(&mut cache, 256, true, |_| Some((0x1000, 512))), Some((0x1000, false)));
+        assert_eq!(wave_scratch_at(&mut cache, 512, true, |_| panic!("unexpected allocation")), Some((0x1000, true)));
+        assert_eq!(wave_scratch_at(&mut cache, 513, true, |_| None), None);
+        assert_eq!(cache, Some((0x1000, 512)));
+        assert_eq!(wave_scratch_at(&mut cache, 513, true, |_| Some((0x2000, 1024))), Some((0x2000, false)));
+        assert_eq!(wave_scratch_at(&mut cache, 256, false, |_| Some((0x3000, 512))), Some((0x3000, false)));
+        assert_eq!(cache, Some((0x2000, 1024)));
+    }
 
     // --- The ledger: the card's order against the translators' ---
 
@@ -12803,3 +12993,6 @@ mod tests {
         assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
     }
 }
+
+#[cfg(test)]
+mod wave_bench;
