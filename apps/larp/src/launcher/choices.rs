@@ -44,6 +44,8 @@ pub(super) struct Choices {
     pub ultrawide: bool,
     pub series_s: bool,
     pub borderless: bool,
+    /// No cursor over the game picture (`LARP_HIDE_CURSOR=1`).
+    pub hide_cursor: bool,
     pub ray_tracing: bool,
     /// Hardware ray tracing (`VICTORY_HW_RT=1`; with `ray_tracing` only).
     pub hw_rt: bool,
@@ -155,6 +157,7 @@ impl Default for Choices {
             ultrawide: false,
             series_s: false,
             borderless: false,
+            hide_cursor: false,
             ray_tracing: false,
             hw_rt: false,
             pc_quality: true,
@@ -298,6 +301,7 @@ impl Choices {
         c.ultrawide = on("ultrawide", c.ultrawide);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
+        c.hide_cursor = on("hide_cursor", c.hide_cursor);
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.hw_rt = on("hw_rt", c.hw_rt);
         c.pc_quality = on("pc_quality", c.pc_quality);
@@ -368,6 +372,7 @@ impl Choices {
             ("ultrawide", bit(self.ultrawide)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
+            ("hide_cursor", bit(self.hide_cursor)),
             ("ray_tracing", bit(self.ray_tracing)),
             ("hw_rt", bit(self.hw_rt)),
             ("pc_quality", bit(self.pc_quality)),
@@ -445,6 +450,9 @@ impl Choices {
         }
         if self.borderless {
             set("LARP_DISPLAY_MODE", "borderless");
+        }
+        if self.hide_cursor {
+            set("LARP_HIDE_CURSOR", "1");
         }
         set(
             "LARP_PROMPTS",
@@ -575,6 +583,7 @@ mod tests {
             ultrawide: true,
             series_s: true,
             borderless: true,
+            hide_cursor: true,
             ray_tracing: true,
             hw_rt: false,
             pc_quality: false,
@@ -741,6 +750,21 @@ mod tests {
             ("1", "40")
         );
         assert!(s.keys().all(|k| k.starts_with("LARP_")));
+    }
+
+    #[test]
+    fn hide_cursor_reaches_larp() {
+        assert!(
+            !Choices::default()
+                .settings(false)
+                .contains_key("LARP_HIDE_CURSOR")
+        );
+        let c = Choices {
+            hide_cursor: true,
+            ..Choices::default()
+        };
+        assert_eq!(c.settings(false)["LARP_HIDE_CURSOR"], "1");
+        assert_eq!(Choices::read(&c.own(), ""), c);
     }
 
     #[test]

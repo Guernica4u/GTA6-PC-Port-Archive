@@ -306,6 +306,17 @@ extern "system" fn window_proc(
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // `LARP_HIDE_CURSOR=1` (ReVictory's launcher, "Hide cursor"): no cursor
+    // over the picture, except while the settings menu has the mouse.
+    if message == wm::WM_SETCURSOR
+        && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
+        && hide_cursor()
+        && !crate::settings::is_open()
+    {
+        // SAFETY: hides the cursor inside our client area, on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -315,6 +326,12 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// Whether `LARP_HIDE_CURSOR=1` asks for no cursor over the picture.
+fn hide_cursor() -> bool {
+    static HIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HIDE.get_or_init(|| std::env::var_os("LARP_HIDE_CURSOR").is_some_and(|v| v == "1"))
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`

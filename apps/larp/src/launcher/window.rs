@@ -3,7 +3,7 @@
 //!
 //! Designed in the **Tactical Slate** aesthetic matching the in-game F1 & F3
 //! overlays: matte obsidian surfaces, architectural `1px` hairlines, sharp
-//! `2px` geometry, and disciplined Amber accents â€” full-bleed
+//! `2px` geometry, and disciplined Amber accents - full-bleed
 //! waterfront artwork with the embedded ReVIctory emblem on Play, a 4-column
 //! hairline telemetry strip + command bar, structured single-column AAA
 //! Settings with inline descriptions, and a dedicated Save Profiles manager.
@@ -197,6 +197,7 @@ enum What {
     Ultrawide,
     Cap,
     Borderless,
+    HideCursor,
     Console,
     // Settings -> Upscaling & Quality
     Fsr,
@@ -333,7 +334,7 @@ const fn button(
     }
 }
 
-const WIDGETS: [Widget; 56] = [
+const WIDGETS: [Widget; 57] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget {
         what: What::TabPlay,
@@ -515,6 +516,13 @@ const WIDGETS: [Widget; 56] = [
         "Console target",
         280,
         "The console the game believes it runs on (picks internal resolution and memory profile).",
+    ),
+    disp_row(
+        What::HideCursor,
+        Kind::Switch,
+        "Hide cursor",
+        338,
+        "Hides the mouse cursor over the game picture. It still shows while larp's settings menu is open.",
     ),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(
@@ -1217,6 +1225,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Framegen => &mut c.framegen,
         What::Ultrawide => &mut c.ultrawide,
         What::Borderless => &mut c.borderless,
+        What::HideCursor => &mut c.hide_cursor,
         What::RayTracing => &mut c.ray_tracing,
         What::HwRt => &mut c.hw_rt,
         What::PcQuality => &mut c.pc_quality,
@@ -2310,13 +2319,16 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
 fn short_row_desc(what: What) -> Option<&'static str> {
     Some(match what {
         What::Resolution => {
-            "Presentation resolution â€” non-16:9 automatically enables Hor+ ultrawide."
+            "Presentation resolution {2014} non-16:9 automatically enables Hor+ ultrawide."
         }
         What::Ultrawide => {
             "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch."
         }
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
+        What::HideCursor => {
+            "No mouse cursor over the game picture (shown again in the settings menu)."
+        }
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
         What::FsrVersion => {

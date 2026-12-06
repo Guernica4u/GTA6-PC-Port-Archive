@@ -104,7 +104,11 @@ Each is checked against larp first; port only where larp lacks it.
 - [ ] Commit valve with page-file growth (memory headroom on 32 GB PCs).
 - [ ] F1 overlay additions: cheats tabs (relationship, criminal profiles), benchmark tools (teleport,
       speed, fly, immunity, cash), live switches.
-- [ ] Window haze fix, hide cursor, FSR exposure switches (merged PRs #63, #66, #67).
+- [x] Hide cursor (PR #66): `LARP_HIDE_CURSOR=1` in larp-hle `lifecycle.rs` (no cursor over the picture
+      except while the settings menu is open), the launcher's Display tab switch.
+- [=] FSR exposure switches (PR #63): larp sets the upscaler's exposure itself (`larp-gpu` `dlss.rs`) and
+      has `LARP_EXPOSURE`.
+- [-] Window haze fix (PR #67): a fix to ReVictory's own ambient-light pass, which larp does not have.
 - [ ] Page budgets by card memory (PR #72, if merged upstream of this).
 - [ ] Benchmark spots (`VICTORY_BENCH`, teleport and timed measurement).
 
