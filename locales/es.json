@@ -149,8 +149,6 @@
     "look.start.panel_submit.label": "Tiempo de envío",
     "look.start.panel_system.about": "El uso de la tarjeta y del procesador y su memoria (panel mediano). Se aplica al momento.",
     "look.start.panel_system.label": "Tarjeta, procesador y memoria",
-    "look.start.panel_text.about": "El tamaño de las letras y cifras de los paneles. Se aplica al momento.",
-    "look.start.panel_text.label": "Tamaño del texto del panel",
     "look.start.perf_overlay.about": "Con qué tamaño se muestra el panel de rendimiento desde el inicio. F9 pasa por pequeño, mediano, grande y apagado mientras juegas.",
     "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",
     "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox, PlayStation o teclas del teclado.",

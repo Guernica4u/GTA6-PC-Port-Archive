@@ -149,8 +149,6 @@
     "look.start.panel_submit.label": "Submit time",
     "look.start.panel_system.about": "The card's and the processor's use and their memory (medium panel). Applied at once.",
     "look.start.panel_system.label": "Card, processor and memory",
-    "look.start.panel_text.about": "The size of the panels' letters and figures. Applied at once.",
-    "look.start.panel_text.label": "Panel text size",
     "look.start.perf_overlay.about": "The size the performance panel shows at from the start. F9 goes through small, medium, large and off while playing.",
     "look.start.perf_overlay.label": "Performance panel at start (F9)",
     "look.start.prompts.about": "Which buttons the game shows: chosen by the controller connected (auto), Xbox, PlayStation or keyboard keys.",
