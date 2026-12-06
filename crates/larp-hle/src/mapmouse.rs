@@ -892,21 +892,38 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             _ => {}
         },
         wm::WM_MOUSEWHEEL => {
-            let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
-            let delta = if *WHEEL_INVERT { -delta } else { delta };
+            let delta = wheel_delta(wparam, *WHEEL_INVERT);
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             }
             if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if delta != 0 {
+            } else if let Some(press) = wheel_press(delta) {
                 // No zoom call, or no cursor to zoom around (wheel only): the
-                // triggers zoom, one notch a press.
-                ui.push(if delta > 0 { Press::RightTrigger } else { Press::LeftTrigger }, now);
+                // triggers zoom.
+                ui.push(press, now);
             }
         }
         _ => {}
+    }
+}
+
+/// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
+/// positive), the other way round with `invert` (`LARP_MAP_WHEEL_INVERT=1`).
+fn wheel_delta(wparam: usize, invert: bool) -> i32 {
+    let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
+    if invert { -delta } else { delta }
+}
+
+/// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
+/// call, or `LARP_MAP_MOUSE=wheel`): the right one (in) up, the left one
+/// (out) down; one press a message, however many notches it holds.
+fn wheel_press(delta: i32) -> Option<Press> {
+    match delta.signum() {
+        1 => Some(Press::RightTrigger),
+        -1 => Some(Press::LeftTrigger),
+        _ => None,
     }
 }
 
@@ -1059,6 +1076,38 @@ mod tests {
         assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
         assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
         assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn a_wheel_message_presses_one_trigger_by_the_way_it_turns() {
+        // A `WM_MOUSEWHEEL`'s wparam: the turn in the high word, the keys and
+        // buttons held in the low one.
+        let wparam = |delta: i16| usize::from(delta as u16) << 16;
+        assert_eq!(wheel_delta(wparam(120), false), 120);
+        assert_eq!(wheel_delta(wparam(-120), false), -120);
+        assert_eq!(wheel_delta(wparam(120) | 0x0001, false), 120); // MK_LBUTTON held
+        // Several notches in one message, and part of one (a fine wheel).
+        assert_eq!(wheel_delta(wparam(360), false), 360);
+        assert_eq!(wheel_delta(wparam(-30), false), -30);
+        // `LARP_MAP_WHEEL_INVERT=1` turns them round.
+        assert_eq!(wheel_delta(wparam(120), true), -120);
+        assert_eq!(wheel_delta(wparam(-240), true), 240);
+        // Up presses the right trigger (in), down the left one (out; in an
+        // interior's view that takes the map back out, as on a pad); one
+        // press a message, whatever its size; no turn, no press.
+        assert_eq!(wheel_press(120), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(360), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(30), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(-120), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(-240), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(0), None);
+        // A press pushed again while its pulse runs starts that pulse again:
+        // quick turns hold the trigger, they do not queue presses.
+        let mut ui = Ui::new();
+        ui.push(Press::RightTrigger, 0);
+        ui.push(Press::RightTrigger, 10);
+        assert_eq!(ui.pulses.len(), 1);
+        assert_eq!(ui.pulses[0].start_us, 10);
     }
 
     #[test]
