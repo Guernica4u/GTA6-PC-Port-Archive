@@ -25,6 +25,16 @@ const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
+fn check_write_status(operation: &str, status: i32) -> Result<()> {
+    match status {
+        OK => Ok(()),
+        INVALID_USER_PRIVILEGE => bail!(
+            "{operation} was refused by NVIDIA (NVAPI_INVALID_USER_PRIVILEGE): run from an administrator prompt; if this process is already elevated, the driver is still denying profile writes and the status command may be showing a previously saved value"
+        ),
+        _ => bail!("{operation} failed ({status})"),
+    }
+}
+
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
 }
@@ -254,7 +264,7 @@ impl Drs {
         setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+            return check_write_status("NvAPI_DRS_SetSetting", status);
         }
         Ok(())
     }
@@ -296,7 +306,7 @@ impl Drs {
             OK => Ok(()),
             INVALID_USER_PRIVILEGE => {
                 bail!(
-                    "the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
+                    "NvAPI_DRS_SaveSettings was refused by NVIDIA (NVAPI_INVALID_USER_PRIVILEGE): run from an administrator prompt; if this process is already elevated, the driver is still denying profile writes and the status command may be showing a previously saved value"
                 )
             }
             status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
@@ -391,4 +401,29 @@ pub fn remove() -> Result<()> {
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{INVALID_USER_PRIVILEGE, check_write_status};
+
+    #[test]
+    fn set_setting_privilege_failure_suggests_an_administrator_prompt() {
+        let error = check_write_status("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("NvAPI_DRS_SetSetting"));
+        assert!(error.contains("administrator prompt"));
+        assert!(error.contains("already elevated"));
+        assert!(error.contains("NVAPI_INVALID_USER_PRIVILEGE"));
+    }
+
+    #[test]
+    fn other_set_setting_errors_keep_the_nvapi_status() {
+        let error = check_write_status("NvAPI_DRS_SetSetting", -999)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "NvAPI_DRS_SetSetting failed (-999)");
+    }
 }
