@@ -258,14 +258,61 @@ mod sampler {
     /// least one frame each), from [`LOWS_LEAST`] frames on; and the
     /// longest (0 with none).
     fn lows(minute: &VecDeque<f32>) -> (Option<[f32; 2]>, f32) {
+        let longest = minute.iter().copied().fold(0.0f32, f32::max);
+        if minute.len() < LOWS_LEAST {
+            return (None, longest);
+        }
+        // The slowest k put first, in no order: no sort of the whole
+        // minute (thousands of frames) at each refresh.
         let mut slowest: Vec<f32> = minute.iter().copied().collect();
-        slowest.sort_by(|a, b| b.total_cmp(a));
-        let low = |share: f32| {
+        let mut low = |share: f32| {
             let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+            slowest.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
             slowest[..k].iter().sum::<f32>() / k as f32
         };
-        let lows = (slowest.len() >= LOWS_LEAST).then(|| [low(0.01), low(0.001)]);
-        (lows, slowest.first().copied().unwrap_or(0.0))
+        let hundredth = low(0.01);
+        (Some([hundredth, low(0.001)]), longest)
+    }
+
+    /// The time between two lines of the run log.
+    const LOG_EVERY: Duration = Duration::from_secs(1);
+
+    /// The time of the log line due at `now`, the last one written at
+    /// `logged`, if one is: a second after it, so that the lines stay a
+    /// second apart though the refreshes come up to a frame late; `now`
+    /// after a gap of two seconds or more.
+    fn next_log(logged: Instant, now: Instant) -> Option<Instant> {
+        let since = now.duration_since(logged);
+        if since < LOG_EVERY {
+            None
+        } else if since >= 2 * LOG_EVERY {
+            Some(now)
+        } else {
+            Some(logged + LOG_EVERY)
+        }
+    }
+
+    /// The figures of a refresh, read once for the panel and the log line.
+    struct Figures {
+        /// The last second's frames ([`last_second`]): their count and
+        /// their times' sum, in ms.
+        frames: u32,
+        frames_ms: f32,
+        /// The swap chain's presents a second over the last refreshes (the
+        /// title's frames with frame generation's); `None` before two.
+        presented: Option<f64>,
+        /// [`lows`].
+        lows: Option<[f32; 2]>,
+        longest: f32,
+        /// [`BUSY`] and [`COPIED`]: NaN while not known.
+        busy: f32,
+        copied: f32,
+        /// The process's private memory, as the panel's row gives it.
+        private: u64,
+        /// The card's own and shared memory (`Host::video_memory_groups`),
+        /// the target the layer aims to stay under (`crate::cardmem`) and
+        /// the layer's account (`crate::hostmem`).
+        card: Option<([[u64; 4]; 2], u64, crate::hostmem::Account)>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -328,11 +375,12 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        if logs() && now.duration_since(s.logged) >= Duration::from_secs(1) {
-            s.logged = now;
-            s.log_sample();
+        let figures = s.figures();
+        if let Some(at) = next_log(s.logged, now).filter(|_| logs()) {
+            s.logged = at;
+            log_sample(&figures);
         }
-        let panel = s.panel().fit(s.columns);
+        let panel = s.panel(&figures).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -417,8 +465,7 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
+    fn memory(rows: &mut Vec<Row>, a: &crate::hostmem::Account, budget: u64, used: u64) {
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
@@ -454,84 +501,80 @@ mod sampler {
         }
     }
 
+    /// The panel's figures as one line of the run log, so that runs
+    /// compare from the log alone. The names are stable: a pool by its name
+    /// in the code, not its translated one.
+    fn log_sample(f: &Figures) {
+        if f.frames == 0 || f.frames_ms <= 0.0 {
+            return;
+        }
+        let fps_base = f.frames as f32 * 1000.0 / f.frames_ms;
+        let frame_ms = f.frames_ms / f.frames as f32;
+        let [fps_1pct_low, fps_01pct_low] = f.lows.map_or([0.0; 2], |l| l.map(|ms| 1000.0 / ms.max(0.001)));
+        let figure = |v: f32| if v.is_nan() { 0.0 } else { v };
+        let mut vram = [0.0; 5];
+        let mut vram_pools = String::new();
+        if let Some((g, target, account)) = &f.card {
+            vram = [gb(g[0][1]), gb(*target), gb(g[0][0]), gb(g[1][1]), gb(g[1][0])];
+            vram_pools = account
+                .largest(Place::Card)
+                .into_iter()
+                .map(|(pool, bytes)| format!("{pool:?}={:.2}GB", gb(bytes)))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        let [vram_used_gb, vram_target_gb, vram_budget_gb, vram_shared_used_gb, vram_shared_budget_gb] = vram;
+        tracing::info!(
+            fps_base,
+            fps_presented = f.presented.unwrap_or(f64::from(fps_base)),
+            frame_ms,
+            fps_1pct_low,
+            fps_01pct_low,
+            lows_ready = f.lows.is_some(),
+            longest_ms = f.longest,
+            gpu_metrics_ready = !f.busy.is_nan(),
+            gpu_busy_pct = figure(f.busy),
+            copied_mb_per_frame = figure(f.copied),
+            ram_private_gb = gb(f.private),
+            vram_metrics_ready = f.card.is_some(),
+            vram_used_gb,
+            vram_target_gb,
+            vram_budget_gb,
+            vram_shared_used_gb,
+            vram_shared_budget_gb,
+            vram_pools = %vram_pools,
+            "performance panel sample"
+        );
+    }
+
     impl Sampler {
-        /// The panel's figures as one line of the run log, so that runs
-        /// compare from the log alone. The names are stable: a pool by its
-        /// name in the code, not its translated one.
-        fn log_sample(&self) {
-            let (n, sum) = last_second(&self.times);
-            if n == 0 || sum <= 0.0 {
-                return;
-            }
-            let fps_base = n as f32 * 1000.0 / sum;
-            let frame_ms = sum / n as f32;
-            // What the swap chain was given (frame generation's frames with
-            // the title's).
-            let fps_presented = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64(),
-                _ => f64::from(fps_base),
+        /// The figures of this refresh ([`Figures`]).
+        fn figures(&self) -> Figures {
+            let (frames, frames_ms) = last_second(&self.times);
+            let presented = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()),
+                _ => None,
             };
-            let (low_ms, longest_ms) = lows(&self.minute);
-            let [fps_1pct_low, fps_01pct_low] = low_ms.map_or([0.0; 2], |l| l.map(|ms| 1000.0 / ms.max(0.001)));
+            let (lows, longest) = lows(&self.minute);
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            let gpu_metrics_ready = !busy.is_nan();
-            let figure = |v: f32| if v.is_nan() { 0.0 } else { v };
-            // The Commit row's figure (`crate::host::private_bytes`): the
-            // resident one walks the working set, on the frame's path here.
-            let ram_private_gb = gb(crate::host::private_bytes());
-            let mut vram = [0.0; 5];
-            let mut vram_pools = String::new();
-            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-            if let Some(g) = groups {
+            let card = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| {
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                vram = [gb(g[0][1]), gb(target), gb(g[0][0]), gb(g[1][1]), gb(g[1][0])];
-                vram_pools = crate::hostmem::now()
-                    .largest(Place::Card)
-                    .into_iter()
-                    .map(|(pool, bytes)| format!("{pool:?}={:.2}GB", gb(bytes)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-            }
-            let [vram_used_gb, vram_target_gb, vram_budget_gb, vram_shared_used_gb, vram_shared_budget_gb] = vram;
-            tracing::info!(
-                fps_base,
-                fps_presented,
-                frame_ms,
-                fps_1pct_low,
-                fps_01pct_low,
-                lows_ready = low_ms.is_some(),
-                longest_ms,
-                gpu_metrics_ready,
-                gpu_busy_pct = figure(busy),
-                copied_mb_per_frame = figure(copied),
-                ram_private_gb,
-                vram_metrics_ready = groups.is_some(),
-                vram_used_gb,
-                vram_target_gb,
-                vram_budget_gb,
-                vram_shared_used_gb,
-                vram_shared_budget_gb,
-                vram_pools = %vram_pools,
-                "performance panel sample"
-            );
+                (g, target, crate::hostmem::now())
+            });
+            Figures { frames, frames_ms, presented, lows, longest, busy, copied, private: crate::host::private_bytes(), card }
         }
 
-        fn panel(&self) -> Panel {
+        fn panel(&self, f: &Figures) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let (n, sum) = last_second(&self.times);
+            let (n, sum) = (f.frames, f.frames_ms);
             let (each, _, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
-                }
+                f.presented.filter(|_| each > 0)
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -574,7 +617,7 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            if let (Some([hundredth, thousandth]), longest) = lows(&self.minute) {
+            if let (Some([hundredth, thousandth]), longest) = (f.lows, f.longest) {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(hundredth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(thousandth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
@@ -584,8 +627,7 @@ mod sampler {
                 }
             }
             // The card's last second, from the frame line.
-            let [busy, copied] =
-                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let (busy, copied) = (f.busy, f.copied);
             if !copied.is_nan() {
                 let busy = if busy.is_nan() {
                     "-".to_owned()
@@ -607,12 +649,12 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            rows.push(line("Commit", format!("{:.1} GB", gb(f.private)), Tone::Value));
+            if let Some((g, target, account)) = &f.card {
+                let (g, target) = (*g, *target);
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
+                memory(&mut rows, account, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
@@ -660,6 +702,36 @@ mod sampler {
             // 150 frames: the hundredth is 2 frames, the thousandth 1.
             let minute: VecDeque<f32> = [30.0, 50.0].into_iter().chain([10.0; 148]).collect();
             assert_eq!(lows(&minute), (Some([40.0, 50.0]), 50.0));
+        }
+
+        /// The same lows as a sort of the whole minute, on uneven times.
+        #[test]
+        fn lows_as_a_full_sort() {
+            let mut x = 12345u32;
+            let minute: VecDeque<f32> = (0..3600)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    5.0 + (x >> 8) as f32 / (1 << 24) as f32 * 60.0
+                })
+                .collect();
+            let mut sorted: Vec<f32> = minute.iter().copied().collect();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let mean = |k: usize| sorted[..k].iter().sum::<f32>() / k as f32;
+            let (Some([hundredth, thousandth]), longest) = lows(&minute) else { panic!("enough frames") };
+            assert!((hundredth - mean(36)).abs() < 1e-3);
+            assert!((thousandth - mean(4)).abs() < 1e-3);
+            assert_eq!(longest, sorted[0]);
+        }
+
+        /// A line a second: a second after the last one though the
+        /// refresh is late, and anew after a gap.
+        #[test]
+        fn log_lines_a_second_apart() {
+            let t = Instant::now();
+            let ms = Duration::from_millis;
+            assert_eq!(next_log(t, t + ms(990)), None);
+            assert_eq!(next_log(t, t + ms(1080)), Some(t + ms(1000)));
+            assert_eq!(next_log(t, t + ms(2500)), Some(t + ms(2500)));
         }
     }
 }
