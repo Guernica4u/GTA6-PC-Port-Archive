@@ -556,6 +556,10 @@ pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<Nativ
 
 /// Publish a complete table after native_raw_key verified its snapshots.
 pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<NativeRawLease> {
+    native_raw_publish_selected(&prepared.iter().collect::<Vec<_>>())
+}
+
+pub(crate) fn native_raw_publish_selected(prepared: &[&NativeRawPrepared]) -> Option<NativeRawLease> {
     let count = u32::try_from(prepared.len()).ok()?;
     if count == 0 || count > 8 { return None; }
     let heap = canon().host;
@@ -602,19 +606,63 @@ fn native_cbv_record_range(words: [u32; 8], start: u64, len: u32) -> Option<(u64
     Some((start, len))
 }
 
-pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
+fn native_raw_range(words: [u32; 8], view: &View, kind: victory_shader::ResourceType) -> Option<(u64, u32)> {
     use victory_shader::ResourceType;
+    match (view, kind) {
+        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len),
+        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
+            let (start, len) = crate::descriptor::host::buffer_range(view)?;
+            native_record_range(words, start, len)
+        }
+        _ => None,
+    }
+}
+
+/// A hit on the existing recording-local cache proves the exact previously
+/// published extent and owns its buffer. Do not construct COM objects or
+/// query GetDesc on that path. Never publish from this non-owning key alone.
+pub(crate) fn native_raw_proof(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawKey> {
+    native_raw_proof_with(handle, kind, crate::um::mirror_identity_at)
+}
+
+fn native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
+    mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
+{
+    if !victory_shader::emit::records_carry_ranges() { return None; }
+    let words = read_native_record(handle)?;
+    // Inline constants and append-only placed shapes cannot change identity
+    // under identical record words. A hit can reuse the previously resolved
+    // range without reconstructing the shape or acquiring the views lock.
+    // Recycled table entries retain their original generation/view checks.
+    let (start, len, view) = if let Some((start, len)) =
+        crate::descriptor::native_immutable_raw_candidate(words, kind)
+    {
+        use victory_shader::ResourceType;
+        let (start, len) = match kind {
+            ResourceType::Cbv => native_cbv_record_range(words, start, len)?,
+            ResourceType::Srv => native_record_range(words, start, u64::from(len))?,
+            _ => return None,
+        };
+        (start, len, None)
+    } else {
+        let view = crate::descriptor::view_of(words[1], words[2])?;
+        let (start, len) = native_raw_range(words, &view, kind)?;
+        (start, len, Some(view))
+    };
+    let (buffer, offset) = mirror(start, u64::from(len))?;
+    if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
+        || read_native_record(handle)? != words
+        || view.as_ref().is_some_and(|v|
+            crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(v))
+    { return None; }
+    Some(NativeRawKey { handle, words, buffer, offset, len })
+}
+
+pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceType) -> Option<NativeRawPrepared> {
     if !victory_shader::emit::records_carry_ranges() { return None; }
     let words = read_native_record(handle)?;
     let view = crate::descriptor::view_of(words[1], words[2])?;
-    let (start, len) = match (&view, kind) {
-        (View::Constant(start, len), ResourceType::Cbv) => native_cbv_record_range(words, *start, *len)?,
-        (View::Placed(false, resource, _), ResourceType::Srv) if resource[0] == 1 => {
-            let (start, len) = crate::descriptor::host::buffer_range(&view)?;
-            native_record_range(words, start, len)?
-        }
-        _ => return None,
-    };
+    let (start, len) = native_raw_range(words, &view, kind)?;
     let Some((buffer, offset)) = crate::um::mirror_at(start, u64::from(len)) else {
         #[cfg(feature = "diagnostics")]
         native_profile_end(native_profile_start(), "reject_uncovered_or_unmirrored_resource",1,false);
@@ -649,6 +697,21 @@ mod native_record_tests {
         assert_eq!(map.get(&vec![key.clone(), key]), None);
     }
 
+    fn prc_baseline_native_raw_proof_with(handle: u64, kind: victory_shader::ResourceType,
+        mirror: impl FnOnce(u64, u64) -> Option<(usize, u64)>) -> Option<NativeRawKey>
+    {
+        if !victory_shader::emit::records_carry_ranges() { return None; }
+        let words = read_native_record(handle)?;
+        let view = crate::descriptor::view_of(words[1], words[2])?;
+        let (start, len) = native_raw_range(words, &view, kind)?;
+        let (buffer, offset) = mirror(start, u64::from(len))?;
+        if offset % 16 != 0 || offset.checked_add(u64::from(len)).is_none()
+            || read_native_record(handle)? != words
+            || crate::descriptor::view_of(words[1], words[2]).as_ref() != Some(&view)
+        { return None; }
+        Some(NativeRawKey { handle, words, buffer, offset, len })
+    }
+    
     // Real D3D12 allocation/publication and recording-local reuse.
     // The fixture starts at the prepared-record boundary: it is not a
     // guest dispatch, UM admission, or a physical GPU timing.
@@ -672,17 +735,100 @@ mod native_record_tests {
                 (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
                 crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
                 let words = read_native_record(handle).expect("record");
+                // WARP cannot open the title's unified mirror here. Model
+                // its covered record explicitly, while keeping the real
+                // descriptor shape, range encoding and descriptor lease.
+                let (tail, high) = victory_shader::emit::record_range_words(words[1], words[2], start, 128);
+                crate::descriptor::put_record_range(handle, tail);
+                crate::descriptor::put_record(handle, [VIEW_TAG, words[1], words[2], BUFFER | high]);
+                let words = read_native_record(handle).expect("covered test record");
                 let view = crate::descriptor::view_of(words[1], words[2]).expect("view");
                 assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, 128)));
                 prepared.push(NativeRawPrepared {handle, words, view, buffer: buffer.clone(),
                     offset: i as u64*128, len: 128});
+            }
+            let make_key = |p: &NativeRawPrepared, direct: bool| {
+                let mirror = |_, len| (len == u64::from(p.len))
+                    .then_some((p.buffer.as_raw() as usize, p.offset));
+                if direct {
+                    native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, mirror)
+                } else {
+                    prc_baseline_native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, mirror)
+                }.expect("exact proof")
+            };
+            for p in &prepared {
+                assert!(make_key(p, false) == make_key(p, true));
+            }
+            let measure = |direct: bool| {
+                let begin = std::time::Instant::now();
+                for _ in 0..2048 {
+                    for p in &prepared {
+                        std::hint::black_box(make_key(std::hint::black_box(p), direct));
+                    }
+                }
+                begin.elapsed().as_nanos() as f64 / (2048 * count) as f64
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..8 {
+                let (baseline, candidate) = if pair % 2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let candidate = measure(true);
+                    (measure(false), candidate)
+                };
+                println!("PRC_IMMUTABLE_PROOF count={count} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2}");
+            }
+            if count>=4 {
+                let list=host.new_list().expect("incremental recording");
+                let first=list.prepare_native_raw(&prepared[..3]).expect("first group");
+                // Use the production proof/cache boundary with a real WARP
+                // descriptor lease; the synthetic record has no title mirror.
+                let proof = |p: &NativeRawPrepared| {
+                    native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv,
+                        |_, len| (len == u64::from(p.len)).then_some((p.buffer.as_raw() as usize, p.offset)))
+                        .expect("exact record proof")
+                };
+                // The exact placed shape is immutable, but the record can
+                // still be rewritten while resolving its current mirror.
+                let p = &prepared[0];
+                assert!(crate::descriptor::native_immutable_raw_candidate(p.words,
+                    victory_shader::ResourceType::Srv).is_some());
+                assert!(native_raw_proof_with(p.handle, victory_shader::ResourceType::Cbv,
+                    |_, _| panic!("wrong kind reached mirror")).is_none());
+                let mut changed = p.words;
+                changed[7] ^= 1;
+                assert!(native_raw_proof_with(p.handle, victory_shader::ResourceType::Srv, |_, _| {
+                    crate::descriptor::put_record_range(p.handle, changed[4..].try_into().unwrap());
+                    Some((p.buffer.as_raw() as usize, p.offset))
+                }).is_none());
+                crate::descriptor::put_record_range(p.handle, p.words[4..].try_into().unwrap());
+                let original = prepared[..3].iter().map(proof).collect::<Vec<_>>();
+                assert_eq!(list.prepare_native_raw_keys(original, true, |_, _| panic!("warm group resolved again")).unwrap(), first);
+                let keys = prepared[1..4].iter().map(proof).collect::<Vec<_>>();
+                let second=list.prepare_native_raw_keys(keys, true, |missing, _| {
+                    assert_eq!(missing, &[2]);
+                    native_raw_publish(&prepared[3..4])
+                }).expect("shifted group");
+                assert_eq!(&second[..2],&first[1..3]);
+                assert!(!first.contains(&second[2]));
+                let third=list.prepare_native_raw(&prepared[..3]).expect("original group");
+                assert_eq!(first,third);
+                let mut changed=prepared[0].words;
+                changed[7]^=1;
+                // Corrupt the captured snapshot, not guest memory; stale
+                // records cannot use the retained slot even on a group hit.
+                let saved=prepared[0].words;
+                prepared[0].words=changed;
+                assert!(list.prepare_native_raw(&prepared[..3]).is_none());
+                prepared[0].words=saved;
+                println!("DR14_RAW_INCREMENTAL_EXACT count={count} reused=2 new=1");
             }
             for block in 0..8 {
                 let order = if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] };
                 for (pos, reuse) in order.into_iter().enumerate() {
                     let list = host.new_list().expect("recording");
                     let mut uncached = Vec::with_capacity(128);
-                    let mut indices = [0; 128];
+                    let mut indices = Vec::with_capacity(128);
                     let begin = std::time::Instant::now();
                     let mut cold_ns = 0;
                     for op in 0..128 {
@@ -693,12 +839,12 @@ mod native_record_tests {
                             let lease = native_raw_publish(&prepared).expect("uncached table");
                             let index = lease.index();
                             uncached.push(lease);
-                            index
+                            (0..count as u32).map(|i|index+i).collect()
                         };
                         if op == 0 {
                             cold_ns = begin.elapsed().as_nanos();
                         }
-                        indices[op] = index;
+                        indices.push(index);
                     }
                     let prepare_ns = begin.elapsed().as_nanos();
                     let unique = indices.into_iter().collect::<std::collections::HashSet<_>>().len();

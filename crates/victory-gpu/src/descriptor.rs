@@ -1237,6 +1237,26 @@ fn carry_ranges() -> bool {
     victory_shader::emit::records_carry_ranges()
 }
 
+/// Candidate extent of an immutable descriptor encoding, not an admission
+/// proof. CONSTANT is inline; PLACED names an append-only shape (never
+/// recycled). Only an exact retained native key may use this extent without
+/// resolving the shape. Every cache miss must resolve and validate the view.
+#[cfg(windows)]
+pub(crate) fn native_immutable_raw_candidate(words: [u32; 8], kind: victory_shader::ResourceType) -> Option<(u64, u32)> {
+    use victory_shader::ResourceType;
+    match (words[2] >> KIND_SHIFT, kind) {
+        (CONSTANT, ResourceType::Cbv) => {
+            let View::Constant(start, len) = constant_of(words[1], words[2]) else { return None; };
+            Some((start, len))
+        }
+        (PLACED, ResourceType::Srv) => {
+            let high = (words[3] >> victory_shader::emit::RECORD_RANGE_HIGH) & 0xff;
+            Some((u64::from(words[4]) | (u64::from(high) << 32), words[5]))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn constant_record(address: u64, size: u32) -> Option<[u32; 2]> {
     constant_words(address, size)

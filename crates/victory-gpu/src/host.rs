@@ -2425,7 +2425,8 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
-    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
+    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, Vec<u32>>,
+    native_raw_entries: std::collections::HashMap<crate::records::NativeRawKey,u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6438,33 +6439,91 @@ impl HostList {
         self.deferred().native_textures.extend(leases);
     }
 
-    pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+    pub(crate) fn native_raw_cache_enabled() -> bool {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"))
+    }
+
+    /// The production batch carries addresses rather than resolved resources.
+    /// On a retained hit only exact record/coverage/identity proof is needed.
+    pub(crate) fn prepare_native_raw_requests(&self, requests: &[(u64, victory_shader::ResourceType)]) -> Option<Vec<u32>> {
+        use crate::records;
+        if requests.is_empty() || requests.len() > 8 { return None; }
+        if Self::native_raw_cache_enabled() {
+            if let Some(keys) = requests.iter().map(|&(at, kind)| records::native_raw_proof(at, kind))
+                .collect::<Option<Vec<_>>>()
+            {
+                return self.prepare_native_raw_keys(keys, true, |missing, keys| {
+                    let prepared = missing.iter().map(|&i| {
+                        let (at, kind) = requests[i];
+                        let p = records::native_raw_snapshot(at, kind)?;
+                        // A mutation/remap between proof and publication is
+                        // not the cached identity. Reject instead of mixing.
+                        (records::native_raw_key(std::slice::from_ref(&p))?.first()? == &keys[i]).then_some(p)
+                    }).collect::<Option<Vec<_>>>()?;
+                    records::native_raw_publish(&prepared)
+                });
+            }
+        }
+        // Unmirrored, cold or cache-disabled: retain the original resolver.
+        let prepared = requests.iter().map(|&(at, kind)| records::native_raw_snapshot(at, kind))
+            .collect::<Option<Vec<_>>>()?;
+        self.prepare_native_raw(&prepared)
+    }
+
+    pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<Vec<u32>> {
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let key = crate::records::native_raw_key(prepared);
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
-        let key = key?;
+        self.prepare_native_raw_keys(key?, Self::native_raw_cache_enabled(), |missing, _| {
+            let selected: Vec<_> = missing.iter().map(|&i| &prepared[i]).collect();
+            crate::records::native_raw_publish_selected(&selected)
+        })
+    }
+
+    pub(crate) fn prepare_native_raw_keys(&self, key: Vec<crate::records::NativeRawKey>, cache: bool,
+        publish: impl FnOnce(&[usize], &[crate::records::NativeRawKey]) -> Option<crate::records::NativeRawLease>)
+        -> Option<Vec<u32>>
+    {
+        if key.is_empty() || key.len() > 8 { return None; }
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
         let mut deferred = self.deferred();
-        // A separate control retains the native shader and all admission,
-        // validation, allocation and retirement work, but bypasses reuse.
-        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"));
-        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        let hit = if cache { deferred.native_raw_cache.get(&key).cloned() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
-            if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
-        if let Some(index) = hit { return Some(index); }
-        let lease = crate::records::native_raw_publish(prepared)?;
-        let index = lease.index();
-        deferred.native_raw.push(lease);
-        // Keep the cache bounded even for long recordings with unique tables.
-        if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key, index);
+            if cache { "cache_lookup" } else { "cache_bypassed" },key.len(),hit.is_some());
+        if let Some(indices) = hit { return Some(indices); }
+        // Each key was validated against the current guest words, view and
+        // mirror identity above. Only missing entries need publication.
+        let mut indices:Vec<Option<u32>>=key.iter().map(|k|
+            if cache {deferred.native_raw_entries.get(k).copied()} else {None}).collect();
+        let missing:Vec<usize>=indices.iter().enumerate()
+            .filter_map(|(i,v)|v.is_none().then_some(i)).collect();
+        if !missing.is_empty(){
+            let lease = publish(&missing, &key)?;
+            let first=lease.index();
+            for (n,&i) in missing.iter().enumerate(){
+                indices[i]=Some(first.checked_add(n as u32)?);
+            }
+            deferred.native_raw.push(lease);
         }
-        Some(index)
+        let indices:Vec<u32>=indices.into_iter().collect::<Option<_>>()?;
+        // Same recording lifetime as the existing leases; never reuse an
+        // entry without the exact validated record key or across reset.
+        if cache {
+            for (k,&index) in key.iter().zip(&indices){
+                if deferred.native_raw_entries.len()<8192{
+                    deferred.native_raw_entries.entry(k.clone()).or_insert(index);
+                }
+            }
+            if deferred.native_raw_cache.len()<1024{
+                deferred.native_raw_cache.insert(key,indices.clone());
+            }
+        }
+        Some(indices)
     }
 
     /// Whether this is the first time since the reset that the list asks

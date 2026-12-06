@@ -2069,15 +2069,15 @@ impl State {
                     bindings.push((u.root,u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
+                    pending.push((address, kind));
                     positions.push(position);
                 }
             }
         }
         if !pending.is_empty() {
-            let first = list.prepare_native_raw(&pending)?;
-            bindings.extend(positions.into_iter().enumerate().map(|(i,(root,slot,word))|
-                (root,slot,word,first+i as u32)));
+            let indices = list.prepare_native_raw_requests(&pending)?;
+            bindings.extend(positions.into_iter().zip(indices).map(|((root,slot,word),index)|
+                (root,slot,word,index)));
         }
         list.keep_native_textures(textures);
         Some(bindings)

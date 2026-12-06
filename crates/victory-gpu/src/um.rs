@@ -390,6 +390,25 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     Some(found)
 }
 
+/// Non-owning identity for a previously published native descriptor.
+/// A matching recording-local lease owns the buffer. This never creates a
+/// mirror and never dereferences the pointer; misses use mirror_at instead.
+pub(crate) fn mirror_identity_at(at: u64, len: u64) -> Option<(usize, u64)> {
+    if !covers(at, len) { return None; }
+    let chunk = (at as usize - SPACE.0) / STRIDE;
+    let base = SPACE.0 + chunk * STRIDE;
+    let offset = at - base as u64;
+    if offset.checked_add(len)? > CHUNK.min(SPACE.1 - base) as u64 { return None; }
+    // Same acquire publication as mirrored(); the lease prevents pointer ABA.
+    if MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) == 0
+        || MIRROR_HEAP.get(chunk)?.load(Ordering::Acquire) == 0
+    { return None; }
+    let buffer = MIRROR_BUFFER.get(chunk)?.load(Ordering::Acquire);
+    if buffer == 0 { return None; }
+    lazy::want(at as usize, len as usize);
+    Some((buffer, offset))
+}
+
 pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if at < SPACE.0 as u64 || at.saturating_add(len) > SPACE.1 as u64 {
         return None;
