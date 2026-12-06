@@ -1025,10 +1025,11 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// Largest per-worker scratch buffer retained between requests (matches
-/// `store::SCRATCH_RETAIN_CAP`). Larger outlier requests allocate and free
+/// Largest per-worker scratch buffer retained per slot between requests
+/// (4 MiB per slot, keeping worst-case steady-state retention bounded on
+/// high-core-count CPUs). Larger outlier requests allocate and free
 /// immediately without evicting the warm thread-local buffer.
-const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]
 enum ScratchSlot {
@@ -1486,35 +1487,35 @@ mod queue_tests {
                 assert_eq!(s.as_ptr(), ptr_64k);
             }
 
-            // 4. Growth near SCRATCH_RETAIN_CAP (5 MiB -> 6 MiB) stays within cap and reuses buffer.
-            let ptr_8m = {
-                let s = ScratchBuf::take(ScratchSlot::Source, 5 << 20);
-                assert_eq!(s.len(), 5 << 20);
+            // 4. Growth near SCRATCH_RETAIN_CAP (2.5 MiB -> 3.5 MiB) stays within cap and reuses buffer.
+            let ptr_4m = {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2_560 << 10);
+                assert_eq!(s.len(), 2_560 << 10);
                 assert!(s.buf.capacity() <= SCRATCH_RETAIN_CAP);
                 s.as_ptr()
             };
             {
-                let s = ScratchBuf::take(ScratchSlot::Source, 6 << 20);
-                assert_eq!(s.len(), 6 << 20);
-                assert_eq!(s.as_ptr(), ptr_8m);
+                let s = ScratchBuf::take(ScratchSlot::Source, 3_584 << 10);
+                assert_eq!(s.len(), 3_584 << 10);
+                assert_eq!(s.as_ptr(), ptr_4m);
             }
 
             // 5. Outlier above SCRATCH_RETAIN_CAP allocates independently and leaves warm buffer intact.
             {
                 let big = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + (1 << 20));
                 assert_eq!(big.len(), SCRATCH_RETAIN_CAP + (1 << 20));
-                assert_ne!(big.as_ptr(), ptr_8m);
+                assert_ne!(big.as_ptr(), ptr_4m);
             }
             {
-                let s = ScratchBuf::take(ScratchSlot::Source, 4 << 20);
-                assert_eq!(s.as_ptr(), ptr_8m);
+                let s = ScratchBuf::take(ScratchSlot::Source, 2 << 20);
+                assert_eq!(s.as_ptr(), ptr_4m);
             }
 
             // 6. Source and Intermediate slots can be held simultaneously (two-stage zlib -> BCPack).
             {
                 let src = ScratchBuf::take(ScratchSlot::Source, 128 << 10);
                 let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, 256 << 10);
-                assert_eq!(src.as_ptr(), ptr_8m);
+                assert_eq!(src.as_ptr(), ptr_4m);
                 assert_ne!(src.as_ptr(), mid.as_ptr());
                 mid.as_mut_slice()[0] = 0x55;
                 mid.truncate(100);
