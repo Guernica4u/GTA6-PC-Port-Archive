@@ -154,12 +154,68 @@ fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
     ahead.truncate(write + 1);
 }
 
+/// Inserts `[first, last)` into an already-normalized (sorted, disjoint,
+/// non-adjacent) `ahead` vector, merging any overlapping or adjacent runs in
+/// place so `ahead_covers` remains valid immediately after every insert.
+fn insert_ahead_run(ahead: &mut Vec<(usize, usize)>, mut first: usize, mut last: usize) {
+    if first >= last {
+        return;
+    }
+    // First index whose end >= first (could overlap or touch on the left).
+    let lo = ahead.partition_point(|&(_, b)| b < first);
+    let mut hi = lo;
+    while hi < ahead.len() && ahead[hi].0 <= last {
+        first = first.min(ahead[hi].0);
+        last = last.max(ahead[hi].1);
+        hi += 1;
+    }
+    if lo == hi {
+        ahead.insert(lo, (first, last));
+    } else {
+        ahead[lo] = (first, last);
+        if hi > lo + 1 {
+            ahead.drain(lo + 1..hi);
+        }
+    }
+}
+
 /// Whether the normalized (sorted, disjoint) page runs in `ahead` cover
 /// `[first, last)`.
 #[inline]
 fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
     let i = ahead.partition_point(|&(a, _)| a <= first);
     i > 0 && first <= last && last <= ahead[i - 1].1
+}
+
+/// Asks about any non-view byte ranges in `ranges` not yet covered by `ahead`
+/// (already normalized), merging each successful ask into `ahead` immediately
+/// so later ranges covered by the union of earlier asks in the same batch do
+/// not trigger redundant kernel calls. Returns the raw `(first, last)` page
+/// pairs passed to `ask` for `calls::covering` diagnostics.
+fn ask_once_uncovered(
+    ahead: &mut Vec<(usize, usize)>,
+    ranges: &[(usize, usize)],
+    mut is_known_view: impl FnMut(usize) -> bool,
+    mut ask: impl FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut added = Vec::new();
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if ahead_covers(ahead, first, last) {
+            continue;
+        }
+        if is_known_view(first) {
+            continue;
+        }
+        if ask(first, last) {
+            added.push((first, last));
+            insert_ahead_run(ahead, first, last);
+        }
+    }
+    added
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -231,33 +287,27 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (one run: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    let mut added = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if ahead_covers(&j.ahead, first, last)
-            || added.iter().any(|&(a, b)| a <= first && last <= b)
-        {
-            continue;
-        }
-        if known_view(&guards(), first) {
-            crate::vmcalls::spared();
-            continue;
-        }
-        if ask_kernel(j, first, last) {
-            added.push((first, last));
-        }
-    }
+    let mut ahead = std::mem::take(&mut j.ahead);
+    let added = ask_once_uncovered(
+        &mut ahead,
+        ranges,
+        |first| {
+            if known_view(&guards(), first) {
+                crate::vmcalls::spared();
+                true
+            } else {
+                false
+            }
+        },
+        |first, last| ask_kernel(j, first, last),
+    );
+    j.ahead = ahead;
     #[cfg(feature = "diagnostics")]
     if !added.is_empty() {
         calls::covering(&added, ranges);
     }
-    if !added.is_empty() {
-        j.ahead.extend(added);
-        normalize_ahead(&mut j.ahead);
-    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = added;
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
 }
@@ -2062,10 +2112,48 @@ mod tests {
         assert!(!ahead_covers(&ahead, 14, 16));
         assert!(!ahead_covers(&ahead, 15, 20));
         assert!(!ahead_covers(&ahead, 54, 56));
-        // Inverted range is never covered.
+        // Explicit boundary cases: empty, reversed, spanning two adjacent runs,
+        // touching an endpoint without containment, and arithmetic near usize::MAX.
+        assert!(ahead_covers(&ahead, 5, 5));
+        assert!(ahead_covers(&ahead, 15, 15));
+        assert!(!ahead_covers(&ahead, 16, 16));
+        assert!(!ahead_covers(&ahead, 0, 0));
         assert!(!ahead_covers(&ahead, 12, 8));
+        assert!(!ahead_covers(&ahead, 20, 19));
+        // Touching endpoints without being contained:
+        assert!(!ahead_covers(&ahead, 4, 5));
+        assert!(!ahead_covers(&ahead, 15, 16));
+        assert!(!ahead_covers(&ahead, 4, 6));
+        assert!(!ahead_covers(&ahead, 14, 16));
+        assert!(!ahead_covers(&ahead, 19, 21));
+        assert!(!ahead_covers(&ahead, 39, 41));
+        // Spanning two adjacent runs merged by normalize_ahead ((5, 10) + (10, 15) -> (5, 15)):
+        assert!(ahead_covers(&ahead, 8, 12));
+        assert!(ahead_covers(&ahead, 5, 15));
+        // Spanning across a 1-page gap between disjoint runs ((15, 20) gap):
+        assert!(!ahead_covers(&ahead, 14, 21));
 
-        // Randomized equivalence against exact page-union coverage.
+        // Arithmetic near usize::MAX:
+        let max = usize::MAX;
+        let mut hi = vec![(max - 20, max - 10), (max - 10, max), (max - 15, max - 5)];
+        normalize_ahead(&mut hi);
+        assert_eq!(hi, vec![(max - 20, max)]);
+        assert!(ahead_covers(&hi, max - 20, max));
+        assert!(ahead_covers(&hi, max - 1, max));
+        assert!(ahead_covers(&hi, max, max));
+        assert!(!ahead_covers(&hi, max - 21, max));
+        assert!(!ahead_covers(&hi, max, max - 1));
+        let mut hi_set: BTreeSet<usize> = (max - 4..max).collect();
+        assert_eq!(first_missing(&hi_set, max - 4, max), max);
+        assert_eq!(missing_runs(&hi_set, max - 4, max), Vec::new());
+        hi_set.remove(&(max - 2));
+        assert_eq!(first_missing(&hi_set, max - 4, max), max - 2);
+        assert_eq!(missing_runs(&hi_set, max - 4, max), vec![(max - 2, max - 1)]);
+        assert_eq!(first_missing(&hi_set, max, max), max);
+        assert_eq!(missing_runs(&hi_set, max, max), Vec::new());
+
+        // Randomized equivalence: normalize_ahead, incremental insert_ahead_run,
+        // and ahead_covers vs exact page-union coverage.
         let mut seed = 0x5EED_CAFE_1234_5678u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -2076,19 +2164,21 @@ mod tests {
         for _ in 0..500 {
             let mut covered = [false; 128];
             let mut raw = Vec::new();
+            let mut incremental = Vec::new();
             let count = (next() % 16) as usize;
             for _ in 0..count {
                 let a = (next() % 120) as usize;
                 let len = 1 + (next() % 16) as usize;
                 let b = (a + len).min(128);
                 raw.push((a, b));
+                insert_ahead_run(&mut incremental, a, b);
                 for slot in &mut covered[a..b] {
                     *slot = true;
                 }
             }
             let mut norm = raw;
             normalize_ahead(&mut norm);
-            // Verify strict sorted + disjoint + non-adjacent invariant.
+            assert_eq!(incremental, norm);
             for w in norm.windows(2) {
                 assert!(w[0].0 < w[0].1);
                 assert!(w[0].1 < w[1].0);
@@ -2100,6 +2190,98 @@ mod tests {
                 assert_eq!(ahead_covers(&norm, a, b), expected, "norm={norm:?} query=({a},{b})");
             }
         }
+    }
+
+    #[test]
+    fn ask_once_uncovered_normalizes_incrementally_and_counts_kernel_asks() {
+        let p = |page: usize| page * PAGE;
+
+        // 1. Adjacent asks merge immediately so a later query spanning their union issues 0 extra asks.
+        let mut ahead = Vec::new();
+        let mut asks = 0usize;
+        let added = ask_once_uncovered(
+            &mut ahead,
+            &[(p(10), p(20)), (p(20), p(30)), (p(15), p(25))],
+            |_| false,
+            |_, _| {
+                asks += 1;
+                true
+            },
+        );
+        assert_eq!(ahead, vec![(10, 30)]);
+        assert_eq!(asks, 2);
+        assert_eq!(added, vec![(10, 20), (20, 30)]);
+
+        // 2. Partially overlapping asks merge immediately so a third range covered by their union issues 0 asks.
+        let mut ahead = Vec::new();
+        let mut asks = 0usize;
+        let added = ask_once_uncovered(
+            &mut ahead,
+            &[(p(10), p(22)), (p(18), p(30)), (p(12), p(28))],
+            |_| false,
+            |_, _| {
+                asks += 1;
+                true
+            },
+        );
+        assert_eq!(ahead, vec![(10, 30)]);
+        assert_eq!(asks, 2);
+        assert_eq!(added, vec![(10, 22), (18, 30)]);
+
+        // 3. Nested, disjoint, empty, reversed, out-of-order, pre-existing ahead, and known-view ranges.
+        let mut ahead = vec![(100, 110)];
+        let mut asks = 0usize;
+        let mut views = 0usize;
+        let added = ask_once_uncovered(
+            &mut ahead,
+            &[
+                (p(50), p(50)),       // empty -> ignored
+                (p(60), p(55)),       // reversed -> ignored
+                (p(102), p(108)),     // nested inside pre-existing ahead -> 0 asks
+                (p(40), p(50)),       // out-of-order disjoint -> ask #1
+                (p(42), p(48)),       // nested inside newly added (40, 50) -> 0 asks
+                (p(10), p(20)),       // out-of-order before (40, 50) -> ask #2
+                (p(70), p(75)),       // known view -> skipped without ask
+                (p(110), p(120)),     // adjacent to pre-existing (100, 110) -> ask #3, merges to (100, 120)
+                (p(105), p(115)),     // spans pre-existing + newly added -> covered, 0 asks
+                (p(200), p(210)),     // failed kernel ask -> not added
+            ],
+            |first| {
+                if first == 70 {
+                    views += 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |first, _last| {
+                asks += 1;
+                first != 200
+            },
+        );
+        assert_eq!(ahead, vec![(10, 20), (40, 50), (100, 120)]);
+        assert_eq!(views, 1);
+        assert_eq!(asks, 4); // (40,50), (10,20), (110,120), failed (200,210)
+        assert_eq!(added, vec![(40, 50), (10, 20), (110, 120)]);
+
+        // 4. Address arithmetic near usize::MAX (div_ceil(PAGE) must not overflow).
+        let mut ahead = Vec::new();
+        let mut asks = 0usize;
+        let top_start = usize::MAX - 2 * PAGE + 1;
+        let added = ask_once_uncovered(
+            &mut ahead,
+            &[(top_start, usize::MAX)],
+            |_| false,
+            |_, _| {
+                asks += 1;
+                true
+            },
+        );
+        assert_eq!(asks, 1);
+        let expected_pair = (top_start / PAGE, usize::MAX.div_ceil(PAGE));
+        assert_eq!(ahead, vec![expected_pair]);
+        assert_eq!(added, vec![expected_pair]);
+        assert!(ahead_covers(&ahead, expected_pair.0, expected_pair.1));
     }
 
     #[test]
