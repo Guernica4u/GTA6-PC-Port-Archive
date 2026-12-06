@@ -1830,6 +1830,42 @@ mod tests {
         ApuFree(output);
     }
 
+    /// PR #763's buffers survive a re-enable while #515's decoder lock
+    /// and context snapshot still protect the reset and initial skip.
+    #[test]
+    fn xma_reenable_reuses_buffers_and_clears_old_samples() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = [0u32; 16];
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let context = state.context(0).unwrap();
+        context.set_field(1, 24, 3, 3);
+        state.enable(0);
+        let (pcm_ptr, scratch_ptr, packet_ptr) = {
+            let mut voice = lock(&state.slots[0].voice);
+            let voice = voice.as_mut().unwrap();
+            voice.pcm.push_back(123);
+            voice.scratch.push(456);
+            voice.frame_buf.push(7);
+            voice.ended = true;
+            (voice.pcm.as_slices().0.as_ptr(), voice.scratch.as_ptr(), voice.frame_buf.as_ptr())
+        };
+        state.enable(0);
+        {
+            let voice = lock(&state.slots[0].voice);
+            let voice = voice.as_ref().unwrap();
+            assert!(voice.pcm.is_empty());
+            assert!(voice.scratch.is_empty());
+            assert!(voice.frame_buf.is_empty());
+            assert_eq!(voice.pcm.as_slices().0.as_ptr(), pcm_ptr);
+            assert_eq!(voice.scratch.as_ptr(), scratch_ptr);
+            assert_eq!(voice.frame_buf.as_ptr(), packet_ptr);
+            assert_eq!(voice.skip, 3 * xma::SUBFRAME_SAMPLES);
+            assert!(!voice.ended);
+        }
+        state.disable(0);
+        assert!(lock(&state.slots[0].voice).is_none());
+    }
+
     #[test]
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
