@@ -68,23 +68,52 @@ static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 
 /// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
 pub fn key(held: bool) {
-    if HELD.swap(held, Ordering::AcqRel) != held && held {
-        toggle();
-    }
+    seen(held, "input");
 }
 
-/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
-/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
-/// press is held for longer than that, and the queries are system calls: not made at each present.)
-fn poll_key() {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// The least time between two presses: the title's input and [`poll_key`] read the key apart, and
+/// one press seen by one as held and by the other as let go between must not count twice.
+const PRESS_APART_MS: u64 = 250;
+
+/// [`key`], saying who saw it.
+fn seen(held: bool, by: &str) {
+    if HELD.swap(held, Ordering::AcqRel) == held || !held {
+        return;
+    }
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now = since_start_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if last != 0 && now - last < POLL_EVERY_MS {
+    if last != 0 && now.saturating_sub(last) < PRESS_APART_MS {
+        tracing::debug!("panel: F9 seen again by the {by} {} ms after the last press; not counted", now - last);
         return;
     }
     LAST.store(now, Ordering::Relaxed);
+    toggle();
+    tracing::debug!("panel: F9 (seen by the {by}) -> {:?}", size());
+}
+
+/// Milliseconds since the first call (never 0).
+fn since_start_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Starts, once, a small thread reading F9 every [`POLL_EVERY_MS`] while the game's window has the
+/// focus: the title does not poll its input at every moment (at the start, while it loads its
+/// pipelines), and its presents may then be far apart too, so a press read only there was lost.
+/// (A press is held for longer than that; the queries are two system calls.)
+fn poll_key() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-panel-key".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_EVERY_MS));
+            read_key();
+        });
+    });
+}
+
+/// F9 read once, if the game's window has the focus.
+fn read_key() {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut pid = 0u32;
@@ -95,7 +124,7 @@ fn poll_key() {
     };
     if ours {
         // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        seen(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0, "poll");
     }
 }
 
