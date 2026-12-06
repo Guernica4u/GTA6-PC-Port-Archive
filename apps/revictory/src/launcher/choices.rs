@@ -89,22 +89,16 @@ pub(super) const CAPS: [(&str, &str); 4] = [
     ("0.000", "Uncapped"),
 ];
 /// Output resolution presets offered in the Graphics tab (`key`, `label`).
-/// Empty key (`""`) leaves the title at stock 4K (`3840x2160`) without patching
-/// `VICTORY_OUTPUT`; `"native"` resolves the primary monitor's exact size.
-pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 13] = [
+/// Empty key (`""`) leaves larp's own size (its `settings.ini`, else 4K);
+/// `"native"` is the primary monitor's size where it is one of the title's
+/// own. Only the title's own sizes: those `LARP_RESOLUTION` takes.
+pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 6] = [
     ("", "3840\u{00d7}2160 (4K \u{00b7} Default)"),
     ("native", "Native (Monitor)"),
     ("1280x720", "1280\u{00d7}720 (720p \u{00b7} 16:9)"),
+    ("1664x936", "1664\u{00d7}936 (16:9)"),
     ("1920x1080", "1920\u{00d7}1080 (1080p \u{00b7} 16:9)"),
     ("2560x1440", "2560\u{00d7}1440 (1440p \u{00b7} 16:9)"),
-    ("1920x1200", "1920\u{00d7}1200 (16:10)"),
-    ("2560x1600", "2560\u{00d7}1600 (16:10)"),
-    ("2560x1080", "2560\u{00d7}1080 (21:9 Ultrawide)"),
-    ("3440x1440", "3440\u{00d7}1440 (21:9 Ultrawide)"),
-    ("3840x1600", "3840\u{00d7}1600 (21:9 Ultrawide)"),
-    ("3840x1080", "3840\u{00d7}1080 (32:9 Super UW)"),
-    ("5120x1440", "5120\u{00d7}1440 (32:9 Super UW)"),
-    ("5120x2160", "5120\u{00d7}2160 (21:9 5K2K)"),
 ];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.

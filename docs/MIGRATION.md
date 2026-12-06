@@ -32,9 +32,10 @@ Status: `[ ]` to do, `[~]` in progress, `[x]` done, `[=]` larp already has it (c
       saves carry over; `LARP_FSR_PATH`/`LARP_DLSS_PATH` = `fsr\`/`dlss\` beside it; trainer and
       DualSense triggers on). Save profiles work through `LARP_SAVES_DIR` (a one-line addition to
       larp-hle `runtime.rs`). Agility check: SDK 1.620.2 beside `larp.exe`, needed on every Windows.
-      Still to do: the controls with nothing on larp (below) are shown but drive nothing; the
-      Translate/Warm buttons do nothing (larp needs neither); custom and ultrawide output sizes are not
-      passed on (`LARP_RESOLUTION` takes the title's five sizes only); "Uncapped" leaves larp's own cap.
+      Controls with nothing on larp are hidden: ultrawide, ray tracing (both), PC High quality, the
+      Engine tab's presets, threads, in-place memory and renderer flags, run logs, auto-warm and the
+      Translate/Warm buttons; DLSS-or-FSR choices show on NVIDIA cards only. The resolution list has
+      the title's own sizes only (what `LARP_RESOLUTION` takes). "Uncapped" leaves larp's own cap.
 - [ ] **Warm** (pipeline warming, `warm.rs`) and **Shaders** (translate everything up front): check what
       larp's pipeline library and `translate` already cover; port only the gap.
 - [ ] **`rpf-scan`**, **`fsr-4k`** helpers, if larp lacks equivalents.

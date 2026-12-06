@@ -499,21 +499,21 @@ const WIDGETS: [Widget; 56] = [
         What::Cap,
         Kind::Dropdown,
         "Frame cap",
-        222,
+        164,
         "The game's frame rate limit. Synced live with the in-game F1 overlay.",
     ),
     disp_row(
         What::Borderless,
         Kind::Switch,
         "Borderless fullscreen",
-        280,
+        222,
         "Fills the monitor without a window frame.",
     ),
     disp_row(
         What::Console,
         Kind::Dropdown,
         "Console target",
-        338,
+        280,
         "The console the game believes it runs on (picks internal resolution and memory profile).",
     ),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
@@ -528,14 +528,14 @@ const WIDGETS: [Widget; 56] = [
         What::FsrVersion,
         Kind::Dropdown,
         "Upscaler engine",
-        158,
+        212,
         "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1).",
     ),
     upsc_row(
         What::Framegen,
         Kind::Switch,
         "Frame generation",
-        212,
+        158,
         "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler.",
     ),
     upsc_row(
@@ -585,7 +585,7 @@ const WIDGETS: [Widget; 56] = [
         What::Defaults,
         Scope::Settings(SettingsSub::Engine),
         "DEFAULTS",
-        [542, 112, 134, 34],
+        [260, 112, 134, 34],
         "Restores all settings recommended for your detected GPU while keeping your game path and save profile.",
     ),
     eng_left(
@@ -672,7 +672,7 @@ const WIDGETS: [Widget; 56] = [
         Scope::Settings(SettingsSub::Game),
         "BROWSE",
         [1004, 116, 112, 38],
-        "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder.",
+        "Locate game_scarlett_master.exe. Detected automatically when the launcher is placed in the game's folder.",
     ),
     Widget {
         what: What::SkipIntro,
@@ -695,7 +695,7 @@ const WIDGETS: [Widget; 56] = [
         scope: Scope::Settings(SettingsSub::Game),
         kind: Kind::Dropdown,
         label: "Button prompts",
-        help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS).",
+        help: "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (LARP_PROMPTS).",
         at: [260, 218, 856, 46],
     },
     button(
@@ -723,7 +723,7 @@ const WIDGETS: [Widget; 56] = [
         What::ClearCaches,
         Scope::Settings(SettingsSub::Game),
         "CLEAR CACHES",
-        [260, 500, 274, 40],
+        [260, 452, 274, 40],
         "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them.",
     ),
     // --- Profiles tab ---
@@ -893,7 +893,42 @@ fn is_advanced_flag(what: What) -> bool {
     matches!(what, What::Fast | What::Stream | What::Soft | What::GpuOpt)
 }
 
+/// Whether larp has something for `what` to drive. The rest of ReVictory's controls
+/// (its renderer, memory and quality switches, ray-tracing switches, shader
+/// translation and warming) are not shown: larp has its own renderer and builds
+/// its pipelines as the game runs.
+fn on_larp(what: What) -> bool {
+    !matches!(
+        what,
+        What::Ultrawide
+            | What::RayTracing
+            | What::PcQuality
+            | What::HwRt
+            | What::PresetFast
+            | What::Safe
+            | What::Threads
+            | What::Inplace
+            | What::AdvancedToggle
+            | What::Fast
+            | What::Stream
+            | What::Soft
+            | What::GpuOpt
+            | What::Log
+            | What::Prepare
+            | What::Shaders
+            | What::Warm
+            | What::WarmAll
+    )
+}
+
 fn widget_visible(w: &Widget, s: &State) -> bool {
+    // (DLSS or FSR, and whose frame generation: a choice on NVIDIA cards only;
+    // elsewhere larp runs FSR, 4 where the card has it.)
+    if !on_larp(w.what)
+        || (matches!(w.what, What::FsrVersion | What::FramegenVersion) && !s.choices.nvidia)
+    {
+        return false;
+    }
     if w.what == What::GpuSelect && s.gpu.is_none() {
         return false;
     }
@@ -1265,19 +1300,8 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
             ),
             (false, false) => ("Up to date".into(), GOOD),
         },
-        CacheHealth::Warm(c) => {
-            if c.used_total > 0 {
-                (
-                    format!("Warm \u{00b7} {} pipelines", fmt_num(c.used_total)),
-                    GOOD,
-                )
-            } else {
-                (
-                    format!("Shaders ready ({})", fmt_num(c.shaders_count)),
-                    GOOD,
-                )
-            }
-        }
+        // larp builds its pipelines as the game runs: nothing to prepare.
+        CacheHealth::Warm(_) => ("Ready to play".into(), GOOD),
     }
 }
 
@@ -2170,7 +2194,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking)
             || s.pagefile.needs_attention();
         c.text(
-            "SHADER & CACHE",
+            "STATUS",
             [w.at[0] + 22, w.at[1] + 14, 150, 16],
             10,
             700,
@@ -2222,20 +2246,10 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             LINE,
         );
 
-        let mode_lbl = if s.choices.safe() {
-            "Safe Mode"
-        } else {
-            "Fast Renderer"
-        };
         let sub_line = format!(
-            "{mode_lbl}{}{}",
+            "larp{}",
             if s.choices.skip_intro {
                 " \u{00b7} Skip Intro"
-            } else {
-                ""
-            },
-            if s.choices.prepare {
-                " \u{00b7} Auto-Warm"
             } else {
                 ""
             }
@@ -5260,17 +5274,17 @@ mod tests {
                 assert_eq!(values(what, &c).1, at, "{what:?}");
             }
         }
-        // Reset console back to Series X before testing 3440x1440 ultrawide
-        // (the loop above ends on Series S, which caps output at 1920x1080).
+        // Reset console back to Series X before picking a size (the loop above
+        // ends on Series S, which caps output at 1920x1080).
         choose(What::Console, 0, &mut c);
-        let uw_idx = OUTPUT_RESOLUTIONS
+        let qhd = OUTPUT_RESOLUTIONS
             .iter()
-            .position(|(k, _)| *k == "3440x1440")
+            .position(|(k, _)| *k == "2560x1440")
             .unwrap();
-        choose(What::Resolution, uw_idx, &mut c);
-        assert!(c.ultrawide);
+        choose(What::Resolution, qhd, &mut c);
+        assert_eq!(c.output, "2560x1440");
         choose(What::Resolution, 0, &mut c);
-        assert!(!c.ultrawide);
+        assert!(c.output.is_empty());
         c.output = "3000x2000".into();
         assert_eq!(
             values(What::Resolution, &c).0.last().unwrap(),
