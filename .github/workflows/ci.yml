@@ -43,7 +43,7 @@ jobs:
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|dxil|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
           if [ -n "$BAD" ]; then
             echo "::error::Binary or archive files must not be committed to the repository:"
             echo "$BAD"
