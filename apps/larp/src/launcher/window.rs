@@ -719,9 +719,9 @@ const WIDGETS: [Widget; 57] = [
     button(
         What::Warm,
         Scope::Settings(SettingsSub::Game),
-        "WARM USED",
+        "BUILD PIPELINES",
         [551, 452, 274, 40],
-        "Compiles pipelines you have met so far so gameplay does not stutter next time.",
+        "Starts the game to build every pipeline earlier runs met, then closes it: after a driver or program update, so the next start is quick. Takes minutes the first time.",
     ),
     button(
         What::WarmAll,
@@ -809,9 +809,7 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
-        Assets {
-            background,
-        }
+        Assets { background }
     })
 }
 
@@ -920,7 +918,6 @@ fn on_larp(what: What) -> bool {
             | What::Log
             | What::Prepare
             | What::Shaders
-            | What::Warm
             | What::WarmAll
     )
 }

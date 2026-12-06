@@ -160,7 +160,11 @@ impl Pending {
         });
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
+        let began = Instant::now();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        if passed {
+            super::host::WARM_TIMES[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -972,6 +976,8 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // The world's batch is made: listed for the next start now.
+    super::blobs::save_now();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1018,11 +1024,14 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    // The menu's batch is made: listed for the next start now.
+                    super::blobs::save_now();
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        worker_time = %super::host::warm_times(),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {

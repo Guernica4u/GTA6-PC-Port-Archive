@@ -604,8 +604,12 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        {
+            let began = std::time::Instant::now();
+            for &(s, _, quad) in &stages {
+                translation(s, quad)?;
+            }
+            WARM_TIMES[0].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         let host = host()?;
 
@@ -742,7 +746,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let root_began = std::time::Instant::now();
+        let root_made = root_signature(&host.device, &params, &samplers, compute.is_some());
+        WARM_TIMES[1].fetch_add(root_began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let (root, root_blob) = match root_made {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1233,14 +1240,40 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+/// The bytes of shader code (none for an absent stage), where they are
+/// (ReVictory: hashed for a blob's name without a copy).
+fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
     if code.pShaderBytecode.is_null() {
-        return Vec::new();
+        return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    // SAFETY: a translation's own bytes, alive while its shader is (longer
+    // than the description that points at them).
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
+
+/// Microseconds spent, over all workers, in what a host pipeline takes
+/// before its blob is looked for (ReVictory): [0] the translations (read
+/// from the shader cache on a shader's first use), [1] the root signature,
+/// [2] the whole of `HostPipeline::new` for the pipelines whose blob was on
+/// disk ([`warm_times`]).
+pub(crate) static WARM_TIMES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`WARM_TIMES`] as a line for the log, in seconds of worker time.
+pub(crate) fn warm_times() -> String {
+    let s = |i: usize| WARM_TIMES[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+    let roots = ROOTS.get().map_or(0, |r| r.0.lock().unwrap_or_else(|e| e.into_inner()).len());
+    format!("translations {:.1} s, root signatures {:.1} s ({roots} distinct), all of passed-over pipelines {:.1} s", s(0), s(1), s(2))
+}
+
+/// The root signatures made, by their serialized bytes (ReVictory): the
+/// title's 80,000 pipelines have a few hundred, each made once.
+struct Roots(std::sync::Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>);
+// SAFETY: D3D12 objects are free-threaded; the map is behind its lock.
+unsafe impl Send for Roots {}
+// SAFETY: as above.
+unsafe impl Sync for Roots {}
+static ROOTS: std::sync::OnceLock<Roots> = std::sync::OnceLock::new();
 
 fn root_signature(
     device: &ID3D12Device,
@@ -1285,6 +1318,12 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let roots = ROOTS.get_or_init(|| Roots(std::sync::Mutex::new(std::collections::HashMap::new())));
+        if let Some(root) = roots.0.lock().unwrap_or_else(|e| e.into_inner()).get(bytes) {
+            return Ok((root.clone(), bytes.to_vec()));
+        }
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        roots.0.lock().unwrap_or_else(|e| e.into_inner()).insert(bytes.to_vec(), root.clone());
+        Ok((root, bytes.to_vec()))
     }
 }

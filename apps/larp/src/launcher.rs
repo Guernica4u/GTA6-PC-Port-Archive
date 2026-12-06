@@ -145,7 +145,7 @@ impl Job {
     fn name(self) -> &'static str {
         match self {
             Job::Shaders => "Translating shaders",
-            Job::Warm => "Warming the pipelines you have used",
+            Job::Warm => "Building pipelines",
             Job::WarmAll => "Warming every known pipeline",
             Job::Play => "The game",
         }
@@ -154,7 +154,7 @@ impl Job {
     fn arguments(self) -> &'static [&'static str] {
         match self {
             Job::Shaders => &["shaders"],
-            Job::Warm => &["warm", "--used"],
+            Job::Warm => &["run"],
             Job::WarmAll => &["warm"],
             Job::Play => &["run"],
         }
@@ -239,6 +239,10 @@ fn job_env(
     }
     for (k, v) in c.settings(false) {
         put(&k, v);
+    }
+    // "Build pipelines": larp's preload run (`one`).
+    if job == Job::Warm {
+        put("LARP_PRELOAD", "1".to_owned());
     }
     // A save profile's own folder.
     if job == Job::Play
@@ -524,9 +528,30 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             }
             next = Some(kept());
         }
+    } else if job == Job::Warm {
+        // larp's preload (`LARP_PRELOAD=1`): the game starts, every pipeline
+        // the list of earlier runs names is made (and kept on disk), and it
+        // leaves before any input; the next start then finds them all.
+        let _ = (step, steps);
+        window::hide(window);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let env = job_env(job, c, dir, &home, &here, stamp)?;
+        let mut cmd = play_command(c, game, &env, &here)?;
+        keep_previous(&log_path);
+        let out = std::fs::File::create(&log_path)?;
+        cmd.stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("{} could not be started", job.name()))?;
+        Ok(child.wait()?.code().unwrap_or(-1) as u32)
     } else {
-        // larp makes its pipelines from its own library as the game runs:
-        // there is nothing to translate or warm beforehand.
+        // larp translates shaders as it goes: there is nothing else to do
+        // beforehand.
         let _ = (step, steps, window);
         Ok(0)
     }

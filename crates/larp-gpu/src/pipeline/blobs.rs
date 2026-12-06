@@ -679,6 +679,13 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Has the writer append to the list now (ReVictory): when a batch of the
+/// title's creations is made (`super::make`), so that a run cut short
+/// after it (a crash) does not leave the next start without it.
+pub(crate) fn save_now() {
+    send(Job::Created);
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
