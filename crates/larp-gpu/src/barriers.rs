@@ -92,10 +92,11 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -105,8 +106,9 @@ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
-// D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
-// to the display.
+// D3D12_BARRIER_LAYOUT values; 31 is PRESENT (a back buffer handed to the
+// display), 24..=29 are compute-queue layouts, 30 is video common, and 32
+// is Xbox DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
@@ -121,17 +123,60 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_COMPUTE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
+const LAYOUT_VIDEO_COMMON: u32 = 30;
 const LAYOUT_DISPLAYED: u32 = 31;
+const LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE: u32 = 32;
 
-/// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
-/// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
-/// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
-/// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
-/// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
-/// 0x144E3A820); NO_ACCESS only alone.
-const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
+/// The non-video, non-split `D3D12_BARRIER_SYNC` bits accepted in global and
+/// buffer barriers (ALL, DRAW, INDEX_INPUT, VERTEX/PIXEL/DEPTH_STENCIL,
+/// RENDER_TARGET, COMPUTE_SHADING, RAYTRACING, COPY, RESOLVE, EXECUTE_INDIRECT,
+/// ALL_SHADING, NON_PIXEL_SHADING, EMIT_RTAS_POSTBUILD_INFO, CLEAR_UAV,
+/// BUILD_RTAS, COPY_RTAS); SYNC_SPLIT and VIDEO_* stay excluded so invalid
+/// global barrier flags safely fall back to `FULL`.
+const SYNC_IMAGE: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x10
+    | 0x20
+    | 0x40
+    | 0x80
+    | 0x100
+    | 0x200
+    | 0x400
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x4000
+    | 0x8000
+    | 0x80_0000
+    | 0x100_0000;
+/// The non-video `D3D12_BARRIER_ACCESS` bits accepted alongside
+/// `ACCESS_NO_ACCESS` (VERTEX_BUFFER..SHADING_RATE_SOURCE, including
+/// STREAM_OUTPUT, RTAS_READ and RTAS_WRITE).
+const ACCESS_IMAGE: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x10
+    | 0x20
+    | 0x40
+    | 0x80
+    | 0x100
+    | 0x200
+    | 0x400
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x4000
+    | 0x8000
+    | 0x1_0000;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -147,6 +192,7 @@ const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x
 const MOST_GROUPS: u32 = 256;
 const MOST_RECORDS: u32 = 1024;
 
+const GROUP_GLOBAL: u32 = 0;
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
 
@@ -210,32 +256,55 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
-/// queue's of these): a list whose entry takes a texture to one names it
-/// as written for the order between the host queues
+/// and compute queue variants of these): a list whose entry takes a texture
+/// to one names it as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
-/// asks unordered access for.
+/// asks unordered access for. Every host command list runs on a direct queue,
+/// so compute-queue, video-common, and Xbox-extended layouts are normalized to
+/// direct-queue-valid host layouts here.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // (ALL names every stage: no other bit goes with it. SPLIT and NONE do
+    // not combine with COPY.)
+    let with_copy = |sync: u32| {
+        if sync & (SYNC_ALL | SYNC_SPLIT) != 0 || sync == SYNC_NONE {
+            sync
+        } else {
+            sync | SYNC_COPY
+        }
+    };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_COMPUTE_COMMON | LAYOUT_VIDEO_COMMON => (LAYOUT_COMMON, access, sync),
+        LAYOUT_COMPUTE_COPY_SOURCE => (LAYOUT_COPY_SOURCE, access, sync),
+        LAYOUT_COMPUTE_COPY_DEST => (LAYOUT_COPY_DEST, access, sync),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, access, sync),
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_COMPUTE_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE => {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE
+                | LAYOUT_COMPUTE_SHADER_RESOURCE
+                | LAYOUT_COMPUTE_GENERIC_READ => LAYOUT_GENERIC_READ,
+                LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE => LAYOUT_DIRECT_GENERIC_READ,
+                _ => layout,
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -637,6 +706,19 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 continue;
             }
             match group.kind {
+                GROUP_GLOBAL => {
+                    // SAFETY: the group holds `count` global barriers.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(group.records.cast::<Global>(), group.count as usize)
+                    };
+                    for &g in records {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            *pairs.entry(g).or_insert(0) += 1;
+                        }
+                        read.take(g);
+                    }
+                }
                 GROUP_BUFFER => {
                     // SAFETY: the group holds `count` buffer barriers.
                     let records = unsafe {
@@ -767,9 +849,13 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+            {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+            {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
@@ -826,6 +912,15 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
             match group.kind {
                 _ if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS => {
                     entry(format!("group of type {} with {} records: not read", group.kind, group.count))
+                }
+                GROUP_GLOBAL => {
+                    // SAFETY: as in `read`.
+                    let records = unsafe {
+                        std::slice::from_raw_parts(group.records.cast::<Global>(), group.count as usize)
+                    };
+                    for g in records {
+                        entry(format!("global {}", g.text()));
+                    }
                 }
                 GROUP_BUFFER => {
                     // SAFETY: as in `read`.
@@ -1189,13 +1284,17 @@ fn layout_holds(layout: u32) -> u32 {
         // host ([`side`]).
         31 => SHADER | 0x400 | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
-        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
+        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST, and Xbox's direct+compute
+        // generic-read layout (32).
         18 => SHADER | 0x400 | 0x800 | 0x8,
-        19 => SHADER | 0x800 | 0x20 | 0x2000,
-        20 => 0x8,
+        19 | 32 => SHADER | 0x800 | 0x20 | 0x2000,
+        20 | 26 => 0x8,
         21 => SHADER,
-        22 => 0x800,
-        23 => 0x400,
+        22 | 28 => 0x800,
+        23 | 29 => 0x400,
+        // Compute-queue COMMON/GENERIC_READ/SHADER_RESOURCE and video COMMON.
+        24 | 30 => SHADER | 0x400 | 0x800,
+        25 | 27 => SHADER | 0x800,
         _ => 0,
     }
 }
@@ -1602,5 +1701,102 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_present_state_maps_to_common_layout() {
+        // Xbox D3D12_RESOURCE_STATE_PRESENT (0x10_0000) must normalize to
+        // LAYOUT_COMMON (0), not LAYOUT_GENERIC_READ (1).
+        assert_eq!(state_layout(0x10_0000), LAYOUT_COMMON);
+        assert_eq!(state_layout(0), LAYOUT_COMMON);
+        assert_eq!(state_layout(0x4), LAYOUT_RENDER_TARGET);
+        assert_eq!(state_layout(0x100_0000), LAYOUT_SHADING_RATE_SOURCE);
+    }
+
+    #[test]
+    fn global_barrier_group_and_extended_sync_access_bits_are_preserved() {
+        let records = [
+            Global {
+                sync: [0x2 | 0x100 | 0x2000 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000, 0x2],
+                access: [0x100 | 0x4000 | 0x8000, 0x80],
+            },
+            // SYNC_NONE drops the entry rather than emitting a barrier.
+            Global {
+                sync: [SYNC_NONE, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
+            // SYNC_SPLIT on a global/buffer barrier falls back to FULL.
+            Global {
+                sync: [SYNC_SPLIT, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
+        ];
+        let groups = [Group {
+            kind: GROUP_GLOBAL,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        }];
+        let mut parsed = Read::default();
+        read(groups.len() as u32, groups.as_ptr().cast(), &mut parsed);
+        assert_eq!(parsed.dropped, [1, 0]);
+        assert_eq!(parsed.kept, [records[0], FULL]);
+        #[cfg(feature = "diagnostics")]
+        {
+            let text = describe(groups.len() as u32, groups.as_ptr().cast(), &parsed, "ok");
+            assert!(text.contains("global "), "{text}");
+            assert!(!text.contains("unknown type 0"), "{text}");
+        }
+    }
+
+    #[test]
+    fn compute_and_xbox_barrier_layouts_normalize_for_direct_host_lists() {
+        assert_eq!(side(LAYOUT_COMPUTE_COMMON, ACCESS_COMMON, SYNC_ALL, false), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+        assert_eq!(side(LAYOUT_VIDEO_COMMON, ACCESS_COMMON, SYNC_ALL, false), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+        assert_eq!(
+            side(LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_COPY_SOURCE, ACCESS_COPY_SOURCE, SYNC_COPY, false),
+            (LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE, SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_COMPUTE_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY, false),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY)
+        );
+        // SYNC_SPLIT keeps its bit clean without adding SYNC_COPY.
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_SPLIT, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_SPLIT)
+        );
+        assert!(written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        #[cfg(feature = "diagnostics")]
+        {
+            assert_eq!(layout_holds(LAYOUT_COMPUTE_UNORDERED_ACCESS), 0x8);
+            assert_eq!(layout_holds(LAYOUT_COMPUTE_COPY_DEST), 0x400);
+            assert_eq!(layout_holds(LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE), layout_holds(LAYOUT_DIRECT_GENERIC_READ));
+        }
     }
 }

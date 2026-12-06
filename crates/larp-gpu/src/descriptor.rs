@@ -76,9 +76,9 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
-    /// Whether this is a sampler heap.
+    /// Whether this is a sampler heap (standard or Xbox unbounded sampler heap).
     pub(crate) fn samplers(&self) -> bool {
-        self.desc.kind == SAMPLERS
+        matches!(self.desc.kind, SAMPLERS | SAMPLERS_UNBOUNDED)
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -88,7 +88,8 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+        if self.desc.flags & SHADER_VISIBLE == 0
+            || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED)
         {
             return None;
         }
@@ -134,6 +135,7 @@ impl Heap {
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
+const SAMPLERS_UNBOUNDED: u32 = 4;
 const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
@@ -329,9 +331,9 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, Xbox unbounded samplers).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -1814,7 +1816,8 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.flags & SHADER_VISIBLE != 0
+        && matches!(desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1927,5 +1930,30 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn unbounded_sampler_heap_uses_sampler_stride_and_is_tracked_as_samplers() {
+        assert_eq!(super::increment_size(std::ptr::null(), super::SAMPLERS_UNBOUNDED), 16);
+        assert_eq!(super::increment_size(std::ptr::null(), 5), 0);
+
+        let desc = super::HeapDesc {
+            kind: super::SAMPLERS_UNBOUNDED,
+            count: 8,
+            flags: super::SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let mut out = std::ptr::null();
+        let hr = super::create_heap(std::ptr::null(), &desc, &super::HEAP_IIDS[0], &mut out);
+        assert_eq!(hr, crate::object::S_OK);
+        assert!(!out.is_null());
+        let h = super::heap(out);
+        assert!(h.samplers());
+        assert_eq!(h.handle(3), Some(h.start + 3 * 16));
+        assert_eq!(h.index(h.start + 3 * 16), Some(3));
+        assert_eq!(h.end(), h.start + 8 * 16);
+        assert!(super::shader_slot(h.start + 3 * 16).is_some_and(|(found, idx)| std::ptr::eq(found, h) && idx == 3));
+        assert_eq!(super::release(out), 0);
+        assert!(super::shader_slot(h.start).is_none());
     }
 }

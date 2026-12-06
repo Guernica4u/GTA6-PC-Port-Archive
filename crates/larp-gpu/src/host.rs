@@ -28,9 +28,10 @@ use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
+/// bit 25 up and Xbox `D3D12_RESOURCE_STATE_PRESENT` at `0x10_0000`, which
+/// maps to PC `D3D12_RESOURCE_STATE_COMMON` `0`), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
+    state & 0x01ef_ffff
 }
 
 /// A console state as a host texture state: PC bits only, and none of the
@@ -15568,3 +15569,19 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod resource_state_tests {
+    use super::{pc_state, texture_state};
+
+    #[test]
+    fn pc_state_strips_xbox_present_and_compression_hints() {
+        // Xbox D3D12_RESOURCE_STATE_PRESENT (0x10_0000) maps to PC COMMON (0).
+        assert_eq!(pc_state(0x10_0000), 0);
+        assert_eq!(texture_state(0x10_0000), 0);
+        // Compression hints (bits 25..30) are stripped; standard PC states remain.
+        assert_eq!(pc_state(0x3600_0000 | 0x4 | 0x80), 0x4 | 0x80);
+        assert_eq!(texture_state(0x10_0000 | 0x1 | 0x80), 0x80);
+        assert_eq!(pc_state(0x140_0000), 0x140_0000);
+    }
+}

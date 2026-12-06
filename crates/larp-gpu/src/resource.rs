@@ -833,18 +833,53 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
 /// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// region (width, height, depth). In C++ (`D3D12_RESOURCE_DESC1`), the
+/// 12-byte region follows `Flags` directly in what `ResourceDesc` leaves as
+/// 4 bytes of tail padding, making the struct 64 bytes rather than 72.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(
+    size_of::<ResourceDesc1>()
+        == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1>()
+);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+
+impl ResourceDesc1 {
+    fn as_desc(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -870,7 +905,7 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let total = place(descs.iter().map(ResourceDesc1::as_desc), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -883,8 +918,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -892,7 +927,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -3571,5 +3606,83 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+}
+
+#[cfg(test)]
+mod resource_desc1_tests {
+    use std::mem::{offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+
+    use super::*;
+
+    #[test]
+    fn resource_desc1_matches_d3d12_abi_layout_and_allocation_info2_stride() {
+        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
+        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
+        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
+
+        let descs = [
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: Default::default(),
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 1,
+                    Height: 2,
+                    Depth: 3,
+                },
+            },
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: 128 * 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: Default::default(),
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+            },
+        ];
+
+        let mut total = AllocationInfo { size: 0, alignment: 0 };
+        let mut each = [
+            AllocationInfo1 { offset: 0, alignment: 0, size: 0 },
+            AllocationInfo1 { offset: 0, alignment: 0, size: 0 },
+        ];
+        allocation_info2(
+            &mut total,
+            std::ptr::null(),
+            0,
+            descs.len() as u32,
+            descs.as_ptr().cast::<ResourceDesc1>(),
+            each.as_mut_ptr(),
+        );
+        assert_eq!(each[0].offset, 0);
+        assert_eq!(each[0].size, KIB_64);
+        assert_eq!(each[1].offset, KIB_64);
+        assert_eq!(each[1].size, 128 * 1024);
+        assert_eq!(total.size, 192 * 1024);
+        assert_eq!(total.alignment, KIB_64);
     }
 }
