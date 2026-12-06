@@ -281,6 +281,7 @@ pub extern "system" fn on_alloc(addr: u64, len: u64, cpu_access: u8, heap_bits: 
     let Some(end) = addr.checked_add(len) else {
         return;
     };
+    crate::finals::written(addr as usize, len as usize);
     let access = cpu_access & 3;
     let entry = AllocEntry { start: addr, end, cpu_access: access, heap_bits, synced: false };
 
@@ -326,16 +327,23 @@ pub extern "system" fn on_free(addr: u64) {
     if addr == 0 || !ANY.load(Acquire) {
         return;
     }
-    let mut map = ALLOCS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = map.remove(&addr) {
-        let idx = (old.cpu_access & 3) as usize;
-        LIVE_COUNT[idx].fetch_sub(1, Relaxed);
-        LIVE_BYTES[idx].fetch_sub(old.end - old.start, Relaxed);
-        if old.synced {
-            adjust_synced_buckets(old.start, old.end, false);
+    let removed = {
+        let mut map = ALLOCS.write().unwrap_or_else(|e| e.into_inner());
+        let old = map.remove(&addr);
+        if let Some(old) = old {
+            let idx = (old.cpu_access & 3) as usize;
+            LIVE_COUNT[idx].fetch_sub(1, Relaxed);
+            LIVE_BYTES[idx].fetch_sub(old.end - old.start, Relaxed);
+            if old.synced {
+                adjust_synced_buckets(old.start, old.end, false);
+            }
+            bump_buckets(old.start, old.end);
+            GENERATION.fetch_add(1, Release);
         }
-        bump_buckets(old.start, old.end);
-        GENERATION.fetch_add(1, Release);
+        old
+    };
+    if let Some(old) = removed {
+        crate::finals::written(old.start as usize, (old.end - old.start) as usize);
     }
 }
 

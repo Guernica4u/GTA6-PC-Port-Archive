@@ -4,25 +4,27 @@
 //!
 //! What the title does (`game_scarlett_master.exe` 1.0.2.1, image offsets):
 //!
-//! - **Vignette** (`+0x67e270`, `Vignette::PackParams(out, in)`):
-//!   every vignette in the game — TimeCycle radial vignette (`+0x67e110` at 5
-//!   PostFX CBV sites), script/effect vignette layers, and UI/overlay vignette
-//!   (`+0x290d940`) — passes its `0x38`-byte input struct through `+0x67e270`
-//!   to compute the shader CBV parameters (`intensity` at `in + 0x30`, RGBA
-//!   color at `in + 0x34`). Redirecting `rdx` (`in`) to a 16-byte-aligned
-//!   all-zero struct when vignette is off zeroes intensity and color across
-//!   every pass cleanly (radii clamp to `1e-5`, so no NaN/Inf) and restores
-//!   all vignette passes immediately when switched back on.
-//! - **Depth of Field** (3 coordinated hooks):
+//! - **Vignette** (2 coordinated hooks):
+//!   1. `+0x67e110` (`Vignette::UploadCbv(slot_info, out_cbv, in)`): called at
+//!      all 5 PostFX CBV sites in `PostFX::Render` (`+0x17bf580`, `+0x17bf983`,
+//!      `+0x17bffc6`, `+0x17bffdd`, `+0x17c1846`) and `+0x11911a`. When off,
+//!      writes the title's clean OFF 64-byte CBV (`center = 0.5`, `scale = 2.0`,
+//!      `color = 0`, `intensity = 0`, `extra_hdr_term = 0` — bypassing the
+//!      `FUN_141d992d0() * 0.1` write at `out_cbv + 0x38` — `rot = identity`,
+//!      `r_in^2 = 1e-10`, `r_out^2 = 1.0`) and returns immediately without
+//!      binding any vignette texture SRV.
+//!   2. `+0x67e270` (`Vignette::PackParams(out, in)`): also called by UI /
+//!      overlay vignette (`+0x290d940`). When off, tail-jumps straight to the
+//!      title's own OFF vignette initializer (`+0x67e3d0`, `FUN_14067e3d0(out)`)
+//!      so `texture = NULL`, `intensity = 0`, and `scale = 2.0` cleanly.
+//! - **Depth of Field** (5 coordinated hooks):
 //!   1. `+0x983660` (`DoF::Update(dof_obj, ctx)`): the heap-allocated DoF
 //!      object (`+0x9e24e70`) stores its configured mode at `+0xa4`, active
-//!      mode at `+0x1b8`, and per-frame prepared flag at `+0x278`. Every
-//!      Bokeh/Adaptive/Simple DoF gate (`+0x983660`, `PostFX::Render` at
-//!      `+0x17bde15`/`+0x17bdff2`/`+0x17be48a`, SRV fallback binder
-//!      `+0x1fb3c60`, `+0x28fe780`, `+0x32a2cd0`, `+0x45129c0`) tests
-//!      `*(i32*)(dof_obj + 0x1b8) != 0` and `+0x28ead60` also tests
-//!      `*(u8*)(dof_obj + 0x278) == 1`. Clearing both when off (and restoring
-//!      `+0x1b8` from `+0xa4` when on) skips all main DoF passes cleanly.
+//!      mode at `+0x1b8`, and per-frame prepared flag at `+0x278`. Clearing
+//!      both when off (and restoring `+0x1b8` from `+0xa4` when on) disables
+//!      every Bokeh/Adaptive/Simple DoF gate (`+0x17bde15`, `+0x17bdff2`,
+//!      `+0x17be48a`, `+0x1fb3c60`, `+0x28fe780`, `+0x28ead60`, `+0x32a2cd0`,
+//!      `+0x45129c0`).
 //!   2. `+0x1fb3ee0` (`DoF::ComputeFocusRange(in, ctx, out_near, out_far, out_active)`):
 //!      computes thin-lens near/far focus planes independently of `+0x1b8`.
 //!      When off, zeroes `*out_near`, `*out_far`, and `*out_active` and returns.
@@ -30,6 +32,12 @@
 //!      pushes thin-lens focus planes to `DAT_149aae570` independently of
 //!      `+0x1b8`. When off, clears `rcx` (`in = NULL`) so the title executes
 //!      its own built-in reset-and-return path (`+0x9d8440`).
+//!   4. `+0x1fb3dd0` (`DoF::IsBokehEnabled()`): direct render-thread gate in
+//!      `PostFX::Render` (`+0x17bddf1`) reading `*(DAT_147b943c8 + 0x179)`.
+//!      Returns `0` immediately when off.
+//!   5. `+0x9d8420` (`DoF::IsFocusPlanesEnabled()`): gate reading
+//!      `*(DAT_147b943c8 + 0x17a)` for focus-plane DoF. Returns `0` immediately
+//!      when off.
 //!
 //! Every site's instruction prefix is verified against expected bytes before
 //! patching; another build of the title is left alone and logged.
@@ -42,34 +50,60 @@ pub use crate::title_quality::Patched;
 static VIGNETTE_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOF_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// 16-byte-aligned all-zero vignette input struct (`+0x67e270` reads it with
-/// `vmovaps`), producing `intensity = 0.0`, `color = 0`, and safe clamped radii.
+/// Clean OFF 64-byte vignette shader CBV matching `FUN_14067e3d0` -> `FUN_14067e110`
+/// with `intensity = 0.0`, `color = (0, 0, 0)`, and `cbv[0x38] = 0.0`.
 #[repr(C, align(16))]
-struct ZeroVignette([u8; 64]);
+struct OffVignetteCbv([u32; 16]);
 
-static ZERO_VIGNETTE: ZeroVignette = ZeroVignette([0u8; 64]);
+static OFF_VIGNETTE_CBV: OffVignetteCbv = OffVignetteCbv([
+    // +0x00: center.xy = (0.5, 0.5), scale.xy = (2.0, 2.0)
+    0x3f00_0000, 0x3f00_0000, 0x4000_0000, 0x4000_0000,
+    // +0x10: color.rgb = (0, 0, 0), intensity = 0.0
+    0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+    // +0x20: 2x2 rotation = identity (1, 0, 0, 1)
+    0x3f80_0000, 0x0000_0000, 0x0000_0000, 0x3f80_0000,
+    // +0x30: r_in^2 = 1e-10, r_out^2-r_in^2 = 1.0, extra = 0.0, inv_span = 1.0
+    0x2edb_e6ff, 0x3f80_0000, 0x0000_0000, 0x3f80_0000,
+]);
 
 /// Updates the live Vignette flag (takes effect on the next frame).
 pub fn set_vignette(on: bool) {
-    VIGNETTE_ENABLED.store(on, Relaxed);
+    let prev = VIGNETTE_ENABLED.swap(on, Relaxed);
+    if prev != on {
+        tracing::info!(enabled = on, "postfx: live vignette state updated");
+    }
 }
 
 /// Updates the live Depth of Field flag (takes effect on the next frame).
 pub fn set_dof(on: bool) {
-    DOF_ENABLED.store(on, Relaxed);
+    let prev = DOF_ENABLED.swap(on, Relaxed);
+    if prev != on {
+        tracing::info!(enabled = on, "postfx: live depth of field state updated");
+    }
 }
 
 /// Where the PostFX sites live and their expected bytes.
 pub struct Layout {
+    pub vignette_cbv_at: usize,
+    pub vignette_cbv_head: &'static [u8],
     pub vignette_at: usize,
     pub vignette_head: &'static [u8],
+    pub vignette_off_init_at: usize,
     pub dof_at: usize,
     pub dof_head: &'static [u8],
     pub dof_range_at: usize,
     pub dof_range_head: &'static [u8],
     pub dof_focus_at: usize,
     pub dof_focus_head: &'static [u8],
+    pub dof_bokeh_gate_at: usize,
+    pub dof_bokeh_gate_head: &'static [u8],
+    pub dof_focus_gate_at: usize,
+    pub dof_focus_gate_head: &'static [u8],
+    pub dof_renderer_ptr_at: usize,
 }
+
+/// First 10 bytes of `+0x67e110`: `push rsi ; push rdi ; push rbx ; sub rsp, 0xa0`.
+pub const VIGNETTE_CBV_PROLOGUE: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00];
 
 /// First 7 bytes of `+0x67e270`: `push rsi ; push rdi ; push rbx ; sub rsp, 0x60`.
 pub const VIGNETTE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60];
@@ -83,13 +117,23 @@ pub const DOF_RANGE_PROLOGUE: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x5
 /// First 5 bytes of `+0x9d8300`: `push r14 ; push rsi ; push rdi ; push rbx`.
 pub const DOF_FOCUS_PROLOGUE: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
 
+/// First 7 bytes of `+0x1fb3dd0` & `+0x9d8420`: `mov rax, qword ptr [rip + disp32]` (7 bytes).
+pub const DOF_GATE_PROLOGUE_LEN: usize = 7;
+
 /// `game_scarlett_master.exe` 1.0.2.1.
 pub const TITLE: Layout = Layout {
+    // push rsi ; push rdi ; push rbx ; sub rsp, 0xa0 ; vmovaps [rsp+90h], xmm7
+    vignette_cbv_at: 0x67_e110,
+    vignette_cbv_head: &[
+        0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0xc5, 0xf8, 0x29, 0xbc, 0x24, 0x90,
+    ],
     // push rsi ; push rdi ; push rbx ; sub rsp, 60h ; vmovaps [rsp+50h], xmm9 ; vmovaps ...
     vignette_at: 0x67_e270,
     vignette_head: &[
         0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x50, 0xc5, 0x78, 0x29,
     ],
+    // FUN_14067e3d0(out): initializes clean OFF vignette struct with texture = NULL.
+    vignette_off_init_at: 0x67_e3d0,
     // push rsi ; push rdi ; push rbx ; sub rsp, 20h ; mov ebx, [rcx+1b8h] ;
     // mov rsi, rcx ; mov rdi, rdx ; mov ecx, ebx ; call +0x6170 ; test al, al ; jz +0x1f
     dof_at: 0x98_3660,
@@ -107,35 +151,89 @@ pub const TITLE: Layout = Layout {
     dof_focus_head: &[
         0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x78, 0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x60, 0xc5,
     ],
+    // mov rax, [rip+0x05be05f1] (DAT_147b943c8) ; mov cl, [rax+0x179] ; jmp +0x5970
+    dof_bokeh_gate_at: 0x1fb_3dd0,
+    dof_bokeh_gate_head: &[
+        0x48, 0x8b, 0x05, 0xf1, 0x05, 0xbe, 0x05, 0x8a, 0x88, 0x79, 0x01, 0x00, 0x00, 0xe9, 0x8e, 0x1b,
+    ],
+    // mov rax, [rip+0x071bbfa1] (DAT_147b943c8) ; mov cl, [rax+0x17a] ; jmp +0x5970
+    dof_focus_gate_at: 0x9d_8420,
+    dof_focus_gate_head: &[
+        0x48, 0x8b, 0x05, 0xa1, 0xbf, 0x1b, 0x07, 0x8a, 0x88, 0x7a, 0x01, 0x00, 0x00, 0xe9, 0x3e, 0xd5,
+    ],
+    // DAT_147b943c8: DoF renderer singleton pointer.
+    dof_renderer_ptr_at: 0x7b9_43c8,
 };
 
 fn rel(end: usize, to: usize) -> Option<[u8; 4]> {
     Some(i32::try_from(to as i64 - end as i64).ok()?.to_le_bytes())
 }
 
-/// Trampoline for `Vignette::PackParams` (`+0x67e270`):
-/// checks `*flag_ptr`; if 0 (vignette off), points `rdx` at `zero_ptr`
-/// (`&ZERO_VIGNETTE`, 16-byte aligned all-zero input); then runs the displaced
-/// 7-byte prologue and jumps to `site + 7`.
-fn vignette_stub(stub_at: usize, site: usize, flag_ptr: usize, zero_ptr: usize) -> Option<Vec<u8>> {
-    let mut code = Vec::with_capacity(37);
+/// Trampoline for `Vignette::UploadCbv` (`+0x67e110`, `(slot_info, out_cbv, in)`):
+/// when `*flag_ptr == 0`, writes the clean 64-byte `OFF_VIGNETTE_CBV` to `[rdx]`
+/// (intensity = 0, color = 0, extra = 0, no SRV texture bind) and returns;
+/// otherwise runs the displaced 10-byte prologue and jumps to `site + 10`.
+fn vignette_cbv_stub(stub_at: usize, site: usize, flag_ptr: usize, off_cbv_ptr: usize) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(110);
     // 0..10: mov rax, imm64 (flag_ptr)
     code.extend([0x48, 0xb8]);
     code.extend((flag_ptr as u64).to_le_bytes());
     // 10..13: cmp byte ptr [rax], 0
     code.extend([0x80, 0x38, 0x00]);
-    // 13..15: jne .orig (+10 -> offset 25)
-    code.extend([0x75, 0x0a]);
-    // 15..25: mov rdx, imm64 (zero_ptr)
-    code.extend([0x48, 0xba]);
-    code.extend((zero_ptr as u64).to_le_bytes());
-    // 25..32 (.orig): push rsi ; push rdi ; push rbx ; sub rsp, 0x60
+    // 13..15: jne .orig (filled below)
+    code.extend([0x75, 0x00]);
+    let jne_disp_at = code.len() - 1;
+    // mov r10, imm64 (off_cbv_ptr)
+    code.extend([0x49, 0xba]);
+    code.extend((off_cbv_ptr as u64).to_le_bytes());
+    // Copy 8 qwords (64 bytes) from [r10 + off] to [rdx + off] using volatile rax.
+    for i in 0..8u8 {
+        let off = i * 8;
+        if off == 0 {
+            // mov rax, [r10] ; mov [rdx], rax
+            code.extend([0x49, 0x8b, 0x02, 0x48, 0x89, 0x02]);
+        } else {
+            // mov rax, [r10 + disp8] ; mov [rdx + disp8], rax
+            code.extend([0x49, 0x8b, 0x42, off, 0x48, 0x89, 0x42, off]);
+        }
+    }
+    // ret
+    code.push(0xc3);
+    let orig_at = code.len();
+    code[jne_disp_at] = u8::try_from(orig_at - (jne_disp_at + 1)).ok()?;
+    // (.orig): push rsi ; push rdi ; push rbx ; sub rsp, 0xa0
+    code.extend(VIGNETTE_CBV_PROLOGUE);
+    // jmp site + 10
+    code.push(0xe9);
+    let jmp_end = stub_at + code.len() + 4;
+    code.extend(rel(jmp_end, site + VIGNETTE_CBV_PROLOGUE.len())?);
+    Some(code)
+}
+
+/// Trampoline for `Vignette::PackParams` (`+0x67e270`, `(out, in)`):
+/// when `*flag_ptr == 0`, tail-jumps straight to `off_init_at` (`FUN_14067e3d0(out)`)
+/// so `out` gets clean OFF defaults (`texture = NULL`, `intensity = 0`, `scale = 2.0`);
+/// otherwise runs the displaced 7-byte prologue and jumps to `site + 7`.
+fn vignette_stub(stub_at: usize, site: usize, flag_ptr: usize, off_init_at: usize) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(32);
+    // 0..10: mov rax, imm64 (flag_ptr)
+    code.extend([0x48, 0xb8]);
+    code.extend((flag_ptr as u64).to_le_bytes());
+    // 10..13: cmp byte ptr [rax], 0
+    code.extend([0x80, 0x38, 0x00]);
+    // 13..15: jne .orig (+5 -> offset 20)
+    code.extend([0x75, 0x05]);
+    // 15..20: jmp off_init_at (`FUN_14067e3d0(rcx)`)
+    code.push(0xe9);
+    let off_end = stub_at + code.len() + 4;
+    code.extend(rel(off_end, off_init_at)?);
+    // 20..27 (.orig): push rsi ; push rdi ; push rbx ; sub rsp, 0x60
     code.extend(VIGNETTE_PROLOGUE);
-    // 32..37: jmp site + 7
+    // 27..32: jmp site + 7
     code.push(0xe9);
     let jmp_end = stub_at + code.len() + 4;
     code.extend(rel(jmp_end, site + VIGNETTE_PROLOGUE.len())?);
-    debug_assert_eq!(code.len(), 37);
+    debug_assert_eq!(code.len(), 32);
     Some(code)
 }
 
@@ -243,17 +341,48 @@ fn dof_focus_stub(stub_at: usize, site: usize, flag_ptr: usize) -> Option<Vec<u8
     Some(code)
 }
 
+/// Trampoline for `DoF::IsBokehEnabled` (`+0x1fb3dd0`) and
+/// `DoF::IsFocusPlanesEnabled` (`+0x9d8420`):
+/// both start with the 7-byte RIP-relative load `mov rax, [DAT_147b943c8]`.
+/// When `*flag_ptr == 0`, returns `0` immediately; otherwise loads
+/// `*(u64*)renderer_ptr_addr` into `rax` and jumps to `site + 7`.
+fn dof_gate_stub(stub_at: usize, site: usize, flag_ptr: usize, renderer_ptr_addr: usize) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(36);
+    // 0..10: mov rax, imm64 (flag_ptr)
+    code.extend([0x48, 0xb8]);
+    code.extend((flag_ptr as u64).to_le_bytes());
+    // 10..13: cmp byte ptr [rax], 0
+    code.extend([0x80, 0x38, 0x00]);
+    // 13..15: jne .orig (+3 -> offset 18)
+    code.extend([0x75, 0x03]);
+    // 15..17: xor eax, eax
+    code.extend([0x31, 0xc0]);
+    // 17..18: ret
+    code.push(0xc3);
+    // 18..28 (.orig): mov rax, imm64 (renderer_ptr_addr)
+    code.extend([0x48, 0xb8]);
+    code.extend((renderer_ptr_addr as u64).to_le_bytes());
+    // 28..31: mov rax, qword ptr [rax]
+    code.extend([0x48, 0x8b, 0x00]);
+    // 31..36: jmp site + 7
+    code.push(0xe9);
+    let jmp_end = stub_at + code.len() + 4;
+    code.extend(rel(jmp_end, site + DOF_GATE_PROLOGUE_LEN)?);
+    debug_assert_eq!(code.len(), 36);
+    Some(code)
+}
+
 #[cfg(windows)]
 unsafe fn install_one(
     base: usize,
     size: usize,
     at: usize,
     head: &[u8],
-    prologue: &[u8],
+    prologue_len: usize,
     build: impl FnOnce(usize, usize) -> Option<Vec<u8>>,
 ) -> Patched {
     use crate::constant_ring::{matches, write_code};
-    if prologue.len() < 5 || !head.starts_with(prologue) {
+    if prologue_len < 5 || head.len() < prologue_len {
         return Patched::Failed("the layout's prologue does not match");
     }
     // SAFETY: caller guarantees the image is mapped and idle.
@@ -269,7 +398,7 @@ unsafe fn install_one(
     let (Some(code), Some(to_stub)) = (build(stub_at, site), rel(site + 5, stub_at)) else {
         return Patched::Failed("out of reach");
     };
-    let mut jump = vec![0x90u8; prologue.len()];
+    let mut jump = vec![0x90u8; prologue_len];
     jump[0] = 0xe9;
     jump[1..5].copy_from_slice(&to_stub);
     // SAFETY: fresh executable stub memory, then overwriting the verified prologue.
@@ -292,33 +421,79 @@ pub unsafe fn install(base: usize, size: usize, layout: &Layout, vignette: bool,
     VIGNETTE_ENABLED.store(vignette, Relaxed);
     DOF_ENABLED.store(dof, Relaxed);
     let vig_ptr = (&VIGNETTE_ENABLED as *const AtomicBool) as usize;
-    let zero_ptr = (&ZERO_VIGNETTE as *const ZeroVignette) as usize;
+    let off_cbv_ptr = (&OFF_VIGNETTE_CBV as *const OffVignetteCbv) as usize;
     let dof_ptr = (&DOF_ENABLED as *const AtomicBool) as usize;
+    let renderer_ptr_addr = base + layout.dof_renderer_ptr_at;
+    let vig_off_init = base + layout.vignette_off_init_at;
     // SAFETY: as documented.
-    let v = unsafe {
-        install_one(base, size, layout.vignette_at, layout.vignette_head, &VIGNETTE_PROLOGUE, |stub, site| {
-            vignette_stub(stub, site, vig_ptr, zero_ptr)
+    let v_cbv = unsafe {
+        install_one(base, size, layout.vignette_cbv_at, layout.vignette_cbv_head, VIGNETTE_CBV_PROLOGUE.len(), |stub, site| {
+            vignette_cbv_stub(stub, site, vig_ptr, off_cbv_ptr)
         })
     };
+    let v_pack = unsafe {
+        install_one(base, size, layout.vignette_at, layout.vignette_head, VIGNETTE_PROLOGUE.len(), |stub, site| {
+            vignette_stub(stub, site, vig_ptr, vig_off_init)
+        })
+    };
+    let v = if v_cbv == Patched::Done && v_pack == Patched::Done {
+        Patched::Done
+    } else if v_pack == Patched::Done || v_cbv == Patched::Done {
+        tracing::warn!(?v_cbv, ?v_pack, "postfx: secondary vignette hook did not install");
+        Patched::Done
+    } else {
+        v_pack
+    };
     let d_main = unsafe {
-        install_one(base, size, layout.dof_at, layout.dof_head, &DOF_PROLOGUE, |stub, site| {
+        install_one(base, size, layout.dof_at, layout.dof_head, DOF_PROLOGUE.len(), |stub, site| {
             dof_stub(stub, site, dof_ptr)
         })
     };
     let d_range = unsafe {
-        install_one(base, size, layout.dof_range_at, layout.dof_range_head, &DOF_RANGE_PROLOGUE, |stub, site| {
+        install_one(base, size, layout.dof_range_at, layout.dof_range_head, DOF_RANGE_PROLOGUE.len(), |stub, site| {
             dof_range_stub(stub, site, dof_ptr)
         })
     };
     let d_focus = unsafe {
-        install_one(base, size, layout.dof_focus_at, layout.dof_focus_head, &DOF_FOCUS_PROLOGUE, |stub, site| {
+        install_one(base, size, layout.dof_focus_at, layout.dof_focus_head, DOF_FOCUS_PROLOGUE.len(), |stub, site| {
             dof_focus_stub(stub, site, dof_ptr)
         })
     };
-    let d = if d_main == Patched::Done && d_range == Patched::Done && d_focus == Patched::Done {
+    let d_bokeh_gate = unsafe {
+        install_one(
+            base,
+            size,
+            layout.dof_bokeh_gate_at,
+            layout.dof_bokeh_gate_head,
+            DOF_GATE_PROLOGUE_LEN,
+            |stub, site| dof_gate_stub(stub, site, dof_ptr, renderer_ptr_addr),
+        )
+    };
+    let d_focus_gate = unsafe {
+        install_one(
+            base,
+            size,
+            layout.dof_focus_gate_at,
+            layout.dof_focus_gate_head,
+            DOF_GATE_PROLOGUE_LEN,
+            |stub, site| dof_gate_stub(stub, site, dof_ptr, renderer_ptr_addr),
+        )
+    };
+    let d = if d_main == Patched::Done
+        && d_range == Patched::Done
+        && d_focus == Patched::Done
+        && d_bokeh_gate == Patched::Done
+        && d_focus_gate == Patched::Done
+    {
         Patched::Done
     } else if d_main == Patched::Done {
-        tracing::warn!(?d_range, ?d_focus, "postfx: secondary DoF hooks did not all install");
+        tracing::warn!(
+            ?d_range,
+            ?d_focus,
+            ?d_bokeh_gate,
+            ?d_focus_gate,
+            "postfx: secondary DoF hooks did not all install"
+        );
         Patched::Done
     } else {
         d_main
@@ -363,6 +538,7 @@ mod tests {
 
     #[test]
     fn title_layout_matches_prologues() {
+        assert!(TITLE.vignette_cbv_head.starts_with(&VIGNETTE_CBV_PROLOGUE));
         assert!(TITLE.vignette_head.starts_with(&VIGNETTE_PROLOGUE));
         assert!(TITLE.dof_head.starts_with(&DOF_PROLOGUE));
         assert!(TITLE.dof_range_head.starts_with(&DOF_RANGE_PROLOGUE));
@@ -370,18 +546,30 @@ mod tests {
         // Confirm DoF's call target in DOF_HEAD resolves to +0x6170 (`IsDofActive`).
         let rel_call = i32::from_le_bytes(TITLE.dof_head[22..26].try_into().unwrap());
         assert_eq!((TITLE.dof_at + 26) as i64 + i64::from(rel_call), 0x6170);
-        // Confirm ZERO_VIGNETTE is 16-byte aligned for VMOVAPS.
-        assert_eq!((&ZERO_VIGNETTE as *const ZeroVignette as usize) % 16, 0);
+        // Confirm both DoF gate RIP-relative loads resolve to `DAT_147b943c8`.
+        let bokeh_disp = i32::from_le_bytes(TITLE.dof_bokeh_gate_head[3..7].try_into().unwrap());
+        assert_eq!((TITLE.dof_bokeh_gate_at + 7) as i64 + i64::from(bokeh_disp), TITLE.dof_renderer_ptr_at as i64);
+        let focus_disp = i32::from_le_bytes(TITLE.dof_focus_gate_head[3..7].try_into().unwrap());
+        assert_eq!((TITLE.dof_focus_gate_at + 7) as i64 + i64::from(focus_disp), TITLE.dof_renderer_ptr_at as i64);
+        // Confirm OFF_VIGNETTE_CBV is 16-byte aligned and 64 bytes.
+        assert_eq!(std::mem::size_of::<OffVignetteCbv>(), 64);
+        assert_eq!((&OFF_VIGNETTE_CBV as *const OffVignetteCbv as usize) % 16, 0);
     }
 
     #[test]
     fn stubs_encode_expected_targets() {
-        let v = vignette_stub(0x1000, 0x2000, 0x1234_5678, 0x2222_3333).unwrap();
-        assert_eq!(v.len(), 37);
+        let vc = vignette_cbv_stub(0x0800, 0x1800, 0x1234_5678, 0x2222_3333).unwrap();
+        assert_eq!(&vc[2..10], &0x1234_5678u64.to_le_bytes());
+        let vc_rel = i32::from_le_bytes(vc[vc.len() - 4..].try_into().unwrap());
+        assert_eq!(0x0800 + vc.len() as i64 + i64::from(vc_rel), 0x180a);
+
+        let v = vignette_stub(0x1000, 0x2000, 0x1234_5678, 0x2160).unwrap();
+        assert_eq!(v.len(), 32);
         assert_eq!(&v[2..10], &0x1234_5678u64.to_le_bytes());
-        assert_eq!(&v[17..25], &0x2222_3333u64.to_le_bytes());
-        let v_rel = i32::from_le_bytes(v[33..37].try_into().unwrap());
-        assert_eq!(0x1000 + 37 + i64::from(v_rel), 0x2007);
+        let v_off_rel = i32::from_le_bytes(v[16..20].try_into().unwrap());
+        assert_eq!(0x1000 + 20 + i64::from(v_off_rel), 0x2160);
+        let v_rel = i32::from_le_bytes(v[28..32].try_into().unwrap());
+        assert_eq!(0x1000 + 32 + i64::from(v_rel), 0x2007);
 
         let d = dof_stub(0x3000, 0x4000, 0x8765_4321).unwrap();
         assert_eq!(d.len(), 53);
@@ -400,9 +588,16 @@ mod tests {
         assert_eq!(&f[2..10], &0x3333_4444u64.to_le_bytes());
         let f_rel = i32::from_le_bytes(f[23..27].try_into().unwrap());
         assert_eq!(0x7000 + 27 + i64::from(f_rel), 0x8005);
+
+        let g = dof_gate_stub(0x9000, 0xa000, 0x5555_6666, 0x7777_8888).unwrap();
+        assert_eq!(g.len(), 36);
+        assert_eq!(&g[2..10], &0x5555_6666u64.to_le_bytes());
+        assert_eq!(&g[20..28], &0x7777_8888u64.to_le_bytes());
+        let g_rel = i32::from_le_bytes(g[32..36].try_into().unwrap());
+        assert_eq!(0x9000 + 36 + i64::from(g_rel), 0xa007);
     }
 
-    /// Executes all four patched hooks live inside an RWX page to confirm both
+    /// Executes all seven patched hooks live inside an RWX page to confirm both
     /// toggling off and toggling back on work cleanly with zero stack/register corruption.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
@@ -410,19 +605,37 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
         };
-        // Fake `Vignette::PackParams(out, in)`: copies `[rdx+0x30]` (intensity) to `[rcx]`.
+        // Fake `Vignette::UploadCbv(slot_info, out_cbv, in)`: writes 0x3f800000 to `[rdx+0x1c]` and `[rdx+0x38]`.
+        let mut fake_vig_cbv = VIGNETTE_CBV_PROLOGUE.to_vec();
+        fake_vig_cbv.extend([
+            0xc7, 0x42, 0x1c, 0x00, 0x00, 0x80, 0x3f, // mov dword [rdx+0x1c], 1.0f
+            0xc7, 0x42, 0x38, 0x00, 0x00, 0x80, 0x3f, // mov dword [rdx+0x38], 1.0f
+            0x48, 0x81, 0xc4, 0xa0, 0x00, 0x00, 0x00, // add rsp, 0xa0
+            0x5b, 0x5f, 0x5e, 0xc3, // pop rbx ; pop rdi ; pop rsi ; ret
+        ]);
+
+        // Fake `Vignette::PackParams(out, in)`: copies `[rdx+0x30]` to `[rcx]` and sets `[rcx+0x50] = 1`.
         let mut fake_vig = VIGNETTE_PROLOGUE.to_vec();
-        // mov eax, [rdx + 0x30] ; mov [rcx], eax ; add rsp, 0x60 ; pop rbx ; pop rdi ; pop rsi ; ret
-        fake_vig.extend([0x8b, 0x42, 0x30, 0x89, 0x01, 0x48, 0x83, 0xc4, 0x60, 0x5b, 0x5f, 0x5e, 0xc3]);
+        fake_vig.extend([
+            0x8b, 0x42, 0x30, // mov eax, [rdx+0x30]
+            0x89, 0x01, // mov [rcx], eax
+            0x48, 0xc7, 0x41, 0x50, 0x01, 0x00, 0x00, 0x00, // mov qword [rcx+0x50], 1
+            0x48, 0x83, 0xc4, 0x60, 0x5b, 0x5f, 0x5e, 0xc3,
+        ]);
+
+        // Fake `FUN_14067e3d0(out)`: sets `[rcx] = 0` and `[rcx+0x50] = 0` (texture = NULL).
+        let fake_vig_off_init: [u8; 15] = [
+            0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // mov dword [rcx], 0
+            0x48, 0xc7, 0x41, 0x50, 0x00, 0x00, 0x00, 0x00, // mov qword [rcx+0x50], 0
+            0xc3, // ret
+        ];
 
         // Fake `DoF::Update(dof_obj, out_seen)`: writes `[rcx + 0x1b8]` to `[rdx]`.
         let mut fake_dof = DOF_PROLOGUE.to_vec();
-        // mov eax, [rcx + 0x1b8] ; mov [rdx], eax ; add rsp, 0x20 ; pop rbx ; pop rdi ; pop rsi ; ret
         fake_dof.extend([0x8b, 0x81, 0xb8, 0x01, 0x00, 0x00, 0x89, 0x02, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5f, 0x5e, 0xc3]);
 
         // Fake `DoF::ComputeFocusRange(in, ctx, out_near, out_far, out_active)`: writes 11, 22, 1.
         let mut fake_range = DOF_RANGE_PROLOGUE.to_vec();
-        // mov dword [r8], 11 ; mov dword [r9], 22 ; mov rax, [rsp + 0x28 + 0x28] ; mov byte [rax], 1 ; pops ; ret
         fake_range.extend([
             0x41, 0xc7, 0x00, 11, 0, 0, 0, 0x41, 0xc7, 0x01, 22, 0, 0, 0, 0x48, 0x8b, 0x44, 0x24, 0x50, 0xc6, 0x00,
             0x01, 0x5b, 0x5f, 0x5e, 0x41, 0x5e, 0x41, 0x5f, 0xc3,
@@ -430,50 +643,90 @@ mod tests {
 
         // Fake `DoF::PushFocusPlanes(in, out_seen)`: writes 1 to `[rdx]` if `rcx != 0`, else 0.
         let mut fake_focus = DOF_FOCUS_PROLOGUE.to_vec();
-        // xor eax, eax ; test rcx, rcx ; setnz al ; mov [rdx], al ; pop rbx ; pop rdi ; pop rsi ; pop r14 ; ret
         fake_focus.extend([0x31, 0xc0, 0x48, 0x85, 0xc9, 0x0f, 0x95, 0xc0, 0x88, 0x02, 0x5b, 0x5f, 0x5e, 0x41, 0x5e, 0xc3]);
+
+        // Fake `DoF::IsBokehEnabled()` & `DoF::IsFocusPlanesEnabled()`:
+        // 7-byte placeholder RIP-relative load + `movzx eax, byte ptr [rax + 0x179/0x17a] ; ret`.
+        let fake_bokeh_gate: [u8; 15] = [
+            0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // placeholder 7-byte mov rax, [rip+0]
+            0x0f, 0xb6, 0x80, 0x79, 0x01, 0x00, 0x00, // movzx eax, byte ptr [rax+0x179]
+            0xc3, // ret
+        ];
+        let fake_focus_gate: [u8; 15] = [
+            0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x00, // placeholder 7-byte mov rax, [rip+0]
+            0x0f, 0xb6, 0x80, 0x7a, 0x01, 0x00, 0x00, // movzx eax, byte ptr [rax+0x17a]
+            0xc3, // ret
+        ];
 
         // SAFETY: self-owned RWX test page.
         unsafe {
             let page = VirtualAlloc(std::ptr::null(), 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
             assert_ne!(page, 0);
-            let (vig_at, dof_at, range_at, focus_at) = (0x100, 0x200, 0x300, 0x400);
+            let (cbv_at, vig_at, vig_off_at, dof_at, range_at, focus_at, bokeh_gate_at, focus_gate_at, renderer_ptr_at) =
+                (0x100, 0x200, 0x280, 0x300, 0x400, 0x500, 0x600, 0x680, 0x700);
+            std::ptr::copy_nonoverlapping(fake_vig_cbv.as_ptr(), (page + cbv_at) as *mut u8, fake_vig_cbv.len());
             std::ptr::copy_nonoverlapping(fake_vig.as_ptr(), (page + vig_at) as *mut u8, fake_vig.len());
+            std::ptr::copy_nonoverlapping(fake_vig_off_init.as_ptr(), (page + vig_off_at) as *mut u8, fake_vig_off_init.len());
             std::ptr::copy_nonoverlapping(fake_dof.as_ptr(), (page + dof_at) as *mut u8, fake_dof.len());
             std::ptr::copy_nonoverlapping(fake_range.as_ptr(), (page + range_at) as *mut u8, fake_range.len());
             std::ptr::copy_nonoverlapping(fake_focus.as_ptr(), (page + focus_at) as *mut u8, fake_focus.len());
+            std::ptr::copy_nonoverlapping(fake_bokeh_gate.as_ptr(), (page + bokeh_gate_at) as *mut u8, fake_bokeh_gate.len());
+            std::ptr::copy_nonoverlapping(fake_focus_gate.as_ptr(), (page + focus_gate_at) as *mut u8, fake_focus_gate.len());
 
-            let vig_head = std::slice::from_raw_parts((page + vig_at) as *const u8, fake_vig.len());
-            let dof_head = std::slice::from_raw_parts((page + dof_at) as *const u8, fake_dof.len());
-            let range_head = std::slice::from_raw_parts((page + range_at) as *const u8, fake_range.len());
-            let focus_head = std::slice::from_raw_parts((page + focus_at) as *const u8, fake_focus.len());
+            let mut fake_renderer = [0u8; 0x200];
+            fake_renderer[0x179] = 1;
+            fake_renderer[0x17a] = 1;
+            std::ptr::write((page + renderer_ptr_at) as *mut usize, fake_renderer.as_ptr() as usize);
+
             let layout = Layout {
+                vignette_cbv_at: cbv_at,
+                vignette_cbv_head: std::slice::from_raw_parts((page + cbv_at) as *const u8, fake_vig_cbv.len()),
                 vignette_at: vig_at,
-                vignette_head: vig_head,
+                vignette_head: std::slice::from_raw_parts((page + vig_at) as *const u8, fake_vig.len()),
+                vignette_off_init_at: vig_off_at,
                 dof_at,
-                dof_head,
+                dof_head: std::slice::from_raw_parts((page + dof_at) as *const u8, fake_dof.len()),
                 dof_range_at: range_at,
-                dof_range_head: range_head,
+                dof_range_head: std::slice::from_raw_parts((page + range_at) as *const u8, fake_range.len()),
                 dof_focus_at: focus_at,
-                dof_focus_head: focus_head,
+                dof_focus_head: std::slice::from_raw_parts((page + focus_at) as *const u8, fake_focus.len()),
+                dof_bokeh_gate_at: bokeh_gate_at,
+                dof_bokeh_gate_head: std::slice::from_raw_parts((page + bokeh_gate_at) as *const u8, fake_bokeh_gate.len()),
+                dof_focus_gate_at: focus_gate_at,
+                dof_focus_gate_head: std::slice::from_raw_parts((page + focus_gate_at) as *const u8, fake_focus_gate.len()),
+                dof_renderer_ptr_at: renderer_ptr_at,
             };
             assert_eq!(install(page, 0x4000, &layout, true, true), (Patched::Done, Patched::Done));
 
-            // 1) Vignette live toggle
-            let vig_fn: extern "system" fn(*mut u32, *const u8) = std::mem::transmute(page + vig_at);
-            let mut in_vig = [0u8; 64];
-            in_vig[0x30..0x34].copy_from_slice(&0x3f80_0000u32.to_le_bytes()); // 1.0f
-            let mut out_vig = 99u32;
-            vig_fn(&mut out_vig, in_vig.as_ptr());
-            assert_eq!(out_vig, 0x3f80_0000);
+            // 1) Vignette::UploadCbv live toggle
+            let cbv_fn: extern "system" fn(usize, *mut u32, usize) = std::mem::transmute(page + cbv_at);
+            let mut out_cbv = [0xdead_beefu32; 16];
+            cbv_fn(0, out_cbv.as_mut_ptr(), 0);
+            assert_eq!((out_cbv[7], out_cbv[14]), (0x3f80_0000, 0x3f80_0000));
             set_vignette(false);
-            vig_fn(&mut out_vig, in_vig.as_ptr());
-            assert_eq!(out_vig, 0);
+            cbv_fn(0, out_cbv.as_mut_ptr(), 0);
+            assert_eq!(out_cbv, OFF_VIGNETTE_CBV.0);
             set_vignette(true);
-            vig_fn(&mut out_vig, in_vig.as_ptr());
-            assert_eq!(out_vig, 0x3f80_0000);
+            cbv_fn(0, out_cbv.as_mut_ptr(), 0);
+            assert_eq!((out_cbv[7], out_cbv[14]), (0x3f80_0000, 0x3f80_0000));
 
-            // 2) DoF::Update live toggle (including +0x278 prepared flag)
+            // 2) Vignette::PackParams live toggle (tail-jumps to OFF init with NULL texture)
+            let vig_fn: extern "system" fn(*mut u8, *const u8) = std::mem::transmute(page + vig_at);
+            let mut in_vig = [0u8; 64];
+            in_vig[0x30..0x34].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
+            let mut out_vig = [0u8; 96];
+            vig_fn(out_vig.as_mut_ptr(), in_vig.as_ptr());
+            assert_eq!(u32::from_le_bytes(out_vig[0..4].try_into().unwrap()), 0x3f80_0000);
+            assert_eq!(u64::from_le_bytes(out_vig[0x50..0x58].try_into().unwrap()), 1);
+            set_vignette(false);
+            vig_fn(out_vig.as_mut_ptr(), in_vig.as_ptr());
+            assert_eq!(u32::from_le_bytes(out_vig[0..4].try_into().unwrap()), 0);
+            assert_eq!(u64::from_le_bytes(out_vig[0x50..0x58].try_into().unwrap()), 0);
+            set_vignette(true);
+            vig_fn(out_vig.as_mut_ptr(), in_vig.as_ptr());
+            assert_eq!(u32::from_le_bytes(out_vig[0..4].try_into().unwrap()), 0x3f80_0000);
+
+            // 3) DoF::Update live toggle (including +0x278 prepared flag)
             let dof_fn: extern "system" fn(*mut u8, *mut u32) = std::mem::transmute(page + dof_at);
             let mut dof_obj = [0u8; 0x2a0];
             dof_obj[0xa4..0xa8].copy_from_slice(&2u32.to_le_bytes());
@@ -489,7 +742,7 @@ mod tests {
             dof_fn(dof_obj.as_mut_ptr(), &mut seen);
             assert_eq!(seen, 2);
 
-            // 3) DoF::ComputeFocusRange live toggle
+            // 4) DoF::ComputeFocusRange live toggle
             let range_fn: extern "system" fn(usize, usize, *mut u32, *mut u32, *mut u8) =
                 std::mem::transmute(page + range_at);
             let (mut near, mut far, mut active) = (0u32, 0u32, 0u8);
@@ -502,7 +755,7 @@ mod tests {
             range_fn(1, 2, &mut near, &mut far, &mut active);
             assert_eq!((near, far, active), (11, 22, 1));
 
-            // 4) DoF::PushFocusPlanes live toggle
+            // 5) DoF::PushFocusPlanes live toggle
             let focus_fn: extern "system" fn(usize, *mut u8) = std::mem::transmute(page + focus_at);
             let mut pushed = 99u8;
             focus_fn(0x1234, &mut pushed);
@@ -513,6 +766,15 @@ mod tests {
             set_dof(true);
             focus_fn(0x1234, &mut pushed);
             assert_eq!(pushed, 1);
+
+            // 6 & 7) DoF::IsBokehEnabled & DoF::IsFocusPlanesEnabled gates
+            let bokeh_gate_fn: extern "system" fn() -> u8 = std::mem::transmute(page + bokeh_gate_at);
+            let focus_gate_fn: extern "system" fn() -> u8 = std::mem::transmute(page + focus_gate_at);
+            assert_eq!((bokeh_gate_fn(), focus_gate_fn()), (1, 1));
+            set_dof(false);
+            assert_eq!((bokeh_gate_fn(), focus_gate_fn()), (0, 0));
+            set_dof(true);
+            assert_eq!((bokeh_gate_fn(), focus_gate_fn()), (1, 1));
 
             VirtualFree(page as *mut _, 0, MEM_RELEASE);
         }

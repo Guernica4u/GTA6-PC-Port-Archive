@@ -1149,7 +1149,14 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let requested = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = match crate::cores::list_other_cpus() {
+        Some(cap) if requested > cap => {
+            tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
+            cap
+        }
+        _ => requested,
+    };
     for i in 0..threads {
         let worker = move || {
             crate::cores::translates();

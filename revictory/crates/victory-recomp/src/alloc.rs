@@ -24,6 +24,12 @@ use super::{FunctionTarget, RecompStatus};
 pub const ALLOC_LCM_BUMP_RVA: usize = 0x03_1e30;
 pub const ALIGN_DOWN_REL_RVA: usize = 0x55b_0c00;
 pub const ALIGN_UP_REL_RVA: usize = 0x55b_0890;
+pub const FLUSH_CPU_CACHE_CLWB_RVA: usize = 0x4e4_b670;
+pub const FLUSH_VIDEO_PLANES_CLWB_RVA: usize = 0x532_f140;
+pub const FILL_BUFFER_NT_0XFF_RVA: usize = 0x4f1_81e0;
+pub const ZERO_BUFFER_1024_NT_RVA: usize = 0x4d9_f6c0;
+pub const SET_TLS_ALLOCATOR_RVA: usize = 0x4fd_9d80;
+pub const PUSH_SCOPED_TLS_ALLOC_RVA: usize = 0x4fd_9dd0;
 
 const TYPE_ALIGN_TABLE_RVA: usize = 0x620_85c0;
 const POOL_SUB_BASE_RVA: usize = 0x77a_e1d0;
@@ -34,6 +40,8 @@ const OOM_LOCK_RVA: usize = 0x77a_e4a8;
 const OOM_GUARD_RVA: usize = 0x77a_e4c8;
 const INIT_GUARD_ENTER_RVA: usize = 0x55d_b8cc;
 const INIT_GUARD_LEAVE_RVA: usize = 0x55d_b934;
+const TLS_INIT_HELPER_RVA: usize = 0x55d_b994;
+const TLS_ALLOCATOR_OFFSET: usize = 0x13a8;
 
 pub(crate) const ALLOC_LCM_BUMP_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
@@ -48,6 +56,37 @@ pub(crate) const ALIGN_DOWN_REL_PROLOGUE: &[u8] = &[
 pub(crate) const ALIGN_UP_REL_PROLOGUE: &[u8] = &[
     0x49, 0x89, 0xd1, 0x31, 0xd2, 0x49, 0x01, 0xc9, 0x4c, 0x89, 0xc8, 0x49,
     0xf7, 0xf0, 0x48, 0x85, 0xd2, 0x75, 0x04, 0x48, 0x89, 0xc8, 0xc3, 0x4b,
+];
+
+pub(crate) const FLUSH_CPU_CACHE_CLWB_PROLOGUE: &[u8] = &[
+    0x48, 0x8d, 0x44, 0x0a, 0xff, 0x48, 0x83, 0xe1, 0xc0, 0x0f, 0x1f, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40,
+];
+
+pub(crate) const FLUSH_VIDEO_PLANES_CLWB_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x80, 0xb9, 0x98, 0x01, 0x00,
+    0x00, 0x00, 0x0f, 0x85, 0xf5, 0x00, 0x00, 0x00, 0x8a, 0x81, 0xc4, 0x01,
+];
+
+pub(crate) const FILL_BUFFER_NT_0XFF_PROLOGUE: &[u8] = &[
+    0x83, 0xfa, 0x10, 0x0f, 0x82, 0x83, 0x00, 0x00, 0x00, 0xc1, 0xea, 0x04,
+    0xf6, 0xc1, 0x1f, 0x74, 0x0e, 0xc5, 0xf9, 0x76, 0xc0, 0xff, 0xca, 0xc5,
+];
+
+pub(crate) const ZERO_BUFFER_1024_NT_PROLOGUE: &[u8] = &[
+    0xc5, 0xf8, 0x57, 0xc0, 0xc5, 0xfc, 0x2b, 0x01, 0xc5, 0xfc, 0x2b, 0x41,
+    0x20, 0xc5, 0xfc, 0x2b, 0x41, 0x40, 0xc5, 0xfc, 0x2b, 0x41, 0x60, 0xc5,
+];
+
+/// Stops right before `mov rdx, gs:[0x58]` so verification passes both before
+/// and after `victory_loader::tls::redirect`.
+pub(crate) const SET_TLS_ALLOCATOR_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x05, 0xa1, 0xed, 0xe2, 0x01,
+];
+
+pub(crate) const PUSH_SCOPED_TLS_ALLOC_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xc8, 0x8b, 0x0d,
+    0x4c, 0xed, 0xe2, 0x01,
 ];
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -209,6 +248,74 @@ pub extern "win64" fn recomp_alloc_lcm_bump(
     }
 }
 
+/// Replacement for `MEM_FlushCpuCacheRangeClwb` (`+0x4e4b670`, 33 xrefs):
+/// pure Xbox UMA `CLWB` loop that evicts CPU-written GPU buffers (4 LCM pools,
+/// GPU culling params, indirect mesh draw batches) from L1/L2 right before
+/// `victory-gpu` copies them on PC. Coherent PC RAM + D3D12 barriers make it a
+/// no-op.
+pub extern "win64" fn recomp_flush_cpu_cache_clwb(_ptr: *const u8, _len: usize) {}
+
+/// Replacement for `GFX_FlushVideoDecoderPlanesClwb` (`+0x532f140`, 2 xrefs):
+/// pure Xbox UMA `CLWB` loops over decoded video planes -> no-op on PC.
+pub extern "win64" fn recomp_flush_video_planes_clwb(_decoder: *const u8) {}
+
+/// Replacement for `GFX_FillBufferNonTemporal0xFF` (`+0x4f181e0`): replaces
+/// cache-evicting `VMOVNTDQ` stores + `SFENCE` with cached `write_bytes` over
+/// the exact `floor(len / 16) * 16` byte range.
+pub extern "win64" fn recomp_fill_buffer_nt_0xff(dst: *mut u8, len: u32) {
+    let bytes = (len as usize) & !15usize;
+    if bytes != 0 {
+        // SAFETY: verified against `+0x4f181e0` (`len < 16` -> return; else `len & !15` bytes).
+        unsafe { std::ptr::write_bytes(dst, 0xff, bytes) };
+    }
+}
+
+/// Replacement for `AUDIO_ZeroBuffer1024NonTemporal` (`+0x4d9f6c0`, 13 xrefs):
+/// replaces 32 cache-evicting `VMOVNTPS` stores + `SFENCE` with cached zeroing.
+pub extern "win64" fn recomp_zero_buffer_1024_nt(dst: *mut u8) {
+    // SAFETY: verified against `+0x4d9f6c0` (writes 32 * 32 = 1024 bytes).
+    unsafe { std::ptr::write_bytes(dst, 0, 1024) };
+}
+
+type TlsInitHelperFn = unsafe extern "win64" fn();
+
+#[inline(always)]
+unsafe fn title_tls_allocator_slot(base: usize) -> *mut usize {
+    // SAFETY: `victory_loader::tls::redirect` sets the title's `_tls_index` to
+    // 0 and rewrites `mov reg, gs:[0x58]` to yield `&tls_array[image_tls_index()]`,
+    // so both `[tls_array[_tls_index] + 8]` and `[tls_array[0] + 0x13a8]`
+    // access the title's own TLS block (`current_title_tls_block()`).
+    unsafe {
+        let tls = super::sync::current_title_tls_block();
+        if tls.add(8).read() == 0 {
+            let init_fn: TlsInitHelperFn = std::mem::transmute(base + TLS_INIT_HELPER_RVA);
+            init_fn();
+        }
+        tls.add(TLS_ALLOCATOR_OFFSET) as *mut usize
+    }
+}
+
+/// Replacement for `MEM_SetTlsAllocator` (`+0x4fd9d80`, 2,268 xrefs).
+pub extern "win64" fn recomp_set_tls_allocator(alloc: usize) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x4fd9d80`.
+    unsafe {
+        title_tls_allocator_slot(base).write(alloc);
+    }
+}
+
+/// Replacement for `MEM_PushScopedTlsAllocator` (`+0x4fd9dd0`, 1,066 xrefs).
+pub extern "win64" fn recomp_push_scoped_tls_allocator(out_prev: *mut usize, new_alloc: usize) -> *mut usize {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x4fd9dd0` (returns `out_prev` in `RAX`).
+    unsafe {
+        let slot = title_tls_allocator_slot(base);
+        out_prev.write(slot.read());
+        slot.write(new_alloc);
+        out_prev
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
@@ -231,6 +338,42 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: ALIGN_UP_REL_RVA,
             prologue: ALIGN_UP_REL_PROLOGUE,
             replacement: recomp_align_up_rel as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_FlushCpuCacheRangeClwb",
+            offset: FLUSH_CPU_CACHE_CLWB_RVA,
+            prologue: FLUSH_CPU_CACHE_CLWB_PROLOGUE,
+            replacement: recomp_flush_cpu_cache_clwb as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_FlushVideoDecoderPlanesClwb",
+            offset: FLUSH_VIDEO_PLANES_CLWB_RVA,
+            prologue: FLUSH_VIDEO_PLANES_CLWB_PROLOGUE,
+            replacement: recomp_flush_video_planes_clwb as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_FillBufferNonTemporal0xFF",
+            offset: FILL_BUFFER_NT_0XFF_RVA,
+            prologue: FILL_BUFFER_NT_0XFF_PROLOGUE,
+            replacement: recomp_fill_buffer_nt_0xff as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_ZeroBuffer1024NonTemporal",
+            offset: ZERO_BUFFER_1024_NT_RVA,
+            prologue: ZERO_BUFFER_1024_NT_PROLOGUE,
+            replacement: recomp_zero_buffer_1024_nt as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_SetTlsAllocator",
+            offset: SET_TLS_ALLOCATOR_RVA,
+            prologue: SET_TLS_ALLOCATOR_PROLOGUE,
+            replacement: recomp_set_tls_allocator as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_PushScopedTlsAllocator",
+            offset: PUSH_SCOPED_TLS_ALLOC_RVA,
+            prologue: PUSH_SCOPED_TLS_ALLOC_PROLOGUE,
+            replacement: recomp_push_scoped_tls_allocator as *const () as usize,
         },
     ];
 
@@ -331,5 +474,20 @@ mod tests {
         // Overflow returns None.
         let oom = unsafe { alloc_lcm_bump_core(0x1000, 0, 16, 16, 0, pool_base, &state) };
         assert_eq!(oom, None);
+    }
+
+    #[test]
+    fn cached_fill_0xff_and_zero_1024_match_exact_byte_counts() {
+        let mut buf = [0x55u8; 64];
+        recomp_fill_buffer_nt_0xff(buf.as_mut_ptr(), 15);
+        assert!(buf.iter().all(|&b| b == 0x55), "len < 16 must leave buffer untouched");
+        recomp_fill_buffer_nt_0xff(buf.as_mut_ptr(), 47);
+        assert!(buf[..32].iter().all(|&b| b == 0xff));
+        assert!(buf[32..].iter().all(|&b| b == 0x55));
+
+        let mut audio = [0xaau8; 1040];
+        recomp_zero_buffer_1024_nt(audio.as_mut_ptr());
+        assert!(audio[..1024].iter().all(|&b| b == 0));
+        assert!(audio[1024..].iter().all(|&b| b == 0xaa));
     }
 }

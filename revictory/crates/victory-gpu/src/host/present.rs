@@ -338,6 +338,8 @@ impl Meter {
             upq::line(frames);
             rec::line(frames);
             joints::line(frames);
+            crate::queues::line(frames);
+            crate::finals::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);

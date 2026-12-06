@@ -825,10 +825,12 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        if spans.len() > 1 {
+        let _soft_preguarded = if spans.len() > 1 {
             let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            if !sr.is_empty() { crate::soft::guard_views_ranges(&sr); }
-        }
+            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         longest_first(&mut spans);
@@ -894,12 +896,12 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        if due.len() >= 2 {
+        let _soft_preguarded = if due.len() >= 2 {
             let sr: Vec<(usize, usize)> = due.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            if !sr.is_empty() {
-                crate::soft::guard_views_ranges(&sr);
-            }
-        }
+            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+        } else {
+            None
+        };
         refresh_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
@@ -1034,12 +1036,12 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let mut refreshes = std::mem::take(&mut self.refreshes);
                 longest_first(&mut refreshes);
-                if refreshes.len() >= 2 {
+                let _soft_preguarded = if refreshes.len() >= 2 {
                     let sr: Vec<(usize, usize)> = refreshes.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-                    if !sr.is_empty() {
-                        crate::soft::guard_views_ranges(&sr);
-                    }
-                }
+                    (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+                } else {
+                    None
+                };
                 // Leading multi-megabyte refreshes (the big heaps, sorted
                 // longest_first) would otherwise run on a single thread inside
                 // `refresh_each` (`IN_WIDE=true` blocks `Shadow::take_all`

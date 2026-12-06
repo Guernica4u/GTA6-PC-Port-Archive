@@ -37,6 +37,7 @@
 //! stub). A build whose bytes differ is left untouched and reported so the
 //! loader can fall back cleanly.
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lod;
@@ -596,7 +597,7 @@ pub unsafe fn apply_with_config(
         applied.ring_entries_owned = entries_owned;
         if replaced > 0 {
             println!(
-                "surgical recomp [ring]: {replaced} of 4 constant-ring functions replaced in Rust (min_align={cbv_min_align})"
+                "surgical recomp [ring]: {replaced} of 8 constant-ring functions replaced in Rust (min_align={cbv_min_align})"
             );
             tracing::info!(replaced, entries_owned, cbv_min_align, "surgical recomp [ring]: active");
         } else {
@@ -623,7 +624,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 5 lock/MPMC/streaming-bit functions replaced in Rust");
+            println!("surgical recomp [sync]: {replaced} of 12 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
     }
@@ -641,7 +642,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { lookup::apply(base, size, &mut pool) };
         applied.lookup_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [lookup]: {replaced} of 2 hot lookup functions replaced in Rust");
+            println!("surgical recomp [lookup]: {replaced} of 5 hot lookup functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [lookup]: active");
         }
     }
@@ -650,7 +651,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { alloc::apply(base, size, &mut pool) };
         applied.alloc_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [alloc]: {replaced} of 3 LCM-bump & relative-align functions replaced in Rust");
+            println!("surgical recomp [alloc]: {replaced} of 9 LCM-bump, cache/NT, and TLS-alloc functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [alloc]: active");
         }
     }
@@ -847,7 +848,7 @@ mod tests {
             panic!("RVA {rva:#x} not found in any PE section");
         };
 
-        // Verify all 29 surgical recomp target prologues match bit-for-bit at their RVAs.
+        // Verify all 52 surgical recomp target prologues match bit-for-bit at their RVAs.
         for (name, rva, expected) in [
             ("vic_FillGraphicsDescriptorTable", tables::GFX_TABLE_FILL_RVA, tables::GFX_PROLOGUE),
             ("vic_FillComputeDescriptorTable", tables::CMP_TABLE_FILL_RVA, tables::CMP_PROLOGUE),
@@ -858,13 +859,24 @@ mod tests {
             ("vic_ConstantRingIncPageUsers", ring::RING_INC_USERS_RVA, ring::INC_USERS_PROLOGUE),
             ("vic_ConstantRingAllocGraphics", ring::RING_ALLOC_GFX_RVA, ring::ALLOC_GFX_PROLOGUE),
             ("vic_ConstantRingAllocCompute", ring::RING_ALLOC_CMP_RVA, ring::ALLOC_CMP_PROLOGUE),
+            ("MEM_ReleaseConstantRingPageForPtr", ring::RING_RELEASE_PAGE_RVA, ring::RELEASE_PAGE_PROLOGUE),
+            ("GFX_SetBoundSrvRingPtrEncoded", ring::SET_BOUND_SRV_ENC_RVA, ring::SET_BOUND_SRV_ENC_PROLOGUE),
+            ("GFX_SetBoundSrvRingPtrDirect", ring::SET_BOUND_SRV_DIR_RVA, ring::SET_BOUND_SRV_DIR_PROLOGUE),
+            ("GFX_SetBoundCbvRingPtrDirect", ring::SET_BOUND_CBV_DIR_RVA, ring::SET_BOUND_CBV_DIR_PROLOGUE),
             ("vic_AllocResourceMemoryFromHeap0or2", mem::ALLOC_HEAP0OR2_RVA, mem::ALLOC_HEAP0OR2_PROLOGUE),
             ("vic_FreeResourceMemoryFromHeap0or2", mem::FREE_HEAP0OR2_RVA, mem::FREE_HEAP0OR2_PROLOGUE),
             ("vic_CriticalSectionLock", sync::CRIT_SECTION_LOCK_RVA, sync::CRIT_SECTION_LOCK_PROLOGUE),
+            ("SYNC_UnlockCriticalSection", sync::CRIT_SECTION_UNLOCK_RVA, sync::CRIT_SECTION_UNLOCK_PROLOGUE),
             ("vic_MpmcPriorityPop", sync::MPMC_PRIORITY_POP_RVA, sync::MPMC_PRIORITY_POP_PROLOGUE),
+            ("SYNC_PushMpmcPriorityQueue", sync::MPMC_PRIORITY_PUSH_RVA, sync::MPMC_PRIORITY_PUSH_PROLOGUE),
             ("vic_MpmcDrainQueue", sync::MPMC_DRAIN_QUEUE_RVA, sync::MPMC_DRAIN_QUEUE_PROLOGUE),
             ("vic_MarkStreamingBit", sync::MARK_STREAMING_BIT_RVA, sync::MARK_STREAMING_BIT_PROLOGUE),
             ("vic_MarkStreamingBitRaw", sync::MARK_STREAMING_RAW_RVA, sync::MARK_STREAMING_RAW_PROLOGUE),
+            ("SYNC_AcquireRwLockRead", sync::RWLOCK_ACQ_READ_RVA, sync::RWLOCK_ACQ_READ_PROLOGUE),
+            ("SYNC_AcquireRwLockWrite", sync::RWLOCK_ACQ_WRITE_RVA, sync::RWLOCK_ACQ_WRITE_PROLOGUE),
+            ("SYNC_UnlockRwLockRead", sync::RWLOCK_REL_READ_RVA, sync::RWLOCK_REL_READ_PROLOGUE),
+            ("SYNC_UnlockRwLockWrite", sync::RWLOCK_REL_WRITE_RVA, sync::RWLOCK_REL_WRITE_PROLOGUE),
+            ("D3D12_WaitGfxFlushSyncSignal", sync::WAIT_GFX_FLUSH_RVA, sync::WAIT_GFX_FLUSH_PROLOGUE),
             ("vic_BindShaderMaterialParams", render::BIND_SHADER_PARAMS_RVA, render::BIND_SHADER_PARAMS_PROLOGUE),
             ("vic_ClearBoundDescriptorSlots", render::CLEAR_BOUND_SLOTS_RVA, render::CLEAR_BOUND_SLOTS_PROLOGUE),
             ("vic_BindGraphicsDescriptorTables", render::BIND_GFX_TABLES_RVA, render::BIND_GFX_TABLES_PROLOGUE),
@@ -875,9 +887,18 @@ mod tests {
             ("vic_IndirectDrawOffset", render::INDIRECT_DRAW_OFFSET_RVA, render::INDIRECT_DRAW_OFFSET_PROLOGUE),
             ("vic_LookupShaderParamSet", lookup::LOOKUP_SHADER_PARAM_RVA, lookup::LOOKUP_SHADER_PARAM_PROLOGUE),
             ("vic_OpenHashLookupU32", lookup::OPEN_HASH_LOOKUP_U32_RVA, lookup::OPEN_HASH_LOOKUP_U32_PROLOGUE),
+            ("HASH_FindNextPrimeTableSize", lookup::FIND_NEXT_PRIME_RVA, lookup::FIND_NEXT_PRIME_PROLOGUE),
+            ("HASH_LookupChainedMapU32", lookup::LOOKUP_CHAINED_MAP_U32_RVA, lookup::LOOKUP_CHAINED_MAP_U32_PROLOGUE),
+            ("HASH_Murmur3LookupU16", lookup::MURMUR3_LOOKUP_U16_RVA, lookup::MURMUR3_LOOKUP_U16_PROLOGUE),
             ("vic_AllocLcmBump", alloc::ALLOC_LCM_BUMP_RVA, alloc::ALLOC_LCM_BUMP_PROLOGUE),
             ("vic_AlignDownRel", alloc::ALIGN_DOWN_REL_RVA, alloc::ALIGN_DOWN_REL_PROLOGUE),
             ("vic_AlignUpRel", alloc::ALIGN_UP_REL_RVA, alloc::ALIGN_UP_REL_PROLOGUE),
+            ("MEM_FlushCpuCacheRangeClwb", alloc::FLUSH_CPU_CACHE_CLWB_RVA, alloc::FLUSH_CPU_CACHE_CLWB_PROLOGUE),
+            ("GFX_FlushVideoDecoderPlanesClwb", alloc::FLUSH_VIDEO_PLANES_CLWB_RVA, alloc::FLUSH_VIDEO_PLANES_CLWB_PROLOGUE),
+            ("GFX_FillBufferNonTemporal0xFF", alloc::FILL_BUFFER_NT_0XFF_RVA, alloc::FILL_BUFFER_NT_0XFF_PROLOGUE),
+            ("AUDIO_ZeroBuffer1024NonTemporal", alloc::ZERO_BUFFER_1024_NT_RVA, alloc::ZERO_BUFFER_1024_NT_PROLOGUE),
+            ("MEM_SetTlsAllocator", alloc::SET_TLS_ALLOCATOR_RVA, alloc::SET_TLS_ALLOCATOR_PROLOGUE),
+            ("MEM_PushScopedTlsAllocator", alloc::PUSH_SCOPED_TLS_ALLOC_RVA, alloc::PUSH_SCOPED_TLS_ALLOC_PROLOGUE),
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),

@@ -53,6 +53,7 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+pub mod finals;
 pub mod frame;
 #[cfg(windows)]
 pub mod framegen;
@@ -96,6 +97,7 @@ mod popwatch;
 mod primitive;
 pub mod query;
 pub mod queue;
+pub(crate) mod queues;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]

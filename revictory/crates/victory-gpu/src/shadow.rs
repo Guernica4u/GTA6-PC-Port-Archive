@@ -143,6 +143,8 @@ pub(crate) struct Shadow {
     /// Cached `crate::watch::write_combined` check for [`wc_no_back`]:
     /// `0` = unknown, `1` = no, `2` = yes.
     wc: std::sync::atomic::AtomicU8,
+    /// Per-copy synced final-range generations (`crate::finals`).
+    finals: crate::finals::Held,
 }
 
 /// Waiter synchronization for the rare case where the lane needs a `Shadow`
@@ -800,11 +802,10 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     }
 }
 
-/// Dedicated resident buffer spare pool (`<= 4 MiB`) used under
-/// `VICTORY_NVIDIA` for [`exact`] view copies so bursts of retired 4 MiB
-/// windows in `host::SHARED_RESIDENT_SPARE` cannot starve exact-view
-/// allocations and trigger thousands of `CreateCommittedResource`/`MakeResident`
-/// stalls per frame.
+/// Dedicated resident buffer spare pool (`<= 4 MiB`) for [`exact`] view copies
+/// so bursts of retired 4 MiB windows in `host::SHARED_RESIDENT_SPARE` cannot
+/// starve exact-view allocations and trigger thousands of
+/// `CreateCommittedResource`/`MakeResident` stalls per frame.
 static EXACT_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
 const EXACT_SPARE_MAX_ONE: u64 = 4 << 20;
 const EXACT_SPARE_MOST: u64 = 384 << 20;
@@ -815,9 +816,6 @@ fn exact_spare_most(limited: bool) -> u64 {
 }
 
 fn take_exact_buffer(host: &crate::host::Host, alloc: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    if !victory_shader::emit::nvidia_mode() {
-        return crate::host::take_shared_buffer(host, alloc, zero);
-    }
     if alloc <= EXACT_SPARE_MAX_ONE {
         let popped = {
             let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3560,10 +3558,7 @@ impl Drop for Shadow {
         {
             if self.mapped {
                 give_mapped_card_buffer(self.buffer.clone(), self.data, self.shared_cap);
-            } else if victory_shader::emit::nvidia_mode()
-                && !self.window
-                && self.shared_cap <= EXACT_SPARE_MAX_ONE
-            {
+            } else if !self.window && self.shared_cap <= EXACT_SPARE_MAX_ONE {
                 give_exact_buffer(self.buffer.clone(), self.data, self.shared_cap);
             } else {
                 crate::host::give_shared_buffer(self.buffer.clone(), self.data, self.shared_cap);
@@ -4715,6 +4710,7 @@ impl Shadow {
             early_state: std::sync::atomic::AtomicI32::new(0),
             shared_cap: 0,
             wc: std::sync::atomic::AtomicU8::new(0),
+            finals: crate::finals::Held::default(),
         }
     }
 
@@ -5735,11 +5731,21 @@ impl Shadow {
         if self.pending_any.load(Ordering::Acquire) {
             return false;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
+        // Check lock-free `watch::nothing_new_quick` first (3 ns, no locks)
+        // before `finals::is_held` (which acquires `FINALS.read()`).
+        if matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            let ranged = self.ranged(from, to);
+            if crate::watch::nothing_new_quick(from, to, ranged) == Some(true) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return true;
+            }
         }
-        let ranged = self.ranged(from, to);
-        if crate::watch::nothing_new_quick(from, to, ranged) == Some(true) {
+        if crate::finals::is_held(&self.finals, from, to) {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -5789,25 +5795,32 @@ impl Shadow {
                 return false;
             }
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
-        }
         // Taken whole and nothing noted since in its part of the address
-        // space: said without the copy's pages and their notes. (`ranged`
+        // space: said without locking `FINALS` or the copy's pages. (`ranged`
         // goes up only after the bytes are in, so it may be read alone.)
-        let ranged = self.ranged(from, to);
-        match crate::watch::nothing_new_quick(from, to, ranged) {
-            Some(false) => return false,
-            Some(true) => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from) as u64);
-                }
-                return true;
+        let watched = matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED);
+        let ranged = if watched { self.ranged(from, to) } else { 0 };
+        let quick = if watched { crate::watch::nothing_new_quick(from, to, ranged) } else { None };
+        if quick == Some(true) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
             }
-            None => {}
+            return true;
+        }
+        if crate::finals::is_held(&self.finals, from, to) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
+        if !watched || quick == Some(false) {
+            return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
@@ -5853,6 +5866,18 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if let Some(copied) = crate::finals::refresh_whole(&self.finals, from, to, |a, b| {
+            self.copy(a, b);
+            b - a
+        }) {
+            return copied;
+        }
+        self.update_free_plain(from, to)
+    }
+
+    /// Plain (non-final) path of [`Shadow::update_free`]: asks write-watching
+    /// / guards or copies `[from, to)` whole.
+    fn update_free_plain(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();

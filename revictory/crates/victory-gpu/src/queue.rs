@@ -158,6 +158,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
+        crate::host::title_queue_kind(queue(this).kind);
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order);
     } else if first > 0 {
@@ -380,6 +381,9 @@ pub(crate) fn release_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
+                            // SAFETY: live queue on `WAITING`.
+                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            crate::host::title_queue_kind(kind);
                             host.execute_late(lists, order);
                         } else {
                             let ran = {

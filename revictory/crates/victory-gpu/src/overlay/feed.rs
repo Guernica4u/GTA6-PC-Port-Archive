@@ -16,7 +16,7 @@
 //!   what the game did is said back ([`cheat_outcome`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 struct Section {
@@ -155,12 +155,20 @@ pub enum Cheat {
     WantedUp,
     /// One star less.
     WantedDown,
-    /// Keep wanted level at zero on the game's update.
+    /// Keep wanted level at zero natively (`WANTED_SetMaxWantedLevel(0)`).
     NeverWanted(bool),
+    /// Unlock 6-star max wanted level (`WANTED_SetMaxWantedLevel(6)` vs `5`).
+    UnlockSixStar(bool),
     /// The player's vehicle repaired.
     RepairVehicle,
-    /// Keep the player's current vehicle repaired on the game's update.
+    /// Native vehicle invincibility (`ENTITY_EnableInvincibility`) + auto-repair.
     VehicleGodMode(bool),
+    /// Instant forward rocket boost on the player's current vehicle.
+    VehicleBoost,
+    /// Instant zero-velocity super brake on the player's current vehicle.
+    VehicleSuperBrake,
+    /// Launch the player's current vehicle upward (`PHYS_SetEntityLinearVelocity`).
+    VehicleJump,
     /// Flip the player's current vehicle upright.
     FlipVehicle,
     /// Delete the player's current (or last spawned) vehicle.
@@ -171,6 +179,17 @@ pub enum Cheat {
     NextWeather,
     /// Set weather immediately by table index, optionally locking it.
     SetWeather { index: u32, lock: bool },
+    /// Clear active weather override and resume dynamic weather cycle.
+    ClearWeatherOverride,
+    /// Trigger an immediate lightning flash (`false`) or ground bolt ahead of player (`true`).
+    ForceLightning(bool),
+    /// Toggle city-wide power-grid blackout across all power-grid groups.
+    CityBlackout(bool),
+    /// Set snow weather / fallen-snow coverage mode (`0` = Off, `1` = Ground snow,
+    /// `2` = Snowfall, `3` = Blizzard).
+    SetSnow(u8),
+    /// Apply a built-in timecycle visual mode by JOAAT hash (`0` = clear / Off).
+    SetVisualMode { hash: u32 },
     /// The clock moved on to this hour (0-23) and minute (0-59).
     SetHour(u8),
     /// Set exact clock time (hour, minute).
@@ -180,14 +199,23 @@ pub enum Cheat {
     /// Spawn a vehicle by its 64-bit model hash, optionally warping the
     /// player straight into the driver seat.
     SpawnVehicle { hash: u64, warp_in: bool },
+    /// Spawn an NPC ped in front of the player by its 64-bit model hash.
+    SpawnPed { hash: u64 },
+    /// Delete the last NPC ped spawned by the trainer.
+    DeleteLastPed,
     /// Give a weapon by its 32-bit weapon hash (with full ammo when applicable),
     /// optionally equipping it straight into the player's hand.
     GiveWeapon { hash: u32, equip: bool },
     /// Cash added to the player's inventory by the game's own reward path.
     AddCash,
-    /// God mode turned on (`true`) or off: the player's health refilled on
-    /// the game's update while on.
+    /// Native player invincibility (`ENTITY_EnableInvincibility`) + health safety refill.
     GodMode(bool),
+    /// Toggle fortified / golden overhealth (`PED_SetFortifiedHealthState`).
+    FortifiedHealth(bool),
+    /// Toggle player ped render invisibility (`ENTITY_SetRenderVisibilityFlag`).
+    Invisible(bool),
+    /// Super jump multiplier preset (`0` = Off, `1` = 2x, `2` = 4x, `3` = 8x).
+    SuperJump(u8),
     /// Infinite ammo & bottomless clip for equipped weapons and vehicle weapons.
     InfiniteAmmo(bool),
     /// Infinite stamina: pins the player's sprint/motion stamina on the game's update.
@@ -243,6 +271,14 @@ pub struct WeaponEntry {
     pub name: String,
     pub category: String,
     pub has_ammo: bool,
+}
+
+/// An NPC / ped model discovered live from the game's `CModelInfo` hash table (`MI_TYPE_PED == 6`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PedEntry {
+    pub hash: u64,
+    pub name: String,
+    pub category: String,
 }
 
 /// A weather type discovered live from `g_pWeatherTypeTable`.
@@ -380,26 +416,40 @@ pub enum TunableEdit {
 
 impl Cheat {
     /// Each kind of cheat once (parameterized variants carry default values).
-    pub const ALL: [Cheat; 32] = [
+    pub const ALL: [Cheat; 46] = [
         Cheat::Heal,
         Cheat::ClearWanted,
         Cheat::WantedUp,
         Cheat::WantedDown,
         Cheat::NeverWanted(false),
+        Cheat::UnlockSixStar(false),
         Cheat::RepairVehicle,
         Cheat::VehicleGodMode(false),
+        Cheat::VehicleBoost,
+        Cheat::VehicleSuperBrake,
+        Cheat::VehicleJump,
         Cheat::FlipVehicle,
         Cheat::DeleteVehicle,
         Cheat::WarpIntoLastVehicle,
         Cheat::NextWeather,
         Cheat::SetWeather { index: 0, lock: false },
+        Cheat::ClearWeatherOverride,
+        Cheat::ForceLightning(false),
+        Cheat::CityBlackout(false),
+        Cheat::SetSnow(0),
+        Cheat::SetVisualMode { hash: 0 },
         Cheat::SetHour(0),
         Cheat::SetTime { hour: 0, minute: 0 },
         Cheat::FreezeTime(false),
         Cheat::SpawnVehicle { hash: 0, warp_in: false },
+        Cheat::SpawnPed { hash: 0 },
+        Cheat::DeleteLastPed,
         Cheat::GiveWeapon { hash: 0, equip: false },
         Cheat::AddCash,
         Cheat::GodMode(false),
+        Cheat::FortifiedHealth(false),
+        Cheat::Invisible(false),
+        Cheat::SuperJump(0),
         Cheat::InfiniteAmmo(false),
         Cheat::InfiniteStamina(false),
         Cheat::TeleportWaypoint,
@@ -420,14 +470,23 @@ impl Cheat {
     pub fn kind(self) -> Cheat {
         match self {
             Cheat::NeverWanted(_) => Cheat::NeverWanted(false),
+            Cheat::UnlockSixStar(_) => Cheat::UnlockSixStar(false),
             Cheat::VehicleGodMode(_) => Cheat::VehicleGodMode(false),
             Cheat::SetWeather { .. } => Cheat::SetWeather { index: 0, lock: false },
+            Cheat::ForceLightning(_) => Cheat::ForceLightning(false),
+            Cheat::CityBlackout(_) => Cheat::CityBlackout(false),
+            Cheat::SetSnow(_) => Cheat::SetSnow(0),
+            Cheat::SetVisualMode { .. } => Cheat::SetVisualMode { hash: 0 },
             Cheat::SetHour(_) => Cheat::SetHour(0),
             Cheat::SetTime { .. } => Cheat::SetTime { hour: 0, minute: 0 },
             Cheat::FreezeTime(_) => Cheat::FreezeTime(false),
             Cheat::SpawnVehicle { .. } => Cheat::SpawnVehicle { hash: 0, warp_in: false },
+            Cheat::SpawnPed { .. } => Cheat::SpawnPed { hash: 0 },
             Cheat::GiveWeapon { .. } => Cheat::GiveWeapon { hash: 0, equip: false },
             Cheat::GodMode(_) => Cheat::GodMode(false),
+            Cheat::FortifiedHealth(_) => Cheat::FortifiedHealth(false),
+            Cheat::Invisible(_) => Cheat::Invisible(false),
+            Cheat::SuperJump(_) => Cheat::SuperJump(0),
             Cheat::InfiniteAmmo(_) => Cheat::InfiniteAmmo(false),
             Cheat::InfiniteStamina(_) => Cheat::InfiniteStamina(false),
             Cheat::SetTimeScale(_) => Cheat::SetTimeScale(0),
@@ -454,20 +513,35 @@ impl Cheat {
             Cheat::WantedUp => "Wanted level +1",
             Cheat::WantedDown => "Wanted level −1",
             Cheat::NeverWanted(_) => "Never wanted",
+            Cheat::UnlockSixStar(_) => "6-Star max wanted",
             Cheat::RepairVehicle => "Repair vehicle",
             Cheat::VehicleGodMode(_) => "Vehicle god mode",
+            Cheat::VehicleBoost => "Vehicle rocket boost",
+            Cheat::VehicleSuperBrake => "Vehicle super brake",
+            Cheat::VehicleJump => "Vehicle jump",
             Cheat::FlipVehicle => "Flip vehicle upright",
             Cheat::DeleteVehicle => "Delete vehicle",
             Cheat::WarpIntoLastVehicle => "Enter last vehicle",
             Cheat::NextWeather => "Next weather",
             Cheat::SetWeather { .. } => "Set weather",
+            Cheat::ClearWeatherOverride => "Clear weather lock",
+            Cheat::ForceLightning(true) => "Lightning strike",
+            Cheat::ForceLightning(false) => "Lightning flash",
+            Cheat::CityBlackout(_) => "City blackout",
+            Cheat::SetSnow(_) => "Snow weather",
+            Cheat::SetVisualMode { .. } => "Visual cheat mode",
             Cheat::SetHour(_) => "Time of day",
             Cheat::SetTime { .. } => "Set clock time",
             Cheat::FreezeTime(_) => "Freeze time",
             Cheat::SpawnVehicle { .. } => "Spawn vehicle",
+            Cheat::SpawnPed { .. } => "Spawn NPC ped",
+            Cheat::DeleteLastPed => "Delete last NPC",
             Cheat::GiveWeapon { .. } => "Give weapon",
             Cheat::AddCash => "Add cash",
             Cheat::GodMode(_) => "God mode",
+            Cheat::FortifiedHealth(_) => "Fortified overhealth",
+            Cheat::Invisible(_) => "Player invisibility",
+            Cheat::SuperJump(_) => "Super jump",
             Cheat::InfiniteAmmo(_) => "Infinite ammo",
             Cheat::InfiniteStamina(_) => "Infinite stamina",
             Cheat::TeleportWaypoint => "Teleport to waypoint",
@@ -509,9 +583,16 @@ static CHEAT_THREAD_POINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new(
 static CHEAT_TICKING: AtomicBool = AtomicBool::new(false);
 /// Live toggle states reported back by the HLE side.
 static GOD_MODE: AtomicBool = AtomicBool::new(false);
+static FORTIFIED_HEALTH: AtomicBool = AtomicBool::new(false);
+static INVISIBLE: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP: AtomicU8 = AtomicU8::new(0);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+static SIX_STAR_UNLOCK: AtomicBool = AtomicBool::new(false);
 static VEHICLE_GOD_MODE: AtomicBool = AtomicBool::new(false);
 static FREEZE_TIME: AtomicBool = AtomicBool::new(false);
+static SNOW_MODE: AtomicU8 = AtomicU8::new(0);
+static CITY_BLACKOUT: AtomicBool = AtomicBool::new(false);
+static VISUAL_MODE_HASH: AtomicU32 = AtomicU32::new(0);
 static INFINITE_AMMO: AtomicBool = AtomicBool::new(false);
 static INFINITE_STAMINA: AtomicBool = AtomicBool::new(false);
 static TIME_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
@@ -531,6 +612,7 @@ static TUNABLE_EDITS: Mutex<Vec<TunableEdit>> = Mutex::new(Vec::new());
 static TUNABLE_CUSTOM_NAMES: std::sync::OnceLock<Mutex<std::collections::HashMap<u32, String>>> = std::sync::OnceLock::new();
 /// Live game catalogs discovered on the game thread.
 static VEHICLE_CATALOG: Mutex<Vec<VehicleEntry>> = Mutex::new(Vec::new());
+static PED_CATALOG: Mutex<Vec<PedEntry>> = Mutex::new(Vec::new());
 static WEAPON_CATALOG: Mutex<Vec<WeaponEntry>> = Mutex::new(Vec::new());
 static WEATHER_CATALOG: Mutex<WeatherCatalog> = Mutex::new(WeatherCatalog {
     entries: Vec::new(),
@@ -570,12 +652,44 @@ pub fn god_mode() -> bool {
     GOD_MODE.load(Relaxed)
 }
 
+pub fn set_fortified_health(on: bool) {
+    FORTIFIED_HEALTH.store(on, Relaxed);
+}
+
+pub fn fortified_health() -> bool {
+    FORTIFIED_HEALTH.load(Relaxed)
+}
+
+pub fn set_invisible(on: bool) {
+    INVISIBLE.store(on, Relaxed);
+}
+
+pub fn invisible() -> bool {
+    INVISIBLE.load(Relaxed)
+}
+
+pub fn set_super_jump(level: u8) {
+    SUPER_JUMP.store(level.min(3), Relaxed);
+}
+
+pub fn super_jump() -> u8 {
+    SUPER_JUMP.load(Relaxed)
+}
+
 pub fn set_never_wanted(on: bool) {
     NEVER_WANTED.store(on, Relaxed);
 }
 
 pub fn never_wanted() -> bool {
     NEVER_WANTED.load(Relaxed)
+}
+
+pub fn set_six_star_unlock(on: bool) {
+    SIX_STAR_UNLOCK.store(on, Relaxed);
+}
+
+pub fn six_star_unlock() -> bool {
+    SIX_STAR_UNLOCK.load(Relaxed)
 }
 
 pub fn set_vehicle_god_mode(on: bool) {
@@ -592,6 +706,30 @@ pub fn set_freeze_time(on: bool) {
 
 pub fn freeze_time() -> bool {
     FREEZE_TIME.load(Relaxed)
+}
+
+pub fn set_snow_mode(mode: u8) {
+    SNOW_MODE.store(mode.min(3), Relaxed);
+}
+
+pub fn snow_mode() -> u8 {
+    SNOW_MODE.load(Relaxed)
+}
+
+pub fn set_city_blackout(on: bool) {
+    CITY_BLACKOUT.store(on, Relaxed);
+}
+
+pub fn city_blackout() -> bool {
+    CITY_BLACKOUT.load(Relaxed)
+}
+
+pub fn set_visual_mode_hash(hash: u32) {
+    VISUAL_MODE_HASH.store(hash, Relaxed);
+}
+
+pub fn visual_mode_hash() -> u32 {
+    VISUAL_MODE_HASH.load(Relaxed)
 }
 
 pub fn set_infinite_ammo(on: bool) {
@@ -882,6 +1020,15 @@ pub fn publish_vehicles(entries: Vec<VehicleEntry>) {
 
 pub fn vehicles() -> Vec<VehicleEntry> {
     VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Publishes the live NPC / ped model list discovered from `CModelInfo`.
+pub fn publish_peds(entries: Vec<PedEntry>) {
+    *PED_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+}
+
+pub fn peds() -> Vec<PedEntry> {
+    PED_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Publishes the live weapon list discovered from the game's weapon metadata store.
@@ -1248,6 +1395,13 @@ mod tests {
         assert_eq!(Cheat::SpawnVehicle { hash: 0x1234, warp_in: true }.kind(), Cheat::SpawnVehicle { hash: 0, warp_in: false });
         assert_eq!(Cheat::GiveWeapon { hash: 0x5678, equip: true }.kind(), Cheat::GiveWeapon { hash: 0, equip: false });
         assert_eq!(Cheat::GodMode(true).kind(), Cheat::GodMode(false));
+        assert_eq!(Cheat::FortifiedHealth(true).kind(), Cheat::FortifiedHealth(false));
+        assert_eq!(Cheat::Invisible(true).kind(), Cheat::Invisible(false));
+        assert_eq!(Cheat::SuperJump(3).kind(), Cheat::SuperJump(0));
+        assert_eq!(Cheat::UnlockSixStar(true).kind(), Cheat::UnlockSixStar(false));
+        assert_eq!(Cheat::ForceLightning(true).kind(), Cheat::ForceLightning(false));
+        assert_eq!(Cheat::CityBlackout(true).kind(), Cheat::CityBlackout(false));
+        assert_eq!(Cheat::SetVisualMode { hash: 0x9b1e_41eb }.kind(), Cheat::SetVisualMode { hash: 0 });
         assert_eq!(Cheat::InfiniteAmmo(true).kind(), Cheat::InfiniteAmmo(false));
         assert_eq!(Cheat::InfiniteStamina(true).kind(), Cheat::InfiniteStamina(false));
         assert_eq!(Cheat::SetTimeScale(0.5_f32.to_bits()).kind(), Cheat::SetTimeScale(0));
@@ -1255,6 +1409,7 @@ mod tests {
         assert_eq!(Cheat::RevealMap(true).kind(), Cheat::RevealMap(false));
         assert_eq!(Cheat::FreeCam(true).kind(), Cheat::FreeCam(false));
         assert_eq!(Cheat::SetWeather { index: 3, lock: true }.kind(), Cheat::SetWeather { index: 0, lock: false });
+        assert_eq!(Cheat::SetSnow(3).kind(), Cheat::SetSnow(0));
         assert_eq!(Cheat::EquipClothing { hash: 42, is_outfit: true }.kind(), Cheat::EquipClothing { hash: 0, is_outfit: false });
 
         crate::live::CHEATS.store(false);

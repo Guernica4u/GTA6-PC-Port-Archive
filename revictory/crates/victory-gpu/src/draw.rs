@@ -572,25 +572,12 @@ impl State {
             if !held.is_empty() {
                 crate::host::retire(held);
             }
-        } else if victory_shader::emit::nvidia_mode() {
-            struct Sent(crate::descriptor::host::Held);
-            // SAFETY: D3D12 objects are free-threaded; each is let go once.
-            unsafe impl Send for Sent {}
-            let held = Sent(held);
-            nvidia_dyn_release_later(move || {
-                let held = held;
-                crate::descriptor::null_dynamic_batch(nulled);
-                crate::descriptor::release_dynamic_batch(&dynamic);
-                if !held.0.is_empty() {
-                    crate::host::retire(held.0);
-                }
-            });
         } else {
             struct Sent(crate::descriptor::host::Held);
             // SAFETY: D3D12 objects are free-threaded; each is let go once.
             unsafe impl Send for Sent {}
             let held = Sent(held);
-            crate::host::later(move || {
+            dyn_release_later(move || {
                 let held = held;
                 crate::descriptor::null_dynamic_batch(nulled);
                 crate::descriptor::release_dynamic_batch(&dynamic);
@@ -609,19 +596,20 @@ impl State {
     }
 }
 
-/// Dedicated NVIDIA worker for nulling and releasing dynamic descriptor slots
-/// (`State::let_go_held`) so completed lists never sit behind 10-96 ms VRAM
-/// sweeps on `victory-later` and starve the 1M-capped NVIDIA descriptor heap.
+/// Dedicated worker for nulling and releasing dynamic descriptor slots
+/// (`State::let_go_held`) so completed lists never sit behind 100-250 ms VRAM
+/// sweeps or COM drops on `victory-later` and starve the dynamic descriptor
+/// ring on any GPU (AMD or NVIDIA).
 struct DynReleaseQueue {
     jobs: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
     wake: std::sync::Condvar,
     pending: AtomicU64,
 }
 
-static NVIDIA_DYN_RELEASE: std::sync::OnceLock<std::sync::Arc<DynReleaseQueue>> = std::sync::OnceLock::new();
+static DYN_RELEASE: std::sync::OnceLock<std::sync::Arc<DynReleaseQueue>> = std::sync::OnceLock::new();
 
-fn nvidia_dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
-    NVIDIA_DYN_RELEASE.get_or_init(|| {
+fn dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
+    DYN_RELEASE.get_or_init(|| {
         let queue = std::sync::Arc::new(DynReleaseQueue {
             jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
             wake: std::sync::Condvar::new(),
@@ -645,17 +633,17 @@ fn nvidia_dyn_release_queue() -> &'static std::sync::Arc<DynReleaseQueue> {
     })
 }
 
-fn nvidia_dyn_release_later(job: impl FnOnce() + Send + 'static) {
-    let q = nvidia_dyn_release_queue();
+fn dyn_release_later(job: impl FnOnce() + Send + 'static) {
+    let q = dyn_release_queue();
     q.pending.fetch_add(1, Ordering::AcqRel);
     q.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(Box::new(job));
     q.wake.notify_one();
 }
 
-/// Waits for all queued NVIDIA dynamic-slot release batches to finish so
+/// Waits for all queued dynamic-slot release batches to finish so
 /// `take_dynamic` sees every slot from settled submissions before giving up.
-fn drain_nvidia_dyn_releases() {
-    let Some(q) = NVIDIA_DYN_RELEASE.get() else {
+fn drain_dyn_releases() {
+    let Some(q) = DYN_RELEASE.get() else {
         return;
     };
     if q.pending.load(Ordering::Acquire) == 0 {
@@ -663,7 +651,7 @@ fn drain_nvidia_dyn_releases() {
     }
     let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let signal = done.clone();
-    nvidia_dyn_release_later(move || {
+    dyn_release_later(move || {
         *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
         signal.1.notify_all();
     });
@@ -3036,21 +3024,20 @@ impl State {
         true
     }
 
-    /// Allocates `count` dynamic descriptor slots from `host`. Under
-    /// `VICTORY_NVIDIA` (where shader-visible descriptor heaps are capped at
-    /// 1,000,000 slots), first drains any queued dynamic-slot releases on the
-    /// dedicated NVIDIA release worker, then settles completed GPU fences and
-    /// drains again so retired submissions return their slots immediately
-    /// instead of dropping draws or material tables.
+    /// Allocates `count` dynamic descriptor slots from `host`. On exhaustion,
+    /// first drains any queued dynamic-slot releases on the dedicated
+    /// `victory-dyn-release` worker and reclaims idle per-lane chunks, then
+    /// settles completed GPU fences and drains again so retired submissions
+    /// return their slots immediately instead of dropping draws or smearing
+    /// frames.
     fn take_dynamic(host: &crate::descriptor::host::HostHeap, count: u32) -> Option<u32> {
         host.dynamic(count).or_else(|| {
-            if !victory_shader::emit::nvidia_mode() {
-                return None;
-            }
-            drain_nvidia_dyn_releases();
+            drain_dyn_releases();
+            host.reclaim_lane_chunks();
             host.dynamic(count).or_else(|| {
                 crate::host::settle_for_fence();
-                drain_nvidia_dyn_releases();
+                drain_dyn_releases();
+                host.reclaim_lane_chunks();
                 host.dynamic(count)
             })
         })

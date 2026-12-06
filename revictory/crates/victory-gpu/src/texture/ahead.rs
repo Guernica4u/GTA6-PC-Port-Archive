@@ -33,8 +33,10 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
-/// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+/// Bytes and textures of one submission at most (tightened from 16 MiB / 64 so
+/// newly streamed textures submit and flip out of the neutral grey stand-in
+/// promptly instead of waiting behind long single-threaded detiling batches).
+const BATCH: (u64, usize) = (4 << 20, 32);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -280,7 +282,8 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = if crate::residency::limited_host_ram() { 2 } else { 4 };
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }

@@ -393,6 +393,16 @@ thread_local! {
     static SKIP_STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Primed static sampler table indices baked into the NVIDIA library key.
     static SAMPLER_PLACES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the last [`pipeline`] call on this thread loaded from or stored
+    /// into the disk-backed `ID3D12PipelineLibrary`, so the caller knows a
+    /// pre-warmed PSO can be released and reloaded cheaply if not yet drawn.
+    static LAST_BACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Resets and returns whether the last [`pipeline`] call on this thread is
+/// backed by the host `ID3D12PipelineLibrary` (loaded from it or stored in it).
+pub(super) fn take_last_backed() -> bool {
+    LAST_BACKED.replace(false)
 }
 
 fn static_sampler_policy(
@@ -843,6 +853,7 @@ pub(crate) fn pipeline(
     mut load: impl FnMut(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    LAST_BACKED.set(false);
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         let began = std::time::Instant::now();
@@ -885,6 +896,7 @@ pub(crate) fn pipeline(
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            LAST_BACKED.set(true);
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
@@ -915,6 +927,7 @@ pub(crate) fn pipeline(
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.delta.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+        LAST_BACKED.set(true);
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)

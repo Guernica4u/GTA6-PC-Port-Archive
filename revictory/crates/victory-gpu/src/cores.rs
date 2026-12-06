@@ -93,6 +93,133 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
     sizes
 }
 
+/// Distinct group-0 L3 cache complexes as `(cpu_set_ids, l3_bytes, contains_cpu0)`.
+/// Returns empty when fewer than 2 distinct L3 masks exist (single-CCD CPUs).
+fn l3_complexes() -> Vec<(Vec<u32>, u32, bool)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CACHE_RELATIONSHIP, GROUP_AFFINITY, GetLogicalProcessorInformationEx,
+        GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut domains: Vec<(usize, u32)> = Vec::new();
+    let base = buffer.as_ptr().cast::<u8>();
+    let len = (bytes as usize).min(buffer.len() * size_of::<u64>());
+    let mut at = 0usize;
+    while ok != 0 && at + 8 <= len {
+        // SAFETY: `at + 8 <= len` covers the `(Relationship: i32, Size: u32)` header;
+        // variable-sized `RelationCache` records (56 B for 1 group) are shorter than `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (80 B).
+        let rel = unsafe { base.add(at).cast::<i32>().read_unaligned() };
+        let rec_size = unsafe { base.add(at + 4).cast::<u32>().read_unaligned() } as usize;
+        if rec_size < 8 || at + rec_size > len {
+            break;
+        }
+        if rel == RelationCache && rec_size >= 8 + size_of::<CACHE_RELATIONSHIP>() {
+            // SAFETY: `rec_size >= 8 + size_of::<CACHE_RELATIONSHIP>()` within `len`.
+            let cache = unsafe { base.add(at + 8).cast::<CACHE_RELATIONSHIP>().read_unaligned() };
+            if cache.Level == 3 {
+                let groups_off = 8 + std::mem::offset_of!(CACHE_RELATIONSHIP, Anonymous);
+                let group_count = usize::from(cache.GroupCount).max(1);
+                for g in 0..group_count {
+                    let mask_off = groups_off + g * size_of::<GROUP_AFFINITY>();
+                    if mask_off + size_of::<GROUP_AFFINITY>() > rec_size {
+                        break;
+                    }
+                    // SAFETY: `mask_off + size_of::<GROUP_AFFINITY>() <= rec_size` within `len`.
+                    let mask = unsafe { base.add(at + mask_off).cast::<GROUP_AFFINITY>().read_unaligned() };
+                    if mask.Group == 0
+                        && mask.Mask != 0
+                        && !domains.iter().any(|&(m, _)| m == mask.Mask)
+                    {
+                        domains.push((mask.Mask, cache.CacheSize));
+                    }
+                }
+            }
+        }
+        at += rec_size;
+    }
+    if domains.len() < 2 {
+        return Vec::new();
+    }
+    let mut bytes = 0u32;
+    // SAFETY: as for `cpu_sets`.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut logical_sets: Vec<(u32, u32)> = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        let bit = u32::from(set.LogicalProcessorIndex);
+        if set.Group == 0 && bit < usize::BITS {
+            logical_sets.push((set.Id, bit));
+        }
+        at += info.Size as usize;
+    }
+    domains
+        .into_iter()
+        .map(|(proc_mask, cache_size)| {
+            let ids = logical_sets
+                .iter()
+                .filter(|&&(_, bit)| (proc_mask >> bit) & 1 != 0)
+                .map(|&(id, _)| id)
+                .collect();
+            (ids, cache_size, (proc_mask & 1) != 0)
+        })
+        .collect()
+}
+
+fn cached_l3_complexes() -> &'static [(Vec<u32>, u32, bool)] {
+    static COMPLEXES: std::sync::OnceLock<Vec<(Vec<u32>, u32, bool)>> = std::sync::OnceLock::new();
+    COMPLEXES.get_or_init(l3_complexes)
+}
+
+fn distinct_cores(sets: &[(u32, u8, u8)], ids: &[u32]) -> usize {
+    let mut cores: Vec<u8> = sets.iter().filter(|s| ids.contains(&s.0)).map(|s| s.2).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
+/// When all cores share one class and identical non-zero L3 sizes (e.g. dual-CCD
+/// 9950X3D2, 9950X, 7950X, 7900X), splits multiple L3 domains into
+/// `(primary_with_cpu0, other_complexes)` so the frame lane and helpers stay
+/// on the title's complex (CCD0) while list translators (`VICTORY_LIST_OTHER`)
+/// run isolated on the other complex(es) (CCD1). Returns `None` on single-CCD
+/// CPUs, asymmetric L3 topologies, or if either side has fewer than 6 physical cores.
+fn symmetric_complexes(sets: &[(u32, u8, u8)], complexes: &[(Vec<u32>, u32, bool)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    if complexes.len() < 2 {
+        return None;
+    }
+    let size = complexes[0].1;
+    if size == 0 || complexes.iter().any(|&(_, s, _)| s != size) {
+        return None;
+    }
+    let primary: Vec<u32> = complexes
+        .iter()
+        .filter(|(_, _, has_cpu0)| *has_cpu0)
+        .flat_map(|(ids, _, _)| ids.iter().copied())
+        .collect();
+    let other: Vec<u32> = complexes
+        .iter()
+        .filter(|(_, _, has_cpu0)| !*has_cpu0)
+        .flat_map(|(ids, _, _)| ids.iter().copied())
+        .collect();
+    (distinct_cores(sets, &primary) >= 6 && distinct_cores(sets, &other) >= 6).then_some((primary, other))
+}
+
 /// Whether the cores of the largest last-level cache count as the fast
 /// ones where all cores are of one class (`VICTORY_CACHE_CORES=0`: not).
 /// On a processor with two core complexes of which one has the stacked cache
@@ -141,7 +268,13 @@ fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
         return by_class;
     }
     static L3: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
-    fast_by_cache(sets, L3.get_or_init(l3_of_sets))
+    let by_cache = fast_by_cache(sets, L3.get_or_init(l3_of_sets));
+    if !by_cache.is_empty() {
+        return by_cache;
+    }
+    symmetric_complexes(sets, cached_l3_complexes())
+        .map(|(primary, _)| primary)
+        .unwrap_or_default()
 }
 
 fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
@@ -167,16 +300,44 @@ fn one_core(sets: &[(u32, u8, u8)], fast: &[u32]) -> Option<(Vec<u32>, Vec<u32>)
 }
 
 /// Whether the submitting thread has a fast core to itself, as far as this
-/// process goes (`VICTORY_LANE_CORE=1`): nothing else of it runs on the
-/// core's two threads. It was the one a frame waited for (94 % of it in a
-/// street), and shared its core's units with whatever ran beside it.
+/// process goes (`VICTORY_LANE_CORE=1`, or auto-enabled alongside
+/// `VICTORY_CACHE_CORES=1` on symmetric dual-CCD CPUs unless overridden with
+/// `VICTORY_LANE_CORE=0`): nothing else of it runs on the core's two threads.
+/// It was the one a frame waited for (94 % of it in a street), and shared its
+/// core's units with whatever ran beside it.
+fn parse_lane_core_override(val: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match val.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+fn lane_core_from(override_val: Option<bool>, cache_on: bool, symmetric: bool) -> bool {
+    match override_val {
+        Some(on) => on,
+        None => cache_on && symmetric,
+    }
+}
+
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| parse_lane_core_override(std::env::var_os("VICTORY_LANE_CORE").as_deref()));
+    if explicit.is_some() {
+        return lane_core_from(explicit, true, false);
+    }
+    static SYMMETRIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cache_on = cache_cores();
+    let symmetric = cache_on
+        && *SYMMETRIC.get_or_init(|| {
+            let sets = cpu_sets();
+            fast_by_class(&sets).is_empty() && symmetric_complexes(&sets, cached_l3_complexes()).is_some()
+        });
+    lane_core_from(None, cache_on, symmetric)
 }
 
 /// Whether the submitting thread and those it waits for run at a priority the
@@ -425,6 +586,17 @@ fn list_sets(sets: &[(u32, u8, u8)], fast: &[u32], other: bool, stage: u32) -> V
     }
 }
 
+/// Number of logical CPUs available outside the fast CPU set when
+/// `VICTORY_LIST_OTHER=1` isolates list translators to the non-fast complex/class.
+pub(crate) fn list_other_cpus() -> Option<usize> {
+    if !list_other() {
+        return None;
+    }
+    let sets = cpu_sets();
+    let own = list_sets(&sets, &fast_of(&sets), true, stage());
+    (!own.is_empty()).then_some(own.len())
+}
+
 /// Group-0 logical processor affinity bitmask for the given CPU set IDs.
 fn mask_of_sets(ids: &[u32]) -> usize {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
@@ -527,7 +699,7 @@ fn lists_settle() {
             SetThreadPriority(thread as _, i32::from(list_priority()));
         }
     }
-    if other && hard_mask != 0 {
+    if other && !own.is_empty() && hard_mask != 0 {
         static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if LOGGED.swap(hard_mask, std::sync::atomic::Ordering::Relaxed) != hard_mask {
             tracing::info!(
@@ -832,5 +1004,53 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn symmetric_dual_complexes_split_primary_and_other() {
+        let sets = alike(32);
+        let ccd0: Vec<u32> = (256..272).collect();
+        let ccd1: Vec<u32> = (272..288).collect();
+        let (primary, other) =
+            symmetric_complexes(&sets, &[(ccd0.clone(), 96 * MB, true), (ccd1.clone(), 96 * MB, false)]).unwrap();
+        assert_eq!(primary, ccd0);
+        assert_eq!(other, ccd1);
+        assert_eq!(list_sets(&sets, &primary, true, 2), ccd1);
+
+        // Reversed enumeration order still keeps CPU 0's complex as primary.
+        let (primary, other) =
+            symmetric_complexes(&sets, &[(ccd1.clone(), 96 * MB, false), (ccd0.clone(), 96 * MB, true)]).unwrap();
+        assert_eq!(primary, ccd0);
+        assert_eq!(other, ccd1);
+
+        // Asymmetric L3 sizes (e.g. 9950X3D 96 MB vs 32 MB), single complex, empty, or 4-core/8-thread Zen 2 CCXs do not split.
+        assert!(symmetric_complexes(&sets, &[(ccd0.clone(), 96 * MB, true), (ccd1.clone(), 32 * MB, false)]).is_none());
+        assert!(symmetric_complexes(&sets, &[(ccd0.clone(), 0, true), (ccd1.clone(), 0, false)]).is_none());
+        assert!(symmetric_complexes(&sets, &[(ccd0, 96 * MB, true)]).is_none());
+        let ccx_sets = alike(16); // 2 x 4-core / 8-thread CCXs
+        assert!(
+            symmetric_complexes(
+                &ccx_sets,
+                &[((256..264).collect(), 16 * MB, true), ((264..272).collect(), 16 * MB, false)]
+            )
+            .is_none()
+        );
+        assert!(symmetric_complexes(&alike(32), &[((256..260).collect(), 32 * MB, true), (ccd1, 32 * MB, false)]).is_none());
+        assert!(symmetric_complexes(&sets, &[]).is_none());
+    }
+
+    #[test]
+    fn lane_core_from_honors_overrides_and_cache_cores_gate() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_lane_core_override(None), None);
+        assert_eq!(parse_lane_core_override(Some(OsStr::new("1"))), Some(true));
+        assert_eq!(parse_lane_core_override(Some(OsStr::new("0"))), Some(false));
+        assert_eq!(parse_lane_core_override(Some(OsStr::new("auto"))), None);
+
+        assert!(lane_core_from(Some(true), false, false));
+        assert!(!lane_core_from(Some(false), true, true));
+        assert!(lane_core_from(None, true, true));
+        assert!(!lane_core_from(None, false, true));
+        assert!(!lane_core_from(None, true, false));
     }
 }

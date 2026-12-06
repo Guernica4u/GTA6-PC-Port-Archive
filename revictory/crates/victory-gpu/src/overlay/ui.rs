@@ -162,6 +162,7 @@ pub(crate) fn apply_style(ctx: &egui::Context) {
     install_cjk_fallback_font(ctx);
     ctx.set_visuals(egui::Visuals::dark());
     ctx.style_mut(|s| {
+        s.interaction.selectable_labels = false;
         s.text_styles.insert(TextStyle::Heading, FontId::proportional(17.0));
         s.text_styles.insert(TextStyle::Body, FontId::proportional(12.5));
         s.text_styles.insert(TextStyle::Button, FontId::proportional(12.0));
@@ -369,6 +370,7 @@ pub(crate) enum Tab {
     Dev,
 }
 
+#[cfg(test)]
 const TABS: [(Tab, &str); 6] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
@@ -380,6 +382,7 @@ const TABS: [(Tab, &str); 6] = [
 
 /// Tabs shown: player tabs (`Display`, `Graphics`, `Overlay`), plus opt-in
 /// `Cheats` and Dev (`Tunables`, `Dev`) tabs.
+#[cfg(test)]
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     let cheats = crate::live::CHEATS.get();
     let dev = crate::live::DEV_MODE.get();
@@ -390,12 +393,37 @@ fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     })
 }
 
-/// Bottom contextual hint content inside the side drawer.
+/// Lightweight hover detail shown in the 1-line contextual hint strip.
 #[derive(Clone, Default)]
 struct InspectorInfo {
     title: String,
     body: String,
+    #[allow(dead_code)]
     reset_entry: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CheatSubTab {
+    #[default]
+    Player,
+    Vehicles,
+    Weapons,
+    Npcs,
+    Wardrobe,
+    World,
+    Visuals,
+}
+
+impl CheatSubTab {
+    const ALL: [CheatSubTab; 7] = [
+        CheatSubTab::Player,
+        CheatSubTab::Vehicles,
+        CheatSubTab::Weapons,
+        CheatSubTab::Npcs,
+        CheatSubTab::Wardrobe,
+        CheatSubTab::World,
+        CheatSubTab::Visuals,
+    ];
 }
 
 /// The menu's own state between frames.
@@ -416,14 +444,19 @@ pub(crate) struct MenuState {
     pub(crate) selected_key: String,
     /// Tracks which tab `selected_key` belongs to so switching tabs resets cleanly.
     pub(crate) selected_tab: Tab,
-    /// Last rendered inspector info so the bottom hint stays populated even when
-    /// the pointer moves away from rows.
+    /// Last rendered inspector info (kept for compatibility with tab helpers).
     last_inspector: InspectorInfo,
+    /// Global top-bar search across System settings, Trainer cheats, Visual Modes & Catalogs.
+    global_search: String,
     // Cheats tab state
+    cheat_subtab: CheatSubTab,
     veh_search: String,
     veh_class: String,
     veh_selected_hash: u64,
     veh_spawn_inside: bool,
+    ped_search: String,
+    ped_category: String,
+    ped_selected_hash: u64,
     weap_search: String,
     weap_category: String,
     weap_selected_hash: u32,
@@ -438,6 +471,7 @@ pub(crate) struct MenuState {
     wardrobe_search: String,
     wardrobe_selected_outfit: u32,
     wardrobe_selected_item: u32,
+    visual_mode_cat: u8,
     cheats_catalog_requested: bool,
     // Tunables tab state
     tunable_search: String,
@@ -461,10 +495,15 @@ impl Default for MenuState {
             selected_key: String::new(),
             selected_tab: Tab::default(),
             last_inspector: InspectorInfo::default(),
+            global_search: String::new(),
+            cheat_subtab: CheatSubTab::default(),
             veh_search: String::new(),
             veh_class: String::new(),
             veh_selected_hash: 0,
             veh_spawn_inside: true,
+            ped_search: String::new(),
+            ped_category: String::new(),
+            ped_selected_hash: 0,
             weap_search: String::new(),
             weap_category: String::new(),
             weap_selected_hash: 0,
@@ -479,6 +518,7 @@ impl Default for MenuState {
             wardrobe_search: String::new(),
             wardrobe_selected_outfit: 0,
             wardrobe_selected_item: 0,
+            visual_mode_cat: 0,
             cheats_catalog_requested: false,
             tunable_search: String::new(),
             tunable_selected_group: String::new(),
@@ -1811,38 +1851,51 @@ fn entry_row(
     inspector: &mut InspectorInfo,
 ) {
     let mut changed = false;
+    let mut reset_clicked = false;
     let key = e.name();
-    let active = glass_row(ui, state, key, e.label, subtitle, None, e.changed(), |ui| match e.kind {
-        Kind::Bool(b) => {
-            let mut on = b.get();
-            if vice_toggle(ui, &mut on).changed() {
-                b.set(on);
-                changed = true;
-            }
+    let is_modified = e.changed();
+    let active = glass_row(ui, state, key, e.label, subtitle, None, is_modified, |ui| {
+        if is_modified
+            && chip_button(ui, "↺", false, true)
+                .on_hover_text("Reset to default")
+                .clicked()
+        {
+            reset_clicked = true;
         }
-        Kind::Number { value, min, max, decimals, unit } => {
-            let mut v = value.get();
-            let formatted = if matches!(e.name(), "VICTORY_HUD_OPACITY" | "VICTORY_MENU_OPACITY") {
-                format!("{:.0}%", v * 100.0)
-            } else if unit.is_empty() {
-                format!("{v:.decimals$}")
-            } else {
-                format!("{v:.decimals$} {unit}")
-            };
-            ui.allocate_ui_with_layout(vec2(54.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(formatted).size(11.5).strong().color(TEXT));
-            });
-            let resp = vice_slider(ui, &mut v, min, max);
-            if resp.changed() {
-                value.store(v);
-                changed = true;
+        match e.kind {
+            Kind::Bool(b) => {
+                let mut on = b.get();
+                if vice_toggle(ui, &mut on).changed() {
+                    b.set(on);
+                    changed = true;
+                }
             }
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                tracing::info!("menu: {} = {}", value.name, value.get());
+            Kind::Number { value, min, max, decimals, unit } => {
+                let mut v = value.get();
+                let formatted = if matches!(e.name(), "VICTORY_HUD_OPACITY" | "VICTORY_MENU_OPACITY") {
+                    format!("{:.0}%", v * 100.0)
+                } else if unit.is_empty() {
+                    format!("{v:.decimals$}")
+                } else {
+                    format!("{v:.decimals$} {unit}")
+                };
+                ui.allocate_ui_with_layout(vec2(54.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(formatted).size(11.5).strong().color(TEXT));
+                });
+                let resp = vice_slider(ui, &mut v, min, max);
+                if resp.changed() {
+                    value.store(v);
+                    changed = true;
+                }
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    tracing::info!("menu: {} = {}", value.name, value.get());
+                }
             }
         }
     });
-    if changed && let Some(apply) = e.apply {
+    if reset_clicked {
+        e.reset();
+    } else if changed && let Some(apply) = e.apply {
         apply();
     }
     if active {
@@ -2537,20 +2590,34 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
         Cheat::ClearWanted => "Clears all active wanted stars immediately.",
         Cheat::WantedUp => "Raises the current wanted level by one star.",
         Cheat::WantedDown => "Lowers the current wanted level by one star.",
-        Cheat::NeverWanted(_) => "Continuously clears wanted level while enabled so police never pursue you.",
+        Cheat::NeverWanted(_) => "Locks max wanted level to 0 natively via WANTED_SetMaxWantedLevel(0) so police never pursue you.",
+        Cheat::UnlockSixStar(_) => "Unlocks 6-star maximum wanted level via WANTED_SetMaxWantedLevel(6) (restores 5-star vanilla when off).",
         Cheat::RepairVehicle => "Restores the current vehicle's body, panels, and engine health.",
-        Cheat::VehicleGodMode(_) => "Continuously repairs your current vehicle on every tick while driving.",
+        Cheat::VehicleGodMode(_) => "Enables native engine invincibility (ENTITY_EnableInvincibility) on your current vehicle and auto-repairs on switch.",
+        Cheat::VehicleBoost => "Applies an instant +45 m/s forward rocket boost to your current vehicle (VEH_SetForwardSpeed).",
+        Cheat::VehicleSuperBrake => "Brings your current vehicle to an instant dead stop (VEH_SetForwardSpeed + PHYS_SetEntityLinearVelocity).",
+        Cheat::VehicleJump => "Launches your current vehicle upward (+14 m/s Z via PHYS_SetEntityLinearVelocity).",
         Cheat::FlipVehicle => "Levels an overturned vehicle upright and clears any frozen state.",
         Cheat::DeleteVehicle => "Removes your current vehicle (or the last vehicle you spawned).",
         Cheat::WarpIntoLastVehicle => "Warps the player directly into the driver seat of the last spawned vehicle.",
         Cheat::NextWeather => "Cycles the world to the next weather type.",
         Cheat::SetWeather { .. } => "Switches the world immediately to the chosen weather type (with optional lock).",
+        Cheat::ClearWeatherOverride => "Clears any locked weather override (WORLD_ClearWeatherOverride) and resumes dynamic weather.",
+        Cheat::ForceLightning(_) => "Triggers an immediate sky lightning flash or a targeted ground bolt 25 m ahead of the player.",
+        Cheat::CityBlackout(_) => "Cuts all city power-grid groups to blackout state natively (restores full time-of-day schedule when off).",
+        Cheat::SetSnow(_) => "Enables global fallen-snow ground coverage, white falling snow particles, freezing air (ped cold breath & exhaust steam), dry frozen roads, and wind-blown snow off trees.",
+        Cheat::SetVisualMode { .. } => "Applies Rockstar's built-in visual cheat modes, equipment/arcade filters, giant moon, drug trips, and event atmospheres via the native Timecycle Modifier API.",
         Cheat::SetHour(_) | Cheat::SetTime { .. } => "Sets the in-game clock to the chosen time of day.",
         Cheat::FreezeTime(_) => "Pauses or resumes the in-game time-of-day clock.",
         Cheat::SpawnVehicle { .. } => "Spawns any vehicle from the game's live catalog on the ground with active physics, optionally seating you inside.",
+        Cheat::SpawnPed { .. } => "Spawns an autonomous NPC ped from the game's live ped catalog right in front of you on the ground.",
+        Cheat::DeleteLastPed => "Deletes the most recently spawned NPC ped from the world.",
         Cheat::GiveWeapon { .. } => "Grants any weapon from the game's live weapon catalog with full ammo (when applicable), optionally equipping it straight into your hand.",
         Cheat::AddCash => "Grants ~$100,000 through the game's reward transaction.",
-        Cheat::GodMode(_) => "Continuously refills player health while enabled.",
+        Cheat::GodMode(_) => "Enables native engine invincibility (ENTITY_EnableInvincibility) on the player ped with an automatic health safety net.",
+        Cheat::FortifiedHealth(_) => "Toggles fortified golden overhealth (health layer 10 + HUD golden vital sync via PED_SetFortifiedHealthState).",
+        Cheat::Invisible(_) => "Toggles player ped render visibility across all drawable meshes (ENTITY_SetRenderVisibilityFlag).",
+        Cheat::SuperJump(_) => "Multiplies standing/running jump height (2×, 4×, 8×) and horizontal leap distance; composes cleanly with custom world gravity.",
         Cheat::InfiniteAmmo(_) => "Continuously refills the active clip and reserve ammo for equipped firearms, throwables, and mounted vehicle weapons.",
         Cheat::InfiniteStamina(_) => "Continuously pins player sprint and motion stamina so it never drains.",
         Cheat::TeleportWaypoint => "Teleports your active vehicle (or player ped) directly to your GPS map waypoint with ground-height lookup.",
@@ -2570,6 +2637,52 @@ fn cheat_description(cheat: super::feed::Cheat) -> &'static str {
 const CHEAT_HOURS: [(u8, &str); 4] = [(6, "06:00"), (12, "12:00"), (18, "18:00"), (0, "00:00")];
 const CHEAT_TIME_SCALES: [(f32, &str); 4] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1.0×"), (2.0, "2.0×")];
 const CHEAT_FOV_PRESETS: [(f32, &str); 4] = [(55.0, "55°"), (70.0, "70°"), (85.0, "85°"), (100.0, "100°")];
+
+/// Verified live timecycle modifiers from `common.rpf` (`SET_TIMECYCLE_MODIFIER_BY_HASH`).
+/// Category: `1` = Built-In Rockstar Visual Cheats, `2` = Equipment / Arcade / Sky, `3` = Drug Trips & Events.
+struct VisualModePreset {
+    category: u8,
+    hash: u32,
+    label: &'static str,
+    tag: &'static str,
+}
+
+const VISUAL_MODES: &[VisualModePreset] = &[
+    // 1: Rockstar Built-In Visual Cheat Modes (16+ modes live in common.rpf)
+    VisualModePreset { category: 1, hash: 0x9b1e_41eb, label: "Rainbow Iridescent Chrome", tag: "Cheat 10" },
+    VisualModePreset { category: 1, hash: 0x6f07_75fe, label: "All-White Clay / Porcelain", tag: "Cheat 01" },
+    VisualModePreset { category: 1, hash: 0x8263_1cb5, label: "All-Black Noir World", tag: "Cheat 07" },
+    VisualModePreset { category: 1, hash: 0xc395_dd3e, label: "Pastel Pop-Art Vice", tag: "Cheat 02" },
+    VisualModePreset { category: 1, hash: 0xcf79_f506, label: "Blueprint World", tag: "Cheat 07B" },
+    VisualModePreset { category: 1, hash: 0x812e_8de0, label: "Blood Moon / Hellscape", tag: "Cheat 15" },
+    VisualModePreset { category: 1, hash: 0x496b_aac7, label: "Hot-Pink Vaporwave", tag: "Cheat 03" },
+    VisualModePreset { category: 1, hash: 0x26a6_58d1, label: "10× Hyperlapse + 50× Clouds", tag: "Cheat 11" },
+    VisualModePreset { category: 1, hash: 0x93ca_bf68, label: "Psychedelic Motion Trails", tag: "Cheat 08" },
+    VisualModePreset { category: 1, hash: 0xd910_3da6, label: "Fisheye Lens", tag: "Cheat 12" },
+    VisualModePreset { category: 1, hash: 0xc2ca_111a, label: "Barrel Warp Lens", tag: "Cheat 13" },
+    VisualModePreset { category: 1, hash: 0xa7ac_e748, label: "Tropical / Neon Water", tag: "Cheat 05" },
+    VisualModePreset { category: 1, hash: 0x3975_0ada, label: "Monochrome B&W", tag: "Cheat 04" },
+    VisualModePreset { category: 1, hash: 0x00ab_9944, label: "Vintage Film Grade", tag: "Cheat 00" },
+    VisualModePreset { category: 1, hash: 0x5b28_4e40, label: "Warm Cinema Grade", tag: "Cheat 02B" },
+    VisualModePreset { category: 1, hash: 0x818c_1aeb, label: "High-Contrast Film", tag: "Cheat 09" },
+    VisualModePreset { category: 1, hash: 0x2796_a53e, label: "Sketch / Whiteout", tag: "Cheat 09B" },
+    // 2: Equipment, Arcade, Camera & Sky Modes
+    VisualModePreset { category: 2, hash: 0x8655_eac1, label: "Night Vision Goggles", tag: "Equipment" },
+    VisualModePreset { category: 2, hash: 0x4ad6_5417, label: "Arcade Cabinet CRT", tag: "Arcade" },
+    VisualModePreset { category: 2, hash: 0x35e3_b679, label: "B&W Security Camera", tag: "Camera" },
+    VisualModePreset { category: 2, hash: 0x125a_960c, label: "Giant 5× Super-Moon", tag: "Sky" },
+    VisualModePreset { category: 2, hash: 0xbeea_b780, label: "Light-Pollution Blackout", tag: "Atmosphere" },
+    // 3: Drug Trips & Hidden Event Atmospheres
+    VisualModePreset { category: 3, hash: 0xcb4c_2c7f, label: "Mandy Spangled Trip", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0x03e4_b6c9, label: "Consume Weed Haze", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0x1f06_240b, label: "Coke Rush PostFX", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0xd554_bce7, label: "MKU Psychedelic Trip", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0x284f_e3d3, label: "Circle of Hell", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0xe992_8d30, label: "Superjump Acid Trip", tag: "Trip" },
+    VisualModePreset { category: 3, hash: 0xb211_4fee, label: "UFO Abandoned", tag: "Event" },
+    VisualModePreset { category: 3, hash: 0xf281_3c17, label: "Ghost Hotel", tag: "Event" },
+    VisualModePreset { category: 3, hash: 0x5469_07f3, label: "Clown Elevator Blackout", tag: "Event" },
+];
 const CHEAT_GRAVITY_PRESETS: [(f32, &str); 6] = [
     (-9.8, "Normal"),
     (-1.62, "Moon"),
@@ -2578,6 +2691,502 @@ const CHEAT_GRAVITY_PRESETS: [(f32, &str); 6] = [
     (-20.0, "Heavy"),
     (9.8, "Reverse"),
 ];
+
+/// Renders a compact bordered toggle mini-card used in 2-column grids on Trainer pages.
+#[allow(clippy::too_many_arguments)]
+fn cheat_toggle_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: &str,
+    mut on: bool,
+    enabled: bool,
+    desc_cheat: super::feed::Cheat,
+    inspector: &mut InspectorInfo,
+) -> Option<bool> {
+    let mut toggled = None;
+    let resp = egui::Frame::new()
+        .fill(if on { ROSE_SOFT } else { GLASS_PANEL })
+        .stroke(Stroke::new(1.0f32, if on { ROSE_BORDER } else { BORDER_SUBTLE }))
+        .corner_radius(3.0)
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(90.0));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(title).size(11.5).strong().color(if on { TEXT } else { SUBTEXT }))
+                            .truncate(),
+                    );
+                    ui.add(egui::Label::new(RichText::new(hint).size(9.5).color(DIM)).truncate());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if vice_toggle(ui, &mut on).changed() {
+                            toggled = Some(on);
+                        }
+                    });
+                });
+            });
+        })
+        .response
+        .on_hover_text(cheat_description(desc_cheat));
+    if resp.hovered() {
+        *inspector = InspectorInfo {
+            title: title.to_owned(),
+            body: cheat_description(desc_cheat).to_owned(),
+            reset_entry: None,
+        };
+    }
+    toggled
+}
+
+/// Paints a crisp vector side-profile silhouette for any GTA vehicle class inside `rect`.
+fn paint_vehicle_icon(ui: &egui::Ui, rect: Rect, class_name: &str, col: Color32, accent: Color32) {
+    let p = ui.painter_at(rect);
+    let c = class_name.to_ascii_lowercase();
+    let x0 = rect.left();
+    let y0 = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let pt = |nx: f32, ny: f32| pos2(x0 + nx * w, y0 + ny * h);
+    let st = Stroke::new(1.35f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 46);
+    let wheel = |nx: f32, ny: f32, r: f32| {
+        let ctr = pt(nx, ny);
+        p.circle_filled(ctr, r, GLASS_WELL);
+        p.circle_stroke(ctr, r, st);
+        p.circle_filled(ctr, (r * 0.35).max(1.0), col);
+    };
+
+    if c.contains("heli") {
+        // Helicopter: top rotor, bubble cabin, tail boom, skids
+        p.line_segment([pt(0.14, 0.16), pt(0.84, 0.16)], Stroke::new(1.5f32, accent));
+        p.line_segment([pt(0.49, 0.16), pt(0.49, 0.32)], st);
+        let body = vec![pt(0.32, 0.32), pt(0.66, 0.32), pt(0.84, 0.52), pt(0.76, 0.66), pt(0.30, 0.66), pt(0.24, 0.48)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        p.line_segment([pt(0.28, 0.46), pt(0.08, 0.40)], Stroke::new(1.5f32, col));
+        p.line_segment([pt(0.08, 0.28), pt(0.08, 0.50)], Stroke::new(1.3f32, accent));
+        p.line_segment([pt(0.36, 0.66), pt(0.34, 0.80)], st);
+        p.line_segment([pt(0.66, 0.66), pt(0.68, 0.80)], st);
+        p.line_segment([pt(0.24, 0.80), pt(0.82, 0.80)], st);
+    } else if c.contains("plane") {
+        // Plane: fuselage, tail fin, swept wing
+        let body = vec![pt(0.10, 0.54), pt(0.72, 0.44), pt(0.92, 0.54), pt(0.74, 0.64), pt(0.12, 0.62)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        let tail = vec![pt(0.12, 0.54), pt(0.08, 0.22), pt(0.22, 0.22), pt(0.28, 0.50)];
+        p.add(egui::Shape::convex_polygon(tail, fill, st));
+        p.line_segment([pt(0.46, 0.56), pt(0.64, 0.82)], Stroke::new(1.8f32, accent));
+        p.line_segment([pt(0.42, 0.56), pt(0.58, 0.82)], st);
+    } else if c.contains("boat") {
+        // Boat: sleek V-hull + cabin + water ripple
+        let hull = vec![pt(0.10, 0.56), pt(0.90, 0.52), pt(0.76, 0.74), pt(0.16, 0.74)];
+        p.add(egui::Shape::convex_polygon(hull, fill, st));
+        let cab = vec![pt(0.26, 0.55), pt(0.40, 0.32), pt(0.62, 0.32), pt(0.70, 0.53)];
+        p.add(egui::Shape::convex_polygon(cab, fill, st));
+        p.line_segment([pt(0.08, 0.86), pt(0.34, 0.82)], Stroke::new(1.2f32, accent));
+        p.line_segment([pt(0.34, 0.82), pt(0.62, 0.86)], Stroke::new(1.2f32, accent));
+        p.line_segment([pt(0.62, 0.86), pt(0.92, 0.82)], Stroke::new(1.2f32, accent));
+    } else if c.contains("motor") || c.contains("cycle") {
+        // Motorcycle / Bicycle: two wheels + sport frame + handlebars
+        let r = h * 0.22;
+        wheel(0.24, 0.72, r);
+        wheel(0.76, 0.72, r);
+        p.line_segment([pt(0.24, 0.72), pt(0.44, 0.44)], st);
+        p.line_segment([pt(0.44, 0.44), pt(0.66, 0.40)], Stroke::new(1.8f32, col));
+        p.line_segment([pt(0.62, 0.32), pt(0.76, 0.72)], st);
+        p.line_segment([pt(0.58, 0.28), pt(0.70, 0.30)], Stroke::new(1.5f32, accent));
+        p.line_segment([pt(0.44, 0.44), pt(0.50, 0.68)], st);
+    } else if c.contains("military") {
+        // Armored tank: tracks, hull, turret, barrel
+        p.rect(Rect::from_min_max(pt(0.12, 0.64), pt(0.84, 0.84)), 4.0, fill, st, egui::StrokeKind::Inside);
+        let hull = vec![pt(0.14, 0.64), pt(0.22, 0.48), pt(0.78, 0.48), pt(0.84, 0.64)];
+        p.add(egui::Shape::convex_polygon(hull, fill, st));
+        let turret = vec![pt(0.30, 0.48), pt(0.36, 0.28), pt(0.62, 0.28), pt(0.66, 0.48)];
+        p.add(egui::Shape::convex_polygon(turret, fill, st));
+        p.line_segment([pt(0.64, 0.36), pt(0.94, 0.32)], Stroke::new(2.0f32, accent));
+    } else if c.contains("train") {
+        // Locomotive: long box + cab window + rail
+        p.rect(Rect::from_min_max(pt(0.08, 0.26), pt(0.88, 0.72)), 2.0, fill, st, egui::StrokeKind::Inside);
+        p.rect_filled(Rect::from_min_max(pt(0.66, 0.34), pt(0.82, 0.50)), 1.0, accent);
+        wheel(0.24, 0.76, h * 0.13);
+        wheel(0.44, 0.76, h * 0.13);
+        wheel(0.72, 0.76, h * 0.13);
+    } else if c.contains("van") || c.contains("commercial") || c.contains("industrial") || c.contains("utility") || c.contains("service") {
+        // Van / Truck: tall boxy cargo + cab nose
+        let body = vec![pt(0.08, 0.72), pt(0.08, 0.26), pt(0.66, 0.26), pt(0.82, 0.44), pt(0.92, 0.50), pt(0.92, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        p.line_segment([pt(0.62, 0.26), pt(0.62, 0.70)], Stroke::new(1.0f32, accent));
+        wheel(0.24, 0.74, h * 0.16);
+        wheel(0.76, 0.74, h * 0.16);
+    } else if c.contains("suv") || c.contains("off-road") || c.contains("offroad") {
+        // Tall SUV / Off-Roader: boxy roof + larger wheels
+        let body = vec![pt(0.10, 0.70), pt(0.12, 0.32), pt(0.62, 0.30), pt(0.74, 0.46), pt(0.90, 0.50), pt(0.90, 0.70)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        wheel(0.26, 0.74, h * 0.18);
+        wheel(0.74, 0.74, h * 0.18);
+    } else if c.contains("super") || c.contains("open wheel") {
+        // Low wedge supercar + rear wing
+        let body = vec![pt(0.08, 0.72), pt(0.12, 0.52), pt(0.36, 0.38), pt(0.62, 0.40), pt(0.92, 0.56), pt(0.92, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        // Rear spoiler wing
+        p.line_segment([pt(0.12, 0.52), pt(0.08, 0.36)], Stroke::new(1.4f32, accent));
+        p.line_segment([pt(0.04, 0.36), pt(0.18, 0.36)], Stroke::new(1.6f32, accent));
+        wheel(0.24, 0.74, h * 0.16);
+        wheel(0.76, 0.74, h * 0.16);
+    } else if c.contains("emergency") {
+        // Police / Emergency cruiser + top lightbar
+        let body = vec![pt(0.08, 0.72), pt(0.10, 0.52), pt(0.28, 0.36), pt(0.62, 0.36), pt(0.76, 0.52), pt(0.92, 0.56), pt(0.92, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        p.rect_filled(Rect::from_min_max(pt(0.38, 0.24), pt(0.54, 0.34)), 1.0, accent);
+        wheel(0.24, 0.74, h * 0.16);
+        wheel(0.76, 0.74, h * 0.16);
+    } else if c.contains("muscle") {
+        // Long-hood boxy muscle car
+        let body = vec![pt(0.08, 0.72), pt(0.08, 0.48), pt(0.26, 0.34), pt(0.54, 0.34), pt(0.66, 0.48), pt(0.92, 0.48), pt(0.92, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        p.line_segment([pt(0.70, 0.44), pt(0.84, 0.44)], Stroke::new(1.5f32, accent)); // hood scoop
+        wheel(0.24, 0.74, h * 0.17);
+        wheel(0.76, 0.74, h * 0.16);
+    } else if c.contains("sport") || c.contains("coupe") {
+        // Sleek sports fastback
+        let body = vec![pt(0.08, 0.72), pt(0.12, 0.52), pt(0.34, 0.36), pt(0.60, 0.36), pt(0.78, 0.50), pt(0.92, 0.56), pt(0.92, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        wheel(0.24, 0.74, h * 0.16);
+        wheel(0.76, 0.74, h * 0.16);
+    } else {
+        // Sedan / Compact / Default car
+        let body = vec![pt(0.10, 0.72), pt(0.12, 0.50), pt(0.28, 0.34), pt(0.64, 0.34), pt(0.78, 0.50), pt(0.90, 0.54), pt(0.90, 0.72)];
+        p.add(egui::Shape::convex_polygon(body, fill, st));
+        wheel(0.26, 0.74, h * 0.16);
+        wheel(0.74, 0.74, h * 0.16);
+    }
+}
+
+/// Paints a crisp vector weapon silhouette for any weapon category inside `rect`.
+fn paint_weapon_icon(ui: &egui::Ui, rect: Rect, category: &str, col: Color32, accent: Color32) {
+    let p = ui.painter_at(rect);
+    let c = category.to_ascii_lowercase();
+    let x0 = rect.left();
+    let y0 = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let pt = |nx: f32, ny: f32| pos2(x0 + nx * w, y0 + ny * h);
+    let st = Stroke::new(1.4f32, col);
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 46);
+
+    if c.contains("sidearm") || c.contains("pistol") || c.contains("handgun") || c.contains("revolver") {
+        // Pistol: slide + grip + trigger guard
+        p.rect(Rect::from_min_max(pt(0.22, 0.28), pt(0.82, 0.48)), 1.0, fill, st, egui::StrokeKind::Inside);
+        let grip = vec![pt(0.24, 0.48), pt(0.42, 0.48), pt(0.36, 0.84), pt(0.20, 0.84)];
+        p.add(egui::Shape::convex_polygon(grip, fill, st));
+        p.line_segment([pt(0.42, 0.58), pt(0.54, 0.58)], Stroke::new(1.2f32, accent));
+        p.line_segment([pt(0.54, 0.48), pt(0.54, 0.58)], Stroke::new(1.2f32, accent));
+    } else if c.contains("sniper") || c.contains("marksman") {
+        // Sniper rifle: long thin barrel + scope + stock + bipod
+        p.line_segment([pt(0.34, 0.48), pt(0.94, 0.48)], Stroke::new(1.8f32, col));
+        p.rect(Rect::from_min_max(pt(0.28, 0.42), pt(0.62, 0.56)), 1.0, fill, st, egui::StrokeKind::Inside);
+        let stock = vec![pt(0.06, 0.46), pt(0.28, 0.46), pt(0.28, 0.62), pt(0.06, 0.68)];
+        p.add(egui::Shape::convex_polygon(stock, fill, st));
+        // Scope optic
+        p.rect(Rect::from_min_max(pt(0.34, 0.22), pt(0.58, 0.34)), 1.0, fill, Stroke::new(1.3f32, accent), egui::StrokeKind::Inside);
+        p.line_segment([pt(0.76, 0.50), pt(0.82, 0.76)], st);
+        p.line_segment([pt(0.48, 0.56), pt(0.50, 0.78)], st);
+    } else if c.contains("shotgun") {
+        // Shotgun: heavy barrel + under-tube + pump + angled stock
+        p.line_segment([pt(0.36, 0.40), pt(0.92, 0.40)], Stroke::new(2.0f32, col));
+        p.line_segment([pt(0.42, 0.50), pt(0.84, 0.50)], Stroke::new(1.3f32, col));
+        p.rect_filled(Rect::from_min_max(pt(0.56, 0.48), pt(0.76, 0.58)), 1.0, accent);
+        let stock = vec![pt(0.06, 0.56), pt(0.38, 0.40), pt(0.42, 0.54), pt(0.10, 0.76)];
+        p.add(egui::Shape::convex_polygon(stock, fill, st));
+    } else if c.contains("smg") || c.contains("machine") || c.contains("sub") {
+        // SMG: compact body + tall curved mag + barrel
+        p.rect(Rect::from_min_max(pt(0.20, 0.34), pt(0.72, 0.54)), 1.0, fill, st, egui::StrokeKind::Inside);
+        p.line_segment([pt(0.72, 0.42), pt(0.92, 0.42)], Stroke::new(1.8f32, col));
+        p.line_segment([pt(0.54, 0.54), pt(0.60, 0.84)], Stroke::new(2.4f32, accent));
+        p.line_segment([pt(0.28, 0.54), pt(0.24, 0.78)], Stroke::new(2.2f32, col));
+    } else if c.contains("heavy") || c.contains("launcher") || c.contains("rocket") || c.contains("explosive") {
+        // Launcher: thick tube + warhead + shoulder grip
+        p.rect(Rect::from_min_max(pt(0.10, 0.34), pt(0.84, 0.58)), 2.0, fill, st, egui::StrokeKind::Inside);
+        let cone = vec![pt(0.84, 0.30), pt(0.94, 0.46), pt(0.84, 0.62)];
+        p.add(egui::Shape::convex_polygon(cone, accent, Stroke::new(1.2f32, accent)));
+        p.line_segment([pt(0.38, 0.58), pt(0.34, 0.80)], Stroke::new(2.0f32, col));
+        p.line_segment([pt(0.56, 0.58), pt(0.56, 0.76)], Stroke::new(2.0f32, col));
+    } else if c.contains("throw") || c.contains("grenade") {
+        // Frag grenade: oval body + top cap + pin ring
+        let ctr = pt(0.50, 0.60);
+        p.circle_filled(ctr, h * 0.28, fill);
+        p.circle_stroke(ctr, h * 0.28, st);
+        p.rect_filled(Rect::from_min_max(pt(0.42, 0.20), pt(0.58, 0.34)), 1.0, col);
+        p.circle_stroke(pt(0.66, 0.26), h * 0.11, Stroke::new(1.3f32, accent));
+    } else if c.contains("melee") || c.contains("knife") || c.contains("unarmed") {
+        // Tactical knife blade + guard + handle
+        let blade = vec![pt(0.38, 0.64), pt(0.78, 0.22), pt(0.84, 0.28), pt(0.48, 0.72)];
+        p.add(egui::Shape::convex_polygon(blade, fill, st));
+        p.line_segment([pt(0.32, 0.56), pt(0.52, 0.76)], Stroke::new(2.0f32, accent));
+        p.line_segment([pt(0.38, 0.68), pt(0.18, 0.86)], Stroke::new(2.6f32, col));
+    } else {
+        // Assault rifle / Carbine / Longarm
+        p.line_segment([pt(0.34, 0.44), pt(0.94, 0.44)], Stroke::new(1.8f32, col));
+        p.rect(Rect::from_min_max(pt(0.28, 0.36), pt(0.72, 0.54)), 1.0, fill, st, egui::StrokeKind::Inside);
+        let stock = vec![pt(0.06, 0.42), pt(0.28, 0.40), pt(0.28, 0.56), pt(0.06, 0.66)];
+        p.add(egui::Shape::convex_polygon(stock, fill, st));
+        // Curved rifle mag + pistol grip
+        p.line_segment([pt(0.54, 0.54), pt(0.60, 0.80)], Stroke::new(2.4f32, accent));
+        p.line_segment([pt(0.36, 0.54), pt(0.32, 0.76)], Stroke::new(2.0f32, col));
+    }
+}
+
+/// Renders a sleek clickable Vehicle Spawner card with a custom class silhouette icon.
+fn vehicle_spawner_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    class_name: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let w = (ui.available_width() - 2.0).max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+    let hovered = enabled && resp.hovered();
+    let fill = if selected {
+        ROSE_SOFT
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 110, 165, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+    };
+    let border = if selected || hovered { ROSE_BORDER } else { BORDER_SUBTLE };
+    ui.painter().rect(rect, 3.0, fill, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    // Left silhouette badge box
+    let icon_box = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 7.0), vec2(44.0, 28.0));
+    ui.painter().rect(
+        icon_box,
+        2.0,
+        GLASS_WELL,
+        Stroke::new(1.0_f32, if selected { ROSE_BORDER } else { BORDER_SUBTLE }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_col = if !enabled { FAINT } else if selected || hovered { TEXT } else { SUBTEXT };
+    let accent_col = if !enabled { FAINT } else { ROSE_TEXT };
+    paint_vehicle_icon(ui, icon_box.shrink2(vec2(3.0, 2.0)), class_name, icon_col, accent_col);
+
+    // Right title + make/class
+    let text_rect = Rect::from_min_max(pos2(icon_box.right() + 8.0, rect.top() + 5.0), pos2(rect.right() - 6.0, rect.bottom() - 5.0));
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+    text_ui.spacing_mut().item_spacing.y = 1.0;
+    let name_col = if !enabled { FAINT } else if selected { ROSE_TEXT } else { TEXT };
+    text_ui.add(egui::Label::new(RichText::new(title).size(11.5).strong().color(name_col)).truncate());
+    text_ui.add(egui::Label::new(RichText::new(subtitle).size(9.5).color(if selected { ROSE_TEXT } else { DIM })).truncate());
+    resp
+}
+
+/// Renders a sleek clickable Weapon Spawner card with a custom weapon category silhouette icon.
+fn weapon_spawner_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    category: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let w = (ui.available_width() - 2.0).max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+    let hovered = enabled && resp.hovered();
+    let fill = if selected {
+        ROSE_SOFT
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 110, 165, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+    };
+    let border = if selected || hovered { ROSE_BORDER } else { BORDER_SUBTLE };
+    ui.painter().rect(rect, 3.0, fill, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    let icon_box = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 7.0), vec2(44.0, 28.0));
+    ui.painter().rect(
+        icon_box,
+        2.0,
+        GLASS_WELL,
+        Stroke::new(1.0_f32, if selected { ROSE_BORDER } else { BORDER_SUBTLE }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_col = if !enabled { FAINT } else if selected || hovered { TEXT } else { SUBTEXT };
+    let accent_col = if !enabled { FAINT } else { ROSE_TEXT };
+    paint_weapon_icon(ui, icon_box.shrink2(vec2(3.0, 2.0)), category, icon_col, accent_col);
+
+    let text_rect = Rect::from_min_max(pos2(icon_box.right() + 8.0, rect.top() + 5.0), pos2(rect.right() - 6.0, rect.bottom() - 5.0));
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+    text_ui.spacing_mut().item_spacing.y = 1.0;
+    let name_col = if !enabled { FAINT } else if selected { ROSE_TEXT } else { TEXT };
+    text_ui.add(egui::Label::new(RichText::new(title).size(11.5).strong().color(name_col)).truncate());
+    text_ui.add(egui::Label::new(RichText::new(category).size(9.5).color(if selected { ROSE_TEXT } else { DIM })).truncate());
+    resp
+}
+
+/// Renders a sleek clickable catalog card (NPCs, Wardrobe, Visual Modes).
+fn spawner_list_row(ui: &mut egui::Ui, title: &str, tag: &str, selected: bool, enabled: bool) -> egui::Response {
+    let w = (ui.available_width() - 2.0).max(110.0);
+    let desired = vec2(w, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = enabled && resp.hovered();
+    let fill = if selected {
+        ROSE_SOFT
+    } else if hovered {
+        Color32::from_rgba_unmultiplied(255, 110, 165, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+    };
+    let border = if selected || hovered { ROSE_BORDER } else { BORDER_SUBTLE };
+    ui.painter().rect(rect, 3.0, fill, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 2.0))));
+    row_ui.horizontal_centered(|ui| {
+        let name_col = if !enabled {
+            FAINT
+        } else if selected {
+            ROSE_TEXT
+        } else {
+            TEXT
+        };
+        ui.add(egui::Label::new(RichText::new(title).size(11.5).strong().color(name_col)).truncate());
+        if !tag.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(tag).size(9.5).color(if selected { ROSE_TEXT } else { DIM })).truncate());
+            });
+        }
+    });
+    resp
+}
+
+/// Renders items in 2 equal-width columns when the workspace is wide enough (`>= min_two_col_w`),
+/// gracefully collapsing to 1 column when the user narrows the window.
+fn adaptive_two_col<T>(
+    ui: &mut egui::Ui,
+    min_two_col_w: f32,
+    items: &[T],
+    mut draw: impl FnMut(&mut egui::Ui, &T),
+) {
+    if ui.available_width() >= min_two_col_w {
+        for pair in items.chunks(2) {
+            ui.columns(2, |cols| {
+                cols[0].spacing_mut().item_spacing.y = 4.0;
+                cols[1].spacing_mut().item_spacing.y = 4.0;
+                draw(&mut cols[0], &pair[0]);
+                if let Some(second) = pair.get(1) {
+                    draw(&mut cols[1], second);
+                }
+            });
+        }
+    } else {
+        for item in items {
+            draw(ui, item);
+        }
+    }
+}
+
+/// Counts active cheats per sub-tab (and total across all sub-tabs) for pill badges & Reset All.
+fn cheat_subtab_active_count(sub: CheatSubTab) -> usize {
+    match sub {
+        CheatSubTab::Player => {
+            usize::from(super::feed::god_mode())
+                + usize::from(super::feed::fortified_health())
+                + usize::from(super::feed::invisible())
+                + usize::from(super::feed::super_jump() > 0)
+                + usize::from(super::feed::never_wanted())
+                + usize::from(super::feed::six_star_unlock())
+                + usize::from(super::feed::infinite_ammo())
+                + usize::from(super::feed::infinite_stamina())
+        }
+        CheatSubTab::Vehicles => usize::from(super::feed::vehicle_god_mode()),
+        CheatSubTab::Weapons => usize::from(super::feed::infinite_ammo()),
+        CheatSubTab::Npcs | CheatSubTab::Wardrobe => 0,
+        CheatSubTab::World => {
+            usize::from(super::feed::snow_mode() > 0)
+                + usize::from(super::feed::city_blackout())
+                + usize::from(super::feed::freeze_time())
+                + usize::from(super::feed::reveal_map())
+                + usize::from((super::feed::time_scale() - 1.0).abs() > 0.02)
+                + usize::from((super::feed::gravity() - (-9.8)).abs() > 0.05)
+        }
+        CheatSubTab::Visuals => {
+            usize::from(super::feed::visual_mode_hash() != 0)
+                + usize::from(super::feed::freecam_enabled())
+                + usize::from(super::feed::camera_fov_override() > 0.0)
+        }
+    }
+}
+
+fn reset_all_active_cheats(allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>) {
+    use super::feed::Cheat;
+    let send = |c: Cheat| {
+        if allowed_of(c).is_ok() {
+            super::feed::request_cheat(c);
+        }
+    };
+    if super::feed::god_mode() {
+        send(Cheat::GodMode(false));
+    }
+    if super::feed::fortified_health() {
+        send(Cheat::FortifiedHealth(false));
+    }
+    if super::feed::invisible() {
+        send(Cheat::Invisible(false));
+    }
+    if super::feed::super_jump() > 0 {
+        send(Cheat::SuperJump(0));
+    }
+    if super::feed::never_wanted() {
+        send(Cheat::NeverWanted(false));
+    }
+    if super::feed::six_star_unlock() {
+        send(Cheat::UnlockSixStar(false));
+    }
+    if super::feed::infinite_ammo() {
+        send(Cheat::InfiniteAmmo(false));
+    }
+    if super::feed::infinite_stamina() {
+        send(Cheat::InfiniteStamina(false));
+    }
+    if super::feed::vehicle_god_mode() {
+        send(Cheat::VehicleGodMode(false));
+    }
+    if super::feed::snow_mode() > 0 {
+        send(Cheat::SetSnow(0));
+    }
+    if super::feed::city_blackout() {
+        send(Cheat::CityBlackout(false));
+    }
+    if super::feed::freeze_time() {
+        send(Cheat::FreezeTime(false));
+    }
+    if super::feed::reveal_map() {
+        send(Cheat::RevealMap(false));
+    }
+    if (super::feed::time_scale() - 1.0).abs() > 0.02 {
+        send(Cheat::SetTimeScale(1.0_f32.to_bits()));
+    }
+    if (super::feed::gravity() - (-9.8)).abs() > 0.05 {
+        send(Cheat::SetGravity((-9.8_f32).to_bits()));
+    }
+    if super::feed::visual_mode_hash() != 0 {
+        send(Cheat::SetVisualMode { hash: 0 });
+    }
+    if super::feed::freecam_enabled() {
+        send(Cheat::FreeCam(false));
+    }
+    if super::feed::camera_fov_override() > 0.0 {
+        super::feed::set_camera_fov_override(0.0);
+    }
+}
+
+fn total_active_cheats() -> usize {
+    CheatSubTab::ALL
+        .iter()
+        .filter(|&&t| t != CheatSubTab::Weapons) // avoid double-counting Inf Ammo
+        .map(|&t| cheat_subtab_active_count(t))
+        .sum()
+}
 
 fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     use super::feed::{Cheat, Outcome};
@@ -2589,13 +3198,15 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     let allowed_of = |c: Cheat| each.iter().find(|e| e.0 == c.kind()).map_or(Err("Not checked.".to_owned()), |e| e.1.clone());
 
     let vehicles = super::feed::vehicles();
+    let peds = super::feed::peds();
     let weapons = super::feed::weapons();
     let weather_cat = super::feed::weathers();
     let clothing_cat = super::feed::clothing();
 
-    // Auto-request live catalogs the first time the tab is opened while empty.
+    // Auto-request live catalogs the first time a Trainer page is opened while empty.
     if !state.cheats_catalog_requested
         && (vehicles.is_empty()
+            || peds.is_empty()
             || weapons.is_empty()
             || weather_cat.entries.is_empty()
             || (clothing_cat.outfits.is_empty() && clothing_cat.items.is_empty()))
@@ -2605,9 +3216,9 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         super::feed::request_cheat(Cheat::RefreshCatalogs);
     }
 
-    // Recent status banner at the top of the tab for immediate feedback.
+    // Recent status toast for immediate cheat feedback.
     if let Some((_, outcome, what, at)) = cheats.done.last()
-        && at.elapsed().as_secs_f32() < 18.0
+        && at.elapsed().as_secs_f32() < 14.0
     {
         let col = match outcome {
             Outcome::Waiting => AMBER,
@@ -2615,108 +3226,392 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
             Outcome::Applied => TEAL,
         };
         note(ui, what, col);
-        ui.add_space(2.0);
+        ui.add_space(4.0);
     }
 
-    // ------------------------------------------------------------------------
-    // 1. Player & Wanted
-    // ------------------------------------------------------------------------
-    section_label(ui, "Player & Wanted");
+    match state.cheat_subtab {
+        CheatSubTab::Player => cheats_subtab_player(ui, state, &allowed_of, inspector),
+        CheatSubTab::Vehicles => cheats_subtab_vehicles(ui, state, &allowed_of, &vehicles, inspector),
+        CheatSubTab::Weapons => cheats_subtab_weapons(ui, state, &allowed_of, &weapons, inspector),
+        CheatSubTab::Npcs => cheats_subtab_npcs(ui, state, &allowed_of, &peds, inspector),
+        CheatSubTab::Wardrobe => cheats_subtab_wardrobe(ui, state, &allowed_of, &clothing_cat, inspector),
+        CheatSubTab::World => cheats_subtab_world(ui, state, &allowed_of, &weather_cat, inspector),
+        CheatSubTab::Visuals => cheats_subtab_visuals(ui, state, &allowed_of, inspector),
+    }
+}
 
-    let god_ok = allowed_of(Cheat::GodMode(false)).is_ok();
-    let mut god = super::feed::god_mode();
-    let god_active = glass_row(ui, state, "cheat.god", "God mode", Some(("Continuously refills player health", DIM)), None, god, |ui| {
-        ui.add_enabled_ui(god_ok, |ui| {
-            if vice_toggle(ui, &mut god).changed() {
-                super::feed::request_cheat(Cheat::GodMode(god));
+/// Global top-bar search view: filters System & Overlay quick controls, ALL Trainer cheats,
+/// Visual Modes, and offers 1-click jumps into matching Vehicles / Weapons / NPCs / Wardrobe / Tunables.
+fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspector: &mut InspectorInfo) {
+    use super::feed::Cheat;
+    let mut hits = 0usize;
+    let matches = |hay: &str| hay.to_ascii_lowercase().contains(q);
+
+    // 1. System & Overlay Quick Settings
+    let mut sys_matched = false;
+    let show_sys_header = |ui: &mut egui::Ui, shown: &mut bool| {
+        if !*shown {
+            *shown = true;
+            section_label(ui, "System & Overlay");
+        }
+    };
+
+    if matches("hud f3 overlay performance stats telemetry") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut hud_on = super::hud_shown();
+        glass_row(ui, state, "gsearch.hud", "Show F3 Performance HUD", Some(("Toggle F3 overlay", DIM)), None, hud_on, |ui| {
+            if vice_toggle(ui, &mut hud_on).changed() {
+                super::set_hud(hud_on);
             }
         });
+    }
+    if matches("speedometer speedo rpm gear mph kmh vehicle hud") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut speedo = super::speedo_enabled();
+        glass_row(ui, state, "gsearch.speedo", "Show Vehicle Speedometer", Some(("Bottom-right RPM, gear & speed", DIM)), None, speedo, |ui| {
+            if vice_toggle(ui, &mut speedo).changed() {
+                super::set_speedo(speedo);
+            }
+        });
+    }
+    if matches("move passthrough input walk menu open") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut pt = crate::live::MENU_PASSTHROUGH.get();
+        glass_row(ui, state, "gsearch.move", "Move while menu open", Some(("Pass game controls through F1 menu", DIM)), None, pt, |ui| {
+            if vice_toggle(ui, &mut pt).changed() {
+                crate::live::MENU_PASSTHROUGH.store(pt);
+                crate::live::menu_passthrough_changed();
+                super::feed::set_menu_open(super::overlay_active());
+            }
+        });
+    }
+    if matches("fps cap frame rate limit 30 60 120 uncapped display fsr upscaler") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut go_display = false;
+        glass_row(ui, state, "gsearch.display", "Display & FPS settings", Some(("FPS cap, FSR upscaler, frame gen", DIM)), None, false, |ui| {
+            if chip_button(ui, "Open Display →", false, true).clicked() {
+                go_display = true;
+            }
+        });
+        if go_display {
+            state.tab = Tab::Display;
+            state.global_search.clear();
+        }
+    }
+    if matches("graphics quality shadows lighting reflections preset ultra high low") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut go_gfx = false;
+        glass_row(ui, state, "gsearch.gfx", "Graphics Quality settings", Some(("Live presets & title quality knobs", DIM)), None, false, |ui| {
+            if chip_button(ui, "Open Graphics →", false, true).clicked() {
+                go_gfx = true;
+            }
+        });
+        if go_gfx {
+            state.tab = Tab::Graphics;
+            state.global_search.clear();
+        }
+    }
+
+    // 2. Trainer Cheats & Catalogs (when VICTORY_CHEATS enabled)
+    let cheats_enabled = crate::live::CHEATS.get();
+    let cheats = super::feed::cheats();
+    if cheats_enabled && let Some(each) = cheats.each.as_ref() {
+        let allowed_of = |c: Cheat| each.iter().find(|e| e.0 == c.kind()).map_or(Err("Not checked.".to_owned()), |e| e.1.clone());
+        let vehicles = super::feed::vehicles();
+        let peds = super::feed::peds();
+        let weapons = super::feed::weapons();
+        let clothing_cat = super::feed::clothing();
+
+        let toggles: &[(&str, &str, bool, Cheat, fn(bool) -> Cheat)] = &[
+            ("God mode invincibility", "Full invincibility + 6 damage proofs", super::feed::god_mode(), Cheat::GodMode(false), Cheat::GodMode),
+            ("Fortified golden overhealth", "Golden health layer + HUD sync", super::feed::fortified_health(), Cheat::FortifiedHealth(false), Cheat::FortifiedHealth),
+            ("Player invisibility invisible", "Hide player meshes", super::feed::invisible(), Cheat::Invisible(false), Cheat::Invisible),
+            ("Never wanted police", "Lock max wanted to 0", super::feed::never_wanted(), Cheat::NeverWanted(false), Cheat::NeverWanted),
+            ("6-Star max wanted police", "Unlock 6th wanted star", super::feed::six_star_unlock(), Cheat::UnlockSixStar(false), Cheat::UnlockSixStar),
+            ("Infinite ammo clip", "Bottomless clip & reserve", super::feed::infinite_ammo(), Cheat::InfiniteAmmo(false), Cheat::InfiniteAmmo),
+            ("Infinite stamina sprint", "Unlimited sprint stamina", super::feed::infinite_stamina(), Cheat::InfiniteStamina(false), Cheat::InfiniteStamina),
+            ("Vehicle god mode car", "Full vehicle invincibility", super::feed::vehicle_god_mode(), Cheat::VehicleGodMode(false), Cheat::VehicleGodMode),
+            ("City blackout power lights", "Cut all city power-grid zones", super::feed::city_blackout(), Cheat::CityBlackout(false), Cheat::CityBlackout),
+            ("Freeze time clock pause", "Pause in-game clock", super::feed::freeze_time(), Cheat::FreezeTime(false), Cheat::FreezeTime),
+            ("Reveal full map fog of war", "Disable map Fog-of-War", super::feed::reveal_map(), Cheat::RevealMap(false), Cheat::RevealMap),
+            ("Free-Cam camera fly", "Detach camera & fly", super::feed::freecam_enabled(), Cheat::FreeCam(false), Cheat::FreeCam),
+        ];
+
+        let mut cheat_header_shown = false;
+        let show_cheat_header = |ui: &mut egui::Ui, shown: &mut bool| {
+            if !*shown {
+                *shown = true;
+                section_label(ui, "Trainer Cheats");
+            }
+        };
+
+        for &(keys, hint, cur, kind, ctor) in toggles {
+            if matches(keys) || matches(hint) {
+                hits += 1;
+                show_cheat_header(ui, &mut cheat_header_shown);
+                let title = kind.label();
+                let mut val = cur;
+                let ok = allowed_of(kind).is_ok();
+                let active = glass_row(ui, state, title, title, Some((hint, DIM)), None, val, |ui| {
+                    ui.add_enabled_ui(ok, |ui| {
+                        if vice_toggle(ui, &mut val).changed() {
+                            super::feed::request_cheat(ctor(val));
+                        }
+                    });
+                });
+                if active {
+                    *inspector = InspectorInfo {
+                        title: title.to_owned(),
+                        body: cheat_description(kind).to_owned(),
+                        reset_entry: None,
+                    };
+                }
+            }
+        }
+
+        // Super jump is hidden from the overlay UI for now.
+
+        if matches("snow blizzard winter ground flakes") {
+            hits += 1;
+            show_cheat_header(ui, &mut cheat_header_shown);
+            let snow_ok = allowed_of(Cheat::SetSnow(0)).is_ok();
+            let snow_mode = super::feed::snow_mode();
+            glass_row(ui, state, "search.snow", "Snow weather", Some(("Ground / Snow / Blizzard", DIM)), None, snow_mode > 0, |ui| {
+                for (m, label) in [(3, "Blizzard"), (2, "Snow"), (1, "Ground"), (0, "Off")] {
+                    if chip_button(ui, label, snow_mode == m, snow_ok).clicked() {
+                        super::feed::request_cheat(Cheat::SetSnow(m));
+                    }
+                }
+            });
+        }
+
+        if matches("lightning bolt storm thunder flash strike") {
+            hits += 1;
+            show_cheat_header(ui, &mut cheat_header_shown);
+            let ok = allowed_of(Cheat::ForceLightning(false)).is_ok();
+            glass_row(ui, state, "search.bolt", "Lightning", Some(("Sky flash or bolt ahead", DIM)), None, false, |ui| {
+                if chip_button(ui, "Strike Ahead", false, ok).clicked() {
+                    super::feed::request_cheat(Cheat::ForceLightning(true));
+                }
+                if chip_button(ui, "Sky Flash", false, ok).clicked() {
+                    super::feed::request_cheat(Cheat::ForceLightning(false));
+                }
+            });
+        }
+
+        if matches("gravity moon zero heavy reverse physics") {
+            hits += 1;
+            show_cheat_header(ui, &mut cheat_header_shown);
+            let ok = allowed_of(Cheat::SetGravity(0)).is_ok();
+            let live_g = super::feed::gravity();
+            glass_row(ui, state, "search.grav", "World gravity", None, None, (live_g - (-9.8)).abs() > 0.05, |ui| {
+                for (gz, lbl) in [(-9.8, "Normal"), (-1.62, "Moon"), (0.0, "Zero-G"), (9.8, "Reverse")].into_iter().rev() {
+                    if chip_button(ui, lbl, (live_g - gz).abs() < 0.05, ok).clicked() {
+                        super::feed::request_cheat(Cheat::SetGravity(gz.to_bits()));
+                    }
+                }
+            });
+        }
+
+        if matches("vehicle boost rocket brake jump flip repair delete car") {
+            hits += 1;
+            show_cheat_header(ui, &mut cheat_header_shown);
+            glass_row(ui, state, "search.veh_act", "Vehicle actions", None, None, false, |ui| {
+                if chip_button(ui, "Jump", false, allowed_of(Cheat::VehicleJump).is_ok()).clicked() {
+                    super::feed::request_cheat(Cheat::VehicleJump);
+                }
+                if chip_button(ui, "Brake", false, allowed_of(Cheat::VehicleSuperBrake).is_ok()).clicked() {
+                    super::feed::request_cheat(Cheat::VehicleSuperBrake);
+                }
+                if chip_button(ui, "Boost", false, allowed_of(Cheat::VehicleBoost).is_ok()).clicked() {
+                    super::feed::request_cheat(Cheat::VehicleBoost);
+                }
+                if chip_button(ui, "Repair", false, allowed_of(Cheat::RepairVehicle).is_ok()).clicked() {
+                    super::feed::request_cheat(Cheat::RepairVehicle);
+                }
+            });
+        }
+
+        // Direct 1-click Visual Modes matches
+        let vis_ok = allowed_of(Cheat::SetVisualMode { hash: 0 }).is_ok();
+        let cur_vis = super::feed::visual_mode_hash();
+        let vis_hits: Vec<&VisualModePreset> = VISUAL_MODES
+            .iter()
+            .filter(|m| matches(m.label) || matches(m.tag))
+            .take(8)
+            .collect();
+        if !vis_hits.is_empty() {
+            hits += vis_hits.len();
+            section_label(ui, "Matching Visual Modes");
+            adaptive_two_col(ui, 400.0, &vis_hits, |ui, m| {
+                if spawner_list_row(ui, m.label, m.tag, cur_vis == m.hash, vis_ok).clicked() && vis_ok {
+                    super::feed::request_cheat(Cheat::SetVisualMode { hash: m.hash });
+                }
+            });
+        }
+
+        // Jump shortcuts into live catalogs
+        let veh_hits = vehicles
+            .iter()
+            .filter(|v| v.display_label().to_ascii_lowercase().contains(q) || v.class_name.to_ascii_lowercase().contains(q))
+            .count();
+        let ped_hits = peds
+            .iter()
+            .filter(|p| p.name.to_ascii_lowercase().contains(q) || p.category.to_ascii_lowercase().contains(q))
+            .count();
+        let weap_hits = weapons
+            .iter()
+            .filter(|w| w.name.to_ascii_lowercase().contains(q) || w.category.to_ascii_lowercase().contains(q))
+            .count();
+        let cloth_hits = clothing_cat.outfits.iter().filter(|c| c.name.to_ascii_lowercase().contains(q)).count()
+            + clothing_cat.items.iter().filter(|c| c.name.to_ascii_lowercase().contains(q)).count();
+
+        if veh_hits + ped_hits + weap_hits + cloth_hits > 0 {
+            hits += 1;
+            section_label(ui, "Jump to Matching Catalog");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                if veh_hits > 0 && chip_button(ui, &format!("Vehicles ({veh_hits}) →"), false, true).clicked() {
+                    state.veh_search = state.global_search.clone();
+                    state.veh_class.clear();
+                    state.tab = Tab::Cheats;
+                    state.cheat_subtab = CheatSubTab::Vehicles;
+                    state.global_search.clear();
+                }
+                if weap_hits > 0 && chip_button(ui, &format!("Weapons ({weap_hits}) →"), false, true).clicked() {
+                    state.weap_search = state.global_search.clone();
+                    state.weap_category.clear();
+                    state.tab = Tab::Cheats;
+                    state.cheat_subtab = CheatSubTab::Weapons;
+                    state.global_search.clear();
+                }
+                if ped_hits > 0 && chip_button(ui, &format!("NPCs ({ped_hits}) →"), false, true).clicked() {
+                    state.ped_search = state.global_search.clone();
+                    state.ped_category.clear();
+                    state.tab = Tab::Cheats;
+                    state.cheat_subtab = CheatSubTab::Npcs;
+                    state.global_search.clear();
+                }
+                if cloth_hits > 0 && chip_button(ui, &format!("Wardrobe ({cloth_hits}) →"), false, true).clicked() {
+                    state.wardrobe_search = state.global_search.clone();
+                    state.tab = Tab::Cheats;
+                    state.cheat_subtab = CheatSubTab::Wardrobe;
+                    state.global_search.clear();
+                }
+            });
+        }
+    }
+
+    if hits == 0 {
+        ui.add_space(12.0);
+        note(ui, &format!("No settings, cheats, or catalog items match \"{}\".", state.global_search.trim()), DIM);
+    }
+}
+
+fn cheats_subtab_player(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
+    section_label(ui, "Survivability & Abilities");
+    // Compact 2-column toggle grid so Player fits on one screen without scrolling!
+    ui.columns(2, |cols| {
+        cols[0].spacing_mut().item_spacing.y = 5.0;
+        cols[1].spacing_mut().item_spacing.y = 5.0;
+
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "God Mode",
+            "Full invincibility + 6 proofs",
+            super::feed::god_mode(),
+            allowed_of(Cheat::GodMode(false)).is_ok(),
+            Cheat::GodMode(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::GodMode(on));
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[1],
+            "Fortified",
+            "Golden overhealth layer",
+            super::feed::fortified_health(),
+            allowed_of(Cheat::FortifiedHealth(false)).is_ok(),
+            Cheat::FortifiedHealth(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::FortifiedHealth(on));
+        }
+
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "Infinite Ammo",
+            "Bottomless clip & reserve",
+            super::feed::infinite_ammo(),
+            allowed_of(Cheat::InfiniteAmmo(false)).is_ok(),
+            Cheat::InfiniteAmmo(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::InfiniteAmmo(on));
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[1],
+            "Inf Stamina",
+            "Unlimited sprint stamina",
+            super::feed::infinite_stamina(),
+            allowed_of(Cheat::InfiniteStamina(false)).is_ok(),
+            Cheat::InfiniteStamina(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::InfiniteStamina(on));
+        }
+
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "Never Wanted",
+            "Locks max stars to 0",
+            super::feed::never_wanted(),
+            allowed_of(Cheat::NeverWanted(false)).is_ok(),
+            Cheat::NeverWanted(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::NeverWanted(on));
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[1],
+            "6-Star Max",
+            "Unlocks 6th wanted star",
+            super::feed::six_star_unlock(),
+            allowed_of(Cheat::UnlockSixStar(false)).is_ok(),
+            Cheat::UnlockSixStar(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::UnlockSixStar(on));
+        }
+
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "Invisible",
+            "Hide player meshes",
+            super::feed::invisible(),
+            allowed_of(Cheat::Invisible(false)).is_ok(),
+            Cheat::Invisible(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::Invisible(on));
+        }
     });
-    if god_active {
-        *inspector = InspectorInfo {
-            title: "God Mode".to_owned(),
-            body: cheat_description(Cheat::GodMode(false)).to_owned(),
-            reset_entry: None,
-        };
-    }
 
-    let nw_ok = allowed_of(Cheat::NeverWanted(false)).is_ok();
-    let mut never_wanted = super::feed::never_wanted();
-    let nw_active = glass_row(
-        ui,
-        state,
-        "cheat.never_wanted",
-        "Never wanted",
-        Some(("Keeps police wanted level at 0", DIM)),
-        None,
-        never_wanted,
-        |ui| {
-            ui.add_enabled_ui(nw_ok, |ui| {
-                if vice_toggle(ui, &mut never_wanted).changed() {
-                    super::feed::request_cheat(Cheat::NeverWanted(never_wanted));
-                }
-            });
-        },
-    );
-    if nw_active {
-        *inspector = InspectorInfo {
-            title: "Never Wanted".to_owned(),
-            body: cheat_description(Cheat::NeverWanted(false)).to_owned(),
-            reset_entry: None,
-        };
-    }
+    // Super jump is hidden from the overlay UI for now.
 
-    let ammo_ok = allowed_of(Cheat::InfiniteAmmo(false)).is_ok();
-    let mut inf_ammo = super::feed::infinite_ammo();
-    let ammo_active = glass_row(
-        ui,
-        state,
-        "cheat.inf_ammo",
-        "Infinite ammo",
-        Some(("Bottomless clip & reserve (on-foot + vehicle)", DIM)),
-        None,
-        inf_ammo,
-        |ui| {
-            ui.add_enabled_ui(ammo_ok, |ui| {
-                if vice_toggle(ui, &mut inf_ammo).changed() {
-                    super::feed::request_cheat(Cheat::InfiniteAmmo(inf_ammo));
-                }
-            });
-        },
-    );
-    if ammo_active {
-        *inspector = InspectorInfo {
-            title: "Infinite Ammo".to_owned(),
-            body: cheat_description(Cheat::InfiniteAmmo(false)).to_owned(),
-            reset_entry: None,
-        };
-    }
-
-    let stam_ok = allowed_of(Cheat::InfiniteStamina(false)).is_ok();
-    let mut inf_stamina = super::feed::infinite_stamina();
-    let stam_active = glass_row(
-        ui,
-        state,
-        "cheat.inf_stamina",
-        "Infinite stamina",
-        Some(("Pins player sprint & motion stamina", DIM)),
-        None,
-        inf_stamina,
-        |ui| {
-            ui.add_enabled_ui(stam_ok, |ui| {
-                if vice_toggle(ui, &mut inf_stamina).changed() {
-                    super::feed::request_cheat(Cheat::InfiniteStamina(inf_stamina));
-                }
-            });
-        },
-    );
-    if stam_active {
-        *inspector = InspectorInfo {
-            title: "Infinite Stamina".to_owned(),
-            body: cheat_description(Cheat::InfiniteStamina(false)).to_owned(),
-            reset_entry: None,
-        };
-    }
+    section_label(ui, "Wanted, Cash & Teleport");
 
     let wp_ok = allowed_of(Cheat::TeleportWaypoint).is_ok();
     let wp_active = glass_row(
@@ -2746,7 +3641,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     let clear_ok = allowed_of(Cheat::ClearWanted).is_ok();
     let up_ok = allowed_of(Cheat::WantedUp).is_ok();
     let down_ok = allowed_of(Cheat::WantedDown).is_ok();
-    let quick_active = glass_row(ui, state, "cheat.quick_player", "Quick actions", None, None, false, |ui| {
+    let quick_active = glass_row(ui, state, "cheat.quick_player", "Instant actions", None, None, false, |ui| {
         if chip_button(ui, "+1 ★", false, up_ok).clicked() {
             super::feed::request_cheat(Cheat::WantedUp);
         }
@@ -2765,123 +3660,24 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     });
     if quick_active {
         *inspector = InspectorInfo {
-            title: "Quick Player Actions".to_owned(),
+            title: "Instant Player Actions".to_owned(),
             body: "Instantly refill health, add $100,000, or adjust your wanted level.".to_owned(),
             reset_entry: None,
         };
     }
+}
 
-    // ------------------------------------------------------------------------
-    // 2. Vehicle Spawner (Live Catalog + Search + Class Filter + Spawn Inside)
-    // ------------------------------------------------------------------------
-    section_label(ui, &format!("Vehicle Spawner ({})", vehicles.len()));
+fn cheats_subtab_vehicles(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    vehicles: &[super::feed::VehicleEntry],
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
 
-    let spawn_ok = allowed_of(Cheat::SpawnVehicle { hash: 0, warp_in: false }).is_ok();
-    let mut veh_classes: Vec<String> = Vec::new();
-    for v in &vehicles {
-        if !v.class_name.is_empty() && !veh_classes.contains(&v.class_name) {
-            veh_classes.push(v.class_name.clone());
-        }
-    }
-    veh_classes.sort();
+    section_label(ui, "Current Vehicle");
 
-    let needle = state.veh_search.trim().to_ascii_lowercase();
-    let filtered_vehicles: Vec<&super::feed::VehicleEntry> = vehicles
-        .iter()
-        .filter(|v| {
-            let class_ok = state.veh_class.is_empty() || v.class_name == state.veh_class;
-            let text_ok = needle.is_empty()
-                || v.display_label().to_ascii_lowercase().contains(&needle)
-                || v.class_name.to_ascii_lowercase().contains(&needle);
-            class_ok && text_ok
-        })
-        .collect();
-
-    if (state.veh_selected_hash == 0 || !filtered_vehicles.iter().any(|v| v.hash == state.veh_selected_hash))
-        && let Some(first) = filtered_vehicles.first()
-    {
-        state.veh_selected_hash = first.hash;
-    }
-    let selected_veh_label = filtered_vehicles
-        .iter()
-        .find(|v| v.hash == state.veh_selected_hash)
-        .map(|v| format!("{}  [{}]", v.display_label(), v.class_name))
-        .unwrap_or_else(|| {
-            if vehicles.is_empty() {
-                "Waiting for game catalog...".to_owned()
-            } else {
-                "No matching vehicles".to_owned()
-            }
-        });
-
-    egui::Frame::new()
-        .fill(GLASS_PANEL)
-        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
-        .corner_radius(2.0)
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 2.0).max(160.0));
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-
-            // Row 1: Search box + Class dropdown
-            ui.horizontal(|ui| {
-                let search_w = (ui.available_width() - 146.0).max(110.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.veh_search)
-                        .hint_text("Search vehicle...")
-                        .desired_width(search_w),
-                );
-                let cls_text = if state.veh_class.is_empty() { "All classes" } else { state.veh_class.as_str() };
-                egui::ComboBox::from_id_salt("cheat veh class")
-                    .selected_text(RichText::new(cls_text).size(11.0).color(TEXT))
-                    .width(134.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(state.veh_class.is_empty(), "All classes").clicked() {
-                            state.veh_class.clear();
-                        }
-                        for cls in &veh_classes {
-                            if ui.selectable_label(state.veh_class == *cls, cls).clicked() {
-                                state.veh_class = cls.clone();
-                            }
-                        }
-                    });
-            });
-
-            // Row 2: Vehicle dropdown (real localized vehicle names!)
-            let combo_w = (ui.available_width() - 4.0).max(160.0);
-            egui::ComboBox::from_id_salt("cheat veh select")
-                .selected_text(RichText::new(&selected_veh_label).size(11.5).strong().color(TEXT))
-                .width(combo_w)
-                .height(260.0)
-                .show_ui(ui, |ui| {
-                    for v in &filtered_vehicles {
-                        let label = format!("{}  ·  {}", v.display_label(), v.class_name);
-                        if ui.selectable_label(state.veh_selected_hash == v.hash, label).clicked() {
-                            state.veh_selected_hash = v.hash;
-                        }
-                    }
-                });
-
-            // Row 3: Spawn in Vehicle toggle + Spawn button
-            ui.horizontal(|ui| {
-                vice_toggle(ui, &mut state.veh_spawn_inside);
-                ui.label(RichText::new("Spawn in vehicle").size(11.5).color(if state.veh_spawn_inside { TEXT } else { DIM }));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_spawn = spawn_ok && state.veh_selected_hash != 0;
-                    if chip_button(ui, "Spawn Vehicle", can_spawn, can_spawn).clicked() {
-                        super::feed::request_cheat(Cheat::SpawnVehicle {
-                            hash: state.veh_selected_hash,
-                            warp_in: state.veh_spawn_inside,
-                        });
-                    }
-                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok()).on_hover_text("Refresh live catalogs").clicked() {
-                        super::feed::request_cheat(Cheat::RefreshCatalogs);
-                    }
-                });
-            });
-        });
-
-    // Vehicle controls row + Vehicle God Mode
     let vgod_ok = allowed_of(Cheat::VehicleGodMode(false)).is_ok();
     let mut vgod = super::feed::vehicle_god_mode();
     let vgod_active = glass_row(
@@ -2889,7 +3685,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         state,
         "cheat.veh_god",
         "Vehicle god mode",
-        Some(("Continuously repairs your active vehicle", DIM)),
+        Some(("Full invincibility + all damage proofs", DIM)),
         None,
         vgod,
         |ui| {
@@ -2904,6 +3700,37 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         *inspector = InspectorInfo {
             title: "Vehicle God Mode".to_owned(),
             body: cheat_description(Cheat::VehicleGodMode(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let boost_ok = allowed_of(Cheat::VehicleBoost).is_ok();
+    let brake_ok = allowed_of(Cheat::VehicleSuperBrake).is_ok();
+    let vjump_ok = allowed_of(Cheat::VehicleJump).is_ok();
+    let vphys_active = glass_row(
+        ui,
+        state,
+        "cheat.veh_phys",
+        "Physics toys",
+        Some(("Rocket boost, dead-stop brake, hop", DIM)),
+        None,
+        false,
+        |ui| {
+            if chip_button(ui, "Jump", false, vjump_ok).clicked() {
+                super::feed::request_cheat(Cheat::VehicleJump);
+            }
+            if chip_button(ui, "Brake", false, brake_ok).clicked() {
+                super::feed::request_cheat(Cheat::VehicleSuperBrake);
+            }
+            if chip_button(ui, "Boost", false, boost_ok).clicked() {
+                super::feed::request_cheat(Cheat::VehicleBoost);
+            }
+        },
+    );
+    if vphys_active {
+        *inspector = InspectorInfo {
+            title: "Vehicle Physics Toys".to_owned(),
+            body: "Instant +45 m/s forward rocket boost, zero-velocity super brake, or vertical hop on your current vehicle.".to_owned(),
             reset_entry: None,
         };
     }
@@ -2934,14 +3761,157 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         };
     }
 
-    // ------------------------------------------------------------------------
-    // 2b. Give Weapons (Live Catalog + Categories + Search + Equip in Hand)
-    // ------------------------------------------------------------------------
+    // Inline Clickable Vehicle Spawner
+    section_label(ui, &format!("Vehicle Spawner ({})", vehicles.len()));
+
+    let spawn_ok = allowed_of(Cheat::SpawnVehicle { hash: 0, warp_in: false }).is_ok();
+    let mut veh_classes: Vec<String> = Vec::new();
+    for v in vehicles {
+        if !v.class_name.is_empty() && !veh_classes.contains(&v.class_name) {
+            veh_classes.push(v.class_name.clone());
+        }
+    }
+    veh_classes.sort();
+
+    let needle = state.veh_search.trim().to_ascii_lowercase();
+    let filtered: Vec<&super::feed::VehicleEntry> = vehicles
+        .iter()
+        .filter(|v| {
+            let class_ok = state.veh_class.is_empty() || v.class_name == state.veh_class;
+            let text_ok = needle.is_empty()
+                || v.display_label().to_ascii_lowercase().contains(&needle)
+                || v.class_name.to_ascii_lowercase().contains(&needle);
+            class_ok && text_ok
+        })
+        .collect();
+
+    egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(8, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            ui.horizontal(|ui| {
+                let search_w = (ui.available_width() - 138.0).max(95.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.veh_search)
+                        .hint_text("Search vehicle...")
+                        .desired_width(search_w),
+                );
+                let cls_text = if state.veh_class.is_empty() { "All classes" } else { state.veh_class.as_str() };
+                egui::ComboBox::from_id_salt("cheat veh class")
+                    .selected_text(RichText::new(cls_text).size(11.0).color(TEXT))
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(state.veh_class.is_empty(), "All classes").clicked() {
+                            state.veh_class.clear();
+                        }
+                        for cls in &veh_classes {
+                            if ui.selectable_label(state.veh_class == *cls, cls).clicked() {
+                                state.veh_class = cls.clone();
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                vice_toggle(ui, &mut state.veh_spawn_inside);
+                ui.label(RichText::new("Spawn inside").size(11.0).color(if state.veh_spawn_inside { TEXT } else { DIM }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok())
+                        .on_hover_text("Refresh live catalogs")
+                        .clicked()
+                    {
+                        super::feed::request_cheat(Cheat::RefreshCatalogs);
+                    }
+                    ui.label(RichText::new(format!("{} shown · click to spawn", filtered.len())).size(10.0).color(DIM));
+                });
+            });
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(if vehicles.is_empty() {
+                        "Waiting for game vehicle catalog..."
+                    } else {
+                        "No vehicles match your filter."
+                    })
+                    .size(11.0)
+                    .color(DIM),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("cheat veh list")
+                    .max_height(380.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                        let shown_vehs = &filtered[..filtered.len().min(400)];
+                        adaptive_two_col(ui, 380.0, shown_vehs, |ui, v| {
+                            let is_sel = state.veh_selected_hash == v.hash;
+                            let sub = if !v.make.is_empty() && !v.class_name.is_empty() {
+                                format!("{} · {}", v.make, v.class_name)
+                            } else if !v.class_name.is_empty() {
+                                v.class_name.clone()
+                            } else {
+                                v.make.clone()
+                            };
+                            if vehicle_spawner_card(ui, &v.name, &sub, &v.class_name, is_sel, spawn_ok).clicked() && spawn_ok {
+                                state.veh_selected_hash = v.hash;
+                                super::feed::request_cheat(Cheat::SpawnVehicle {
+                                    hash: v.hash,
+                                    warp_in: state.veh_spawn_inside,
+                                });
+                            }
+                        });
+                    });
+            }
+        });
+}
+
+fn cheats_subtab_weapons(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    weapons: &[super::feed::WeaponEntry],
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
+    section_label(ui, "Weapon Options");
+    let ammo_ok = allowed_of(Cheat::InfiniteAmmo(false)).is_ok();
+    let mut inf_ammo = super::feed::infinite_ammo();
+    let ammo_active = glass_row(
+        ui,
+        state,
+        "cheat.weap_inf_ammo",
+        "Infinite ammo & clip",
+        Some(("Bottomless clip & reserve (on-foot + vehicle)", DIM)),
+        None,
+        inf_ammo,
+        |ui| {
+            ui.add_enabled_ui(ammo_ok, |ui| {
+                if vice_toggle(ui, &mut inf_ammo).changed() {
+                    super::feed::request_cheat(Cheat::InfiniteAmmo(inf_ammo));
+                }
+            });
+        },
+    );
+    if ammo_active {
+        *inspector = InspectorInfo {
+            title: "Infinite Ammo".to_owned(),
+            body: cheat_description(Cheat::InfiniteAmmo(false)).to_owned(),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, &format!("Give Weapons ({})", weapons.len()));
 
-    let give_weap_ok = allowed_of(Cheat::GiveWeapon { hash: 0, equip: false }).is_ok();
+    let give_ok = allowed_of(Cheat::GiveWeapon { hash: 0, equip: false }).is_ok();
     let mut weap_cats: Vec<String> = Vec::new();
-    for w in &weapons {
+    for w in weapons {
         if !w.category.is_empty() && !weap_cats.contains(&w.category) {
             weap_cats.push(w.category.clone());
         }
@@ -2951,60 +3921,38 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         state.weap_category.clear();
     }
 
-    let weap_needle = state.weap_search.trim().to_ascii_lowercase();
-    let filtered_weapons: Vec<&super::feed::WeaponEntry> = weapons
+    let needle = state.weap_search.trim().to_ascii_lowercase();
+    let filtered: Vec<&super::feed::WeaponEntry> = weapons
         .iter()
         .filter(|w| {
             let cat_ok = state.weap_category.is_empty() || w.category == state.weap_category;
-            let text_ok = weap_needle.is_empty()
-                || w.name.to_ascii_lowercase().contains(&weap_needle)
-                || w.category.to_ascii_lowercase().contains(&weap_needle);
+            let text_ok = needle.is_empty()
+                || w.name.to_ascii_lowercase().contains(&needle)
+                || w.category.to_ascii_lowercase().contains(&needle);
             cat_ok && text_ok
         })
         .collect();
 
-    if (state.weap_selected_hash == 0 || !filtered_weapons.iter().any(|w| w.hash == state.weap_selected_hash))
-        && let Some(first) = filtered_weapons.first()
-    {
-        state.weap_selected_hash = first.hash;
-    }
-    let selected_weap_label = filtered_weapons
-        .iter()
-        .find(|w| w.hash == state.weap_selected_hash)
-        .map(|w| format!("{}  [{}]", w.name, w.category))
-        .unwrap_or_else(|| {
-            if weapons.is_empty() {
-                "Waiting for game weapon catalog...".to_owned()
-            } else {
-                "No matching weapons".to_owned()
-            }
-        });
-
-    let weap_frame = egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(GLASS_PANEL)
         .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
         .corner_radius(2.0)
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 8))
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 2.0).max(160.0));
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-            // Row 1: Search box + Category dropdown
             ui.horizontal(|ui| {
-                let search_w = (ui.available_width() - 146.0).max(110.0);
+                let search_w = (ui.available_width() - 138.0).max(95.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.weap_search)
                         .hint_text("Search weapon...")
                         .desired_width(search_w),
                 );
-                let cat_text = if state.weap_category.is_empty() {
-                    "All categories"
-                } else {
-                    state.weap_category.as_str()
-                };
+                let cat_text = if state.weap_category.is_empty() { "All categories" } else { state.weap_category.as_str() };
                 egui::ComboBox::from_id_salt("cheat weap cat")
                     .selected_text(RichText::new(cat_text).size(11.0).color(TEXT))
-                    .width(134.0)
+                    .width(126.0)
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(state.weap_category.is_empty(), "All categories").clicked() {
                             state.weap_category.clear();
@@ -3017,77 +3965,214 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     });
             });
 
-            // Row 2: Weapon dropdown (localized display names + categories)
-            let combo_w = (ui.available_width() - 4.0).max(160.0);
-            egui::ComboBox::from_id_salt("cheat weap select")
-                .selected_text(RichText::new(&selected_weap_label).size(11.5).strong().color(TEXT))
-                .width(combo_w)
-                .height(260.0)
-                .show_ui(ui, |ui| {
-                    for w in &filtered_weapons {
-                        let label = format!("{}  ·  {}", w.name, w.category);
-                        if ui.selectable_label(state.weap_selected_hash == w.hash, label).clicked() {
-                            state.weap_selected_hash = w.hash;
-                        }
-                    }
-                });
-
-            // Row 4: Equip in hand toggle + Refresh + Give Weapon button
             ui.horizontal(|ui| {
                 vice_toggle(ui, &mut state.weap_equip_in_hand);
-                ui.label(
-                    RichText::new("Equip in hand")
-                        .size(11.5)
-                        .color(if state.weap_equip_in_hand { TEXT } else { DIM }),
-                );
+                ui.label(RichText::new("Equip in hand").size(11.0).color(if state.weap_equip_in_hand { TEXT } else { DIM }));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_give = give_weap_ok && state.weap_selected_hash != 0;
-                    if chip_button(ui, "Give Weapon", can_give, can_give).clicked() {
-                        super::feed::request_cheat(Cheat::GiveWeapon {
-                            hash: state.weap_selected_hash,
-                            equip: state.weap_equip_in_hand,
-                        });
-                    }
                     if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok())
                         .on_hover_text("Refresh live catalogs")
                         .clicked()
                     {
                         super::feed::request_cheat(Cheat::RefreshCatalogs);
                     }
+                    ui.label(RichText::new(format!("{} shown · click to give", filtered.len())).size(10.0).color(DIM));
                 });
             });
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(if weapons.is_empty() {
+                        "Waiting for game weapon catalog..."
+                    } else {
+                        "No weapons match your filter."
+                    })
+                    .size(11.0)
+                    .color(DIM),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("cheat weap list")
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                        let shown_weaps = &filtered[..filtered.len().min(400)];
+                        adaptive_two_col(ui, 380.0, shown_weaps, |ui, w| {
+                            let is_sel = state.weap_selected_hash == w.hash;
+                            if weapon_spawner_card(ui, &w.name, &w.category, is_sel, give_ok).clicked() && give_ok {
+                                state.weap_selected_hash = w.hash;
+                                super::feed::request_cheat(Cheat::GiveWeapon {
+                                    hash: w.hash,
+                                    equip: state.weap_equip_in_hand,
+                                });
+                            }
+                        });
+                    });
+            }
         });
-    if weap_frame.response.hovered() {
+    if frame.response.hovered() {
         *inspector = InspectorInfo {
             title: "Give Weapons".to_owned(),
             body: cheat_description(Cheat::GiveWeapon { hash: 0, equip: false }).to_owned(),
             reset_entry: None,
         };
     }
+}
 
-    // ------------------------------------------------------------------------
-    // 3. Wardrobe — Live Clothing & Outfit Changer
-    // ------------------------------------------------------------------------
+fn cheats_subtab_npcs(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    peds: &[super::feed::PedEntry],
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
+    section_label(ui, &format!("NPC / Ped Spawner ({})", peds.len()));
+
+    let spawn_ok = allowed_of(Cheat::SpawnPed { hash: 0 }).is_ok();
+    let del_ok = allowed_of(Cheat::DeleteLastPed).is_ok();
+
+    let mut ped_cats: Vec<String> = Vec::new();
+    for p in peds {
+        if !p.category.is_empty() && !ped_cats.contains(&p.category) {
+            ped_cats.push(p.category.clone());
+        }
+    }
+    ped_cats.sort();
+    if !state.ped_category.is_empty() && !ped_cats.iter().any(|c| c == &state.ped_category) {
+        state.ped_category.clear();
+    }
+
+    let needle = state.ped_search.trim().to_ascii_lowercase();
+    let filtered: Vec<&super::feed::PedEntry> = peds
+        .iter()
+        .filter(|p| {
+            let cat_ok = state.ped_category.is_empty() || p.category == state.ped_category;
+            let text_ok = needle.is_empty()
+                || p.name.to_ascii_lowercase().contains(&needle)
+                || p.category.to_ascii_lowercase().contains(&needle);
+            cat_ok && text_ok
+        })
+        .collect();
+
+    let frame = egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(8, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            ui.horizontal(|ui| {
+                let search_w = (ui.available_width() - 138.0).max(95.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.ped_search)
+                        .hint_text("Search NPC (story, cop, animal, female)...")
+                        .desired_width(search_w),
+                );
+                let cat_text = if state.ped_category.is_empty() { "All types" } else { state.ped_category.as_str() };
+                egui::ComboBox::from_id_salt("cheat ped cat")
+                    .selected_text(RichText::new(cat_text).size(11.0).color(TEXT))
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(state.ped_category.is_empty(), "All types").clicked() {
+                            state.ped_category.clear();
+                        }
+                        for cat in &ped_cats {
+                            if ui.selectable_label(state.ped_category == *cat, cat).clicked() {
+                                state.ped_category = cat.clone();
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                if chip_button(ui, "Delete Last NPC", false, del_ok).clicked() {
+                    super::feed::request_cheat(Cheat::DeleteLastPed);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok())
+                        .on_hover_text("Refresh live catalogs")
+                        .clicked()
+                    {
+                        super::feed::request_cheat(Cheat::RefreshCatalogs);
+                    }
+                    ui.label(RichText::new(format!("{} shown · click to spawn", filtered.len())).size(10.0).color(DIM));
+                });
+            });
+
+            if filtered.is_empty() {
+                ui.label(
+                    RichText::new(if peds.is_empty() {
+                        "Waiting for game ped catalog (press ↻ once loaded in world)..."
+                    } else {
+                        "No NPC models match your filter."
+                    })
+                    .size(11.0)
+                    .color(DIM),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("cheat ped list")
+                    .max_height(440.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let shown_peds = &filtered[..filtered.len().min(400)];
+                        adaptive_two_col(ui, 380.0, shown_peds, |ui, p| {
+                            let is_sel = state.ped_selected_hash == p.hash;
+                            if spawner_list_row(ui, &p.name, &p.category, is_sel, spawn_ok).clicked() && spawn_ok {
+                                state.ped_selected_hash = p.hash;
+                                super::feed::request_cheat(Cheat::SpawnPed { hash: p.hash });
+                            }
+                        });
+                    });
+            }
+        });
+    if frame.response.hovered() {
+        *inspector = InspectorInfo {
+            title: "NPC / Ped Spawner".to_owned(),
+            body: cheat_description(Cheat::SpawnPed { hash: 0 }).to_owned(),
+            reset_entry: None,
+        };
+    }
+}
+
+fn cheats_subtab_wardrobe(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    clothing_cat: &super::feed::ClothingCatalog,
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
     let wardrobe_title = if clothing_cat.character_label.is_empty() {
         "Wardrobe · Live Clothing".to_owned()
     } else {
-        format!("Wardrobe · {} ({} outfits · {} items)", clothing_cat.character_label, clothing_cat.outfits.len(), clothing_cat.items.len())
+        format!(
+            "Wardrobe · {} ({} outfits · {} items)",
+            clothing_cat.character_label,
+            clothing_cat.outfits.len(),
+            clothing_cat.items.len()
+        )
     };
     section_label(ui, &wardrobe_title);
 
     let equip_ok = allowed_of(Cheat::EquipClothing { hash: 0, is_outfit: false }).is_ok();
     let remove_ok = allowed_of(Cheat::RemoveClothing { hash: 0, is_outfit: false }).is_ok();
 
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(GLASS_PANEL)
         .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
         .corner_radius(2.0)
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 8))
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 2.0).max(160.0));
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-            // Mode toggle: Outfits vs Individual Clothing Items
             ui.horizontal(|ui| {
                 if chip_button(ui, &format!("Outfits ({})", clothing_cat.outfits.len()), !state.wardrobe_mode_items, true).clicked() {
                     state.wardrobe_mode_items = false;
@@ -3096,16 +4181,18 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     state.wardrobe_mode_items = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if chip_button(ui, "Refresh", false, allowed_of(Cheat::RefreshCatalogs).is_ok()).clicked() {
+                    if chip_button(ui, "↻", false, allowed_of(Cheat::RefreshCatalogs).is_ok())
+                        .on_hover_text("Refresh live catalogs")
+                        .clicked()
+                    {
                         super::feed::request_cheat(Cheat::RefreshCatalogs);
                     }
                 });
             });
 
-            // Filter row: Search + (Category dropdown when in Items mode)
             ui.horizontal(|ui| {
                 let search_w = if state.wardrobe_mode_items {
-                    (ui.available_width() - 142.0).max(100.0)
+                    (ui.available_width() - 138.0).max(95.0)
                 } else {
                     (ui.available_width() - 4.0).max(140.0)
                 };
@@ -3125,7 +4212,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     };
                     egui::ComboBox::from_id_salt("cheat wardrobe cat")
                         .selected_text(RichText::new(cat_text).size(11.0).color(TEXT))
-                        .width(136.0)
+                        .width(128.0)
                         .show_ui(ui, |ui| {
                             if ui.selectable_label(state.wardrobe_category.is_empty(), "All categories").clicked() {
                                 state.wardrobe_category.clear();
@@ -3160,89 +4247,86 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
                     .collect()
             };
 
-            let selected_hash = if !state.wardrobe_mode_items {
+            let is_outfit = !state.wardrobe_mode_items;
+            let selected_hash = if is_outfit {
                 &mut state.wardrobe_selected_outfit
             } else {
                 &mut state.wardrobe_selected_item
             };
-            if (*selected_hash == 0 || !list.iter().any(|e| e.hash == *selected_hash))
-                && let Some(first) = list.first()
-            {
-                *selected_hash = first.hash;
-            }
             let cur_pos = list.iter().position(|e| e.hash == *selected_hash);
-            let sel_label = cur_pos
-                .and_then(|i| list.get(i))
-                .map(|e| {
-                    if state.wardrobe_mode_items {
-                        format!("{}  [{}]", e.name, e.category)
-                    } else {
-                        e.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| "Load into world & press Refresh".to_owned());
 
-            // Live Dropdown (auto-equips when picked!)
-            let combo_w = (ui.available_width() - 4.0).max(160.0);
-            let is_outfit = !state.wardrobe_mode_items;
-            egui::ComboBox::from_id_salt(("cheat wardrobe select", is_outfit))
-                .selected_text(RichText::new(&sel_label).size(11.5).strong().color(TEXT))
-                .width(combo_w)
-                .height(240.0)
-                .show_ui(ui, |ui| {
-                    for e in list.iter().take(400) {
-                        let label = if is_outfit {
-                            e.name.clone()
-                        } else {
-                            format!("{}  ·  {}", e.name, e.category)
-                        };
-                        if ui.selectable_label(*selected_hash == e.hash, label).clicked() {
-                            *selected_hash = e.hash;
-                            if equip_ok {
-                                super::feed::request_cheat(Cheat::EquipClothing { hash: e.hash, is_outfit });
-                            }
-                        }
-                    }
-                });
-
-            // Live Prev / Next / Equip / Remove row
             ui.horizontal(|ui| {
                 let has_items = !list.is_empty();
-                if chip_button(ui, "‹ Prev", false, equip_ok && has_items).clicked()
-                    && let Some(pos) = cur_pos
-                {
-                    let next_idx = if pos == 0 { list.len() - 1 } else { pos - 1 };
+                if chip_button(ui, "‹ Prev", false, equip_ok && has_items).clicked() {
+                    let next_idx = match cur_pos {
+                        Some(0) | None => list.len() - 1,
+                        Some(p) => p - 1,
+                    };
                     let h = list[next_idx].hash;
                     *selected_hash = h;
                     super::feed::request_cheat(Cheat::EquipClothing { hash: h, is_outfit });
                 }
-                if chip_button(ui, "Next ›", false, equip_ok && has_items).clicked()
-                    && let Some(pos) = cur_pos
-                {
-                    let next_idx = (pos + 1) % list.len();
+                if chip_button(ui, "Next ›", false, equip_ok && has_items).clicked() {
+                    let next_idx = match cur_pos {
+                        Some(p) => (p + 1) % list.len(),
+                        None => 0,
+                    };
                     let h = list[next_idx].hash;
                     *selected_hash = h;
                     super::feed::request_cheat(Cheat::EquipClothing { hash: h, is_outfit });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let h = *selected_hash;
-                    if chip_button(ui, "Equip", h != 0 && equip_ok, h != 0 && equip_ok).clicked() {
-                        super::feed::request_cheat(Cheat::EquipClothing { hash: h, is_outfit });
-                    }
                     if chip_button(ui, "Remove", false, h != 0 && remove_ok).clicked() {
                         super::feed::request_cheat(Cheat::RemoveClothing { hash: h, is_outfit });
                     }
+                    ui.label(RichText::new(format!("{} shown · click to equip", list.len())).size(10.0).color(DIM));
                 });
             });
-        });
 
-    // ------------------------------------------------------------------------
-    // 4. World, Weather Dropdown, Time & Physics
-    // ------------------------------------------------------------------------
-    section_label(ui, "World · Weather, Time & Physics");
+            if list.is_empty() {
+                ui.label(RichText::new("Load into world & press ↻ to scan character wardrobe.").size(11.0).color(DIM));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(("cheat wardrobe list", is_outfit))
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        let shown_items = &list[..list.len().min(400)];
+                        adaptive_two_col(ui, 380.0, shown_items, |ui, e| {
+                            let tag = if is_outfit { "" } else { e.category.as_str() };
+                            if spawner_list_row(ui, &e.name, tag, *selected_hash == e.hash, equip_ok).clicked() && equip_ok {
+                                *selected_hash = e.hash;
+                                super::feed::request_cheat(Cheat::EquipClothing { hash: e.hash, is_outfit });
+                            }
+                        });
+                    });
+            }
+        });
+    if frame.response.hovered() {
+        *inspector = InspectorInfo {
+            title: "Live Character Wardrobe".to_owned(),
+            body: cheat_description(Cheat::EquipClothing { hash: 0, is_outfit: true }).to_owned(),
+            reset_entry: None,
+        };
+    }
+}
+
+fn cheats_subtab_world(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    weather_cat: &super::feed::WeatherCatalog,
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
+    section_label(ui, "Weather, Storm & City Grid");
 
     let set_weather_ok = allowed_of(Cheat::SetWeather { index: 0, lock: false }).is_ok();
     let next_weather_ok = allowed_of(Cheat::NextWeather).is_ok();
+    let clear_weather_ok = allowed_of(Cheat::ClearWeatherOverride).is_ok();
     let active_weather_name = weather_cat
         .entries
         .iter()
@@ -3267,12 +4351,16 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         None,
         weather_cat.locked,
         |ui| {
+            if chip_button(ui, "Clear", false, clear_weather_ok).clicked() {
+                weather_lock = false;
+                super::feed::request_cheat(Cheat::ClearWeatherOverride);
+            }
             if chip_button(ui, "Next", false, next_weather_ok).clicked() {
                 super::feed::request_cheat(Cheat::NextWeather);
             }
             egui::ComboBox::from_id_salt("cheat weather select")
                 .selected_text(RichText::new(&active_weather_name).size(11.5).strong().color(TEXT))
-                .width(156.0)
+                .width(126.0)
                 .height(240.0)
                 .show_ui(ui, |ui| {
                     for w in &weather_cat.entries {
@@ -3295,59 +4383,114 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
         };
     }
 
-    let lock_active = glass_row(
-        ui,
-        state,
-        "cheat.weather_lock",
-        "Lock weather",
-        Some(("Prevents dynamic weather transitions", DIM)),
-        None,
-        weather_lock,
-        |ui| {
-            ui.add_enabled_ui(set_weather_ok, |ui| {
-                if vice_toggle(ui, &mut weather_lock).changed() && !weather_cat.entries.is_empty() {
-                    super::feed::request_cheat(Cheat::SetWeather {
-                        index: weather_cat.current_to,
-                        lock: weather_lock,
-                    });
-                }
-            });
-        },
-    );
-    state.weather_lock = weather_lock;
-    if lock_active {
+    let snow_ok = allowed_of(Cheat::SetSnow(0)).is_ok();
+    let snow_mode = super::feed::snow_mode();
+    let snow_sub = match snow_mode {
+        0 => ("Off", DIM),
+        1 => ("Ground coverage", ROSE_TEXT),
+        2 => ("Ground + snowfall", ROSE_TEXT),
+        _ => ("Deep snow + blizzard", ROSE_TEXT),
+    };
+    let snow_active = glass_row(ui, state, "cheat.snow", "Snow weather", Some(snow_sub), None, snow_mode > 0, |ui| {
+        for (mode, label) in [(3, "Blizzard"), (2, "Snow"), (1, "Ground"), (0, "Off")] {
+            if chip_button(ui, label, snow_mode == mode, snow_ok).clicked() {
+                super::feed::request_cheat(Cheat::SetSnow(mode));
+            }
+        }
+    });
+    if snow_active {
         *inspector = InspectorInfo {
-            title: "Lock Weather".to_owned(),
-            body: "Locks the active weather so the game does not cycle away from your chosen preset.".to_owned(),
+            title: "Snow Weather".to_owned(),
+            body: cheat_description(Cheat::SetSnow(0)).to_owned(),
             reset_entry: None,
         };
     }
 
-    let freeze_ok = allowed_of(Cheat::FreezeTime(false)).is_ok();
-    let mut frozen = super::feed::freeze_time();
-    let freeze_active = glass_row(
+    let bolt_ok = allowed_of(Cheat::ForceLightning(false)).is_ok();
+    let bolt_active = glass_row(
         ui,
         state,
-        "cheat.freeze_time",
-        "Freeze time",
-        Some(("Pauses the in-game clock", DIM)),
+        "cheat.lightning",
+        "Lightning",
+        Some(("Instant sky flash or bolt ahead", DIM)),
         None,
-        frozen,
+        false,
         |ui| {
-            ui.add_enabled_ui(freeze_ok, |ui| {
-                if vice_toggle(ui, &mut frozen).changed() {
-                    super::feed::request_cheat(Cheat::FreezeTime(frozen));
-                }
-            });
+            if chip_button(ui, "Strike Ahead", false, bolt_ok).clicked() {
+                super::feed::request_cheat(Cheat::ForceLightning(true));
+            }
+            if chip_button(ui, "Sky Flash", false, bolt_ok).clicked() {
+                super::feed::request_cheat(Cheat::ForceLightning(false));
+            }
         },
     );
-    if freeze_active {
+    if bolt_active {
         *inspector = InspectorInfo {
-            title: "Freeze Time".to_owned(),
-            body: cheat_description(Cheat::FreezeTime(false)).to_owned(),
+            title: "Force Lightning".to_owned(),
+            body: cheat_description(Cheat::ForceLightning(false)).to_owned(),
             reset_entry: None,
         };
     }
+
+    // Compact 2x2 toggles for World switches
+    ui.columns(2, |cols| {
+        cols[0].spacing_mut().item_spacing.y = 5.0;
+        cols[1].spacing_mut().item_spacing.y = 5.0;
+
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "City Blackout",
+            "Cut all city power zones",
+            super::feed::city_blackout(),
+            allowed_of(Cheat::CityBlackout(false)).is_ok(),
+            Cheat::CityBlackout(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::CityBlackout(on));
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[1],
+            "Lock Weather",
+            "Stop weather cycling",
+            weather_lock,
+            set_weather_ok,
+            Cheat::SetWeather { index: 0, lock: true },
+            inspector,
+        ) {
+            weather_lock = on;
+            if !weather_cat.entries.is_empty() {
+                super::feed::request_cheat(Cheat::SetWeather {
+                    index: weather_cat.current_to,
+                    lock: weather_lock,
+                });
+            }
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[0],
+            "Freeze Time",
+            "Pause in-game clock",
+            super::feed::freeze_time(),
+            allowed_of(Cheat::FreezeTime(false)).is_ok(),
+            Cheat::FreezeTime(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::FreezeTime(on));
+        }
+        if let Some(on) = cheat_toggle_card(
+            &mut cols[1],
+            "Reveal Map",
+            "Disable Fog-of-War",
+            super::feed::reveal_map(),
+            allowed_of(Cheat::RevealMap(false)).is_ok(),
+            Cheat::RevealMap(false),
+            inspector,
+        ) {
+            super::feed::request_cheat(Cheat::RevealMap(on));
+        }
+    });
+    state.weather_lock = weather_lock;
+
+    section_label(ui, "Clock, Speed & Gravity");
 
     let time_ok = allowed_of(Cheat::SetHour(0)).is_ok();
     let mut clock_hour = state.clock_hour;
@@ -3370,38 +4513,21 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     }
 
     let exact_time_label = format!("Custom clock  {:02}:{:02}", clock_hour, clock_minute);
-    let exact_time_active = glass_row(
-        ui,
-        state,
-        "cheat.exact_time",
-        &exact_time_label,
-        None,
-        None,
-        false,
-        |ui| {
-            if chip_button(ui, "Set", false, time_ok).clicked() {
-                super::feed::request_cheat(Cheat::SetTime {
-                    hour: clock_hour,
-                    minute: clock_minute,
-                });
-            }
-            let mut h_f = f32::from(clock_hour);
-            if vice_slider(ui, &mut h_f, 0.0, 23.0).changed() {
-                clock_hour = h_f.round() as u8;
-            }
-        },
-    );
+    glass_row(ui, state, "cheat.exact_time", &exact_time_label, None, None, false, |ui| {
+        if chip_button(ui, "Set", false, time_ok).clicked() {
+            super::feed::request_cheat(Cheat::SetTime {
+                hour: clock_hour,
+                minute: clock_minute,
+            });
+        }
+        let mut h_f = f32::from(clock_hour);
+        if vice_slider(ui, &mut h_f, 0.0, 23.0).changed() {
+            clock_hour = h_f.round() as u8;
+        }
+    });
     state.clock_hour = clock_hour;
     state.clock_minute = clock_minute;
-    if exact_time_active {
-        *inspector = InspectorInfo {
-            title: "Custom Clock".to_owned(),
-            body: "Drag to choose any hour (00:00–23:00) and press Set to jump immediately.".to_owned(),
-            reset_entry: None,
-        };
-    }
 
-    // Time scale (Slow-Mo & Fast-Forward)
     let ts_ok = allowed_of(Cheat::SetTimeScale(0)).is_ok();
     let live_scale = super::feed::time_scale();
     let ts_sub = format!("Active: {live_scale:.2}×");
@@ -3434,33 +4560,16 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     }
 
     let ts_custom_label = format!("Custom speed  {ts_slider:.2}×");
-    let ts_custom_active = glass_row(
-        ui,
-        state,
-        "cheat.time_scale_custom",
-        &ts_custom_label,
-        None,
-        None,
-        false,
-        |ui| {
-            if chip_button(ui, "Set", false, ts_ok).clicked() {
-                super::feed::request_cheat(Cheat::SetTimeScale(ts_slider.to_bits()));
-            }
-            if vice_slider(ui, &mut ts_slider, 0.1, 3.0).changed() {
-                ts_slider = (ts_slider * 20.0).round() / 20.0;
-            }
-        },
-    );
+    glass_row(ui, state, "cheat.time_scale_custom", &ts_custom_label, None, None, false, |ui| {
+        if chip_button(ui, "Set", false, ts_ok).clicked() {
+            super::feed::request_cheat(Cheat::SetTimeScale(ts_slider.to_bits()));
+        }
+        if vice_slider(ui, &mut ts_slider, 0.1, 3.0).changed() {
+            ts_slider = (ts_slider * 20.0).round() / 20.0;
+        }
+    });
     state.time_scale_slider = ts_slider;
-    if ts_custom_active {
-        *inspector = InspectorInfo {
-            title: "Custom Simulation Speed".to_owned(),
-            body: "Drag between 0.10× (slow-motion) and 3.00× (fast-forward) and press Set.".to_owned(),
-            reset_entry: None,
-        };
-    }
 
-    // Global World Gravity (6 presets in a compact 2-row card so chips never clip)
     let grav_ok = allowed_of(Cheat::SetGravity(0)).is_ok();
     let live_grav = super::feed::gravity();
     let grav_non_default = (live_grav - (-9.8)).abs() > 0.05;
@@ -3475,11 +4584,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
             ui.horizontal(|ui| {
                 ui.label(RichText::new("World gravity").size(12.0).strong().color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{live_grav:+.2} m/s²"))
-                            .size(11.0)
-                            .color(if grav_non_default { ROSE_TEXT } else { DIM }),
-                    );
+                    ui.label(RichText::new(format!("{live_grav:+.2} m/s²")).size(11.0).color(if grav_non_default { ROSE_TEXT } else { DIM }));
                 });
             });
             ui.horizontal_wrapped(|ui| {
@@ -3498,37 +4603,93 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
             reset_entry: None,
         };
     }
+}
 
-    // Instant Full-Map Fog-of-War Reveal
-    let fog_ok = allowed_of(Cheat::RevealMap(false)).is_ok();
-    let mut reveal_map = super::feed::reveal_map();
-    let fog_active = glass_row(
-        ui,
-        state,
-        "cheat.reveal_map",
-        "Reveal full map",
-        Some(("Disables Fog-of-War on pause map & minimap", DIM)),
-        None,
-        reveal_map,
-        |ui| {
-            ui.add_enabled_ui(fog_ok, |ui| {
-                if vice_toggle(ui, &mut reveal_map).changed() {
-                    super::feed::request_cheat(Cheat::RevealMap(reveal_map));
+fn cheats_subtab_visuals(
+    ui: &mut egui::Ui,
+    state: &mut MenuState,
+    allowed_of: &impl Fn(super::feed::Cheat) -> Result<(), String>,
+    inspector: &mut InspectorInfo,
+) {
+    use super::feed::Cheat;
+
+    section_label(ui, "Visual Cheat Modes (31 Built-In)");
+
+    let vis_ok = allowed_of(Cheat::SetVisualMode { hash: 0 }).is_ok();
+    let cur_vis_hash = super::feed::visual_mode_hash();
+    let filtered_vis: Vec<&VisualModePreset> = VISUAL_MODES
+        .iter()
+        .filter(|m| state.visual_mode_cat == 0 || m.category == state.visual_mode_cat)
+        .collect();
+
+    let vis_frame = egui::Frame::new()
+        .fill(GLASS_PANEL)
+        .stroke(Stroke::new(1.0f32, if cur_vis_hash != 0 { ROSE_BORDER } else { BORDER_SUBTLE }))
+        .corner_radius(2.0)
+        .inner_margin(Margin::symmetric(8, 8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 2.0).max(160.0));
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                const VIS_CATS: [(u8, &str); 4] = [
+                    (0, "All (31)"),
+                    (1, "Cheats (17)"),
+                    (2, "Equip/Sky"),
+                    (3, "Trips/Events"),
+                ];
+                for (cat, label) in VIS_CATS {
+                    if chip_button(ui, label, state.visual_mode_cat == cat, true).clicked() {
+                        state.visual_mode_cat = cat;
+                    }
                 }
             });
-        },
-    );
-    if fog_active {
+
+            ui.horizontal(|ui| {
+                let has_modes = !filtered_vis.is_empty();
+                let cur_pos = filtered_vis.iter().position(|m| m.hash == cur_vis_hash);
+                if chip_button(ui, "‹ Prev", false, vis_ok && has_modes).clicked() {
+                    let next_idx = match cur_pos {
+                        Some(0) | None => filtered_vis.len() - 1,
+                        Some(p) => p - 1,
+                    };
+                    super::feed::request_cheat(Cheat::SetVisualMode { hash: filtered_vis[next_idx].hash });
+                }
+                if chip_button(ui, "Next ›", false, vis_ok && has_modes).clicked() {
+                    let next_idx = match cur_pos {
+                        Some(p) => (p + 1) % filtered_vis.len(),
+                        None => 0,
+                    };
+                    super::feed::request_cheat(Cheat::SetVisualMode { hash: filtered_vis[next_idx].hash });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if chip_button(ui, "Clear (Off)", cur_vis_hash != 0, vis_ok && cur_vis_hash != 0).clicked() {
+                        super::feed::request_cheat(Cheat::SetVisualMode { hash: 0 });
+                    }
+                });
+            });
+
+            egui::ScrollArea::vertical()
+                .id_salt("cheat vis mode list")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    adaptive_two_col(ui, 380.0, &filtered_vis, |ui, m| {
+                        if spawner_list_row(ui, m.label, m.tag, cur_vis_hash == m.hash, vis_ok).clicked() && vis_ok {
+                            super::feed::request_cheat(Cheat::SetVisualMode { hash: m.hash });
+                        }
+                    });
+                });
+        });
+    if vis_frame.response.hovered() {
         *inspector = InspectorInfo {
-            title: "Instant Full-Map Fog-of-War Reveal".to_owned(),
-            body: cheat_description(Cheat::RevealMap(false)).to_owned(),
+            title: "Visual Cheat Modes & Hidden Filters".to_owned(),
+            body: cheat_description(Cheat::SetVisualMode { hash: 0 }).to_owned(),
             reset_entry: None,
         };
     }
 
-    // ------------------------------------------------------------------------
-    // 5. Camera · Live FOV Slider & Free-Cam Hook
-    // ------------------------------------------------------------------------
     section_label(ui, "Camera · Live FOV & Free-Cam");
 
     let cam_hooked = super::feed::camera_hooked();
@@ -3576,31 +4737,15 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspecto
     }
 
     let fov_slider_label = format!("FOV slider  {fov_slider:.0}°");
-    let fov_slider_active = glass_row(
-        ui,
-        state,
-        "cheat.cam_fov_slider",
-        &fov_slider_label,
-        None,
-        None,
-        false,
-        |ui| {
-            ui.add_enabled_ui(cam_hooked, |ui| {
-                if vice_slider(ui, &mut fov_slider, 25.0, 120.0).changed() {
-                    fov_slider = fov_slider.round();
-                    super::feed::set_camera_fov_override(fov_slider);
-                }
-            });
-        },
-    );
+    glass_row(ui, state, "cheat.cam_fov_slider", &fov_slider_label, None, None, false, |ui| {
+        ui.add_enabled_ui(cam_hooked, |ui| {
+            if vice_slider(ui, &mut fov_slider, 25.0, 120.0).changed() {
+                fov_slider = fov_slider.round();
+                super::feed::set_camera_fov_override(fov_slider);
+            }
+        });
+    });
     state.fov_slider = fov_slider;
-    if fov_slider_active {
-        *inspector = InspectorInfo {
-            title: "Live FOV Slider".to_owned(),
-            body: "Drag continuously between 25° (telephoto) and 120° (ultra-wide). Updates the camera projection live every frame.".to_owned(),
-            reset_entry: None,
-        };
-    }
 
     let fc_ok = cam_hooked && allowed_of(Cheat::FreeCam(false)).is_ok();
     let mut freecam = super::feed::freecam_enabled();
@@ -4386,14 +5531,227 @@ fn dev_tab(
 }
 
 // ============================================================================
-// F1 Customizable Menu (Left / Right Side Drawer & Movable Floating Window)
+// F1 Unified Sidebar Hub Menu (Left / Right Side Drawer & Floating Window)
 // ============================================================================
 
 const MENU_MARGIN: f32 = 14.0;
-const MENU_MIN_W: f32 = 440.0;
-const MENU_MAX_W: f32 = 920.0;
+const MENU_MIN_W: f32 = 460.0;
+const MENU_MAX_W: f32 = 1120.0;
 const MENU_MIN_H: f32 = 380.0;
-const MENU_MAX_H: f32 = 1000.0;
+const MENU_MAX_H: f32 = 1040.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SidebarGroup {
+    System,
+    Trainer,
+    Developer,
+}
+
+impl SidebarGroup {
+    fn label(self) -> &'static str {
+        match self {
+            SidebarGroup::System => "SYSTEM",
+            SidebarGroup::Trainer => "TRAINER",
+            SidebarGroup::Developer => "DEVELOPER",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SidebarPage {
+    Display,
+    Graphics,
+    Overlay,
+    Player,
+    Vehicles,
+    Weapons,
+    Npcs,
+    Wardrobe,
+    World,
+    Visuals,
+    Tunables,
+    Dev,
+}
+
+impl SidebarPage {
+    const ALL: [SidebarPage; 12] = [
+        SidebarPage::Display,
+        SidebarPage::Graphics,
+        SidebarPage::Overlay,
+        SidebarPage::Player,
+        SidebarPage::Vehicles,
+        SidebarPage::Weapons,
+        SidebarPage::Npcs,
+        SidebarPage::Wardrobe,
+        SidebarPage::World,
+        SidebarPage::Visuals,
+        SidebarPage::Tunables,
+        SidebarPage::Dev,
+    ];
+
+    fn group(self) -> SidebarGroup {
+        match self {
+            SidebarPage::Display | SidebarPage::Graphics | SidebarPage::Overlay => SidebarGroup::System,
+            SidebarPage::Player
+            | SidebarPage::Vehicles
+            | SidebarPage::Weapons
+            | SidebarPage::Npcs
+            | SidebarPage::Wardrobe
+            | SidebarPage::World
+            | SidebarPage::Visuals => SidebarGroup::Trainer,
+            SidebarPage::Tunables | SidebarPage::Dev => SidebarGroup::Developer,
+        }
+    }
+
+    fn nav_label(self) -> &'static str {
+        match self {
+            SidebarPage::Display => "Display & FPS",
+            SidebarPage::Graphics => "Graphics Quality",
+            SidebarPage::Overlay => "HUD & Overlay",
+            SidebarPage::Player => "Player & Wanted",
+            SidebarPage::Vehicles => "Vehicles",
+            SidebarPage::Weapons => "Weapons",
+            SidebarPage::Npcs => "NPCs",
+            SidebarPage::Wardrobe => "Wardrobe",
+            SidebarPage::World => "World & Weather",
+            SidebarPage::Visuals => "Visuals & Cam",
+            SidebarPage::Tunables => "Live Tunables",
+            SidebarPage::Dev => "Dev & Telemetry",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            SidebarPage::Display => "Frame rate cap, FSR upscaler & frame generation",
+            SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
+            SidebarPage::Overlay => "F3 performance HUD, speedometer & menu layout",
+            SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
+            SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
+            SidebarPage::Weapons => "Infinite ammo & live weapon loadout spawner",
+            SidebarPage::Npcs => "Live ped catalog & autonomous NPC spawner",
+            SidebarPage::Wardrobe => "Character outfits & individual clothing items",
+            SidebarPage::World => "Weather, snow, blackout, clock, time scale & gravity",
+            SidebarPage::Visuals => "31 visual cheat filters, live camera FOV & Free-Cam",
+            SidebarPage::Tunables => "Inspect & edit live RAGE parStructure tunables",
+            SidebarPage::Dev => "Renderer telemetry, streaming stats & launch env",
+        }
+    }
+
+    fn from_state(state: &MenuState) -> Self {
+        match state.tab {
+            Tab::Display => SidebarPage::Display,
+            Tab::Graphics => SidebarPage::Graphics,
+            Tab::Overlay => SidebarPage::Overlay,
+            Tab::Cheats => match state.cheat_subtab {
+                CheatSubTab::Player => SidebarPage::Player,
+                CheatSubTab::Vehicles => SidebarPage::Vehicles,
+                CheatSubTab::Weapons => SidebarPage::Weapons,
+                CheatSubTab::Npcs => SidebarPage::Npcs,
+                CheatSubTab::Wardrobe => SidebarPage::Wardrobe,
+                CheatSubTab::World => SidebarPage::World,
+                CheatSubTab::Visuals => SidebarPage::Visuals,
+            },
+            Tab::Tunables => SidebarPage::Tunables,
+            Tab::Dev => SidebarPage::Dev,
+        }
+    }
+
+    fn apply_to_state(self, state: &mut MenuState) {
+        match self {
+            SidebarPage::Display => state.tab = Tab::Display,
+            SidebarPage::Graphics => state.tab = Tab::Graphics,
+            SidebarPage::Overlay => state.tab = Tab::Overlay,
+            SidebarPage::Player => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Player;
+            }
+            SidebarPage::Vehicles => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Vehicles;
+            }
+            SidebarPage::Weapons => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Weapons;
+            }
+            SidebarPage::Npcs => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Npcs;
+            }
+            SidebarPage::Wardrobe => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Wardrobe;
+            }
+            SidebarPage::World => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::World;
+            }
+            SidebarPage::Visuals => {
+                state.tab = Tab::Cheats;
+                state.cheat_subtab = CheatSubTab::Visuals;
+            }
+            SidebarPage::Tunables => state.tab = Tab::Tunables,
+            SidebarPage::Dev => state.tab = Tab::Dev,
+        }
+    }
+
+    fn badge_count(self, state: &MenuState) -> usize {
+        match self {
+            SidebarPage::Graphics => state.title_edits.len(),
+            SidebarPage::Player => cheat_subtab_active_count(CheatSubTab::Player),
+            SidebarPage::Vehicles => cheat_subtab_active_count(CheatSubTab::Vehicles),
+            SidebarPage::Weapons => cheat_subtab_active_count(CheatSubTab::Weapons),
+            SidebarPage::World => cheat_subtab_active_count(CheatSubTab::World),
+            SidebarPage::Visuals => cheat_subtab_active_count(CheatSubTab::Visuals),
+            _ => 0,
+        }
+    }
+}
+
+fn visible_sidebar_pages() -> Vec<SidebarPage> {
+    let cheats = crate::live::CHEATS.get();
+    let dev = crate::live::DEV_MODE.get();
+    SidebarPage::ALL
+        .into_iter()
+        .filter(|p| match p.group() {
+            SidebarGroup::System => true,
+            SidebarGroup::Trainer => cheats,
+            SidebarGroup::Developer => dev,
+        })
+        .collect()
+}
+
+/// Renders one left-sidebar navigation item with 2px rose left accent bar and optional active count pill.
+fn sidebar_nav_button(ui: &mut egui::Ui, label: &str, selected: bool, badge: usize) -> egui::Response {
+    let w = (ui.available_width() - 2.0).max(96.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 25.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter_at(rect);
+    if selected {
+        p.rect_filled(rect, 2.0, ROSE_SOFT);
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(2.5, rect.height())), 0.0, ROSE);
+    } else if hovered {
+        p.rect_filled(rect, 2.0, GLASS_PANEL_HOVER);
+    }
+    let text_col = if selected {
+        TEXT
+    } else if hovered {
+        SUBTEXT
+    } else {
+        DIM
+    };
+    let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 2.0))));
+    inner_ui.horizontal_centered(|ui| {
+        ui.add(egui::Label::new(RichText::new(label).size(11.5).strong().color(text_col)).truncate());
+        if badge > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let badge_bg = if selected { ROSE } else { ROSE_SOFT };
+                let badge_fg = if selected { INK_DARK } else { ROSE_TEXT };
+                pill_badge(ui, &badge.to_string(), badge_bg, badge_fg);
+            });
+        }
+    });
+    resp
+}
 
 /// Computes the current F1 menu rectangle inside `screen` for `layout`.
 fn compute_menu_rect(screen: Rect, layout: MenuLayout) -> Rect {
@@ -4451,9 +5809,9 @@ fn paint_drag_grip(ui: &mut egui::Ui, hovered: bool) {
     }
 }
 
-/// Customizable Tactical Slate F1 menu: supports Left/Right docked side drawers
-/// (with draggable inner edge resize) and a freely movable/resizable Floating Window.
-/// Returns false once closed by its Close button.
+/// Unified Sidebar Hub F1 menu (Layout 1): single slim top bar with global search,
+/// grouped left navigation sidebar (System / Trainer / Developer, zero nested sub-tabs),
+/// and full-height right workspace. Supports Left/Right docked drawers and Floating Window.
 pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, ambient_on: bool, actions: &mut Vec<Action>) -> bool {
     let mut open = true;
     let screen = ctx.content_rect();
@@ -4461,22 +5819,27 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     let drawer_rect = compute_menu_rect(screen, layout);
     let menu_opacity = crate::live::MENU_OPACITY.get().clamp(0.50, 1.0);
     let drawer_bg = rgba_f(11, 12, 15, menu_opacity);
+    let sidebar_bg = rgba_f(7, 8, 11, (menu_opacity + 0.02).min(1.0));
 
-    let shown: Vec<_> = shown_tabs().collect();
-    if !shown.iter().any(|(t, _)| *t == state.tab) {
-        state.tab = Tab::Display;
+    let visible_pages = visible_sidebar_pages();
+    let mut active_page = SidebarPage::from_state(state);
+    if !visible_pages.contains(&active_page) {
+        active_page = SidebarPage::Display;
+        active_page.apply_to_state(state);
     }
 
     super::feed::set_menu_open(super::overlay_active());
 
-    // Q / E keyboard tab cycling when no text field has focus and pass-through is off.
+    // Q / E keyboard page cycling across all visible sidebar pages when no text box has focus.
     if !wants_keyboard() && !crate::live::MENU_PASSTHROUGH.get() {
         let prev = ui_key(ctx, Key::Q);
         let next = ui_key(ctx, Key::E);
-        if (prev || next) && let Some(pos) = shown.iter().position(|(t, _)| *t == state.tab) {
+        if (prev || next) && let Some(pos) = visible_pages.iter().position(|p| *p == active_page) {
             let delta = if next { 1i32 } else { -1 };
-            let idx = (pos as i32 + delta).rem_euclid(shown.len() as i32) as usize;
-            state.tab = shown[idx].0;
+            let idx = (pos as i32 + delta).rem_euclid(visible_pages.len() as i32) as usize;
+            active_page = visible_pages[idx];
+            active_page.apply_to_state(state);
+            state.global_search.clear();
         }
     }
     if state.selected_tab != state.tab {
@@ -4494,16 +5857,16 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             ui.set_min_size(drawer_rect.size());
             ui.set_max_size(drawer_rect.size());
 
-            // Tactical Slate matte obsidian surface + 2px top amber rule.
+            // Matte obsidian surface + 2px top rose accent bar.
             let p = ui.painter();
             p.rect(drawer_rect, 2.0, drawer_bg, Stroke::new(1.0f32, BORDER_GLASS), StrokeKind::Inside);
             p.rect_filled(Rect::from_min_size(drawer_rect.left_top(), vec2(drawer_rect.width(), 2.0)), 0.0, ROSE);
 
-            // Floating window: sense header-bar drag underneath header controls so clicking
-            // Move / Dock buttons still works cleanly while dragging anywhere else on the header moves it.
+            let topbar_h = 38.0;
+            // Floating window: sense header drag underneath header widgets.
             let mut header_drag_hovered = false;
             if layout == MenuLayout::Floating {
-                let drag_rect = Rect::from_min_size(drawer_rect.min, vec2(drawer_rect.width(), 38.0));
+                let drag_rect = Rect::from_min_size(drawer_rect.min, vec2(drawer_rect.width(), topbar_h));
                 let drag_resp = ui.interact(drag_rect, egui::Id::new("victory menu drag"), Sense::drag());
                 header_drag_hovered = drag_resp.hovered() || drag_resp.dragged();
                 if drag_resp.dragged() {
@@ -4528,211 +5891,212 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 }
             }
 
-            let inner = drawer_rect.shrink2(vec2(14.0, 12.0));
-            let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-            body_ui.set_clip_rect(drawer_rect.intersect(ui.clip_rect()));
-            body_ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+            // 1. Slim Top Bar (Brand + Global Search + Move/Dock + Live FPS/VRAM).
+            let topbar_rect = Rect::from_min_size(
+                pos2(drawer_rect.left() + 12.0, drawer_rect.top() + 3.0),
+                vec2((drawer_rect.width() - 24.0).max(200.0), topbar_h - 4.0),
+            );
+            let mut top_ui = ui.new_child(egui::UiBuilder::new().max_rect(topbar_rect).layout(Layout::left_to_right(Align::Center)));
+            top_ui.set_clip_rect(drawer_rect.intersect(ui.clip_rect()));
+            top_ui.spacing_mut().item_spacing.x = 0.0;
+            if layout == MenuLayout::Floating {
+                paint_drag_grip(&mut top_ui, header_drag_hovered);
+                top_ui.add_space(4.0);
+            }
+            let (mark, _) = top_ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
+            top_ui.painter().rect_filled(mark, 0.0, ROSE);
+            top_ui.add_space(7.0);
+            top_ui.label(RichText::new("RE").size(13.5).strong().color(TEXT));
+            top_ui.label(RichText::new("VI").size(13.5).strong().color(ROSE));
+            top_ui.label(RichText::new("CTORY").size(13.5).strong().color(TEXT));
+            top_ui.add_space(6.0);
+            pill_badge(&mut top_ui, "F1", GLASS_WELL, DIM);
+            top_ui.add_space(10.0);
 
-            // 1. Compact Header: optional drag grip + 3px amber mark + ReVIctory brand + Move & Layout toggles + FPS/VRAM.
-            body_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if layout == MenuLayout::Floating {
-                    paint_drag_grip(ui, header_drag_hovered);
-                    ui.add_space(4.0);
+            // Global Search Box (adapts cleanly to menu width)
+            let show_vram = drawer_rect.width() >= 760.0;
+            let right_reserve = if show_vram { 286.0 } else { 216.0 };
+            let has_q = !state.global_search.is_empty();
+            let search_w = (top_ui.available_width() - right_reserve - if has_q { 24.0 } else { 0.0 }).clamp(100.0, 290.0);
+            if top_ui.available_width() > right_reserve + 80.0 {
+                top_ui.add(
+                    egui::TextEdit::singleline(&mut state.global_search)
+                        .hint_text("Search settings, cheats, vehicles, NPCs...")
+                        .desired_width(search_w),
+                );
+                if has_q {
+                    top_ui.add_space(3.0);
+                    if chip_button(&mut top_ui, "×", false, true).clicked() {
+                        state.global_search.clear();
+                    }
                 }
-                let (mark, _) = ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
-                ui.painter().rect_filled(mark, 0.0, ROSE);
-                ui.add_space(7.0);
-                ui.label(RichText::new("RE").size(14.0).strong().color(TEXT));
-                ui.label(RichText::new("VI").size(14.0).strong().color(ROSE));
-                ui.label(RichText::new("CTORY").size(14.0).strong().color(TEXT));
-                ui.add_space(7.0);
-                pill_badge(ui, "F1", GLASS_WELL, DIM);
-                ui.add_space(6.0);
+            }
+
+            top_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if show_vram
+                    && let Some((used, budget)) = stats.vram_local
+                {
+                    let pct = used as f64 * 100.0 / budget.max(1) as f64;
+                    let col = share_color(pct, crate::vram::warn_percent() as f64, 100.0);
+                    ui.label(RichText::new(format!("{:.1}G", gib(used))).size(10.5).monospace().color(col));
+                }
+                let (fps, _) = shown_rate(stats);
+                ui.label(RichText::new(format!("{fps:.0} FPS")).size(11.0).strong().monospace().color(fps_color(fps)));
+                if chip_button(ui, layout.short_label(), layout == MenuLayout::Floating, true)
+                    .on_hover_text("Cycle layout: Left Drawer → Right Drawer → Floating Window")
+                    .clicked()
+                {
+                    crate::live::set_menu_layout(layout.next());
+                }
                 let pt = crate::live::MENU_PASSTHROUGH.get();
                 let pt_label = if pt { "Move: ON" } else { "Move: OFF" };
                 if chip_button(ui, pt_label, pt, true)
-                    .on_hover_text("Toggle in-game movement while this menu is open")
+                    .on_hover_text("Allow in-game movement while F1 menu is open")
                     .clicked()
                 {
                     crate::live::MENU_PASSTHROUGH.store(!pt);
                     crate::live::menu_passthrough_changed();
                     super::feed::set_menu_open(super::overlay_active());
                 }
-                ui.add_space(4.0);
-                if chip_button(ui, layout.short_label(), layout == MenuLayout::Floating, true)
-                    .on_hover_text("Cycle menu layout: Left Side Drawer → Right Side Drawer → Floating Window")
-                    .clicked()
-                {
-                    crate::live::set_menu_layout(layout.next());
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if inner.width() >= 530.0
-                        && let Some((used, budget)) = stats.vram_local
-                    {
-                        let pct = used as f64 * 100.0 / budget.max(1) as f64;
-                        let col = share_color(pct, crate::vram::warn_percent() as f64, 100.0);
-                        ui.label(RichText::new(format!("{:.1}G VRAM", gib(used))).size(10.5).monospace().color(col));
-                    }
-                    if inner.width() >= 460.0 {
-                        ui.label(RichText::new(format!("{:.1} ms", stats.frame_ms)).size(10.5).monospace().color(DIM));
-                    }
-                    let (fps, _) = shown_rate(stats);
-                    ui.label(RichText::new(format!("{fps:.0} FPS")).size(11.5).strong().monospace().color(fps_color(fps)));
-                });
             });
 
-            // 2. Flat Architectural Tab Bar with 2px amber bottom underline.
-            let pending_edits = state.title_edits.len();
-            let tab_bar_resp = body_ui
-                .horizontal(|ui| {
-                    let n = shown.len().max(1) as f32;
-                    let gap = 2.0;
-                    let tab_w = ((inner.width() - gap * (n - 1.0)) / n).max(46.0);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (tab, name) in &shown {
-                        let selected = state.tab == *tab;
-                        let label = if *tab == Tab::Graphics && pending_edits > 0 {
-                            format!("{} ({pending_edits})", name.to_ascii_uppercase())
-                        } else {
-                            name.to_ascii_uppercase()
-                        };
-                        let (r, resp) = ui.allocate_exact_size(vec2(tab_w, 26.0), Sense::click());
-                        if resp.clicked() {
-                            state.tab = *tab;
-                        }
-                        let p = ui.painter_at(r);
-                        if selected {
-                            p.rect_filled(r, 0.0, GLASS_PANEL);
-                            p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.max), 0.0, ROSE);
-                        } else if resp.hovered() {
-                            p.rect_filled(r, 0.0, GLASS_PANEL_HOVER);
-                        }
-                        p.text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::monospace(10.5),
-                            if selected { TEXT } else if resp.hovered() { SUBTEXT } else { DIM },
-                        );
-                    }
-                })
-                .response;
-            body_ui.painter().line_segment(
-                [pos2(inner.left(), tab_bar_resp.rect.bottom()), pos2(inner.right(), tab_bar_resp.rect.bottom())],
+            let split_y = drawer_rect.top() + topbar_h;
+            ui.painter().line_segment(
+                [pos2(drawer_rect.left() + 1.0, split_y), pos2(drawer_rect.right() - 1.0, split_y)],
                 Stroke::new(1.0f32, BORDER_GLASS),
             );
 
-            // Reserve space at bottom for the compact 2-line inspector + sticky footer.
-            let inspector_h = 62.0;
-            let footer_h = 34.0;
-            let used_top = body_ui.cursor().top() - inner.top();
-            let scroll_h = (inner.height() - used_top - inspector_h - footer_h - 16.0).max(140.0);
+            // 2. Split Body: Left Grouped Sidebar + Full-Height Right Workspace.
+            let body_rect = Rect::from_min_max(
+                pos2(drawer_rect.left() + 1.0, split_y + 1.0),
+                pos2(drawer_rect.right() - 1.0, drawer_rect.bottom() - 1.0),
+            );
+            let sidebar_w = if body_rect.width() >= 620.0 { 168.0 } else { 142.0 };
+            let sidebar_rect = Rect::from_min_max(body_rect.min, pos2(body_rect.left() + sidebar_w, body_rect.bottom()));
+            let work_rect = Rect::from_min_max(pos2(sidebar_rect.right() + 1.0, body_rect.top()), body_rect.max);
 
-            // 3. Scrollable Tab Body.
-            let mut inspector = InspectorInfo::default();
-            let scrolled = egui::ScrollArea::vertical()
-                .id_salt(("vice drawer", state.tab as u8))
+            ui.painter().rect_filled(sidebar_rect, 0.0, sidebar_bg);
+            ui.painter().line_segment(
+                [pos2(sidebar_rect.right(), body_rect.top()), pos2(sidebar_rect.right(), body_rect.bottom())],
+                Stroke::new(1.0f32, BORDER_GLASS),
+            );
+
+            // Left Sidebar Content (grouped nav + pinned bottom Quit/Restart/hotkey footer).
+            let side_footer_h = 56.0;
+            let side_nav_rect = Rect::from_min_max(
+                pos2(sidebar_rect.left() + 8.0, sidebar_rect.top() + 8.0),
+                pos2(sidebar_rect.right() - 8.0, (sidebar_rect.bottom() - side_footer_h - 6.0).max(sidebar_rect.top() + 40.0)),
+            );
+            let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_nav_rect).layout(Layout::top_down(Align::Min)));
+            side_ui.set_clip_rect(sidebar_rect.intersect(ui.clip_rect()));
+            egui::ScrollArea::vertical()
+                .id_salt("victory sidebar nav")
                 .auto_shrink([false, false])
-                .max_width(inner.width())
-                .min_scrolled_height(scroll_h)
-                .max_height(scroll_h)
-                .show(&mut body_ui, |ui| {
-                    let scroll_w = ui.available_width().max(160.0);
-                    ui.set_width(scroll_w);
-                    ui.set_max_width(scroll_w);
-                    let clip = ui.clip_rect().intersect(Rect::from_x_y_ranges(inner.left()..=inner.right(), ui.clip_rect().y_range()));
-                    ui.set_clip_rect(clip);
-                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                    match state.tab {
-                        Tab::Display => display_tab(ui, stats, state, &mut inspector),
-                        Tab::Graphics => graphics_tab(ui, state, &mut inspector),
-                        Tab::Overlay => overlay_tab(ui, state, &mut inspector),
-                        Tab::Cheats => cheats_tab(ui, state, &mut inspector),
-                        Tab::Tunables => tunables_tab(ui, state, &mut inspector),
-                        Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
+                .max_width(side_nav_rect.width())
+                .max_height(side_nav_rect.height())
+                .show(&mut side_ui, |ui| {
+                    ui.set_width(side_nav_rect.width());
+                    ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                    let searching = !state.global_search.trim().is_empty();
+                    let mut last_group: Option<SidebarGroup> = None;
+                    for &page in &visible_pages {
+                        let grp = page.group();
+                        if last_group != Some(grp) {
+                            if last_group.is_some() {
+                                ui.add_space(7.0);
+                            }
+                            last_group = Some(grp);
+                            ui.label(RichText::new(grp.label()).size(9.0).strong().monospace().color(FAINT));
+                            ui.add_space(2.0);
+                        }
+                        let is_sel = !searching && page == active_page;
+                        let badge = page.badge_count(state);
+                        if sidebar_nav_button(ui, page.nav_label(), is_sel, badge).clicked() {
+                            active_page = page;
+                            page.apply_to_state(state);
+                            state.global_search.clear();
+                        }
+                        // Put Reset All button directly under the last Trainer page when any cheat is active.
+                        if page == SidebarPage::Visuals && crate::live::CHEATS.get() {
+                            let active_total = total_active_cheats();
+                            if active_total > 0 {
+                                ui.add_space(4.0);
+                                let cheats_snap = super::feed::cheats();
+                                if let Some(each) = cheats_snap.each.as_ref() {
+                                    let allowed_of = |c: super::feed::Cheat| {
+                                        each.iter().find(|e| e.0 == c.kind()).map_or(Err(String::new()), |e| e.1.clone())
+                                    };
+                                    if chip_button(ui, &format!("Reset Cheats ({active_total})"), true, true).clicked() {
+                                        reset_all_active_cheats(&allowed_of);
+                                    }
+                                }
+                            }
+                        }
                     }
                     ui.add_space(6.0);
                 });
-            state.content_height = scrolled.content_size.y;
 
-            if !inspector.title.is_empty() {
-                state.last_inspector = inspector;
-            }
-
-            // 4. Compact Contextual Inspector Card (height-bounded so long descriptions never push footer offscreen).
-            let info = &state.last_inspector;
-            let insp_inner_h = (inspector_h - 14.0).max(32.0);
-            let insp_resp = egui::Frame::new()
-                .fill(GLASS_WELL)
-                .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
-                .corner_radius(2.0)
-                .inner_margin(Margin { left: 11, right: 10, top: 6, bottom: 6 })
-                .show(&mut body_ui, |ui| {
-                    ui.set_width((inner.width() - 22.0).max(160.0));
-                    ui.set_min_height(insp_inner_h);
-                    ui.set_max_height(insp_inner_h);
-                    if info.title.is_empty() {
-                        ui.label(RichText::new("Hover any setting for details · Q / E switch tabs").size(10.5).color(FAINT));
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(info.title.to_ascii_uppercase()).size(10.0).strong().monospace().color(ROSE_TEXT));
-                            if let Some(entry_name) = info.reset_entry
-                                && let Some(e) = crate::live::entries().iter().find(|e| e.name() == entry_name)
-                                && e.changed()
-                            {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new("Reset").size(10.0).strong().color(TEXT))
-                                                .fill(GLASS_PANEL_HOVER)
-                                                .stroke(Stroke::new(1.0f32, BORDER_GLASS))
-                                                .corner_radius(2.0)
-                                                .min_size(vec2(0.0, 18.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        e.reset();
-                                    }
-                                });
-                            }
-                        });
-                        egui::ScrollArea::vertical()
-                            .id_salt("vice inspector body")
-                            .max_height((insp_inner_h - 18.0).max(18.0))
-                            .show(ui, |ui| {
-                                ui.add(egui::Label::new(RichText::new(&info.body).size(11.0).color(DIM)).wrap());
-                            });
-                    }
-                })
-                .response;
-            if !info.title.is_empty() {
-                body_ui.painter().rect_filled(Rect::from_min_size(insp_resp.rect.min, vec2(2.0, insp_resp.rect.height())), 0.0, ROSE);
-            }
-
-            // 5. Minimal Footer Bar.
-            rose_rule(&mut body_ui);
-            body_ui.horizontal(|ui| {
-                let cap_badge = short_fps_cap_badge(crate::live::FRAME_INTERVAL_SET.get(), crate::live::FRAME_INTERVAL_MS.get());
-                ui.label(RichText::new(format!("{cap_badge} · F1/ESC close · Q/E tabs")).size(10.0).monospace().color(DIM));
-                ui.add_space(8.0);
-                // Leave the game through its own shutdown, as its own menu does.
-                if chip_button(ui, "Quit game", false, true).clicked() {
-                    actions.push(Action::Quit);
-                }
-                if chip_button(ui, "Restart game", false, true).clicked() {
+            // Sidebar Bottom Footer (FPS Cap pill + Restart/Quit + hotkeys).
+            let side_foot_rect = Rect::from_min_max(
+                pos2(sidebar_rect.left() + 8.0, (sidebar_rect.bottom() - side_footer_h).max(sidebar_rect.top() + 40.0)),
+                pos2(sidebar_rect.right() - 8.0, sidebar_rect.bottom() - 8.0),
+            );
+            ui.painter().line_segment(
+                [pos2(sidebar_rect.left() + 8.0, side_foot_rect.top() - 4.0), pos2(sidebar_rect.right() - 8.0, side_foot_rect.top() - 4.0)],
+                Stroke::new(1.0f32, BORDER_SUBTLE),
+            );
+            let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_foot_rect).layout(Layout::top_down(Align::Min)));
+            foot_ui.set_clip_rect(sidebar_rect.intersect(ui.clip_rect()));
+            foot_ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+            foot_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if chip_button(ui, "Restart", false, true).clicked() {
                     actions.push(Action::Restart);
                 }
+                if chip_button(ui, "Quit", false, true).clicked() {
+                    actions.push(Action::Quit);
+                }
+            });
+            let cap_badge = short_fps_cap_badge(crate::live::FRAME_INTERVAL_SET.get(), crate::live::FRAME_INTERVAL_MS.get());
+            foot_ui.add(
+                egui::Label::new(RichText::new(format!("{cap_badge} · Q/E · F1")).size(9.5).monospace().color(FAINT))
+                    .truncate(),
+            );
 
-                if state.tab == Tab::Graphics {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+            // 3. Right Spacious Workspace (Page Header + Full-Height Scrollable Body).
+            let work_inner = work_rect.shrink2(vec2(14.0, 10.0));
+            let mut work_ui = ui.new_child(egui::UiBuilder::new().max_rect(work_inner).layout(Layout::top_down(Align::Min)));
+            work_ui.set_clip_rect(work_rect.intersect(ui.clip_rect()));
+            work_ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+            let search_q = state.global_search.trim().to_ascii_lowercase();
+            let searching = !search_q.is_empty();
+
+            // Page Header Row (Title + subtitle on left; contextual action chips on right).
+            work_ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if searching {
+                        ui.label(RichText::new("Search Results").size(14.0).strong().color(TEXT));
+                        ui.label(RichText::new(format!("Filtering across all pages for \"{}\"", state.global_search.trim())).size(10.0).color(DIM));
+                    } else {
+                        ui.label(RichText::new(active_page.nav_label()).size(14.0).strong().color(TEXT));
+                        ui.add(egui::Label::new(RichText::new(active_page.subtitle()).size(10.0).color(DIM)).truncate());
+                    }
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if searching {
+                        if chip_button(ui, "Clear Search", false, true).clicked() {
+                            state.global_search.clear();
+                        }
+                    } else if active_page == SidebarPage::Graphics {
                         let settings = super::feed::title_settings();
                         let editable = settings.as_ref().is_some_and(|s| s.edit.is_ok());
                         let pending = state.title_edits.len();
-                        let apply_lbl = if pending > 0 { format!("Apply ({pending})") } else { "Apply".to_owned() };
+                        let apply_lbl = if pending > 0 { format!("Apply ({pending})") } else { "Apply Live".to_owned() };
                         let apply_clicked = chip_button(ui, &apply_lbl, pending > 0, editable).clicked() || (editable && pending > 0 && enter_pressed);
                         if apply_clicked {
                             let changes = if !state.title_edits.is_empty() {
@@ -4746,11 +6110,94 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                         if pending > 0 && chip_button(ui, "Revert", false, true).clicked() {
                             state.title_edits.clear();
                         }
-                    });
+                    } else if active_page == SidebarPage::Player {
+                        let cheats_snap = super::feed::cheats();
+                        if let Some(each) = cheats_snap.each.as_ref() {
+                            let ok = |c: super::feed::Cheat| each.iter().any(|e| e.0 == c.kind() && e.1.is_ok());
+                            if chip_button(ui, "TP Map", false, ok(super::feed::Cheat::TeleportWaypoint)).clicked() {
+                                super::feed::request_cheat(super::feed::Cheat::TeleportWaypoint);
+                            }
+                            if chip_button(ui, "+$100K", false, ok(super::feed::Cheat::AddCash)).clicked() {
+                                super::feed::request_cheat(super::feed::Cheat::AddCash);
+                            }
+                            if chip_button(ui, "Clear ★", false, ok(super::feed::Cheat::ClearWanted)).clicked() {
+                                super::feed::request_cheat(super::feed::Cheat::ClearWanted);
+                            }
+                            if chip_button(ui, "Heal", false, ok(super::feed::Cheat::Heal)).clicked() {
+                                super::feed::request_cheat(super::feed::Cheat::Heal);
+                            }
+                        }
+                    } else if matches!(active_page, SidebarPage::Vehicles | SidebarPage::Weapons | SidebarPage::Npcs | SidebarPage::Wardrobe) {
+                        let cheats_snap = super::feed::cheats();
+                        let ok = cheats_snap
+                            .each
+                            .as_ref()
+                            .is_some_and(|e| e.iter().any(|x| x.0 == super::feed::Cheat::RefreshCatalogs.kind() && x.1.is_ok()));
+                        if chip_button(ui, "↻ Refresh", false, ok)
+                            .on_hover_text("Re-scan live game catalogs")
+                            .clicked()
+                        {
+                            super::feed::request_cheat(super::feed::Cheat::RefreshCatalogs);
+                        }
+                    }
+                });
+            });
+
+            rose_rule(&mut work_ui);
+
+            // Full-Height Scrollable Page Body (leaving 20px for the slim 1-line hover hint strip).
+            let hint_strip_h = 20.0;
+            let used_top = work_ui.cursor().top() - work_inner.top();
+            let scroll_h = (work_inner.height() - used_top - hint_strip_h - 6.0).max(120.0);
+            let mut inspector = InspectorInfo::default();
+            let scrolled = egui::ScrollArea::vertical()
+                .id_salt(("vice workspace", active_page as u8, searching))
+                .auto_shrink([false, false])
+                .max_width(work_inner.width())
+                .min_scrolled_height(scroll_h)
+                .max_height(scroll_h)
+                .show(&mut work_ui, |ui| {
+                    let scroll_w = ui.available_width().max(160.0);
+                    ui.set_width(scroll_w);
+                    ui.set_max_width(scroll_w);
+                    let clip = ui.clip_rect().intersect(Rect::from_x_y_ranges(work_inner.left()..=work_inner.right(), ui.clip_rect().y_range()));
+                    ui.set_clip_rect(clip);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                    if searching {
+                        global_search_view(ui, state, &search_q, &mut inspector);
+                    } else {
+                        match state.tab {
+                            Tab::Display => display_tab(ui, stats, state, &mut inspector),
+                            Tab::Graphics => graphics_tab(ui, state, &mut inspector),
+                            Tab::Overlay => overlay_tab(ui, state, &mut inspector),
+                            Tab::Cheats => cheats_tab(ui, state, &mut inspector),
+                            Tab::Tunables => tunables_tab(ui, state, &mut inspector),
+                            Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
+                        }
+                    }
+                    ui.add_space(8.0);
+                });
+            state.content_height = scrolled.content_size.y;
+
+            if !inspector.title.is_empty() {
+                state.last_inspector = inspector;
+            }
+
+            // Slim 1-line contextual hover hint (zero wasted vertical space).
+            work_ui.horizontal(|ui| {
+                ui.set_height(hint_strip_h);
+                if state.last_inspector.title.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new("Hover any setting for details · Type in top bar to search everything").size(10.0).color(FAINT))
+                            .truncate(),
+                    );
+                } else {
+                    ui.label(RichText::new(format!("{}:", state.last_inspector.title)).size(10.0).strong().color(ROSE_TEXT));
+                    ui.add(egui::Label::new(RichText::new(&state.last_inspector.body).size(10.0).color(DIM)).truncate());
                 }
             });
 
-            // 6. Direct edge & corner resize handles (docked inner edge + floating edges/corner).
+            // 4. Direct edge & corner resize handles (docked inner edge + floating edges/corner).
             let max_w = (screen.width() - 2.0 * MENU_MARGIN).max(320.0);
             let max_h = (screen.height() - 2.0 * MENU_MARGIN).max(300.0);
             let edge = 7.0;

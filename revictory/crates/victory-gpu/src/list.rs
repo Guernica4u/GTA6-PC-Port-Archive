@@ -1935,13 +1935,27 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             return;
         }
         if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+            };
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            let full = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(groups::sync::ALL as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(groups::sync::ALL as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(groups::access::COMMON as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(groups::access::COMMON as i32),
+            };
+            // When enhanced barriers are active, record pipeline_sync as an
+            // enhanced global barrier so `Rec` coalesces it cleanly with
+            // adjacent enhanced barriers and strips redundant legacy UAV drains.
             // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
+            if !(groups::on() && enhanced() && unsafe { list.list.global(&full) }) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);

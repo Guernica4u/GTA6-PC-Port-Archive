@@ -87,11 +87,16 @@ impl Pending {
         &self.key
     }
 
+    fn computes(&self) -> bool {
+        self.graphics.is_none()
+    }
+
     fn make(&self) {
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            let _ = super::library::take_last_backed();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -103,13 +108,84 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
-            let _ = self.made.set(made);
+            let backed_on_disk = super::library::take_last_backed();
+            if made.is_some()
+                && should_release_unasked(self.computes(), self.screen, release_unasked_on(), backed_on_disk)
+            {
+                let (released, freed_slow) = {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    try_release_unasked(self, &mut queue)
+                };
+                if freed_slow {
+                    AVAILABLE.notify_all();
+                }
+                if released {
+                    RELEASED_UNASKED.fetch_add(1, Ordering::Relaxed);
+                    // Drop the live `ID3D12PipelineState` immediately on this
+                    // worker thread; its compiled driver blob is already in the
+                    // disk-backed `ID3D12PipelineLibrary` and will reload in
+                    // ~0.3-1 ms if a draw ever asks for it.
+                    drop(made);
+                } else {
+                    let _ = self.made.set(made);
+                    KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                if made.is_some() {
+                    if self.computes() {
+                        KEPT_COMPUTE.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let _ = self.made.set(made);
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
 }
+
+/// Whether pre-warmed graphics pipelines that no draw has asked for yet are
+/// dropped immediately after their compiled blob lands in the disk-backed
+/// `ID3D12PipelineLibrary`. Auto-enabled only on RAM-constrained hosts
+/// (`limited_host_ram()`); on 32+ GB desktops pre-warmed PSOs stay resident to
+/// avoid mid-drive reload stalls (`VICTORY_PSO_RELEASE_UNASKED=1`/`0` overrides).
+fn release_unasked_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PSO_RELEASE_UNASKED") {
+        Some(v) => v != "0",
+        None => crate::residency::limited_host_ram(),
+    })
+}
+
+fn should_release_unasked(computes: bool, screen: bool, release_on: bool, backed_on_disk: bool) -> bool {
+    release_on && backed_on_disk && !computes && !screen
+}
+
+/// Under `QUEUE.lock()`, decides whether `p` is still unasked and, if so,
+/// resets its queue state so a future draw re-queues it from the disk library.
+/// Returns `(released, freed_slow_slot)`.
+fn try_release_unasked(p: &Pending, queue: &mut Queue) -> (bool, bool) {
+    if p.used.load(Ordering::Acquire) {
+        return (false, false);
+    }
+    p.queue_state.store(NOT_QUEUED, Ordering::Release);
+    let freed_slow = if p.was_slow.swap(false, Ordering::AcqRel) {
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        true
+    } else {
+        false
+    };
+    (true, freed_slow)
+}
+
+/// Pre-warmed graphics PSOs dropped right after landing in the pipeline library,
+/// graphics/screen PSOs kept resident for draws, and compute PSOs kept resident.
+static RELEASED_UNASKED: AtomicU64 = AtomicU64::new(0);
+static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
@@ -401,21 +477,25 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    // A still-pending pipeline was requested by the title too. Prewarm it
-    // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
+    // Fast path: already resident (zero locks; one relaxed load once `used` is set).
+    if let Some(made) = p.made.get() {
+        if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+            super::library::note_used(&p.key);
+        }
+        return made.as_ref();
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
-    }
+    // Cold path: `start(p, REQUESTED)` sets `p.used` and checks `p.queue_state`
+    // under `QUEUE.lock()`, serializing against `try_release_unasked` so a
+    // pre-warmed PSO can never be dropped while a draw skips re-queuing it.
+    start(p, REQUESTED);
+    wait(p, crate::frame::current());
     p.made.get()?.as_ref()
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    p.used.store(true, Ordering::Release);
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -662,25 +742,38 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
-/// list. Queue changes and worker claims happen under the same lock.
+/// list. Queue changes, `used` promotion for `REQUESTED`, and worker claims
+/// happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority == EARLY && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) {
+            super::library::note_used(&p.key);
+        }
+        if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let first_use = {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let first_use = priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel);
+        if p.made.get().is_none()
+            && let Some(new) = queue.push(p, priority)
+        {
+            if new {
+                PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
+            // (One woken could be a worker that takes passes over the screen
+            // alone: it would leave the pipeline to nobody.)
+            AVAILABLE.notify_all();
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        first_use
+    };
+    if first_use {
+        super::library::note_used(&p.key);
     }
 }
 
@@ -771,9 +864,9 @@ fn spawn_worker(screens_only: bool) -> bool {
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
+                if p.was_slow.swap(false, Ordering::AcqRel) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now -= 1;
+                    queue.slow_now = queue.slow_now.saturating_sub(1);
                     AVAILABLE.notify_all();
                 }
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -803,6 +896,9 @@ fn drained() {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            released_unasked = RELEASED_UNASKED.load(Ordering::Relaxed),
+            kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!("{}", super::library::paths_line());
@@ -960,5 +1056,45 @@ mod tests {
             parse_leave_out("02384a60fda6f2d0, 731A39171B568298, invalid, short"),
             vec!["02384a60fda6f2d0".to_owned(), "731a39171b568298".to_owned()]
         );
+    }
+
+    #[test]
+    fn unasked_release_policy_keeps_compute_screen_and_unbacked_pipelines() {
+        // Pre-warmed non-screen graphics PSO backed on disk: eligible for release.
+        assert!(should_release_unasked(false, false, true, true));
+        // Compute pipelines stay resident.
+        assert!(!should_release_unasked(true, false, true, true));
+        // Screen-pass graphics pipelines stay resident.
+        assert!(!should_release_unasked(false, true, true, true));
+        // Disabled switch keeps everything resident.
+        assert!(!should_release_unasked(false, false, false, true));
+        // Unbacked compile (cache disabled or StorePipeline failed) stays resident.
+        assert!(!should_release_unasked(false, false, true, false));
+    }
+
+    #[test]
+    fn releasing_unasked_resets_queue_and_slow_slot_for_later_draw() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        let popped = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&popped, &p));
+        assert_eq!(queue.slow_now, 1);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+
+        // Unasked worker finishes: resets queue_state and releases the slow slot.
+        assert_eq!(try_release_unasked(&p, &mut queue), (true, true));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(queue.slow_now, 0);
+        assert!(!p.was_slow.load(Ordering::Relaxed));
+
+        // A later draw marks it used and re-queues it as REQUESTED cleanly.
+        assert!(!p.used.swap(true, Ordering::AcqRel));
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let popped = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&popped, &p));
+        // Now that `used` is true, `try_release_unasked` refuses to drop it.
+        assert_eq!(try_release_unasked(&p, &mut queue), (false, false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
     }
 }

@@ -105,6 +105,8 @@ pub use victory_gpu::port_descriptors;
 /// Surgical recompilation memory classification & periodic telemetry bridge.
 #[cfg(windows)]
 pub use victory_gpu::recomp_mem;
+/// Event-driven UMA final ranges (streamed chunks and WC-heap write windows).
+pub use victory_gpu::finals;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

@@ -9,10 +9,20 @@
 //!   convoluted pointer-subtraction linear probing with clean `(idx + 1) & mask`
 //!   power-of-two probing.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use super::{FunctionTarget, RecompStatus};
 
 pub const LOOKUP_SHADER_PARAM_RVA: usize = 0x1d_7580;
 pub const OPEN_HASH_LOOKUP_U32_RVA: usize = 0x04_7dc0;
+pub const FIND_NEXT_PRIME_RVA: usize = 0x00f_6200;
+pub const LOOKUP_CHAINED_MAP_U32_RVA: usize = 0x50c_ef40;
+pub const MURMUR3_LOOKUP_U16_RVA: usize = 0x08e_8930;
+
+const MURMUR3_TABLE1_RVA: usize = 0x75c_7268;
+const MURMUR3_TABLE2_RVA: usize = 0x75c_72a8;
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) const LOOKUP_SHADER_PARAM_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x66, 0x85, 0xd2,
@@ -23,6 +33,67 @@ pub(crate) const OPEN_HASH_LOOKUP_U32_PROLOGUE: &[u8] = &[
     0x56, 0x83, 0x79, 0x1c, 0x00, 0x74, 0x6a, 0x83, 0xfa, 0xff, 0x0f, 0x84,
     0x84, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x49, 0x18, 0x45, 0x85, 0xc9, 0x74,
 ];
+
+pub(crate) const FIND_NEXT_PRIME_PROLOGUE: &[u8] = &[
+    0x31, 0xd2, 0x4c, 0x8d, 0x05, 0xc7, 0x86, 0x20, 0x06, 0x48, 0x81, 0xfa,
+    0xf4, 0x00, 0x00, 0x00, 0x74, 0x0d, 0x42, 0x8b, 0x04, 0x02, 0x48, 0x83,
+];
+
+pub(crate) const LOOKUP_CHAINED_MAP_U32_PROLOGUE: &[u8] = &[
+    0x85, 0xd2, 0x74, 0x2a, 0x41, 0x89, 0xd2, 0x44, 0x89, 0xc0, 0x31, 0xd2,
+    0x41, 0xf7, 0xf2, 0x48, 0x8b, 0x04, 0xd1, 0x48, 0x85, 0xc0, 0x74, 0x16,
+];
+
+pub(crate) const MURMUR3_LOOKUP_U16_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x44, 0x0f, 0xb6, 0xc2, 0x41, 0xc1, 0xe0, 0x04, 0x85,
+    0xc9, 0x0f, 0x84, 0xc2, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x1e, 0xe9,
+];
+
+/// Exact 61-element prime table at `DAT_1462fe8d0` (`game_scarlett_master.exe` 1.0.2.1).
+const RAGE_PRIMES: [u32; 61] = [
+    11, 29, 53, 103, 211, 409, 647, 821, 1031, 1291, 1627, 2053, 2591, 3251,
+    4099, 5167, 6521, 8209, 10331, 13007, 16411, 20663, 26017, 32771, 41299,
+    52021, 65537, 82571, 104033, 131101, 165161, 208067, 262147, 330287,
+    416147, 524309, 660563, 832291, 1048583, 1321139, 1664543, 2097169,
+    2417201, 2818513, 3235093, 3686087, 4137607, 4586297, 5135761, 5536877,
+    6136327, 6736417, 7288063, 7938773, 8587351, 9188701, 9788423, 10588511,
+    11088151, 11740151, 11740151,
+];
+
+/// Precomputed Lemire reciprocals `ceil(2^64 / p)` for each entry of [`RAGE_PRIMES`].
+const RAGE_PRIME_RECIPS: [u64; 61] = {
+    let mut out = [0u64; 61];
+    let mut i = 0;
+    while i < 61 {
+        let p = RAGE_PRIMES[i] as u64;
+        out[i] = (u64::MAX / p) + 1;
+        i += 1;
+    }
+    out
+};
+
+/// Fast exact `key % d` without hardware `DIV` for power-of-two sizes and all
+/// RAGE prime table sizes.
+#[inline(always)]
+pub(crate) fn fast_rem_u32(key: u32, d: u32) -> u32 {
+    if d.is_power_of_two() {
+        return key & d.wrapping_sub(1);
+    }
+    if let Ok(idx) = RAGE_PRIMES.binary_search(&d) {
+        let lowbits = RAGE_PRIME_RECIPS[idx].wrapping_mul(u64::from(key));
+        return ((u128::from(lowbits) * u128::from(d)) >> 64) as u32;
+    }
+    key % d
+}
+
+#[inline(always)]
+fn murmur3_fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
+}
 
 /// Replaces `FUN_1401d7580` (inlining `FUN_144f42210` and `FUN_144f42240`).
 ///
@@ -120,8 +191,87 @@ pub extern "win64" fn recomp_open_hash_lookup_u32(
     }
 }
 
+/// Replacement for `HASH_FindNextPrimeTableSize` (`+0x00f6200`, 840 xrefs).
+/// Binary-searches the 61-element prime table instead of scanning linearly.
+pub extern "win64" fn recomp_find_next_prime(min_size: u32) -> u32 {
+    let idx = RAGE_PRIMES.partition_point(|&p| p <= min_size);
+    RAGE_PRIMES.get(idx).copied().unwrap_or(0)
+}
+
+/// Replacement for `HASH_LookupChainedMapU32` (`+0x50cef40`, 1,326 xrefs).
+/// Eliminates hardware `DIV` via Lemire reciprocal multiplication for RAGE
+/// prime bucket counts and bitmask for power-of-two bucket counts.
+pub extern "win64" fn recomp_lookup_chained_map_u32(
+    buckets: *const *const u8,
+    bucket_count: u32,
+    key: u32,
+    default_val: u32,
+) -> u32 {
+    if bucket_count == 0 {
+        return default_val;
+    }
+    let idx = fast_rem_u32(key, bucket_count) as usize;
+    // SAFETY: verified against `+0x50cef40`: node layout `{ key: u32, val: u32, next: *const Node }`.
+    unsafe {
+        let mut node = buckets.add(idx).read();
+        while !node.is_null() {
+            if (node as *const u32).read() == key {
+                let val = (node.add(4) as *const u32).read();
+                return if val == u32::MAX { default_val } else { val };
+            }
+            node = (node.add(8) as *const *const u8).read();
+        }
+    }
+    default_val
+}
+
+#[inline(always)]
+unsafe fn probe_murmur3_u16_table(table_desc: *const u8, key: u32, hash: u32) -> Option<u16> {
+    // SAFETY: table descriptor layout `{ cap: u32, _pad: u32, entries: *const Entry8 }`.
+    unsafe {
+        let cap = (table_desc as *const u32).read();
+        if cap == 0 {
+            return None;
+        }
+        let entries = (table_desc.add(8) as *const *const u8).read();
+        let mask = cap.wrapping_sub(1);
+        let mut idx = hash & mask;
+        loop {
+            let slot = entries.add((idx as usize) * 8);
+            let k = (slot as *const u32).read();
+            if k == key {
+                return Some((slot.add(4) as *const u16).read());
+            }
+            if k == 0 {
+                return None;
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
+    }
+}
+
+/// Replacement for `HASH_Murmur3LookupU16` (`+0x08e8930`, 2,269 xrefs).
+/// Computes the Murmur3 finalizer once instead of twice and probes both
+/// open-addressed power-of-two tables cleanly via `(idx + 1) & mask`.
+pub extern "win64" fn recomp_murmur3_lookup_u16(key: u32, table_idx: u8) -> u16 {
+    if key == 0 {
+        return 0;
+    }
+    let base = IMAGE_BASE.load(Relaxed);
+    let off = usize::from(table_idx) * 16;
+    let hash = murmur3_fmix32(key);
+    // SAFETY: globals at `+0x75c7268` and `+0x75c72a8` verified against `+0x08e8930`.
+    unsafe {
+        if let Some(val) = probe_murmur3_u16_table((base + MURMUR3_TABLE1_RVA + off) as *const u8, key, hash) {
+            return val;
+        }
+        probe_murmur3_u16_table((base + MURMUR3_TABLE2_RVA + off) as *const u8, key, hash).unwrap_or(0)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+    IMAGE_BASE.store(base, Relaxed);
     let targets = [
         FunctionTarget {
             name: "vic_LookupShaderParamSet",
@@ -134,6 +284,24 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: OPEN_HASH_LOOKUP_U32_RVA,
             prologue: OPEN_HASH_LOOKUP_U32_PROLOGUE,
             replacement: recomp_open_hash_lookup_u32 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "HASH_FindNextPrimeTableSize",
+            offset: FIND_NEXT_PRIME_RVA,
+            prologue: FIND_NEXT_PRIME_PROLOGUE,
+            replacement: recomp_find_next_prime as *const () as usize,
+        },
+        FunctionTarget {
+            name: "HASH_LookupChainedMapU32",
+            offset: LOOKUP_CHAINED_MAP_U32_RVA,
+            prologue: LOOKUP_CHAINED_MAP_U32_PROLOGUE,
+            replacement: recomp_lookup_chained_map_u32 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "HASH_Murmur3LookupU16",
+            offset: MURMUR3_LOOKUP_U16_RVA,
+            prologue: MURMUR3_LOOKUP_U16_PROLOGUE,
+            replacement: recomp_murmur3_lookup_u16 as *const () as usize,
         },
     ];
 
@@ -254,5 +422,38 @@ mod tests {
         assert_eq!(recomp_open_hash_lookup_u32(map, 0xabc, &mut out), 1);
         assert_eq!(out, 0);
         assert_eq!(recomp_open_hash_lookup_u32(map, 0xdef, &mut out), 0);
+    }
+
+    #[test]
+    fn fast_rem_and_next_prime_match_reference() {
+        for &p in &RAGE_PRIMES {
+            for &k in &[0u32, 1, 2, p - 1, p, p + 1, 0x1234_5678, u32::MAX - 1, u32::MAX] {
+                assert_eq!(fast_rem_u32(k, p), k % p, "fast_rem_u32({k}, {p})");
+            }
+        }
+        assert_eq!(recomp_find_next_prime(0), 11);
+        assert_eq!(recomp_find_next_prime(11), 29);
+        assert_eq!(recomp_find_next_prime(102), 103);
+        assert_eq!(recomp_find_next_prime(11_740_150), 11_740_151);
+        assert_eq!(recomp_find_next_prime(11_740_151), 0);
+    }
+
+    #[test]
+    fn chained_map_u32_handles_collisions_and_sentinel_default() {
+        #[repr(C)]
+        struct Node {
+            key: u32,
+            val: u32,
+            next: *const Node,
+        }
+        let n2 = Node { key: 53 + 7, val: u32::MAX, next: std::ptr::null() };
+        let n1 = Node { key: 7, val: 42, next: &n2 };
+        let mut buckets = [std::ptr::null::<u8>(); 53];
+        buckets[7] = (&n1 as *const Node).cast::<u8>();
+
+        assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 53, 7, 99), 42);
+        assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 53, 60, 99), 99);
+        assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 53, 12, 99), 99);
+        assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 0, 7, 99), 99);
     }
 }

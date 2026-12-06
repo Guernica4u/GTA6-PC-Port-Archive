@@ -3491,6 +3491,25 @@ impl HostHeap {
         }
     }
 
+    /// Detaches all per-lane dynamic chunks so any idle chunk whose slots have
+    /// already been released immediately returns to the free bitmap. Called
+    /// only on the cold exhaustion path in `draw::State::take_dynamic`.
+    pub(crate) fn reclaim_lane_chunks(&self) {
+        for lane_chunk in self.lane_chunks.iter() {
+            let c = {
+                let mut chunk = lane_chunk.0.lock().unwrap_or_else(|e| e.into_inner());
+                let (c, _) = *chunk;
+                if c != u32::MAX {
+                    *chunk = (u32::MAX, 0);
+                }
+                c
+            };
+            if c != u32::MAX {
+                self.chunk_let_go(c, 1);
+            }
+        }
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {

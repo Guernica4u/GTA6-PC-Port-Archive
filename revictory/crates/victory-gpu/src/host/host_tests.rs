@@ -92,6 +92,17 @@ mod spare {
         assert!(super::list_upload_limit(true) > 0);
         assert!(super::list_upload_limit(true) < super::list_upload_limit(false));
     }
+
+    #[test]
+    fn shared_bucket_rounds_small_and_medium_buffers_to_power_of_two() {
+        assert_eq!(super::shared_bucket_for(0), 0);
+        assert_eq!(super::shared_bucket_for(4096), super::SHARED_SPARE_MIN_BUCKET);
+        assert_eq!(super::shared_bucket_for(465_600), 512 << 10);
+        assert_eq!(super::shared_bucket_for(465_664), 512 << 10);
+        assert_eq!(super::shared_bucket_for(4 << 20), 4 << 20);
+        assert_eq!(super::shared_bucket_for(super::SHARED_SPARE_MAX_ONE), super::SHARED_SPARE_MAX_ONE);
+        assert_eq!(super::shared_bucket_for(super::SHARED_SPARE_MAX_ONE + 65_536), super::SHARED_SPARE_MAX_ONE + 65_536);
+    }
 }
 
 #[cfg(test)]

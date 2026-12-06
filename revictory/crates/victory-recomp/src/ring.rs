@@ -25,9 +25,16 @@ pub const RING_BUMP_FAST_RVA: usize = 0x4d9_d9a0;
 pub const RING_INC_USERS_RVA: usize = 0x4d9_f420;
 pub const RING_ALLOC_GFX_RVA: usize = 0x4d9_f3e0;
 pub const RING_ALLOC_CMP_RVA: usize = 0x4e3_2420;
+pub const RING_RELEASE_PAGE_RVA: usize = 0x4da_9f50;
+pub const SET_BOUND_SRV_ENC_RVA: usize = 0x4d9_dcb0;
+pub const SET_BOUND_SRV_DIR_RVA: usize = 0x000_4430;
+pub const SET_BOUND_CBV_DIR_RVA: usize = 0x000_6b10;
 
 const RING_SLOW_GFX_RVA: usize = 0x4d9_f450;
 const RING_SLOW_CMP_RVA: usize = 0x4e3_2460;
+const CHECK_FLUSH_NEEDED_RVA: usize = 0x4e8_8f60;
+const SUBMIT_AND_RELEASE_RING_RVA: usize = 0x005_6cb0;
+const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
 
 const RING_BASE_GLOBAL_RVA: usize = 0x75d_f1b8;
 const RING_RECORDS_GLOBAL_RVA: usize = 0x75d_f1c0;
@@ -35,6 +42,8 @@ const RING_PAGE_SIZE_GLOBAL_RVA: usize = 0x75d_f1cc;
 
 const GFX_RING_CTX_OFFSET: usize = 0x12780;
 const CMP_RING_CTX_OFFSET: usize = 0x12300;
+const BOUND_SRV_TABLE_OFF: usize = 0xe800;
+const BOUND_CBV_TABLE_OFF: usize = 0xdb40;
 const PAGE_RECORD_STRIDE: usize = 0x58;
 const PAGE_RECORD_USERS_OFF: usize = 0x20;
 
@@ -56,6 +65,26 @@ pub(crate) const ALLOC_GFX_PROLOGUE: &[u8] = &[
 pub(crate) const ALLOC_CMP_PROLOGUE: &[u8] = &[
     0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x48, 0x89,
     0xc1, 0x48, 0x89, 0xc6, 0xe8, 0xeb, 0xcf, 0xf6, 0xff, 0x48, 0x89, 0xf0,
+];
+
+pub(crate) const RELEASE_PAGE_PROLOGUE: &[u8] = &[
+    0x48, 0x89, 0xd0, 0x48, 0x2b, 0x05, 0x5e, 0x52, 0x83, 0x02, 0x44, 0x8b,
+    0x05, 0x6b, 0x52, 0x83, 0x02, 0x31, 0xd2, 0x49, 0xf7, 0xf0, 0x89, 0xc0,
+];
+
+pub(crate) const SET_BOUND_SRV_ENC_PROLOGUE: &[u8] = &[
+    0x0f, 0xb7, 0xd2, 0x41, 0xb1, 0x01, 0xc1, 0xea, 0x02, 0xe9, 0x72, 0x67,
+    0x26, 0xfb,
+];
+
+pub(crate) const SET_BOUND_SRV_DIR_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89,
+    0xd7, 0x48, 0x8b, 0x94, 0xd1, 0x00, 0xe8, 0x00, 0x00, 0x4c, 0x89, 0xc6,
+];
+
+pub(crate) const SET_BOUND_CBV_DIR_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89,
+    0xd7, 0x48, 0x8b, 0x94, 0xd1, 0x40, 0xdb, 0x00, 0x00, 0x4c, 0x89, 0xc6,
 ];
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -219,10 +248,136 @@ unsafe extern "win64" fn recomp_ring_alloc_gfx(base_ctx: *mut u8, size: u32, ali
     unsafe { ring_alloc_entry(base_ctx, size, align, GFX_RING_CTX_OFFSET, RING_SLOW_GFX_RVA) }
 }
 
+/// Decrements the page-user count for `ptr` inside the constant ring
+/// (`MEM_ReleaseConstantRingPageForPtr` `+0x4da9f50` + `MEM_DecConstantRingPageUsers`
+/// `+0x4da9f80`), replacing the title's 64-bit hardware `DIV` with a shift when
+/// `page_size` is a power of two. Returns `1` iff the page's user count reached
+/// zero (and appends the page record to the context's retired list), else `0`.
+///
+/// # Safety
+/// `ctx` and `ptr` must match the contract of `MEM_ReleaseConstantRingPageForPtr`.
+#[inline(always)]
+pub(crate) unsafe fn release_page_users_inner(
+    ctx: *mut u8,
+    ptr: *mut u8,
+    ring_base: u64,
+    page_size: u32,
+    records_base: usize,
+) -> u8 {
+    let offset = (ptr as u64).wrapping_sub(ring_base);
+    let page_idx = if page_size.is_power_of_two() {
+        (offset >> page_size.trailing_zeros()) as u32 as usize
+    } else {
+        (offset / u64::from(page_size)) as u32 as usize
+    };
+    // SAFETY: verified against `+0x4da9f50` and `+0x4da9f80`.
+    unsafe {
+        let record = (records_base + page_idx * PAGE_RECORD_STRIDE) as *mut u8;
+        let counter = record.add(PAGE_RECORD_USERS_OFF) as *mut u32;
+        let next = (*counter).wrapping_sub(1);
+        *counter = next;
+        if next == 0 {
+            *(record.add(0x40) as *mut u64) = 0;
+            let tail_slot = ctx.add(0x12200) as *mut *mut *mut u8;
+            let tail = *tail_slot;
+            *tail = record;
+            *tail_slot = record.add(0x38) as *mut *mut u8;
+            let count_slot = ctx.add(0x12208) as *mut u32;
+            *count_slot = (*count_slot).wrapping_add(1);
+            1
+        } else {
+            0
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn maybe_flush_retired_ring_pages(ctx: *mut u8, base: usize) {
+    // SAFETY: mirrors `+0x0004462..+0x00044bf` and `+0x0006b42..+0x0006b9f`.
+    unsafe {
+        let sync_ptr = *(ctx.add(0x12198) as *const *const u32);
+        if (*sync_ptr & 0x0c00_0000) != 0 {
+            return;
+        }
+        let check: unsafe extern "win64" fn(*mut u8) -> u8 =
+            std::mem::transmute(base + CHECK_FLUSH_NEEDED_RVA);
+        if check(ctx) == 0 {
+            return;
+        }
+        let sync_ptr = *(ctx.add(0x12198) as *const *mut u32);
+        let sync_word = &*(sync_ptr as *const AtomicU32);
+        let wait_fn: unsafe extern "win64" fn(*mut u32, u8, u8) =
+            std::mem::transmute(base + WAIT_GFX_FLUSH_RVA);
+        while (sync_word.load(std::sync::atomic::Ordering::Acquire) & 0x0e00_0000) != 0x0200_0000 {
+            wait_fn(sync_ptr, 0, 1);
+        }
+        let submit: unsafe extern "win64" fn(*mut u8) =
+            std::mem::transmute(base + SUBMIT_AND_RELEASE_RING_RVA);
+        submit(ctx);
+    }
+}
+
+#[inline(always)]
+unsafe fn set_bound_ring_ptr_inner(
+    ctx: *mut u8,
+    slot: usize,
+    new_ptr: *mut u8,
+    allow_flush: u8,
+    table_off: usize,
+) {
+    // SAFETY: verified against `+0x0004430` (`+0xe800`) and `+0x0006b10` (`+0xdb40`).
+    unsafe {
+        let entry = (ctx.add(table_off) as *mut *mut u8).add(slot);
+        let old_ptr = *entry;
+        if !old_ptr.is_null() {
+            let base = IMAGE_BASE.load(Relaxed);
+            let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
+            let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
+            let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
+            let freed = release_page_users_inner(ctx, old_ptr, ring_base, page_size, records_base);
+            if (freed & allow_flush) == 1 {
+                maybe_flush_retired_ring_pages(ctx, base);
+            }
+        }
+        *entry = new_ptr;
+    }
+}
+
 /// Replacement for `vic_ConstantRingAllocCompute` (`+0x4e32420`).
 unsafe extern "win64" fn recomp_ring_alloc_cmp(base_ctx: *mut u8, size: u32, align: u32) -> *mut u8 {
     // SAFETY: verified against `+0x4e32420` -> `+0x4e32440` -> `+0x4e32450` -> `+0x4e32460`.
     unsafe { ring_alloc_entry(base_ctx, size, align, CMP_RING_CTX_OFFSET, RING_SLOW_CMP_RVA) }
+}
+
+/// Replacement for `MEM_ReleaseConstantRingPageForPtr` (`+0x4da9f50`).
+unsafe extern "win64" fn recomp_ring_release_page(ctx: *mut u8, ptr: *mut u8) -> u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: `IMAGE_BASE` is set before detours are installed.
+    unsafe {
+        let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
+        let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
+        let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
+        release_page_users_inner(ctx, ptr, ring_base, page_size, records_base)
+    }
+}
+
+/// Replacement for `GFX_SetBoundSrvRingPtrEncoded` (`+0x4d9dcb0`, 1,668 xrefs).
+unsafe extern "win64" fn recomp_set_bound_srv_enc(ctx: *mut u8, encoded_slot: u16, new_ptr: *mut u8) {
+    // SAFETY: verified against `+0x4d9dcb0` (`(slot & 0xffff) >> 2`, `allow_flush = 1`).
+    unsafe { set_bound_ring_ptr_inner(ctx, usize::from(encoded_slot >> 2), new_ptr, 1, BOUND_SRV_TABLE_OFF) }
+}
+
+/// Replacement for `GFX_SetBoundSrvRingPtrDirect` (`+0x0004430`).
+unsafe extern "win64" fn recomp_set_bound_srv_dir(ctx: *mut u8, slot: usize, new_ptr: *mut u8, allow_flush: u8) {
+    // SAFETY: verified against `+0x0004430`.
+    unsafe { set_bound_ring_ptr_inner(ctx, slot, new_ptr, allow_flush, BOUND_SRV_TABLE_OFF) }
+}
+
+/// Replacement for `GFX_SetBoundCbvRingPtrDirect` (`+0x0006b10`).
+unsafe extern "win64" fn recomp_set_bound_cbv_dir(ctx: *mut u8, slot: usize, new_ptr: *mut u8, allow_flush: u8) {
+    // SAFETY: verified against `+0x0006b10`.
+    unsafe { set_bound_ring_ptr_inner(ctx, slot, new_ptr, allow_flush, BOUND_CBV_TABLE_OFF) }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +424,30 @@ pub(crate) unsafe fn install(
             offset: RING_ALLOC_CMP_RVA,
             prologue: ALLOC_CMP_PROLOGUE,
             replacement: recomp_ring_alloc_cmp as *const () as usize,
+        },
+        FunctionTarget {
+            name: "MEM_ReleaseConstantRingPageForPtr",
+            offset: RING_RELEASE_PAGE_RVA,
+            prologue: RELEASE_PAGE_PROLOGUE,
+            replacement: recomp_ring_release_page as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_SetBoundSrvRingPtrEncoded",
+            offset: SET_BOUND_SRV_ENC_RVA,
+            prologue: SET_BOUND_SRV_ENC_PROLOGUE,
+            replacement: recomp_set_bound_srv_enc as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_SetBoundSrvRingPtrDirect",
+            offset: SET_BOUND_SRV_DIR_RVA,
+            prologue: SET_BOUND_SRV_DIR_PROLOGUE,
+            replacement: recomp_set_bound_srv_dir as *const () as usize,
+        },
+        FunctionTarget {
+            name: "GFX_SetBoundCbvRingPtrDirect",
+            offset: SET_BOUND_CBV_DIR_RVA,
+            prologue: SET_BOUND_CBV_DIR_PROLOGUE,
+            replacement: recomp_set_bound_cbv_dir as *const () as usize,
         },
     ];
 

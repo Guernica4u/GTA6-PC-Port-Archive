@@ -84,10 +84,11 @@ fn merge_scopes(
 ) -> Option<crate::list::groups::Scopes> {
     use crate::list::groups::{access, sync};
     let join_side = |s1: u32, a1: u32, s2: u32, a2: u32| {
+        let joined_sync = if (s1 | s2) & sync::ALL != 0 { sync::ALL } else { s1 | s2 };
         if a1 == access::COMMON || a2 == access::COMMON {
-            (sync::ALL, access::COMMON)
+            (joined_sync, access::COMMON)
         } else {
-            (s1 | s2, a1 | a2)
+            (joined_sync, a1 | a2)
         }
     };
     let (sync_before, access_before) = join_side(a.sync_before, a.access_before, b.sync_before, b.access_before);
@@ -102,11 +103,12 @@ fn merge_scopes(
 
 /// Whether an enhanced global barrier `s` already synchronizes all GPU stages
 /// (including shading, indirect argument fetch, and copy) with explicit UAV
-/// cache flush/invalidate, making any adjacent legacy `UAV` barrier redundant.
+/// cache flush/invalidate (or `COMMON`, which covers all accesses), making any
+/// adjacent legacy `UAV` barrier redundant.
 fn global_covers_uav(s: crate::list::groups::Scopes) -> bool {
     use crate::list::groups::{access, sync};
-    let uav_before = (s.access_before & access::UNORDERED_ACCESS) != 0;
-    let uav_after = (s.access_after & access::UNORDERED_ACCESS) != 0;
+    let uav_before = s.access_before == access::COMMON || (s.access_before & access::UNORDERED_ACCESS) != 0;
+    let uav_after = s.access_after == access::COMMON || (s.access_after & access::UNORDERED_ACCESS) != 0;
     uav_before && uav_after && s.sync_before == sync::ALL && s.sync_after == sync::ALL
 }
 

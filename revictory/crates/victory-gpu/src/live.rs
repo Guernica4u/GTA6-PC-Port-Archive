@@ -730,24 +730,24 @@ pub(crate) fn menu_opacity_changed() {
     crate::overlay::save("menu_opacity", &format!("{:.2}", MENU_OPACITY.get()));
 }
 
-/// F1 Menu logical width in points (`VICTORY_MENU_WIDTH` or saved `menu_width`, default 600).
+/// F1 Menu logical width in points (`VICTORY_MENU_WIDTH` or saved `menu_width`, default 780).
 pub(crate) static MENU_WIDTH: LiveF32 = LiveF32::new("VICTORY_MENU_WIDTH", || {
     env_f32("VICTORY_MENU_WIDTH")
         .or_else(|| crate::overlay::saved("menu_width")?.parse::<f32>().ok().filter(|v| v.is_finite()))
-        .filter(|v| (440.0..=920.0).contains(v))
-        .unwrap_or(600.0)
+        .filter(|v| (460.0..=1120.0).contains(v))
+        .unwrap_or(780.0)
 });
 
 pub(crate) fn menu_width_changed() {
     crate::overlay::save("menu_width", &format!("{:.0}", MENU_WIDTH.get()));
 }
 
-/// F1 Floating Window logical height in points (`VICTORY_MENU_HEIGHT` or saved `menu_height`, default 640).
+/// F1 Floating Window logical height in points (`VICTORY_MENU_HEIGHT` or saved `menu_height`, default 680).
 pub(crate) static MENU_HEIGHT: LiveF32 = LiveF32::new("VICTORY_MENU_HEIGHT", || {
     env_f32("VICTORY_MENU_HEIGHT")
         .or_else(|| crate::overlay::saved("menu_height")?.parse::<f32>().ok().filter(|v| v.is_finite()))
-        .filter(|v| (380.0..=1000.0).contains(v))
-        .unwrap_or(640.0)
+        .filter(|v| (380.0..=1040.0).contains(v))
+        .unwrap_or(680.0)
 });
 
 pub(crate) fn menu_height_changed() {
@@ -779,9 +779,9 @@ pub(crate) fn save_menu_pos(nx: f32, ny: f32) {
 }
 
 pub(crate) fn reset_menu_window() {
-    MENU_WIDTH.set(600.0);
+    MENU_WIDTH.set(780.0);
     menu_width_changed();
-    MENU_HEIGHT.set(640.0);
+    MENU_HEIGHT.set(680.0);
     menu_height_changed();
     MENU_OPACITY.set(0.96);
     menu_opacity_changed();
@@ -1138,14 +1138,14 @@ pub(crate) fn entries() -> &'static [Entry] {
             group: "Overlay",
             label: "Menu width",
             description: "Adjusts the width of the F1 menu (also resizable by dragging its edge). Remembered for future runs.",
-            kind: number(&MENU_WIDTH, 440.0, 920.0, 0, "px"),
+            kind: number(&MENU_WIDTH, 460.0, 1120.0, 0, "px"),
             apply: Some(menu_width_changed),
         },
         Entry {
             group: "Overlay",
             label: "Floating height",
             description: "Adjusts the height of the F1 menu when using Floating Window mode (also resizable by dragging its bottom edge or corner). Remembered for future runs.",
-            kind: number(&MENU_HEIGHT, 380.0, 1000.0, 0, "px"),
+            kind: number(&MENU_HEIGHT, 380.0, 1040.0, 0, "px"),
             apply: Some(menu_height_changed),
         },
         Entry {

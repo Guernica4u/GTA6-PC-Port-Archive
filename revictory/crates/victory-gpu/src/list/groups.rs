@@ -581,6 +581,43 @@ pub(crate) fn side_valid(sync: u32, access: u32) -> bool {
     compatible_syncs(access).is_some() && (all || others & !per_sync == 0)
 }
 
+/// The accesses each texture layout allows, for checking whether a global
+/// barrier's combined texture accesses are accepted by the D3D12 runtime
+/// without a layout transition (DirectX-Specs `D3D12EnhancedBarriers.md`,
+/// "Global Barriers"; debug layer id 1331).
+const GLOBAL_LAYOUTS: [u32; 5] = [
+    access::SHADER_RESOURCE | access::COPY_DEST | access::COPY_SOURCE | access::UNORDERED_ACCESS,
+    access::SHADER_RESOURCE
+        | access::COPY_SOURCE
+        | access::DEPTH_STENCIL_READ
+        | access::RESOLVE_SOURCE
+        | access::SHADING_RATE_SOURCE,
+    access::RENDER_TARGET,
+    access::DEPTH_STENCIL_WRITE | access::DEPTH_STENCIL_READ,
+    access::RESOLVE_DEST,
+];
+
+/// Whether D3D12 takes the access pair `(before, after)` in a global barrier
+/// without refusing it as a texture layout transition.
+fn global_takes_access(before: u32, after: u32) -> bool {
+    if before == access::COMMON || after == access::COMMON {
+        return after == access::COMMON && before != access::NO_ACCESS;
+    }
+    if before == access::NO_ACCESS || after == access::NO_ACCESS {
+        return false;
+    }
+    if before & access::DEPTH_STENCIL_WRITE != 0 {
+        return false;
+    }
+    // Check texture-only accesses; note that `RENDER_TARGET` or `RESOLVE_DEST`
+    // before with buffer/shader accesses after is tested on the runtime and
+    // allowed by `VICTORY_TARGET_BARRIERS` unless mixed with incompatible
+    // texture-only accesses on the other side.
+    let tex_mask = access::TEXTURE_ONLY;
+    let tex = (before | after) & tex_mask;
+    tex == 0 || GLOBAL_LAYOUTS.iter().any(|&layout| tex & !layout == 0)
+}
+
 /// Whether a global barrier is one the runtime takes: both sides valid
 /// ([`side_valid`]); `COMMON` before only with `COMMON` after (measured: the
 /// runtime refuses it otherwise); never depth writes before (measured).
@@ -593,13 +630,21 @@ pub(crate) fn scopes_valid(s: &Scopes) -> bool {
 
 /// One side made valid: sync bits nothing accessed goes with dropped, a
 /// usual sync bit added for an access none goes with, `ALL` alone.
+/// Preserves the title's exact stage sync bits when `access == COMMON`.
 fn valid_side(sync: u32, access: u32) -> Option<(u32, u32)> {
     if sync == sync::NONE || access == access::NO_ACCESS {
         return Some((sync::NONE, access::NO_ACCESS));
     }
     let access = access & !access::NO_ACCESS;
     if access == access::COMMON {
-        return Some((sync::ALL, access::COMMON));
+        let s = if sync & (sync::ALL | sync::SPLIT | sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0
+            || sync & !(sync::KNOWN | sync::ALL) != 0
+        {
+            sync::ALL
+        } else {
+            sync
+        };
+        return Some((s, access::COMMON));
     }
     let with = compatible_syncs(access)?;
     if sync & (sync::ALL | sync::SPLIT) != 0 || sync & !(sync::KNOWN | sync::ALL) != 0 {
@@ -616,18 +661,31 @@ fn valid_side(sync: u32, access: u32) -> Option<(u32, u32)> {
 
 /// The global barrier made one the runtime takes ([`scopes_valid`]), as
 /// wide as asked or wider in what it waits for; `None` if it cannot be.
+/// When the access pair cannot be expressed directly in a global barrier
+/// (such as `DEPTH_STENCIL_WRITE` before, or `COMMON` before with a specific
+/// access after), folds accesses to `COMMON -> COMMON` while preserving the
+/// exact stage `SyncBefore` and `SyncAfter` scopes instead of falling back to
+/// a full GPU pipeline drain.
 pub(crate) fn valid(s: Scopes) -> Option<Scopes> {
-    if s.access_before & access::DEPTH_STENCIL_WRITE != 0 {
-        return None;
-    }
     let (mut sb, mut ab) = valid_side(s.sync_before, s.access_before)?;
     let (mut sa, mut aa) = valid_side(s.sync_after, s.access_after)?;
     if sb == sync::NONE || sa == sync::NONE {
         // A side without access: nothing to order.
         return None;
     }
-    if ab == access::COMMON {
-        (sb, ab, sa, aa) = (sync::ALL, access::COMMON, sync::ALL, access::COMMON);
+    if ab == access::COMMON || !global_takes_access(ab, aa) {
+        ab = access::COMMON;
+        aa = access::COMMON;
+        if sb & (sync::ALL | sync::SPLIT | sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0
+            || sb & !(sync::KNOWN | sync::ALL) != 0
+        {
+            sb = sync::ALL;
+        }
+        if sa & (sync::ALL | sync::SPLIT | sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0
+            || sa & !(sync::KNOWN | sync::ALL) != 0
+        {
+            sa = sync::ALL;
+        }
     }
     let v = Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa };
     scopes_valid(&v).then_some(v)
@@ -682,10 +740,10 @@ fn needs(s: &Scopes, texture: bool, targets: bool) -> Result<Option<(Side, Side)
         if after == Side::No {
             return Ok(None);
         }
-        if !targets || s.access_before & access::DEPTH_STENCIL_WRITE != 0 {
+        if !targets {
             return Err(Why::Target);
         }
-        let written = s.access_before & (access::BUFFER | access::RENDER_TARGET | access::RESOLVE_DEST);
+        let written = s.access_before & (access::BUFFER | access::TARGET_WRITES);
         return Ok(Some((Side::Targets(written), after)));
     }
     let hazard = match (before, after) {
@@ -724,6 +782,7 @@ impl Joined {
                 // The target writes' own sync (a resolve may be a host
                 // shader's: `widen_side` adds that), the title's other bits.
                 let own = if a & access::RENDER_TARGET != 0 { sync::RENDER_TARGET } else { 0 }
+                    | if a & access::DEPTH_STENCIL_WRITE != 0 { sync::DEPTH_STENCIL } else { 0 }
                     | if a & access::RESOLVE_DEST != 0 { sync::RESOLVE } else { 0 };
                 self.sync |= widen_side(title_sync | own);
                 self.access |= widen_access(a);
@@ -1139,13 +1198,18 @@ mod tests {
             panic!("not a global barrier");
         };
         assert!(s.access_before & access::RESOLVE_DEST != 0 && s.sync_before & sync::RESOLVE != 0);
-        // Depth writes before: the runtime refuses them, still a drain.
+        // Depth writes before: folded to `COMMON -> COMMON` while preserving
+        // exact stage syncs (`DEPTH_STENCIL -> PIXEL_SHADING`) instead of a
+        // full GPU pipeline drain.
         let depth = Item::Texture(texture(
             scopes(sync::DEPTH_STENCIL, access::DEPTH_STENCIL_WRITE, sync::PIXEL_SHADING, SRV),
             (0xf, 6),
             4,
         ));
-        assert_eq!(plan_with(&[depth], true, true, |_| Texture::Plain), Plan::Drain(Why::Target));
+        assert_eq!(
+            plan_with(&[depth], true, true, |_| Texture::Plain),
+            Plan::Global(scopes(sync::DEPTH_STENCIL, access::COMMON, sync::PIXEL_SHADING, access::COMMON))
+        );
         // Written as a target, then discarded: nothing to order.
         let discarded = Item::Texture(texture(
             scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::NONE, access::NO_ACCESS),
@@ -1192,7 +1256,8 @@ mod tests {
     #[test]
     fn common_access_is_every_access() {
         // The title's unknown states: sync all, access common. (The runtime
-        // takes common access before only with common access after.)
+        // takes common access before only with common access after, while
+        // preserving exact stage sync masks on the after side.)
         let items = [
             Item::Buffer(buffer(scopes(sync::ALL, access::COMMON, sync::COMPUTE_SHADING, SRV), 1)),
             Item::Buffer(buffer(scopes(sync::ALL_SHADING, UAV, sync::ALL_SHADING, UAV), 2)),
@@ -1201,7 +1266,7 @@ mod tests {
             plan(&items, true, |_| Texture::Plain),
             Plan::Global(Scopes {
                 sync_before: sync::ALL,
-                sync_after: sync::ALL,
+                sync_after: sync::COMPUTE_SHADING | sync::ALL_SHADING,
                 access_before: access::COMMON,
                 access_after: access::COMMON,
             })
@@ -1288,7 +1353,7 @@ mod tests {
                 let Some(v) = valid(s) else { continue };
                 assert!(scopes_valid(&v), "{s:x?} -> {v:x?}");
                 if v.access_before == access::COMMON {
-                    assert_eq!(v, scopes(sync::ALL, 0, sync::ALL, 0));
+                    assert_eq!(v.access_after, access::COMMON, "{s:x?} -> {v:x?}");
                     continue;
                 }
                 for (asked, made) in [(ab, v.access_before), (aa, v.access_after)] {

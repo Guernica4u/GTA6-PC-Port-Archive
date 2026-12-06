@@ -1833,6 +1833,7 @@ pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
 
 /// Notes that our own code directly wrote or remapped `[at, at + len)`.
 pub(crate) fn note_our_write(at: usize, len: usize) {
+    crate::finals::written(at, len);
     if len == 0 || !our_writes_noted() {
         return;
     }
@@ -1854,6 +1855,9 @@ pub(crate) fn note_our_write(at: usize, len: usize) {
 /// is bumped (invalidating early fills without forcing a kernel
 /// `GetWriteWatch` re-ask).
 fn note_beside_write(spans: &[(usize, usize)], aliases: &[(usize, Vec<usize>)]) {
+    for &(at, len) in spans {
+        crate::finals::written(at, len);
+    }
     if spans.is_empty() || !our_writes_noted() {
         return;
     }
@@ -3137,7 +3141,8 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         PUBLISHED.clear(view / BLOCK);
     }
     // The bytes are in: the runtime's table's pages of this physical page
-    // (`crate::soft`).
+    // (`crate::soft`) and any active final range covering this block.
+    crate::finals::written(block * BLOCK, BLOCK);
     crate::soft::bytes_changed(block * BLOCK, BLOCK);
     Beside::Done
 }
@@ -3784,6 +3789,32 @@ fn hot_rest() -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+/// Maximum hot-block rest duration for aliased page-pool blocks guarded via
+/// [`protect_alias_was`] / [`protect_aliases_batch`] (`VICTORY_ALIAS_HOT_MS`,
+/// default `150` ms; `0` = uncapped, uses full [`hot_rest`]).
+///
+/// When a streaming page-pool alias block rests unguarded for the full
+/// 1,000-1,250 ms `VICTORY_GUARD_HOT` window, every soft-table page aliasing
+/// it stays unsettled (`WAITING` / `Seen::Open`), defeating `VICTORY_SOFT_KNOWN`
+/// and forcing `windows outside buffers` to re-copy static streamed geometry
+/// on every submission (12.5/frame -> 183 MB/frame during fast driving).
+/// Capping alias rest to 150 ms suppresses intra-burst fault/claim-spin storms
+/// while still letting streamed pool blocks settle ~7x faster.
+fn alias_hot_cap() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_HOT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(150)
+    });
+    if ms == 0 {
+        std::time::Duration::MAX
+    } else {
+        std::time::Duration::from_millis(ms)
+    }
+}
+
 impl Opened {
     /// How long `block` opened so rests, with deterministic per-block phase
     /// jitter across `[75%, 125%)` once hot so blocks opened on the same frame
@@ -3920,25 +3951,31 @@ impl Guards {
         left_alone_now(block)
     }
 
-    /// Whether `block` is left open for now: the title has just written it.
-    fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
+    /// Whether `block` is left open for now: the title has just written it,
+    /// with hot-rest escalation capped at `cap`.
+    fn rests_capped(&self, block: usize, rest: std::time::Duration, cap: std::time::Duration) -> bool {
         if rest.is_zero() || !RESTING.has(block) {
             return false;
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         let resting = opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
-            let longer = o.rest(block, rest);
+            let longer = o.rest(block, rest).min(cap.max(rest));
             if elapsed >= rest && elapsed < longer {
                 port6_count(P6_RESTED_HOT, 1);
             }
             elapsed < longer
         });
         drop(opened);
-        if !resting {
+        if !resting && cap == std::time::Duration::MAX {
             RESTING.clear_was(block);
         }
         resting
+    }
+
+    /// Whether `block` is left open for now: the title has just written it.
+    fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
+        self.rests_capped(block, rest, std::time::Duration::MAX)
     }
 
     /// A write fault opened `block`.
@@ -4635,7 +4672,7 @@ fn protect_alias_was(g: &Guards, block: usize, claims: Option<&mut Claims>) -> (
     if g.protected.contains(block) {
         return (true, true);
     }
-    if g.left_alone(block) || g.rests(block, rest()) {
+    if g.left_alone(block) || g.rests_capped(block, rest(), alias_hot_cap()) {
         return (false, false);
     }
     #[cfg(test)]
@@ -4690,6 +4727,8 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
     // ready for RW->RO VirtualProtect. Because `blocks` is strictly ascending,
     // `need_vp` is also strictly ascending.
     let mut need_vp: Vec<usize> = Vec::new();
+    let rest_dur = rest();
+    let alias_cap = alias_hot_cap();
     for (pos, &block) in blocks.iter().enumerate() {
         let mut claimed_here = false;
         if let Some(ref mut c) = claims
@@ -4715,7 +4754,7 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
             results[pos] = (true, true);
             continue;
         }
-        if g.left_alone(block) || g.rests(block, rest()) {
+        if g.left_alone(block) || g.rests_capped(block, rest_dur, alias_cap) {
             if claimed_here && let Some(ref mut c) = claims {
                 c.release_last(block);
             }
@@ -5730,6 +5769,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::finals::written(at, len);
     crate::soft::bytes_changed(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
@@ -6320,6 +6360,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
         note_our_write(at, len);
         crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     } else {
+        let alloc_end = allocation_end(at, at);
+        if alloc_end > at {
+            crate::finals::written(at, alloc_end - at);
+        }
         note_global_our_write();
     }
     gpu_only_freed(at, len);

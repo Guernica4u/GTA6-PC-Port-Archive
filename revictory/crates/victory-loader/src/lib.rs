@@ -29,6 +29,8 @@ pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+#[cfg(windows)]
+pub mod detour;
 pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;

@@ -448,6 +448,14 @@ pub fn run(
     } else {
         victory_recomp::Applied::default()
     };
+    // Event-driven UMA final ranges (VICTORY_FINALS=1 by default, =0 to
+    // disable): streamed pager chunks & WC-heap write-lock windows.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and no title thread has started yet.
+        unsafe { crate::uma_hooks::install(image.base(), size) };
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots. When surgical recomp
     // replaced the table fillers whole, skip the six per-record trampolines

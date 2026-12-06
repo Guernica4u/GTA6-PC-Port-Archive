@@ -16,8 +16,8 @@
 //!   streaming residency bits cause zero cross-core atomic RFOs.
 
 use std::sync::atomic::{
-    AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use super::{FunctionTarget, RecompStatus, STATS};
@@ -26,17 +26,33 @@ use super::{FunctionTarget, RecompStatus, STATS};
 // Image offsets & verified prologue signatures (game_scarlett_master.exe 1.0.2.1).
 
 pub const CRIT_SECTION_LOCK_RVA: usize = 0x000_4b40;
+pub const CRIT_SECTION_UNLOCK_RVA: usize = 0x4d9_dab0;
 pub const MPMC_PRIORITY_POP_RVA: usize = 0x4d9_d9f0;
+pub const MPMC_PRIORITY_PUSH_RVA: usize = 0x4da_41a0;
 pub const MPMC_DRAIN_QUEUE_RVA: usize = 0x4d9_d900;
 pub const MARK_STREAMING_BIT_RVA: usize = 0x4d9_ed60;
 pub const MARK_STREAMING_RAW_RVA: usize = 0x4d9_edf0;
+pub const RWLOCK_ACQ_READ_RVA: usize = 0x007_16e0;
+pub const RWLOCK_ACQ_WRITE_RVA: usize = 0x00f_d6e0;
+pub const RWLOCK_REL_READ_RVA: usize = 0x02c_59f0;
+pub const RWLOCK_REL_WRITE_RVA: usize = 0x046_5670;
+pub const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
 
 const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
 const CRIT_SECTION_WAIT_RVA: usize = 0x0a7_c330;
+const CRIT_SECTION_WAKE_RVA: usize = 0x001_9c50;
+const RWLOCK_GET_TID_RVA: usize = 0x000_63f0;
+const WAIT_EVENT_ACQ_SLOW_RVA: usize = 0x000_6180;
+const WAIT_EVENT_REL_SLOW_RVA: usize = 0x000_62d0;
+const GFX_FLUSH_EVENT_TABLE_RVA: usize = 0x75d_efc0;
+const GFX_FLUSH_WAIT_OBJ_RVA: usize = 0x02a_1be0;
 const STREAMING_MGR_PTR_RVA: usize = 0x764_b240;
 const MPMC_DRAIN_ITEM_RVA: usize = 0x000_4330;
 
 const TLS_TID_OFFSET: usize = 0x1454;
+const TLS_RWLOCK_TID_OFFSET: usize = 0x1438;
+const TLS_RWLOCK_INIT_OFFSET: usize = 0x1440;
+const TLS_GFX_THREAD_IDX_OFFSET: usize = 0x1294;
 const UNLOCKED_STATE: u64 = 0xffff_ffff_0000_0000;
 
 /// First 18 bytes of `+0x4b40` (stops right before `mov rax, gs:[0x58]` at
@@ -47,9 +63,19 @@ pub(crate) const CRIT_SECTION_LOCK_PROLOGUE: &[u8] = &[
     0x8b, 0x69, 0x1c, 0x48, 0x8b, 0x19,
 ];
 
+pub(crate) const CRIT_SECTION_UNLOCK_PROLOGUE: &[u8] = &[
+    0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00,
+    0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x44, 0x8d, 0x48, 0xff, 0x48, 0x89,
+];
+
 pub(crate) const MPMC_PRIORITY_POP_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x63, 0x79, 0x18, 0x48,
     0x85, 0xff, 0x78, 0x44, 0x48, 0x69, 0xdf, 0x08, 0x60, 0x00, 0x00, 0x48,
+];
+
+pub(crate) const MPMC_PRIORITY_PUSH_PROLOGUE: &[u8] = &[
+    0x0f, 0xb6, 0x42, 0x0c, 0x48, 0x69, 0xc0, 0x08, 0x60, 0x00, 0x00, 0x48,
+    0x01, 0xc1, 0xe9, 0x0d, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
 ];
 
 pub(crate) const MPMC_DRAIN_QUEUE_PROLOGUE: &[u8] = &[
@@ -65,6 +91,33 @@ pub(crate) const MARK_STREAMING_BIT_PROLOGUE: &[u8] = &[
 pub(crate) const MARK_STREAMING_RAW_PROLOGUE: &[u8] = &[
     0x81, 0xe2, 0xff, 0xff, 0xff, 0x0f, 0x81, 0xfa, 0xff, 0xff, 0xff, 0x0f,
     0x74, 0x3c, 0x89, 0xd0, 0x48, 0x69, 0xc0, 0xcd, 0x49, 0x49, 0x10, 0x49,
+];
+
+/// Stops right before `mov rax, gs:[0x58]` so verification passes both before
+/// and after `victory_loader::tls::redirect`.
+pub(crate) const RWLOCK_ACQ_READ_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
+    0x28, 0x48, 0x8b, 0x59, 0x18,
+];
+
+pub(crate) const RWLOCK_ACQ_WRITE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+    0x83, 0xec, 0x30, 0x48, 0x8b, 0x79, 0x18,
+];
+
+pub(crate) const RWLOCK_REL_READ_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+    0x48, 0x8b, 0x79, 0x18,
+];
+
+pub(crate) const RWLOCK_REL_WRITE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+    0x8b, 0x39, 0x48, 0x89, 0xce, 0x89, 0xf9, 0x89, 0xf8, 0x81, 0xe1, 0xff,
+];
+
+pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
+    0x56, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b,
+    0x00, 0x44, 0x0f, 0xb6, 0x90, 0x94, 0x12, 0x00, 0x00, 0x44, 0x8b, 0x09,
 ];
 
 // ---------------------------------------------------------------------------
@@ -367,6 +420,362 @@ pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
 }
 
 // ---------------------------------------------------------------------------
+// 5. `SYNC_UnlockCriticalSection` (`+0x4d9dab0`, 15,073 xrefs).
+
+type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
+
+#[inline(always)]
+unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) {
+    // SAFETY: mirrors `+0x4d9dab0` bit-for-bit.
+    unsafe {
+        let depth_ptr = lock.add(0x10) as *mut u32;
+        let next_depth = depth_ptr.read().wrapping_sub(1);
+        depth_ptr.write(next_depth);
+        if next_depth != 0 {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU64);
+        let mut state = state_atomic.load(Relaxed);
+        loop {
+            let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
+            match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => {
+                    state = actual;
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        if (state as u32) & 0xffff_fffe != 0 {
+            wake(lock);
+        }
+    }
+}
+
+pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: `IMAGE_BASE` is initialized before detours are installed.
+    unsafe {
+        let wake: CritSectionWakeFn = std::mem::transmute(base + CRIT_SECTION_WAKE_RVA);
+        critical_section_unlock_inner(lock, wake);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `SYNC_PushMpmcPriorityQueue` (`+0x4da41a0`).
+
+pub extern "win64" fn recomp_mpmc_priority_push(queue: *mut u8, item: *mut u8) {
+    // SAFETY: mirrors `+0x4da41a0` bit-for-bit with `spin_loop()` backoff.
+    unsafe {
+        let prio = item.add(0x0c).read() as usize;
+        let ring = queue.add(prio * 0x6008);
+        let tail_atomic = &*(ring as *const AtomicU32);
+        let mut pos = tail_atomic.load(Relaxed);
+        loop {
+            let slot = (pos & 0x7ff) as usize;
+            let seq_slot = &*(ring.add(0x08 + slot * 4) as *const AtomicU32);
+            if seq_slot.load(Acquire) != pos {
+                core::hint::spin_loop();
+                pos = tail_atomic.load(Relaxed);
+                continue;
+            }
+            let next = pos.wrapping_add(1);
+            match tail_atomic.compare_exchange_weak(pos, next, Relaxed, Relaxed) {
+                Ok(_) => {
+                    (ring.add(0x2008 + slot * 8) as *mut *mut u8).write(item);
+                    seq_slot.store(next, Release);
+                    return;
+                }
+                Err(actual) => {
+                    pos = actual;
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. RWLock acquire/release family (`+0x00716e0`, `+0x00fd6e0`, `+0x02c59f0`, `+0x0465670`).
+
+type GetRwTidFn = unsafe extern "win64" fn() -> u64;
+type WaitEventSlowFn = unsafe extern "win64" fn(*mut u8, u32, *mut i64) -> u8;
+
+#[inline(always)]
+unsafe fn rwlock_thread_id(base: usize) -> u64 {
+    // SAFETY: collapses 3-4 redundant `gs:[0x58]` TLS redirect calls into 1 inline read.
+    unsafe {
+        let tls = current_title_tls_block();
+        let init_flag = tls.add(TLS_RWLOCK_INIT_OFFSET);
+        let tid_slot = tls.add(TLS_RWLOCK_TID_OFFSET) as *mut u64;
+        if init_flag.read() != 1 {
+            init_flag.write(1);
+            let get_tid: GetRwTidFn = std::mem::transmute(base + RWLOCK_GET_TID_RVA);
+            let id = get_tid();
+            tid_slot.write(id);
+            id
+        } else {
+            tid_slot.read()
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn rwlock_sem_acquire(sem: *mut u8, base: usize) {
+    // SAFETY: mirrors the exact spin + `WAIT_EVENT_ACQ_SLOW_RVA` semaphore wait.
+    unsafe {
+        let sem_atomic = &*(sem as *const AtomicI64);
+        let mut spins = ((sem_atomic.load(Relaxed) as u64 as u32) >> 7) & 0x00ff_ffff;
+        let mut cur = sem_atomic.load(Relaxed);
+        while spins != 0 {
+            if cur >= 0x1_0000_0000i64 {
+                match sem_atomic.compare_exchange_weak(cur, cur.wrapping_sub(0x1_0000_0000), Acquire, Relaxed) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            } else {
+                core::hint::spin_loop();
+                cur = sem_atomic.load(Relaxed);
+            }
+            spins -= 1;
+        }
+        let slow: WaitEventSlowFn = std::mem::transmute(base + WAIT_EVENT_ACQ_SLOW_RVA);
+        let mut state = sem_atomic.load(Relaxed);
+        loop {
+            if state < 0x1_0000_0000i64 {
+                if slow(sem, 1, &mut state) != 0 {
+                    return;
+                }
+            } else {
+                match sem_atomic.compare_exchange_weak(state, state.wrapping_sub(0x1_0000_0000), Acquire, Relaxed) {
+                    Ok(_) => return,
+                    Err(actual) => state = actual,
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn rwlock_sem_release(sem: *mut u8, count: u32, base: usize) {
+    // SAFETY: mirrors the exact semaphore release + `WAIT_EVENT_REL_SLOW_RVA` wake.
+    unsafe {
+        let sem_atomic = &*(sem as *const AtomicI64);
+        let add = i64::from(count) << 32;
+        let slow: WaitEventSlowFn = std::mem::transmute(base + WAIT_EVENT_REL_SLOW_RVA);
+        let mut state = sem_atomic.load(Relaxed);
+        loop {
+            if state < 0 {
+                if slow(sem, count, &mut state) != 0 {
+                    return;
+                }
+            } else {
+                match sem_atomic.compare_exchange_weak(state, state.wrapping_add(add), Release, Relaxed) {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn rwlock_wake_waiters(lock: *mut u8, state_atomic: &AtomicU32, mut cur: u32, base: usize) {
+    // SAFETY: mirrors `+0x02c5a51..+0x02c5b4c` and `+0x0465693..+0x0465787`.
+    unsafe {
+        if (cur & 0x00ff_0000) != 0 {
+            while (cur & 0x00ff_0000) != 0 {
+                match state_atomic.compare_exchange_weak(cur, cur.wrapping_sub(0x1_0000), AcqRel, Relaxed) {
+                    Ok(_) => {
+                        rwlock_sem_release(lock.add(0x10), 1, base);
+                        return;
+                    }
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            return;
+        }
+        if (cur & 0xff00) != 0 {
+            let mut old = state_atomic.load(Relaxed);
+            loop {
+                match state_atomic.compare_exchange_weak(old, old & 0xffff_00ff, AcqRel, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        old = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            let readers = (old >> 8) & 0xff;
+            if readers != 0 {
+                rwlock_sem_release(lock.add(0x08), readers, base);
+            }
+        }
+    }
+}
+
+pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x00716e0`.
+    unsafe {
+        let owner = (lock.add(0x18) as *const u64).read();
+        if rwlock_thread_id(base) == owner {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU32);
+        let mut state = state_atomic.load(Relaxed);
+        loop {
+            if (state & 0x01ff_0000) == 0 {
+                match state_atomic.compare_exchange_weak(state, state.wrapping_add(1), Acquire, Relaxed) {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            } else {
+                match state_atomic.compare_exchange_weak(state, state.wrapping_add(0x100), Acquire, Relaxed) {
+                    Ok(_) => {
+                        rwlock_sem_acquire(lock.add(0x08), base);
+                        state = state_atomic.load(Relaxed);
+                    }
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub extern "win64" fn recomp_rwlock_acquire_write(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x00fd6e0`.
+    unsafe {
+        let tid = rwlock_thread_id(base);
+        if (lock.add(0x18) as *const u64).read() == tid {
+            let depth = lock.add(0x20);
+            depth.write(depth.read().wrapping_add(1));
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU32);
+        let mut state = state_atomic.load(Relaxed);
+        loop {
+            if (state & 0x0100_00ff) == 0 {
+                match state_atomic.compare_exchange_weak(state, state | 0x0100_0000, Acquire, Relaxed) {
+                    Ok(_) => {
+                        lock.add(0x20).write(1);
+                        (lock.add(0x18) as *mut u64).write(tid);
+                        return;
+                    }
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            } else {
+                match state_atomic.compare_exchange_weak(state, state.wrapping_add(0x1_0000), Acquire, Relaxed) {
+                    Ok(_) => {
+                        rwlock_sem_acquire(lock.add(0x10), base);
+                        state = state_atomic.load(Relaxed);
+                    }
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub extern "win64" fn recomp_rwlock_unlock_read(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x02c59f0`.
+    unsafe {
+        let owner = (lock.add(0x18) as *const u64).read();
+        if rwlock_thread_id(base) == owner {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU32);
+        let cur = state_atomic.fetch_sub(1, Release).wrapping_sub(1);
+        if (cur & 0xff) != 0 {
+            return;
+        }
+        rwlock_wake_waiters(lock, state_atomic, cur, base);
+    }
+}
+
+pub extern "win64" fn recomp_rwlock_unlock_write(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x0465670`.
+    unsafe {
+        let state_atomic = &*(lock as *const AtomicU32);
+        let prev = state_atomic.fetch_and(0xfeff_ffff, Release);
+        rwlock_wake_waiters(lock, state_atomic, prev & 0xfeff_ffff, base);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `D3D12_WaitGfxFlushSyncSignal` (`+0x0037a50`, 808 xrefs).
+
+type FlushWaitObjFn = unsafe extern "win64" fn(*mut u8, u32);
+
+pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, flag: u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: verified against `+0x0037a50`.
+    unsafe {
+        let tls = current_title_tls_block();
+        let thread_idx = tls.add(TLS_GFX_THREAD_IDX_OFFSET).read() as usize;
+        let signal_bit = ((thread_idx as u32) << 28).wrapping_add(0x1000_0000);
+        let word = &*(sync_ptr as *const AtomicU32);
+        let mut cur = word.load(Relaxed);
+        if mode != 0 {
+            let target = (cur >> 8) & 0xff;
+            let mask = (u32::from(flag) << 25) | 0xff;
+            loop {
+                if target < (cur & mask) {
+                    return;
+                }
+                match word.compare_exchange_weak(cur, cur | signal_bit, AcqRel, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        } else {
+            loop {
+                if (cur & (1 << 25)) != 0 {
+                    return;
+                }
+                match word.compare_exchange_weak(cur, cur | signal_bit, AcqRel, Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => {
+                        cur = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        let table = (base + GFX_FLUSH_EVENT_TABLE_RVA) as *const *mut u8;
+        let event = table.add(thread_idx).read();
+        let wait_obj: FlushWaitObjFn = std::mem::transmute(base + GFX_FLUSH_WAIT_OBJ_RVA);
+        wait_obj(event, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Installation & introspection.
 
 #[cfg(windows)]
@@ -384,10 +793,22 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_critical_section_lock as *const () as usize,
         },
         FunctionTarget {
+            name: "SYNC_UnlockCriticalSection",
+            offset: CRIT_SECTION_UNLOCK_RVA,
+            prologue: CRIT_SECTION_UNLOCK_PROLOGUE,
+            replacement: recomp_critical_section_unlock as *const () as usize,
+        },
+        FunctionTarget {
             name: "vic_MpmcPriorityPop",
             offset: MPMC_PRIORITY_POP_RVA,
             prologue: MPMC_PRIORITY_POP_PROLOGUE,
             replacement: recomp_mpmc_priority_pop as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_PushMpmcPriorityQueue",
+            offset: MPMC_PRIORITY_PUSH_RVA,
+            prologue: MPMC_PRIORITY_PUSH_PROLOGUE,
+            replacement: recomp_mpmc_priority_push as *const () as usize,
         },
         FunctionTarget {
             name: "vic_MpmcDrainQueue",
@@ -406,6 +827,36 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: MARK_STREAMING_RAW_RVA,
             prologue: MARK_STREAMING_RAW_PROLOGUE,
             replacement: recomp_mark_streaming_bit_raw as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_AcquireRwLockRead",
+            offset: RWLOCK_ACQ_READ_RVA,
+            prologue: RWLOCK_ACQ_READ_PROLOGUE,
+            replacement: recomp_rwlock_acquire_read as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_AcquireRwLockWrite",
+            offset: RWLOCK_ACQ_WRITE_RVA,
+            prologue: RWLOCK_ACQ_WRITE_PROLOGUE,
+            replacement: recomp_rwlock_acquire_write as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_UnlockRwLockRead",
+            offset: RWLOCK_REL_READ_RVA,
+            prologue: RWLOCK_REL_READ_PROLOGUE,
+            replacement: recomp_rwlock_unlock_read as *const () as usize,
+        },
+        FunctionTarget {
+            name: "SYNC_UnlockRwLockWrite",
+            offset: RWLOCK_REL_WRITE_RVA,
+            prologue: RWLOCK_REL_WRITE_PROLOGUE,
+            replacement: recomp_rwlock_unlock_write as *const () as usize,
+        },
+        FunctionTarget {
+            name: "D3D12_WaitGfxFlushSyncSignal",
+            offset: WAIT_GFX_FLUSH_RVA,
+            prologue: WAIT_GFX_FLUSH_PROLOGUE,
+            replacement: recomp_wait_gfx_flush_sync as *const () as usize,
         },
     ];
 

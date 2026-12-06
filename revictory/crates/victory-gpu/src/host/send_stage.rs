@@ -79,6 +79,19 @@ pub(super) struct PreSync {
 
 /// What is left of a submission once it is prepared.
 pub(super) struct Job {
+    /// Target host queue (`crate::queues::GRAPHICS` or `COMPUTE`).
+    pub(super) queue: usize,
+    /// If `pre_sync` runs on `GRAPHICS`, the compute fence value `GRAPHICS`
+    /// must wait for before uploading shadow bytes (0: none).
+    pub(super) pre_wait_compute: u64,
+    /// If `pre_sync` runs on `GRAPHICS` and needs a fence signal behind it
+    /// (for a compute submission or `sends_at`), the graphics fence value to
+    /// signal after `pre_sync` (0: none).
+    pub(super) pre_sync_signal: u64,
+    /// Fence value on `other(queue)` that `queue` must wait for before
+    /// executing `lists` (0: none), and the wait reason (`crate::queues::WHY_*`).
+    pub(super) wait_other: u64,
+    pub(super) wait_why: usize,
     /// Deferred card-copy sync list + optional up-queue fence wait.
     pub(super) pre_sync: Option<PreSync>,
     /// The round of the heaps' records the lists need; waited for first.
@@ -94,7 +107,11 @@ pub(super) struct Job {
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
-    /// The value signalled on the host's fence behind them.
+    /// Monotonic submission number (`STARTED`/`FINISHED` domain) used to track
+    /// pooled prelude allocators/lists and prefill upload buffer lifetime.
+    pub(super) submission: u64,
+    /// The value signalled on the host's fence behind them (may advance faster
+    /// than `submission` when cross-queue pre-sync signals are issued).
     pub(super) value: u64,
     /// For the timeline.
     #[cfg(feature = "diagnostics")]
@@ -253,6 +270,11 @@ fn worker() {
 
 fn send(host: &super::Host, job: Job) {
     let Job {
+        queue,
+        pre_wait_compute,
+        pre_sync_signal,
+        wait_other,
+        wait_why,
         pre_sync,
         heaps,
         heaps_on,
@@ -260,6 +282,7 @@ fn send(host: &super::Host, job: Job) {
         preludes,
         mut lists,
         cuts,
+        submission,
         value,
         #[cfg(feature = "diagnostics")]
         stamp,
@@ -269,6 +292,9 @@ fn send(host: &super::Host, job: Job) {
     // already on the queue) so the GPU starts shadow uploads + hashes while
     // we record preludes and wait for `heaps`.
     if let Some(pre) = pre_sync {
+        if pre_wait_compute > 0 {
+            host.order(crate::queues::GRAPHICS, pre_wait_compute, crate::queues::WHY_SEND);
+        }
         let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((fence, val)) = pre.up_wait {
             // SAFETY: a fence of ours that the copy queue signals.
@@ -286,6 +312,14 @@ fn send(host: &super::Host, job: Job) {
             *order = (*order).max(pre.sent_as);
         }
         drop(order);
+        if pre_sync_signal > 0 {
+            // SAFETY: our graphics queue and graphics fence; monotonic value.
+            if let Err(e) = unsafe { host.queue.Signal(&host.fence, pre_sync_signal) } {
+                super::fail(format_args!("pre-sync signal on graphics queue failed ({e})"));
+            }
+            host.signalled[crate::queues::GRAPHICS].store(pre_sync_signal, Ordering::Release);
+            SENT_FENCE.store(pre_sync_signal, Ordering::Release);
+        }
     }
     // Record deferred preludes before waiting on `heaps` so D3D12 prelude
     // recording overlaps with the heaps round.
@@ -293,10 +327,10 @@ fn send(host: &super::Host, job: Job) {
         let _rec = crate::timeline::span("send stage: recording preludes");
         let mut kept = Vec::new();
         for (idx, plan) in preludes {
-            lists[idx] = Some(plan.record_pooled(host, value, &mut |r| kept.push(r.clone())));
+            lists[idx] = Some(plan.record_pooled(host, submission, &mut |r| kept.push(r.clone())));
         }
         if !kept.is_empty() {
-            PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.push_back((value, kept));
+            PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.push_back((submission, kept));
         }
     }
     let mut stage = crate::timeline::span("send stage: waiting for the heaps' records");
@@ -311,18 +345,25 @@ fn send(host: &super::Host, job: Job) {
     STATS[2].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
     stage.next("send stage: sending");
     let sending_began = std::time::Instant::now();
+    if wait_other > 0 {
+        host.order(queue, wait_other, wait_why);
+    }
+    host.note_queue_sent(queue);
     #[cfg(feature = "diagnostics")]
     let sending = crate::timeline::ticks();
     // SAFETY: closed lists; the fence is ours, and its values are given in
     // the order the jobs come.
     let signalled = unsafe {
-        host.send_parts(&lists, cuts, value);
-        host.queue.Signal(&host.fence, value)
+        host.send_parts_on(queue, &lists, cuts, value);
+        host.queue_of(queue).Signal(host.fence_of(queue), value)
     };
     if let Err(e) = signalled {
         super::fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
     }
-    SENT_FENCE.store(value, Ordering::Release);
+    host.signalled[queue].store(value, Ordering::Release);
+    if queue == crate::queues::GRAPHICS {
+        SENT_FENCE.store(value, Ordering::Release);
+    }
     super::awake::sent(&host.device);
     #[cfg(feature = "diagnostics")]
     crate::timeline::sent(sending, value, stamp);

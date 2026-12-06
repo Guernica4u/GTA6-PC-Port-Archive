@@ -9,11 +9,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use victory_gpu::overlay::feed::{
-    self, Cheat, ClothingCatalog, ClothingEntry, Outcome, TunableEdit, TunableField, TunableGroup, TunableValue,
+    self, Cheat, ClothingCatalog, ClothingEntry, Outcome, PedEntry, TunableEdit, TunableField, TunableGroup, TunableValue,
     VehicleEntry, VehicleTelemetry, WeaponEntry, WeatherEntry,
 };
 
@@ -42,28 +42,121 @@ const COPY_12_BYTES: usize = 0x0ac_0700;
 /// `ret`.
 const NOTHING: usize = 0x4380;
 
-// Health / Wanted / Repair
+// Health / Wanted / Repair / Native Invincibility / Visibility / Physics / World Toys
 const HEAL_GUARD: usize = 0x4e3_fa30;
 const REFILL_HEALTH: usize = 0x2b8_3c90;
 const HEALTH_OF: usize = 0x1a5_96c0;
+const ENTITY_ENABLE_INVINCIBILITY: usize = 0x4be_c890;
+const ENTITY_DISABLE_INVINCIBILITY: usize = 0x4be_d150;
+/// `FUN_144bbc750(dmgCtrl, dmgComp, invincible)`: full script-native invincibility
+/// (threshold 1/6, `CanBeDamaged` 0/1, core layer active, `dmgComp+0x14` bit `0x02000000`, `ApplyDamageCtrlInvincible`).
+const ENTITY_SET_FULL_INVINCIBLE: usize = 0x4bb_c750;
+/// `ENTITY_ApplyDamageProofMask(entity, proof_mask)`: sets bits in `*(dmgCtrl + 0x218)`.
+const ENTITY_APPLY_DAMAGE_PROOF_MASK: usize = 0x151_a850;
+/// `ECS_GetDamageableComponent(entity_id) -> dmgComp*`.
+const ECS_GET_DAMAGEABLE_COMPONENT: usize = 0x504_9640;
+/// `FUN_141a61c00(ecs_mgr, entity) -> dmgComp*`: lazily attaches ECS component `0x15`
+/// (`DamageableComponent`) safely for both vehicles and peds without calling ped-only `FUN_140b44f40`.
+const ENTITY_ENSURE_DAMAGEABLE_COMPONENT: usize = 0x1a6_1c00;
+/// `DAT_14ab56e30`: global ECS component manager pointer passed to `ENTITY_ENSURE_DAMAGEABLE_COMPONENT`.
+const ECS_COMPONENT_MANAGER: usize = 0xab5_6e30;
+/// `VEH_SetDamageFlagBit1 @ 0x142b79e80`: verified vehicle damage immunity bitfield (`dmgComp + 0x2b0`).
+const VEH_SET_DAMAGE_FLAG_BIT1: usize = 0x2b7_9e80;
+/// `FUN_14157b710(entity) -> proofsComp*`: retrieves or attaches ECS component `0x17`
+/// (`CEntityProofsComponent`) safely on any `CEntity` (vehicles, peds, objects).
+const ENTITY_ENSURE_PROOFS_COMPONENT: usize = 0x157_b710;
+/// `FUN_1403ddb40(entity_id) -> proofsComp*`: read-only lookup for ECS component `0x17`.
+const ENTITY_GET_PROOFS_COMPONENT: usize = 0x03d_db40;
+/// Entity proof bits in `*(u32*)(proofsComp + 0x10)` verified across `FUN_1405419a0`,
+/// `FUN_145bf2bc0`, `FUN_140fb0180`, `FUN_143d4e1f0`, `FUN_14380e1e0`, `FUN_142b81290`,
+/// `FUN_141ba2310`, and `FUN_144a9b010` (`SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED(false)`):
+/// bullet (`0x0001`), fire (`0x0002`), collision (`0x0004`), explosion (`0x0008`),
+/// invincible (`0x0010`), melee (`0x0040`), steam (`0x0100`), drown (`0x0200`),
+/// extra proof (`0x0400`), ballistic impact (`0x0800`), visual/deformation proof (`0x2000`).
+const ENTITY_PROOFS_VEHICLE_GODMODE: u32 = 0x2f5f;
+/// All 6 verified damage proof bits from `ENTITY_PackDamageProofBitmask @ 0x14151a7e0`:
+/// bullet (`0x10`), fire (`0x800`), explosion (`0x20000`), collision/fall (`0x40000`), melee (`0x80000`), drown (`0x100000`).
+const ALL_DAMAGE_PROOFS: u32 = 0x001e_0810;
+const PED_SET_FORTIFIED_HEALTH: usize = 0x451_0a60;
+const ENTITY_SET_RENDER_VISIBILITY: usize = 0x208_35d0;
+const ENTITY_SET_WORLD_POS: usize = 0x52a_e150;
+const VEH_SET_WORLD_POS: usize = 0x1a5_7430;
+const VEH_SET_FORWARD_SPEED: usize = 0x01e_38c0;
+const PHYS_SET_LINEAR_VELOCITY: usize = 0x01e_3b80;
+/// `PED_ApplyJumpLaunchVelocity(jump_task, ped, is_standing)` (`0x142fe3310`).
+const PED_APPLY_JUMP_LAUNCH_VELOCITY: usize = 0x2fe_3310;
+/// `ECS_GetComponentSlot32(ped_id) -> ped_phys_motion*` (`+0x620` = Vec4 launch velocity).
+const ECS_GET_COMPONENT_SLOT32: usize = 0x4e6_3d10;
 const SET_WANTED: usize = 0x236_7480;
 const WANTED_UP: usize = 0x236_7300;
 const WANTED_DOWN: usize = 0x236_7cb0;
 const WANTED_OF: usize = 0x4f6_8b80;
 const WANTED_LEVEL: usize = 0x5f2c;
+const WANTED_SET_MAX_LEVEL: usize = 0x582_f080;
+const WANTED_MAX_LEVEL: usize = 0xa02_06cc;
 const REPAIR_VEHICLE: usize = 0x1d1_b1c0;
 const VEHICLE_PARTS: usize = 0x505_72a0;
 const REPAIR_PART: usize = 0x3d2_e580;
 
-// Weather
+// Weather, Lightning, Power-Grid Blackout & Timecycle Visual Modes
 const NEXT_WEATHER: usize = 0x237_20a0;
 const WEATHER_SET_IMMEDIATE: usize = 0x237_1e60;
+const WEATHER_CLEAR_OVERRIDE: usize = 0x237_2030;
+#[cfg(test)]
+const WEATHER_OVERRIDE_INDEX: usize = 0xab4_6418;
 const WEATHER_FIND_BY_HASH: usize = 0x1cd_5210;
 const WEATHER_COUNT: usize = 0xab4_5e80;
 const WEATHER_TABLE: usize = 0xab4_5eb8;
 const WEATHER_FROM: usize = 0xab4_6190;
 const WEATHER_TO: usize = 0xab4_6194;
 const WEATHER_LOCKED: usize = 0xab4_61ac;
+const FORCE_LIGHTNING_FLASH: usize = 0x237_2290;
+const FORCE_LIGHTNING_STRIKE: usize = 0x338_7990;
+#[cfg(test)]
+const LIGHTNING_TRIGGER_FLAG: usize = 0x9aa_caa0;
+#[cfg(test)]
+const LIGHTNING_FORCE_TYPE: usize = 0x9aa_caa4;
+const POWERGRID_GET_ZONE_POWER: usize = 0x004_bd60;
+const POWERGRID_ZONE_COUNT: usize = 0x752_89ac;
+const POWERGRID_ZONES: usize = 0x752_89b0;
+const TIMECYCLE_SET_MODIFIER: usize = 0x3c2_3680;
+const TIMECYCLE_CLEAR_MODIFIER: usize = 0x3c3_5f40;
+const TIMECYCLE_ACTIVE_MOD_IDX: usize = 0xab4_bb04;
+
+// Snow (`CFallenSnow`, `CWeather::UpdateSnow`, GPU weather particle & winter FX overrides)
+const FALLEN_SNOW_INIT: usize = 0x577_8780;
+const FALLEN_SNOW_ON_TYPE_CHANGED: usize = 0x3a0_7550;
+const FALLEN_SNOW_BIND_COV: usize = 0x3a0_7d10;
+const FALLEN_SNOW_LOAD_TEX: usize = 0x578_1113;
+const FALLEN_SNOW_GET_WET: usize = 0x0ff_9869;
+const FALLEN_SNOW_GET_WET2: usize = 0x0ff_98d1;
+const FALLEN_SNOW_PTR: usize = 0x92e_32c8;
+const FALLEN_SNOW_GLOBAL_TEX: usize = 0x916_5038;
+const FALLEN_SNOW_PARAMS_PRIMARY: usize = 0x916_5190;
+const FALLEN_SNOW_PARAMS_GLOBAL: usize = 0x916_51b0;
+const FALLBACK_WHITE_TEX: usize = 0x9f3_61d0;
+const WEATHER_UPDATE_SNOW: usize = 0x1f6_d020;
+const WEATHER_SNOW_OVERRIDE: usize = 0xab4_6408;
+const WEATHER_TEMP_UPDATE: usize = 0x237_1370;
+const WEATHER_TEMP_OVERRIDE: usize = 0xab4_635c;
+const WEATHER_WETNESS_UPDATE: usize = 0x0d7_4c15;
+const WEATHER_WETNESS_OVERRIDE: usize = 0xab4_6410;
+const WIND_SET_SPEED: usize = 0x237_2400;
+const WIND_SPEED_BASE: usize = 0x9e7_0da0;
+const WIND_SPEED_OVERRIDE_VAL: usize = WIND_SPEED_BASE + 0x60;
+const WIND_SPEED_OVERRIDE_ENABLED: usize = WIND_SPEED_BASE + 0x68;
+const WEATHER_PTFX_UPDATE_1: usize = 0x0e5_f923;
+const WEATHER_PTFX_UPDATE_2: usize = 0x0e5_f985;
+const WEATHER_PTFX_BUILD_GPU: usize = 0x15d_fa70;
+const WEATHER_PTFX_STORE_GPU: usize = 0x15d_fb40;
+const WEATHER_PTFX_PACK_EMITTERS: usize = 0x15e_aac0;
+const WEATHER_PTFX_GPU_EMITTER_BUF: usize = 0x9e6_f0e8;
+const WEATHER_PTFX_EMITTER_COUNT: usize = 0x9e6_fc5c;
+const WEATHER_PTFX_EMITTERS: usize = 0x9e6_fc60;
+const WEATHER_PTFX_DENSITY_OVERRIDE: usize = 0x9e6_ffd0;
+const WEATHER_PTFX_HEAVINESS_OVERRIDE: usize = 0x9e6_ffd4;
+const WEATHER_PTFX_HAIL_OVERRIDE: usize = 0x9e6_ffd8;
+const WEATHER_PTFX_EMITTER_OVERRIDE: usize = 0x9e6_ffe8;
 
 // Clock / Time
 const ADVANCE_CLOCK: usize = 0x301_39e0;
@@ -94,6 +187,22 @@ const WARP_PED_INTO_VEHICLE: usize = 0x4c0_3280;
 const ENTITY_DELETE_DEFERRED: usize = 0x09e_a7e0;
 const RESOLVE_ENTITY_ID: usize = 0x4dd_0bd0;
 
+// NPC / Ped Spawner & Live Ped Model Catalog (`CModelInfo` hash table + script NPC creation path)
+/// `FUN_1409ac2e0(desc, &model_idx, &xform)`: initializes a `0x170`-byte `CPedCreationDesc` with `isPlayer = 0`.
+const PED_CREATION_DESC_INIT: usize = 0x09a_c2e0;
+/// `FUN_143b6a750(desc) -> CPed*`: instantiates an NPC ped from `CPedCreationDesc` (uses NPC pool, never local player pool).
+const PED_SPAWN_NPC_ENTITY: usize = 0x3b6_a750;
+const PED_STREAM_OUTFIT_REQ: usize = 0x5ba_fa20;
+const PED_RELEASE_OUTFIT_REQ: usize = 0x5da_07d0;
+const PED_DEFAULT_OUTFIT_ID: usize = 0x5b5_6080;
+const PED_FIND_OUTFIT_ENTRY: usize = 0x5b5_6120;
+const PED_RESOLVE_OUTFIT_ID: usize = 0x075_e940;
+const PED_ADD_TO_WORLD: usize = 0x128_ac60;
+const MODEL_GET_BASE_INFO: usize = 0x4e9_29d0;
+/// `DAT_1476d5cd4` & `DAT_1476d5cd0`: `CModelInfo` hash bucket table verified in `MODEL_LOOKUP`.
+const MODEL_HASH_BUCKET_COUNT: usize = 0x76d_5cd4;
+const MODEL_HASH_BUCKETS_BASE: usize = 0x76d_5cd0;
+
 // Live Clothing / Wardrobe
 const PED_CLOTHING_BUCKET: usize = 0x279_9490;
 const PED_GENDER_COMPONENT: usize = 0x4e5_9150;
@@ -114,9 +223,10 @@ const ITEMDB_UI_LOOKUP: usize = 0x369_dd00;
 const ITEMDB_ITEM_LOOKUP: usize = 0x0b1_ed80;
 const ITEMDB_BUNDLE_LOOKUP: usize = 0x19a_2fd0;
 const CATALOG_GET_CATEGORIES: usize = 0x3e9_b500;
-/// Wardrobe catalog root keys in `WARDROBE_CATALOG_DB` (verified in `FUN_142772770`).
-const CATALOG_ROOT_MALE: u32 = 0x78a1_6518;
-const CATALOG_ROOT_FEMALE: u32 = 0x18a9_3c8a;
+/// Wardrobe catalog root keys in `WARDROBE_CATALOG_DB` (verified in `FUN_142772770`:
+/// `comp12 + 0x2b` bit 3 = `is_male`, non-zero selects `0x18a93c8a`, zero selects `0x78a16518`).
+const CATALOG_ROOT_MALE: u32 = 0x18a9_3c8a;
+const CATALOG_ROOT_FEMALE: u32 = 0x78a1_6518;
 /// `CItemDatabase` UI label group types (verified in `FUN_14369dd00`).
 const ITEMDB_LABEL_PREFERRED_NAME: u32 = 0x00dc_a6e6;
 const ITEMDB_LABEL_NAME: u32 = 0x7318_6832;
@@ -269,7 +379,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 104] = [
+const CHECKS: [Check; 153] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -340,6 +450,82 @@ const CHECKS: [Check; 104] = [
         what: "weather table",
         at: WEATHER_FIND_BY_HASH,
         hex: "8b05be0ce7084885c0741d488b15b60ce7084531c042390cc27505428b4cc20449ffc04c39c075ed8b15420ce708b8ffffffff4885d2741b4c8b0d690ce7084531c0413909740d49ffc04983c1384c39c275efc34489c0c3",
+    },
+    // Snow
+    Check {
+        what: "fallen snow init",
+        at: FALLEN_SNOW_INIT,
+        hex: "564883ec2083f90274064883c4205ec3b950080000e896e981ff4889c14889c6e85b2100004889351cabb6034889f14883c4205e",
+    },
+    Check {
+        what: "fallen snow coverage",
+        at: FALLEN_SNOW_ON_TYPE_CHANGED,
+        hex: "5657534883ec40c5f857c04889cec5f82981f00300008b81200200004883f803",
+    },
+    Check {
+        what: "fallen snow bind cov",
+        at: FALLEN_SNOW_BIND_COV,
+        hex: "488b0521d375054885c07507488b054d09f5060fb796c802",
+    },
+    Check {
+        what: "fallen snow load tex",
+        at: FALLEN_SNOW_LOAD_TEX,
+        hex: "488b0d56751d0548898ed00200004885ff750e488b0da3507b0448898ed8020000",
+    },
+    Check {
+        what: "fallen snow get wet",
+        at: FALLEN_SNOW_GET_WET,
+        hex: "48833d1fb91608007416c5fa10b9e8030000",
+    },
+    Check {
+        what: "fallen snow get wet2",
+        at: FALLEN_SNOW_GET_WET2,
+        hex: "488b05d8b81608c5e857d2c5fa58c0c5f25dc8",
+    },
+    Check {
+        what: "weather snow update",
+        at: WEATHER_UPDATE_SNOW,
+        hex: "4883ec28c5fa1005dc93bd08c5f057c9c5f82ec1735e",
+    },
+    Check {
+        what: "weather temp update",
+        at: WEATHER_TEMP_UPDATE,
+        hex: "564883ec30803dc14d7d08007531c5fa1005d64f7d08c5f82e05729bde037317",
+    },
+    Check {
+        what: "weather wetness update",
+        at: WEATHER_WETNESS_UPDATE,
+        hex: "c5f829742420c5fa103ded17dd09c5f857c0c5f82ef80f83",
+    },
+    Check {
+        what: "wind set speed",
+        at: WIND_SET_SPEED,
+        hex: "89d0488d0d97e9af07c5fa11448160c644086801c3",
+    },
+    Check {
+        what: "weather ptfx density",
+        at: WEATHER_PTFX_UPDATE_1,
+        hex: "c578280da506010984db0f85b8010000",
+    },
+    Check {
+        what: "weather ptfx hail",
+        at: WEATHER_PTFX_UPDATE_2,
+        hex: "c5fa10054b060109c5fa1015bfa6ce09c5c057ffbbffffffffc5c2c2c806c4e3794af210c5f82ef70f874f010000c57829cfbfffffffff8b052606010985c00f49fb0f49f0",
+    },
+    Check {
+        what: "weather ptfx build gpu",
+        at: WEATHER_PTFX_BUILD_GPU,
+        hex: "5657534883ec708b3ddf0189084869df10010000",
+    },
+    Check {
+        what: "weather ptfx store gpu",
+        at: WEATHER_PTFX_STORE_GPU,
+        hex: "e88b0f4fff4889059cf588084885f674",
+    },
+    Check {
+        what: "weather ptfx pack emitters",
+        at: WEATHER_PTFX_PACK_EMITTERS,
+        hex: "4531edc4413857c0c4413057c94c895c24204c8b3d8751880848897c2428",
     },
     // Clock
     Check {
@@ -430,6 +616,52 @@ const CHECKS: [Check; 104] = [
         what: "resolve entity id",
         at: RESOLVE_ENTITY_ID,
         hex: "89c825ffff01003dffff0100744fba110500004c8d05d6dbde05c4e268f7d149",
+    },
+    // NPC / Ped Spawner & CModelInfo lookup
+    Check {
+        what: "ped creation desc init",
+        at: PED_CREATION_DESC_INIT,
+        hex: "56574883ec38c5f82974242031ff4889ce668939897904c6410800806109fc8b",
+    },
+    Check {
+        what: "ped spawn npc entity",
+        at: PED_SPAWN_NPC_ENTITY,
+        hex: "5657534883ec30807908224889ce754a837e5400488d7e54751f8b560c488d5c",
+    },
+    Check {
+        what: "ped stream outfit req",
+        at: PED_STREAM_OUTFIT_REQ,
+        hex: "4156565755534883ec708954244866c70100008951044889ce498b0048894108",
+    },
+    Check {
+        what: "ped release outfit req",
+        at: PED_RELEASE_OUTFIT_REQ,
+        hex: "564883ec204889cee8134f53ff4889f14883c4205ee9064f53ffcccccccccccc",
+    },
+    Check {
+        what: "ped default outfit id",
+        at: PED_DEFAULT_OUTFIT_ID,
+        hex: "565755534883ec284889cec74108000003ff48c70100000000c641080489d144",
+    },
+    Check {
+        what: "ped find outfit entry",
+        at: PED_FIND_OUTFIT_ENTRY,
+        hex: "564883ec2089d6e8a4c833ff4885c0741e8a889900000080e10780f906751048",
+    },
+    Check {
+        what: "ped resolve outfit id",
+        at: PED_RESOLVE_OUTFIT_ID,
+        hex: "564883ec2048b800000000000003ff4489014889ce4889410489d0f7d0a9ffff",
+    },
+    Check {
+        what: "ped add to world",
+        at: PED_ADD_TO_WORLD,
+        hex: "56534883ec584489c34189d08b157eb18b0931c04531c94889ce66c7442430ff",
+    },
+    Check {
+        what: "model get base info",
+        at: MODEL_GET_BASE_INFO,
+        hex: "81e1ffff3f0081f9ffff3f00743b488b05db32840289ca4189c9c1ea034183e1",
     },
     // Live Clothing / Wardrobe
     Check {
@@ -741,6 +973,132 @@ const CHECKS: [Check; 104] = [
         at: VEH_GET_MAKE_NAME_HASH,
         hex: "56574883ec284c8b05c37fe7054d85c0",
     },
+    // Native invincibility, fortified health, visibility, clean teleport, vehicle physics, wanted max, lightning, blackout & timecycle visual modes
+    Check {
+        what: "entity enable invincibility",
+        at: ENTITY_ENABLE_INVINCIBILITY,
+        hex: "564883ec504885c9746d4889ce8b899c000000e898cd45004885c07413804817",
+    },
+    Check {
+        what: "entity disable invincibility",
+        at: ENTITY_DISABLE_INVINCIBILITY,
+        hex: "564883ec504885c9746d4889ce8b899c000000e8d8c445004885c07413806017",
+    },
+    Check {
+        what: "entity set full invincible",
+        at: ENTITY_SET_FULL_INVINCIBLE,
+        hex: "5657534883ec204489c34889d74889ce4584c0742cba01000000e80109000048",
+    },
+    Check {
+        what: "entity apply damage proof mask",
+        at: ENTITY_APPLY_DAMAGE_PROOF_MASK,
+        hex: "5657534883ec504889cf8b899c00000089d6e8d9edb2034885c0752c4889f9e8",
+    },
+    Check {
+        what: "ecs damageable component",
+        at: ECS_GET_DAMAGEABLE_COMPONENT,
+        hex: "b811050000488d15645db705c4e278f7c14c69c038020000418b44101485c074",
+    },
+    Check {
+        what: "entity ensure damageable component",
+        at: ENTITY_ENSURE_DAMAGEABLE_COMPONENT,
+        hex: "56574883ec484889cf8b8a9c0000004889d6e8297a5e034885c074074883c448",
+    },
+    Check {
+        what: "vehicle damage flags",
+        at: VEH_SET_DAMAGE_FLAG_BIT1 + 0x5c,
+        hex: "8a88b002000080f30100db80e1fd08d98888b00200004883",
+    },
+    Check {
+        what: "vehicle ecs component manager",
+        at: VEH_SET_DAMAGE_FLAG_BIT1 + 0x82,
+        hex: "488b0d27cffd07b0014889f2",
+    },
+    Check {
+        what: "entity ensure proofs component",
+        at: ENTITY_ENSURE_PROOFS_COMPONENT,
+        hex: "56448b819c000000b8110500004889ca",
+    },
+    Check {
+        what: "entity get proofs component",
+        at: ENTITY_GET_PROOFS_COMPONENT,
+        hex: "b811050000488d1564187e0ac4e278f7",
+    },
+    Check {
+        what: "ped apply jump launch velocity",
+        at: PED_APPLY_JUMP_LAUNCH_VELOCITY,
+        hex: "4156565755534883ec60c5f829742450448bb29c0000004889ce4489c54889d7",
+    },
+    Check {
+        what: "ecs component slot 32",
+        at: ECS_GET_COMPONENT_SLOT32,
+        hex: "89c82500003e003d00000600753a81e1ffff01000faf0da1b1d505488b05a6b1",
+    },
+    Check {
+        what: "ped fortified health",
+        at: PED_SET_FORTIFIED_HEALTH,
+        hex: "41565657534883ec284885c974564489c389d64889cf84d275108b8f9c000000",
+    },
+    Check {
+        what: "entity set world pos",
+        at: ENTITY_SET_WORLD_POS,
+        hex: "4157415641554154565755534883ec58408aac24c00000004889ce4489cb4889",
+    },
+    Check {
+        what: "vehicle set world pos",
+        at: VEH_SET_WORLD_POS,
+        hex: "5657534881ec900000008a9c24d0000000448844243044884c24314889ce885c",
+    },
+    Check {
+        what: "vehicle set forward speed",
+        at: VEH_SET_FORWARD_SPEED,
+        hex: "415741564154565755534881ecb0000000c5f829b424a0000000488b71084889",
+    },
+    Check {
+        what: "physics set linear velocity",
+        at: PHYS_SET_LINEAR_VELOCITY,
+        hex: "56574883ec48488b41084889ce4889d74883e0f0488b48384885c97418837910",
+    },
+    Check {
+        what: "entity render visibility",
+        at: ENTITY_SET_RENDER_VISIBILITY,
+        hex: "534883ec204885c974218b899c00000089d3e849eb0d034885c0740f4889c189",
+    },
+    Check {
+        what: "wanted set max level",
+        at: WANTED_SET_MAX_LEVEL,
+        hex: "56574883ec28890d40167f0483f9067c138b0d255c6104890d2b167f044883c4285f5ec3",
+    },
+    Check {
+        what: "weather clear override",
+        at: WEATHER_CLEAR_OVERRIDE,
+        hex: "833de1437d0800785ec705d5437d08ffffffff8b0d83417d0885c9780aba0100",
+    },
+    Check {
+        what: "force lightning flash",
+        at: FORCE_LIGHTNING_FLASH,
+        hex: "c60509a8730701c3",
+    },
+    Check {
+        what: "force lightning strike",
+        at: FORCE_LIGHTNING_STRIKE,
+        hex: "b001c7050851720603000000c5fa100de40c3d058805f7507206c5f82801c5f829055a517206",
+    },
+    Check {
+        what: "powergrid get zone power",
+        at: POWERGRID_GET_ZONE_POWER,
+        hex: "564883ec20c5fa100d6bb1f705390d39cc4d07765a488b1534cc4d0789c8c5f857c0488d0c408a44",
+    },
+    Check {
+        what: "timecycle set modifier",
+        at: TIMECYCLE_SET_MODIFIER,
+        hex: "4883ec2889ca488d0d3332f206e8aee9a5fc89056c84f206c7056a84f206ffff",
+    },
+    Check {
+        what: "timecycle clear modifier",
+        at: TIMECYCLE_CLEAR_MODIFIER,
+        hex: "48b8ffffffff0000803fb903000000488905ae5bf106c705ac5bf106ffffffffc605b15bf10600e98479f401",
+    },
 ];
 
 /// Checks required for live Vehicle Speedometer telemetry.
@@ -771,16 +1129,78 @@ const ALWAYS: [&str; 4] = ["task queue", "closure copy", "empty function", "play
 /// The checks of each cheat besides [`ALWAYS`].
 fn needs(cheat: Cheat) -> &'static [&'static str] {
     match cheat {
-        Cheat::Heal | Cheat::GodMode(_) => &["heal cheat", "heal guard", "health refill", "health component", "health values"],
-        Cheat::ClearWanted | Cheat::NeverWanted(_) => &["set wanted level", "wanted component", "raise wanted level"],
+        Cheat::Heal => &["heal cheat", "heal guard", "health refill", "health component", "health values"],
+        Cheat::GodMode(_) => &[
+            "heal cheat",
+            "heal guard",
+            "health refill",
+            "health component",
+            "health values",
+            "entity enable invincibility",
+            "entity disable invincibility",
+            "entity set full invincible",
+            "entity apply damage proof mask",
+            "ecs damageable component",
+        ],
+        Cheat::FortifiedHealth(_) => &["ped fortified health"],
+        Cheat::Invisible(_) => &["entity render visibility"],
+        Cheat::SuperJump(_) => &[
+            "ped jump config",
+            "ecs slot 46",
+            "task tree find",
+            "ped apply jump launch velocity",
+            "ecs component slot 32",
+            "ecs dynamic kind 52",
+            "entity velocity",
+            "physics set linear velocity",
+        ],
+        Cheat::ClearWanted => &["set wanted level", "wanted component", "raise wanted level"],
+        Cheat::NeverWanted(_) => &["set wanted level", "wanted component", "raise wanted level", "wanted set max level"],
+        Cheat::UnlockSixStar(_) => &["wanted set max level"],
         Cheat::WantedUp => &["raise wanted level", "wanted component"],
         Cheat::WantedDown => &["lower wanted level", "wanted component", "raise wanted level"],
-        Cheat::RepairVehicle | Cheat::VehicleGodMode(_) => &["vehicle repair cheat", "vehicle repair", "vehicle parts", "part repair"],
+        Cheat::RepairVehicle => &["vehicle repair cheat", "vehicle repair", "vehicle parts", "part repair"],
+        Cheat::VehicleGodMode(_) => &[
+            "vehicle repair cheat",
+            "vehicle repair",
+            "vehicle parts",
+            "part repair",
+            "ecs damageable component",
+            "entity ensure damageable component",
+            "vehicle damage flags",
+            "vehicle ecs component manager",
+            "entity ensure proofs component",
+            "entity get proofs component",
+        ],
+        Cheat::VehicleBoost => &["vehicle repair cheat", "ecs dynamic kind 52", "entity velocity", "vehicle set forward speed"],
+        Cheat::VehicleSuperBrake => &["vehicle repair cheat", "ecs dynamic kind 52", "vehicle set forward speed", "physics set linear velocity"],
+        Cheat::VehicleJump => &["vehicle repair cheat", "ecs dynamic kind 52", "entity velocity", "physics set linear velocity"],
         Cheat::FlipVehicle => &["vehicle repair cheat"],
         Cheat::DeleteVehicle => &["vehicle repair cheat", "delete entity", "resolve entity id"],
         Cheat::WarpIntoLastVehicle => &["warp ped into vehicle", "resolve entity id"],
         Cheat::NextWeather => &["next weather"],
         Cheat::SetWeather { .. } => &["set weather immediate", "weather table"],
+        Cheat::ClearWeatherOverride => &["weather clear override", "weather table"],
+        Cheat::ForceLightning(_) => &["force lightning flash", "force lightning strike", "player world pos", "get ground z"],
+        Cheat::CityBlackout(_) => &["powergrid get zone power"],
+        Cheat::SetVisualMode { .. } => &["timecycle set modifier", "timecycle clear modifier"],
+        Cheat::SetSnow(_) => &[
+            "fallen snow init",
+            "fallen snow coverage",
+            "fallen snow bind cov",
+            "fallen snow load tex",
+            "fallen snow get wet",
+            "fallen snow get wet2",
+            "weather snow update",
+            "weather temp update",
+            "weather wetness update",
+            "wind set speed",
+            "weather ptfx density",
+            "weather ptfx hail",
+            "weather ptfx build gpu",
+            "weather ptfx store gpu",
+            "weather ptfx pack emitters",
+        ],
         Cheat::SetHour(_) | Cheat::SetTime { .. } => &["advance clock", "set clock thunk", "set clock"],
         Cheat::FreezeTime(_) => &["clock update"],
         Cheat::SetTimeScale(_) => &["time set scale"],
@@ -794,10 +1214,17 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "inventory infinite ammo flag",
         ],
         Cheat::InfiniteStamina(_) => &["ecs slot 46", "task tree find", "stamina check"],
-        Cheat::TeleportWaypoint => &["gps waypoint get", "gps waypoint active", "gps waypoint set", "get ground z"],
+        Cheat::TeleportWaypoint => &[
+            "gps waypoint get",
+            "gps waypoint active",
+            "gps waypoint set",
+            "get ground z",
+            "entity set world pos",
+            "vehicle set world pos",
+        ],
         Cheat::RevealMap(_) => &["fog draw", "fog sync"],
         Cheat::FreeCam(_) => &["camera viewport update"],
-        Cheat::TeleportToFreeCam => &["camera viewport update"],
+        Cheat::TeleportToFreeCam => &["camera viewport update", "entity set world pos", "vehicle set world pos"],
         Cheat::RefreshTunables => &["tunable register", "tunable par struct", "par obf name lookup", "at hash namespace find"],
         Cheat::ApplyTunableEdit => &["tunable register", "tunable par struct"],
         Cheat::SpawnVehicle { .. } => &[
@@ -814,6 +1241,23 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "player world pos",
             "warp ped into vehicle",
         ],
+        Cheat::SpawnPed { .. } => &[
+            "model lookup",
+            "streaming request load",
+            "streaming is loaded",
+            "streaming release",
+            "get ground z",
+            "player world pos",
+            "ped creation desc init",
+            "ped spawn npc entity",
+            "ped stream outfit req",
+            "ped release outfit req",
+            "ped default outfit id",
+            "ped find outfit entry",
+            "ped resolve outfit id",
+            "ped add to world",
+        ],
+        Cheat::DeleteLastPed => &["delete entity", "resolve entity id"],
         Cheat::GiveWeapon { .. } => &[
             "weapon meta lookup",
             "ped get inventory",
@@ -858,6 +1302,8 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
             "itemdb bundle lookup",
             "wardrobe catalog db",
             "model lookup",
+            "model get base info",
+            "ped find outfit entry",
         ],
     }
 }
@@ -1050,6 +1496,146 @@ const KNOWN_WEATHER_NAMES: &[&str] = &[
     "SPACE",
     "TEST",
     "DEFAULT",
+    "CALIBRATION",
+    "AM_OVERCAST_LIGHT",
+    "AM_HighPressure",
+    "AM_HighPressure_cool",
+    "AM_Clear",
+    "AM_Clear_cool",
+    "AM_Sunny",
+    "AM_Misty",
+    "AM_PatchyMist",
+    "AM_Fog",
+    "AM_VeryFoggy",
+    "AM_Scattered_Clouds",
+    "AM_Clouds",
+    "AM_Mixed",
+    "AM_Mixed_Heavy",
+    "AM_Overcast_Bright",
+    "AM_Overcast",
+    "AM_Haze",
+    "AM_Haze_Cool",
+    "AM_VeryHaze",
+    "AM_HeavyRain",
+    "AM_Rain",
+    "AM_Shower",
+    "AM_HeavyShowerA",
+    "AM_HeavyShowerB",
+    "AM_Drizzle",
+    "AM_Thunder",
+    "AM_Thunder_Lightning",
+    "AM_Thunder_Storm",
+    "AM_Tropical_Storm",
+    "AM_Hurricane",
+    "AM_Convection",
+    "AM_Seafog",
+    "AM_HighPressure_W",
+    "AM_HighPressure_coolN_W",
+    "AM_Clear_W",
+    "AM_Clear_coolN_W",
+    "AM_Sunny_W",
+    "AM_Mixed_W",
+    "AM_Misty_W",
+    "AM_PatchyMist_W",
+    "AM_Fog_W",
+    "AM_VeryFoggy_W",
+    "AM_Overcast_Bright_W",
+    "AM_Scattered_Clouds_W",
+    "AM_Drizzle_W",
+    "AM_Shower_W",
+    "AM_Convection_W",
+    "AM_Seafog_W",
+    "AM_HighPressure_Sp",
+    "AM_HighPressure_CoolN_Sp",
+    "AM_Clear_Sp",
+    "AM_Sunny_Sp",
+    "AM_Scattered_Clouds_Sp",
+    "AM_Mixed_Sp",
+    "AM_Overcast_Bright_Sp",
+    "AM_Clouds_Sp",
+    "AM_Drizzle_Sp",
+    "AM_Rain_Sp",
+    "AM_HeavyRain_Sp",
+    "AM_Shower_Sp",
+    "AM_Shower_Clear_Sp",
+    "AM_Shower_Mixed_Sp",
+    "AM_Shower_MixedH_Sp",
+    "AM_Shower_Thin_Sp",
+    "AM_Shower_Thick_Sp",
+    "AM_Convection_Sp",
+    "AM_Misty_Sp",
+    "AM_PatchyMist_Sp",
+    "AM_Fog_Sp",
+    "AM_VeryFoggy_Sp",
+    "AM_Seafog_Sp",
+    "AM_HighPressure_Su",
+    "AM_Clear_Su",
+    "AM_Sunny_Su",
+    "AM_Clear_Cool_Su",
+    "AM_Scattered_Clouds_Su",
+    "AM_Scattered_Cool_Clouds_Su",
+    "AM_Clouds_Su",
+    "AM_Haze_Su",
+    "AM_Haze_Cool_Su",
+    "AM_VeryHaze_Su",
+    "AM_Mixed_Su",
+    "AM_Mixed_Cool_Su",
+    "AM_Mixed_Heavy_Su",
+    "AM_Overcast_Bright_Su",
+    "AM_Overcast_Bright_Cool_Su",
+    "AM_Overcast_Su",
+    "AM_Rain_Su",
+    "AM_HeavyRain_Su",
+    "AM_Shower_Su",
+    "AM_Shower_Clear_Su",
+    "AM_Shower_Mixed_Su",
+    "AM_Shower_MixedH_Su",
+    "AM_Shower_Thin_Su",
+    "AM_Shower_Thick_Su",
+    "AM_HeavyShowerA_Su",
+    "AM_HeavyShowerB_Su",
+    "AM_Drizzle_Su",
+    "AM_Thunder_Su",
+    "AM_Thunder_Thick_Su",
+    "AM_Thunder_Lightning_Su",
+    "AM_Thunder_Storm_Su",
+    "AM_Tropical_Storm_Su",
+    "AM_Convection_Su",
+    "AM_HighPressure_Au",
+    "AM_Clear_Au",
+    "AM_Clear_Cool_Au",
+    "AM_Sunny_Au",
+    "AM_Scattered_Clouds_Au",
+    "AM_Scattered_Clouds_Cool_Au",
+    "AM_Clouds_Au",
+    "AM_Mixed_Au",
+    "AM_Mixed_Heavy_Au",
+    "AM_Haze_Au",
+    "AM_Overcast_Bright_Au",
+    "AM_Overcast_Au",
+    "AM_Rain_Au",
+    "AM_HeavyRain_Au",
+    "AM_Shower_Au",
+    "AM_Shower_Clear_Au",
+    "AM_Shower_Mixed_Au",
+    "AM_Shower_MixedH_Au",
+    "AM_Shower_Thin_Au",
+    "AM_Shower_Thick_Au",
+    "AM_HeavyShowerA_Au",
+    "AM_HeavyShowerB_Au",
+    "AM_Drizzle_Au",
+    "AM_Thunder_Au",
+    "AM_Thunder_Thick_Au",
+    "AM_Thunder_Lightning_Au",
+    "AM_Thunder_Storm_Au",
+    "AM_Tropical_Storm_Au",
+    "AM_Hurricane_Au",
+    "AM_Misty_Au",
+    "AM_PatchyMist_Au",
+    "AM_Fog_Au",
+    "AM_VeryFoggy_Au",
+    "AM_Convection_Au",
+    "AM_Seafog_Au",
 ];
 
 /// Known clothing category names matched against `item + 0x18` hashes.
@@ -1258,10 +1844,30 @@ fn title_case_identifier(raw: &str) -> String {
         .join(" ")
 }
 
+fn format_weather_name(raw: &str) -> String {
+    let body = raw.strip_prefix("AM_").or_else(|| raw.strip_prefix("am_")).unwrap_or(raw);
+    let (core, season) = if let Some(s) = body.strip_suffix("_W") {
+        (s, Some("Winter"))
+    } else if let Some(s) = body.strip_suffix("_Sp") {
+        (s, Some("Spring"))
+    } else if let Some(s) = body.strip_suffix("_Su") {
+        (s, Some("Summer"))
+    } else if let Some(s) = body.strip_suffix("_Au") {
+        (s, Some("Autumn"))
+    } else {
+        (body, None)
+    };
+    let label = title_case_identifier(core);
+    match season {
+        Some(tag) => format!("{label} ({tag})"),
+        None => label,
+    }
+}
+
 fn weather_name_from_hash(base: usize, hash: u32, index: u32) -> String {
     for &name in KNOWN_WEATHER_NAMES {
         if joaat(name) == hash {
-            return title_case_identifier(name);
+            return format_weather_name(name);
         }
     }
     if let Some(loc) = localized_string(base, hash) {
@@ -1368,16 +1974,31 @@ fn take_stashed(ticket: u32) -> Option<Cheat> {
 
 /// Persistent toggle & spawner state.
 static GOD: AtomicBool = AtomicBool::new(false);
+static LAST_GOD_PED: AtomicUsize = AtomicUsize::new(0);
+static FORTIFIED: AtomicBool = AtomicBool::new(false);
+static INVISIBLE: AtomicBool = AtomicBool::new(false);
+static LAST_INVIS_PED: AtomicUsize = AtomicUsize::new(0);
+static SUPER_JUMP_LEVEL: AtomicU8 = AtomicU8::new(0);
 static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
+static SIX_STAR: AtomicBool = AtomicBool::new(false);
 static VEH_GOD: AtomicBool = AtomicBool::new(false);
+static LAST_GOD_VEH: AtomicUsize = AtomicUsize::new(0);
+static CITY_BLACKOUT: AtomicBool = AtomicBool::new(false);
+static LAST_BLACKOUT_RESCAN_MS: AtomicU64 = AtomicU64::new(0);
+static VISUAL_MODE_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static INF_AMMO: AtomicBool = AtomicBool::new(false);
 static INF_STAMINA: AtomicBool = AtomicBool::new(false);
 static STAMINA_PEAK: AtomicU32 = AtomicU32::new(0);
 static TICK_LAST: AtomicU64 = AtomicU64::new(0);
 static GOD_REFILLS: AtomicU64 = AtomicU64::new(0);
 static GOD_LOGGED: AtomicU64 = AtomicU64::new(0);
+/// Super-jump takeoff velocity detector state (60 Hz while `SUPER_JUMP_LEVEL > 0`).
+static PREV_PED_VZ_BITS: AtomicU32 = AtomicU32::new(0);
+static LAST_SJ_BOOST_MS: AtomicU64 = AtomicU64::new(0);
 /// Entity ID of the last vehicle we spawned (for Warp / Delete).
 static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
+/// Entity IDs of NPC peds spawned by the trainer (LIFO stack for Delete Last NPC).
+static SPAWNED_PED_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Catalog refresh state: tracks last discovered ped model hash & count.
 static CATALOGS_LOADED: AtomicBool = AtomicBool::new(false);
 static LAST_CATALOG_CHECK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1403,8 +2024,11 @@ static PENDING_TELEPORT: Mutex<Option<PendingTeleport>> = Mutex::new(None);
 
 fn any_ticking() -> bool {
     GOD.load(Relaxed)
+        || INVISIBLE.load(Relaxed)
+        || SUPER_JUMP_LEVEL.load(Relaxed) > 0
         || NEVER_WANTED.load(Relaxed)
         || VEH_GOD.load(Relaxed)
+        || CITY_BLACKOUT.load(Relaxed)
         || INF_AMMO.load(Relaxed)
         || INF_STAMINA.load(Relaxed)
         || CUSTOM_GRAVITY_ACTIVE.load(Relaxed)
@@ -1561,7 +2185,12 @@ fn millis_since_start() -> u64 {
 }
 
 fn tick_due() -> bool {
-    millis_since_start().saturating_sub(TICK_LAST.load(Relaxed)) >= TICK_EVERY.as_millis() as u64
+    let interval_ms = if SUPER_JUMP_LEVEL.load(Relaxed) > 0 {
+        16
+    } else {
+        TICK_EVERY.as_millis() as u64
+    };
+    millis_since_start().saturating_sub(TICK_LAST.load(Relaxed)) >= interval_ms
 }
 
 fn is_allowed(allowed: &[(Cheat, Result<(), String>)], cheat: Cheat) -> Result<(), String> {
@@ -1576,27 +2205,78 @@ fn point(on_update: bool) {
     if !feed::cheats_enabled() {
         feed::drop_cheat_requests("Not made: the Cheats tab was turned off.");
         let mut turned_off = false;
+        let base = BASE.load(Relaxed);
+        let cur_ped = if base != 0 { peek(base + PLAYER_PED, 8).unwrap_or(0) as usize } else { 0 };
+        let cur_veh = if base != 0 { peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize } else { 0 };
         if GOD.swap(false, Relaxed) {
+            LAST_GOD_PED.store(0, Relaxed);
+            if base != 0 && cur_ped != 0 {
+                set_entity_full_godmode(base, cur_ped, false);
+            }
             feed::set_god_mode(false);
             feed::cheat_outcome(Cheat::GodMode(false), Outcome::Applied, "Off: the Cheats tab was turned off.".to_owned());
             turned_off = true;
         }
-        if NEVER_WANTED.swap(false, Relaxed) {
+        if FORTIFIED.swap(false, Relaxed) {
+            if base != 0 && cur_ped != 0 {
+                type SetFortified = unsafe extern "system" fn(usize, u8, u8);
+                unsafe { game::<SetFortified>(base, PED_SET_FORTIFIED_HEALTH)(cur_ped, 0, 1) };
+            }
+            feed::set_fortified_health(false);
+            turned_off = true;
+        }
+        if INVISIBLE.swap(false, Relaxed) {
+            LAST_INVIS_PED.store(0, Relaxed);
+            if base != 0 && cur_ped != 0 {
+                type SetVis = unsafe extern "system" fn(usize, u32);
+                unsafe { game::<SetVis>(base, ENTITY_SET_RENDER_VISIBILITY)(cur_ped, 1) };
+            }
+            feed::set_invisible(false);
+            turned_off = true;
+        }
+        if SUPER_JUMP_LEVEL.swap(0, Relaxed) != 0 {
+            feed::set_super_jump(0);
+            if base != 0 && cur_ped != 0 {
+                let gz = f32::from_bits(CUSTOM_GRAVITY_GZ.load(Relaxed));
+                let _ = apply_ped_jump_height_scale(base, cur_ped, gz);
+            }
+            turned_off = true;
+        }
+        if NEVER_WANTED.swap(false, Relaxed) | SIX_STAR.swap(false, Relaxed) {
             feed::set_never_wanted(false);
+            feed::set_six_star_unlock(false);
+            if base != 0 {
+                sync_max_wanted_level(base);
+            }
             turned_off = true;
         }
         if VEH_GOD.swap(false, Relaxed) {
+            LAST_GOD_VEH.store(0, Relaxed);
+            if base != 0 && cur_veh != 0 {
+                set_vehicle_godmode(base, cur_veh, false);
+            }
             feed::set_vehicle_god_mode(false);
+            turned_off = true;
+        }
+        if CITY_BLACKOUT.swap(false, Relaxed) {
+            if base != 0 {
+                let _ = set_city_blackout(base, false);
+            }
+            feed::set_city_blackout(false);
+            turned_off = true;
+        }
+        if VISUAL_MODE_ACTIVE.swap(0, Relaxed) != 0 {
+            if base != 0 {
+                type ClearTc = unsafe extern "system" fn();
+                unsafe { game::<ClearTc>(base, TIMECYCLE_CLEAR_MODIFIER)() };
+            }
+            feed::set_visual_mode_hash(0);
             turned_off = true;
         }
         if INF_AMMO.swap(false, Relaxed) {
             feed::set_infinite_ammo(false);
-            let base = BASE.load(Relaxed);
-            if base != 0
-                && let Some(ped) = peek(base + PLAYER_PED, 8)
-                && ped != 0
-            {
-                let _ = set_ped_infinite_ammo(base, ped as usize, false);
+            if base != 0 && cur_ped != 0 {
+                let _ = set_ped_infinite_ammo(base, cur_ped, false);
             }
             turned_off = true;
         }
@@ -1605,16 +2285,13 @@ fn point(on_update: bool) {
             turned_off = true;
         }
         if CUSTOM_GRAVITY_ACTIVE.swap(false, Relaxed) {
-            let base = BASE.load(Relaxed);
             if base != 0 {
-                let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
-                let _ = set_gravity(base, ped, (-9.8f32).to_bits());
+                let _ = set_gravity(base, cur_ped, (-9.8f32).to_bits());
             }
             turned_off = true;
         }
         if feed::freecam_enabled() {
             feed::set_freecam_enabled(false);
-            let base = BASE.load(Relaxed);
             if base != 0 {
                 unfreeze_player_if_needed(base);
             }
@@ -1755,6 +2432,242 @@ fn health(base: usize, ped: usize) -> Option<(f32, f32)> {
     Some((f(0x40)?, f(0x38)?))
 }
 
+/// Encodes an entity health-layer invincibility byte matching
+/// `ENTITY_UpdateLayerInvincibilityFlags @ 0x1408dd320` and
+/// `ENTITY_ClearAllLayerInvincibility @ 0x14597ffa0` (`layer + 0x3c`, key at `layer + 0x3d`).
+fn encode_layer_invincible(key: u8, invincible: bool) -> u8 {
+    let b: u8 = if invincible { 0xef } else { 0xff };
+    let c = key.rotate_left(1);
+    let lo = u32::from(c & 3);
+    let rot = ((u32::from(b) << (lo ^ 3)) | (u32::from(b) >> (lo + 5))) as u8;
+    rot ^ c
+}
+
+/// Marks every health layer in `HEALTH_OF(entity, 0)` invincible (or mortal) directly
+/// using the engine's exact obfuscation formula (`stride = 0x44`, `+0x3c` val, `+0x3d` key).
+fn set_all_health_layers_invincible(base: usize, entity: usize, invincible: bool) {
+    type HealthOf = unsafe extern "system" fn(usize, u8) -> usize;
+    let health_comp = unsafe { game::<HealthOf>(base, HEALTH_OF)(entity, 0) };
+    if health_comp == 0 {
+        return;
+    }
+    let count = peek(health_comp + 4, 4).map(|v| v as u32 as i32).unwrap_or(0);
+    let layers = peek(health_comp + 8, 8).unwrap_or(0) as usize;
+    if count <= 0 || count > 32 || layers == 0 {
+        return;
+    }
+    for i in 0..(count as usize) {
+        let layer = layers + i * 0x44;
+        if let Some(key) = peek(layer + 0x3d, 1).map(|v| v as u8) {
+            let enc = encode_layer_invincible(key, invincible);
+            // SAFETY: verified in `ENTITY_UpdateLayerInvincibilityFlags @ 0x1408dd320`.
+            unsafe { std::ptr::write_volatile((layer + 0x3c) as *mut u8, enc) };
+        }
+    }
+}
+
+/// Applies (or cleanly removes) full engine-native godmode on a ped:
+/// 1. `ENTITY_EnableInvincibility` (lazily attaches `DamageableComponent`, sets `+0x17 |= 2`)
+/// 2. `ENTITY_ApplyDamageProofMask(ALL_DAMAGE_PROOFS)` (bullet/fire/explosion/collision+fall/melee/drown)
+/// 3. `ENTITY_SET_FULL_INVINCIBLE` (`FUN_144bbc750`: threshold=1, `CanBeDamaged=0`, core layer off,
+///    `dmgComp+0x14 |= 0x0200_0000`, `ENTITY_ApplyDamageCtrlInvincible`) — only when `dmg_ctrl + 0x68 != 0`
+///    because `ENTITY_UpdateLayerInvincibilityFlags @ 0x1408dd320` dereferences `*(dmg_ctrl + 0x68)` unchecked.
+/// 4. Direct all-layer `+0x3c` invincibility so no health layer can ever be drained.
+fn set_entity_full_godmode(base: usize, entity: usize, on: bool) {
+    if entity == 0 {
+        return;
+    }
+    if peek(entity + 0x30, 1) == Some(2) {
+        set_vehicle_godmode(base, entity, on);
+        return;
+    }
+    type ApplyProofs = unsafe extern "system" fn(usize, u32);
+    type SetFullInv = unsafe extern "system" fn(usize, usize, u8);
+    let has_health_layers = |dmg_ctrl: usize| dmg_ctrl != 0 && peek(dmg_ctrl + 0x68, 8).unwrap_or(0) != 0;
+    if on {
+        // SAFETY: verified `ENTITY_APPLY_DAMAGE_PROOF_MASK` (`0x14151a850`); safely attaches
+        // `DamageableComponent` without touching `*(dmg_ctrl + 0x68)`.
+        unsafe { game::<ApplyProofs>(base, ENTITY_APPLY_DAMAGE_PROOF_MASK)(entity, ALL_DAMAGE_PROOFS) };
+        if let Some(id) = peek(entity + ENTITY_ID, 4) {
+            let dmg_comp = unsafe { game::<EntityToComponent>(base, ECS_GET_DAMAGEABLE_COMPONENT)(id as u32) };
+            let dmg_ctrl = if dmg_comp != 0 { peek(dmg_comp + 0x20, 8).unwrap_or(0) as usize } else { 0 };
+            if dmg_comp != 0 && has_health_layers(dmg_ctrl) {
+                // SAFETY: verified `ENTITY_ENABLE_INVINCIBILITY` (`0x144bec890`) & `FUN_144bbc750`.
+                unsafe { game::<Entity>(base, ENTITY_ENABLE_INVINCIBILITY)(entity) };
+                unsafe { game::<SetFullInv>(base, ENTITY_SET_FULL_INVINCIBLE)(dmg_ctrl, dmg_comp, 1) };
+                set_all_health_layers_invincible(base, entity, true);
+            } else {
+                set_vehicle_godmode(base, entity, true);
+            }
+        }
+    } else {
+        if let Some(id) = peek(entity + ENTITY_ID, 4) {
+            let dmg_comp = unsafe { game::<EntityToComponent>(base, ECS_GET_DAMAGEABLE_COMPONENT)(id as u32) };
+            let dmg_ctrl = if dmg_comp != 0 { peek(dmg_comp + 0x20, 8).unwrap_or(0) as usize } else { 0 };
+            if dmg_comp != 0 && dmg_ctrl != 0 {
+                if let Some(mask) = peek(dmg_ctrl + 0x218, 4) {
+                    unsafe {
+                        std::ptr::write_volatile((dmg_ctrl + 0x218) as *mut u32, (mask as u32) & !ALL_DAMAGE_PROOFS);
+                    }
+                }
+                if has_health_layers(dmg_ctrl) {
+                    unsafe { game::<SetFullInv>(base, ENTITY_SET_FULL_INVINCIBLE)(dmg_ctrl, dmg_comp, 0) };
+                    set_all_health_layers_invincible(base, entity, false);
+                    // SAFETY: verified `ENTITY_DISABLE_INVINCIBILITY` (`0x144bed150`).
+                    unsafe { game::<Entity>(base, ENTITY_DISABLE_INVINCIBILITY)(entity) };
+                } else {
+                    set_vehicle_godmode(base, entity, false);
+                }
+            }
+        }
+    }
+}
+
+/// Applies (or removes) crash-free godmode on a vehicle (`CVehicle`, entity type `2`) using
+/// ECS component `0x17` (`CEntityProofsComponent`) and `CVehicleDamageableComponent` exclusively —
+/// NEVER calling ped-only `ENTITY_ApplyDamageProofMask` (`FUN_140b44f40` dereferences
+/// `ECS_GetComponentSlot12` = NULL on vehicles -> crash at `+0x2b`) and NEVER writing ped
+/// `CPedDamageController` offsets into `*(dmg_comp + 0x20)` (`CVehicleDamageController*`).
+///
+/// Verified in Ghidra:
+/// - `ENTITY_ENSURE_PROOFS_COMPONENT` (`FUN_14157b710(vehicle)`) attaches ECS component `0x17`.
+///   `*(u32*)(proofs + 0x10)` bitmask `0x2f5f` sets Invincible (`0x10`), Collision (`0x04`),
+///   Bullet/Fire/Explosion/Melee/Steam/Drown/Ballistic, and Visual/Deformation proof (`0x2000`,
+///   `FUN_144a9b010` / `FUN_143d4e1f0`) — checked in `FUN_1405419a0`, `FUN_140fb0180`,
+///   `FUN_143d4e1f0`, `FUN_14380e1e0`, `FUN_142b81290`, `FUN_143d57e70`, and `FUN_1438289a0`.
+/// - `ENTITY_ENSURE_DAMAGEABLE_COMPONENT` (`FUN_141a61c00(DAT_14ab56e30, vehicle)`) attaches ECS component `0x15`.
+/// - `*(u8*)(dmg_comp + 0x2b0)` bits `0x07` (`FUN_142b79d00`, `VEH_SetDamageFlagBit1`, `VEH_SetDamageFlagBit2`):
+///   zeroes damage in `FUN_1402529b0` and makes `FUN_140540620` immediately return `0`.
+/// - `*(u32*)(dmg_comp + 0x10)` bit `1` (`0x0002`, `FUN_144a9eb50`, default `1`): clearing to `0`
+///   blocks chassis/body fragment deformation (`FUN_140fb0180`) and tyre bursts (`FUN_14380e1e0`).
+/// - Per-part enable byte `*(u8*)(part + 0x18)` (`dmg_comp + 0x14c` count, `+0x150` ptr, stride `0x20`):
+///   `0` = disabled/immune (`FUN_142b7bab0`), `1` = damageable (`FUN_142b7b9e0`), checked in BOTH
+///   `FUN_145104d50` (mechanical/part damage) and `FUN_140fb0180` (visual part breaking).
+fn set_vehicle_godmode(base: usize, vehicle: usize, on: bool) {
+    if vehicle == 0 {
+        return;
+    }
+    // Guard: only touch vehicle damage/proof components on actual vehicles (`CEntity + 0x30 == 2`).
+    if peek(vehicle + 0x30, 1) != Some(2) {
+        return;
+    }
+    let Some(id) = peek(vehicle + ENTITY_ID, 4) else {
+        return;
+    };
+
+    // 1. ECS component 0x17 (`CEntityProofsComponent`): Invincible + Collision/Weapon/Fire/Explosion + Visual Deformation proof.
+    let proofs_comp = if on {
+        type EnsureProofs = unsafe extern "system" fn(usize) -> usize;
+        // SAFETY: verified `FUN_14157b710(entity)` — works on any `CEntity` (vehicles, peds, objects).
+        unsafe { game::<EnsureProofs>(base, ENTITY_ENSURE_PROOFS_COMPONENT)(vehicle) }
+    } else {
+        // SAFETY: verified `FUN_1403ddb40(entity_id)` — read-only ECS component `0x17` lookup.
+        unsafe { game::<EntityToComponent>(base, ENTITY_GET_PROOFS_COMPONENT)(id as u32) }
+    };
+    if proofs_comp != 0 {
+        if let Some(mask) = peek(proofs_comp + 0x10, 4) {
+            let next = if on {
+                (mask as u32) | ENTITY_PROOFS_VEHICLE_GODMODE
+            } else {
+                (mask as u32) & !ENTITY_PROOFS_VEHICLE_GODMODE
+            };
+            // SAFETY: verified in `FUN_1403dd960`, `FUN_1405419a0`, `FUN_140fb0180`, and `FUN_143d4e1f0`.
+            unsafe { std::ptr::write_volatile((proofs_comp + 0x10) as *mut u32, next) };
+        }
+    }
+
+    // 2. ECS component 0x15 (`CVehicleDamageableComponent`): part immunity, chassis/tyre flags, per-part enable flags.
+    let mut dmg_comp = unsafe { game::<EntityToComponent>(base, ECS_GET_DAMAGEABLE_COMPONENT)(id as u32) };
+    if dmg_comp == 0 && on {
+        let ecs_mgr = peek(base + ECS_COMPONENT_MANAGER, 8).unwrap_or(0) as usize;
+        if ecs_mgr != 0 {
+            type EnsureDmgComp = unsafe extern "system" fn(usize, usize) -> usize;
+            // SAFETY: verified `FUN_141a61c00(DAT_14ab56e30, vehicle)` — same helper called by `FUN_140dd7330` on vehicles.
+            dmg_comp = unsafe { game::<EnsureDmgComp>(base, ENTITY_ENSURE_DAMAGEABLE_COMPONENT)(ecs_mgr, vehicle) };
+        }
+    }
+    if dmg_comp == 0 {
+        return;
+    }
+    if let Some(flags) = peek(dmg_comp + 0x2b0, 1) {
+        let next = if on { (flags as u8) | 0x07 } else { (flags as u8) & !0x07 };
+        // SAFETY: verified in `FUN_142b79d00`, `VEH_SetDamageFlagBit1`, `VEH_SetDamageFlagBit2`, and `FUN_140540620`.
+        unsafe { std::ptr::write_volatile((dmg_comp + 0x2b0) as *mut u8, next) };
+    }
+    if let Some(bitset) = peek(dmg_comp + 0x10, 4) {
+        // Bit 1 (`0x0002`, default `1`): `0` blocks chassis fragment breaking (`FUN_140fb0180`) & tyre bursts (`FUN_14380e1e0`).
+        let next = if on { (bitset as u32) & !0x0002 } else { (bitset as u32) | 0x0002 };
+        // SAFETY: verified in `FUN_141b2c4a0`, `FUN_144a9eb50`, `FUN_140fb0180`, and `FUN_14380e1e0`.
+        unsafe { std::ptr::write_volatile((dmg_comp + 0x10) as *mut u32, next) };
+    }
+    let part_count = peek(dmg_comp + 0x14c, 4).unwrap_or(0) as usize;
+    let part_list = peek(dmg_comp + 0x150, 8).unwrap_or(0) as usize;
+    if part_list != 0 && part_count > 0 && part_count <= 256 {
+        // Polarity verified in `FUN_145104d50`, `FUN_140fb0180`, `FUN_142b7b9e0`, and `FUN_142b7bab0`:
+        // `0` = disabled/immune, `1` = enabled/damageable.
+        let part_enabled = u8::from(!on);
+        for i in 0..part_count {
+            let slot = part_list + i * 0x20 + 0x18;
+            if peek(slot, 1).is_some() {
+                // SAFETY: verified in `FUN_145104d50`, `FUN_140fb0180`, `FUN_142b7b9e0`, and `FUN_142b7bab0`.
+                unsafe { std::ptr::write_volatile(slot as *mut u8, part_enabled) };
+            }
+        }
+    }
+}
+
+/// Returns true if a vehicle needs `CEntityProofsComponent` or `CVehicleDamageableComponent` immunity flags re-applied.
+fn vehicle_godmode_needs_refresh(base: usize, vehicle: usize) -> bool {
+    if vehicle == 0 || peek(vehicle + 0x30, 1) != Some(2) {
+        return false;
+    }
+    let Some(id) = peek(vehicle + ENTITY_ID, 4) else {
+        return false;
+    };
+    let proofs_comp = unsafe { game::<EntityToComponent>(base, ENTITY_GET_PROOFS_COMPONENT)(id as u32) };
+    if proofs_comp == 0 {
+        return true;
+    }
+    if (peek(proofs_comp + 0x10, 4).unwrap_or(0) as u32 & ENTITY_PROOFS_VEHICLE_GODMODE) != ENTITY_PROOFS_VEHICLE_GODMODE {
+        return true;
+    }
+    let dmg_comp = unsafe { game::<EntityToComponent>(base, ECS_GET_DAMAGEABLE_COMPONENT)(id as u32) };
+    if dmg_comp == 0 {
+        return true;
+    }
+    if (peek(dmg_comp + 0x2b0, 1).unwrap_or(0) as u8 & 0x07) != 0x07 {
+        return true;
+    }
+    if (peek(dmg_comp + 0x10, 4).unwrap_or(0) as u32 & 0x0002) != 0 {
+        return true;
+    }
+    let part_count = peek(dmg_comp + 0x14c, 4).unwrap_or(0) as usize;
+    let part_list = peek(dmg_comp + 0x150, 8).unwrap_or(0) as usize;
+    if part_list != 0 && part_count > 0 && part_count <= 256 && peek(part_list + 0x18, 1).unwrap_or(1) != 0 {
+        return true;
+    }
+    false
+}
+
+/// Returns true if a script or mission cleared our invincibility / proof flags on `entity`.
+fn entity_godmode_needs_refresh(base: usize, entity: usize) -> bool {
+    let Some(id) = peek(entity + ENTITY_ID, 4) else {
+        return false;
+    };
+    let dmg_comp = unsafe { game::<EntityToComponent>(base, ECS_GET_DAMAGEABLE_COMPONENT)(id as u32) };
+    if dmg_comp == 0 {
+        return true;
+    }
+    let dmg_ctrl = peek(dmg_comp + 0x20, 8).unwrap_or(0) as usize;
+    if dmg_ctrl == 0 {
+        return true;
+    }
+    let inv_flag = peek(dmg_ctrl + 0x89, 1).unwrap_or(0);
+    let can_dmg = peek(dmg_ctrl + 0x124, 1).unwrap_or(1);
+    let proofs = peek(dmg_ctrl + 0x218, 4).unwrap_or(0) as u32;
+    inv_flag != 1 || can_dmg != 0 || (proofs & ALL_DAMAGE_PROOFS) != ALL_DAMAGE_PROOFS
+}
+
 fn repair_vehicle_ptr(base: usize, vehicle: usize) -> Result<usize, String> {
     unsafe { game::<Entity>(base, REPAIR_VEHICLE)(vehicle) };
     let id = peek(vehicle + ENTITY_ID, 4).ok_or("the vehicle cannot be read")? as u32;
@@ -1775,6 +2688,11 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         cheat,
         Cheat::NextWeather
             | Cheat::SetWeather { .. }
+            | Cheat::ClearWeatherOverride
+            | Cheat::ForceLightning(false)
+            | Cheat::CityBlackout(_)
+            | Cheat::SetSnow(_)
+            | Cheat::SetVisualMode { .. }
             | Cheat::SetHour(_)
             | Cheat::SetTime { .. }
             | Cheat::FreezeTime(_)
@@ -1785,10 +2703,15 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             | Cheat::RefreshTunables
             | Cheat::ApplyTunableEdit
             | Cheat::GodMode(false)
+            | Cheat::FortifiedHealth(false)
+            | Cheat::Invisible(false)
+            | Cheat::SuperJump(0)
             | Cheat::NeverWanted(false)
+            | Cheat::UnlockSixStar(_)
             | Cheat::VehicleGodMode(false)
             | Cheat::InfiniteAmmo(false)
             | Cheat::InfiniteStamina(false)
+            | Cheat::DeleteLastPed
             | Cheat::RefreshCatalogs
     );
     if ped == 0 && needs_ped {
@@ -1831,12 +2754,36 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
         Cheat::NeverWanted(on) => {
             NEVER_WANTED.store(on, Relaxed);
             feed::set_never_wanted(on);
+            sync_max_wanted_level(base);
             sync_ticking();
             if on && ped != 0 {
                 type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
                 unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
             }
-            Ok(if on { "Never wanted enabled.".to_owned() } else { "Never wanted disabled.".to_owned() })
+            Ok(if on {
+                "Never wanted enabled (max wanted locked to 0 natively).".to_owned()
+            } else {
+                let max = if SIX_STAR.load(Relaxed) { 6 } else { 5 };
+                format!("Never wanted disabled (max wanted restored to {max} stars).")
+            })
+        }
+        Cheat::UnlockSixStar(on) => {
+            SIX_STAR.store(on, Relaxed);
+            feed::set_six_star_unlock(on);
+            sync_max_wanted_level(base);
+            if NEVER_WANTED.load(Relaxed) {
+                Ok(if on {
+                    "6-Star max wanted queued (turn off Never Wanted to engage).".to_owned()
+                } else {
+                    "5-Star vanilla max wanted restored (Never Wanted still active).".to_owned()
+                })
+            } else {
+                Ok(if on {
+                    "6-Star max wanted level unlocked!".to_owned()
+                } else {
+                    "Max wanted level restored to 5 stars.".to_owned()
+                })
+            }
         }
         Cheat::RepairVehicle => {
             let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
@@ -1850,14 +2797,27 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             VEH_GOD.store(on, Relaxed);
             feed::set_vehicle_god_mode(on);
             sync_ticking();
+            let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
             if on {
-                let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
                 if vehicle != 0 {
+                    set_vehicle_godmode(base, vehicle, true);
                     let _ = repair_vehicle_ptr(base, vehicle);
+                    LAST_GOD_VEH.store(vehicle, Relaxed);
+                } else {
+                    LAST_GOD_VEH.store(0, Relaxed);
                 }
+                Ok("Vehicle god mode enabled (full invincibility + all damage proofs).".to_owned())
+            } else {
+                if vehicle != 0 {
+                    set_vehicle_godmode(base, vehicle, false);
+                }
+                LAST_GOD_VEH.store(0, Relaxed);
+                Ok("Vehicle god mode disabled.".to_owned())
             }
-            Ok(if on { "Vehicle god mode enabled.".to_owned() } else { "Vehicle god mode disabled.".to_owned() })
         }
+        Cheat::VehicleBoost => vehicle_rocket_boost(base),
+        Cheat::VehicleSuperBrake => vehicle_super_brake(base),
+        Cheat::VehicleJump => vehicle_jump(base),
         Cheat::FlipVehicle => flip_vehicle(base),
         Cheat::DeleteVehicle => delete_vehicle(base),
         Cheat::WarpIntoLastVehicle => warp_into_last_vehicle(base, ped),
@@ -1873,10 +2833,17 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             })
         }
         Cheat::SetWeather { index, lock } => set_weather_immediate(base, index, lock),
+        Cheat::ClearWeatherOverride => clear_weather_override(base),
+        Cheat::ForceLightning(targeted) => trigger_lightning(base, ped, targeted),
+        Cheat::CityBlackout(on) => set_city_blackout(base, on),
+        Cheat::SetSnow(mode) => set_snow_mode(base, mode),
+        Cheat::SetVisualMode { hash } => set_visual_mode(base, hash),
         Cheat::SetHour(hour) => set_clock_time(base, hour, 0, true),
         Cheat::SetTime { hour, minute } => set_clock_time(base, hour, minute, false),
         Cheat::FreezeTime(on) => freeze_time(base, on),
         Cheat::SpawnVehicle { hash, warp_in } => spawn_vehicle_by_hash(base, ped, hash, warp_in),
+        Cheat::SpawnPed { hash } => spawn_ped_by_hash(base, ped, hash),
+        Cheat::DeleteLastPed => delete_last_ped(base),
         Cheat::GiveWeapon { hash, equip } => give_weapon(base, ped, hash, equip),
         Cheat::AddCash => add_cash(base),
         Cheat::GodMode(on) => {
@@ -1884,14 +2851,58 @@ fn apply(base: usize, cheat: Cheat) -> Result<String, String> {
             feed::set_god_mode(on);
             sync_ticking();
             if !on {
-                return Ok(format!("God mode off ({} refills while on).", GOD_REFILLS.load(Relaxed)));
+                LAST_GOD_PED.store(0, Relaxed);
+                if ped != 0 {
+                    set_entity_full_godmode(base, ped, false);
+                }
+                return Ok(format!("God mode off ({} safety refills while on).", GOD_REFILLS.load(Relaxed)));
             }
             GOD_REFILLS.store(0, Relaxed);
+            set_entity_full_godmode(base, ped, true);
+            LAST_GOD_PED.store(ped, Relaxed);
+            if let Some((now, most)) = health(base, ped)
+                && now < most
+            {
+                unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
+            }
             Ok(match health(base, ped) {
-                Some((now, most)) => format!("God mode on ({now:.0}/{most:.0} HP)."),
-                None => "God mode on.".to_owned(),
+                Some((now, most)) => format!("God mode on — full invincibility + all damage proofs ({now:.0}/{most:.0} HP)."),
+                None => "God mode on — full invincibility + all damage proofs.".to_owned(),
             })
         }
+        Cheat::FortifiedHealth(on) => {
+            FORTIFIED.store(on, Relaxed);
+            feed::set_fortified_health(on);
+            if ped != 0 {
+                type SetFortified = unsafe extern "system" fn(usize, u8, u8);
+                // SAFETY: verified `PED_SET_FORTIFIED_HEALTH` (`0x144510a60`): toggles layer 10 + refills + HUD vital sync.
+                unsafe { game::<SetFortified>(base, PED_SET_FORTIFIED_HEALTH)(ped, u8::from(on), 1) };
+            }
+            Ok(if on {
+                "Fortified golden overhealth enabled.".to_owned()
+            } else {
+                "Fortified overhealth disabled.".to_owned()
+            })
+        }
+        Cheat::Invisible(on) => {
+            INVISIBLE.store(on, Relaxed);
+            feed::set_invisible(on);
+            sync_ticking();
+            if ped != 0 {
+                type SetVis = unsafe extern "system" fn(usize, u32);
+                // SAFETY: verified `ENTITY_SET_RENDER_VISIBILITY` (`0x1420835d0`): `0` = hidden, `1` = visible.
+                unsafe { game::<SetVis>(base, ENTITY_SET_RENDER_VISIBILITY)(ped, u32::from(!on)) };
+                LAST_INVIS_PED.store(if on { ped } else { 0 }, Relaxed);
+            } else {
+                LAST_INVIS_PED.store(0, Relaxed);
+            }
+            Ok(if on {
+                "Player invisibility enabled.".to_owned()
+            } else {
+                "Player visibility restored.".to_owned()
+            })
+        }
+        Cheat::SuperJump(level) => set_super_jump(base, ped, level),
         Cheat::InfiniteAmmo(on) => {
             INF_AMMO.store(on, Relaxed);
             feed::set_infinite_ammo(on);
@@ -1964,35 +2975,55 @@ fn periodic_tick(base: usize) {
         }
     }
 
-    if GOD.load(Relaxed) && ped != 0
-        && let Some(id) = peek(ped + ENTITY_ID, 4)
-    {
-        type Guard = unsafe extern "system" fn(u32) -> u8;
-        if unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) } & 1 == 0
-            && let Some((was, most)) = health(base, ped)
-            && was < most
-        {
-            unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
-            let n = GOD_REFILLS.fetch_add(1, Relaxed) + 1;
-            let now = health(base, ped).map_or(f32::NAN, |h| h.0);
-            if now_ms.saturating_sub(GOD_LOGGED.load(Relaxed)) >= 10_000 {
-                GOD_LOGGED.store(now_ms, Relaxed);
-                tracing::info!(refills = n, was, now, most, "title cheats: god mode refilled health");
+    if GOD.load(Relaxed) && ped != 0 {
+        if LAST_GOD_PED.swap(ped, Relaxed) != ped || entity_godmode_needs_refresh(base, ped) {
+            // Re-apply full native invincibility + damage proofs after swap, respawn, or script clear.
+            set_entity_full_godmode(base, ped, true);
+        }
+        if let Some(id) = peek(ped + ENTITY_ID, 4) {
+            type Guard = unsafe extern "system" fn(u32) -> u8;
+            if unsafe { game::<Guard>(base, HEAL_GUARD)(id as u32) } & 1 == 0
+                && let Some((was, most)) = health(base, ped)
+                && was < most
+            {
+                unsafe { game::<Entity>(base, REFILL_HEALTH)(ped) };
+                let n = GOD_REFILLS.fetch_add(1, Relaxed) + 1;
+                let now = health(base, ped).map_or(f32::NAN, |h| h.0);
+                if now_ms.saturating_sub(GOD_LOGGED.load(Relaxed)) >= 10_000 {
+                    GOD_LOGGED.store(now_ms, Relaxed);
+                    tracing::info!(refills = n, was, now, most, "title cheats: god mode refilled health");
+                }
+                feed::cheat_outcome(Cheat::GodMode(true), Outcome::Applied, format!("God mode on ({n} safety refills, {now:.0}/{most:.0} HP)."));
             }
-            feed::cheat_outcome(Cheat::GodMode(true), Outcome::Applied, format!("God mode on ({n} refills, {now:.0}/{most:.0} HP)."));
         }
     }
 
-    if NEVER_WANTED.load(Relaxed) && ped != 0 && wanted_level(base, ped).is_some_and(|w| w > 0) {
-        type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
-        unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
+    if INVISIBLE.load(Relaxed) && ped != 0 && LAST_INVIS_PED.swap(ped, Relaxed) != ped {
+        type SetVis = unsafe extern "system" fn(usize, u32);
+        unsafe { game::<SetVis>(base, ENTITY_SET_RENDER_VISIBILITY)(ped, 0) };
+    }
+
+    if NEVER_WANTED.load(Relaxed) {
+        if peek(base + WANTED_MAX_LEVEL, 4).is_some_and(|v| v != 0) {
+            sync_max_wanted_level(base);
+        }
+        if ped != 0 && wanted_level(base, ped).is_some_and(|w| w > 0) {
+            type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+            unsafe { game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1) };
+        }
     }
 
     if VEH_GOD.load(Relaxed) {
         let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
-        if vehicle != 0 {
+        if vehicle != 0 && (LAST_GOD_VEH.swap(vehicle, Relaxed) != vehicle || vehicle_godmode_needs_refresh(base, vehicle)) {
+            set_vehicle_godmode(base, vehicle, true);
             let _ = repair_vehicle_ptr(base, vehicle);
         }
+    }
+
+    if CITY_BLACKOUT.load(Relaxed) && now_ms.saturating_sub(LAST_BLACKOUT_RESCAN_MS.load(Relaxed)) >= 2000 {
+        LAST_BLACKOUT_RESCAN_MS.store(now_ms, Relaxed);
+        let _ = cut_powergrid_zones(base);
     }
 
     if INF_AMMO.load(Relaxed) && ped != 0 {
@@ -2004,9 +3035,12 @@ fn periodic_tick(base: usize) {
         let _ = refill_stamina_once(base, ped);
     }
 
-    if CUSTOM_GRAVITY_ACTIVE.load(Relaxed) && ped != 0 {
+    if (CUSTOM_GRAVITY_ACTIVE.load(Relaxed) || SUPER_JUMP_LEVEL.load(Relaxed) > 0) && ped != 0 {
         let gz = f32::from_bits(CUSTOM_GRAVITY_GZ.load(Relaxed));
         let _ = apply_ped_jump_height_scale(base, ped, gz);
+        if SUPER_JUMP_LEVEL.load(Relaxed) > 0 {
+            boost_active_jump_task(base, ped);
+        }
     }
 
     if TELEPORT_PENDING.load(Relaxed) && ped != 0 {
@@ -2017,6 +3051,221 @@ fn periodic_tick(base: usize) {
 // ---------------------------------------------------------------------------
 // Weather & Clock
 // ---------------------------------------------------------------------------
+
+fn sync_max_wanted_level(base: usize) {
+    let max = if NEVER_WANTED.load(Relaxed) {
+        0
+    } else if SIX_STAR.load(Relaxed) {
+        6
+    } else {
+        5
+    };
+    type SetMaxWanted = unsafe extern "system" fn(i32);
+    // SAFETY: verified `WANTED_SET_MAX_LEVEL` (`0x14582f080`), clamps `0..=6` and updates
+    // `g_nMaxWantedLevel` (`0x14a0206cc`) + `g_nMaxWantedCrimeScore` (`0x14a0206c8`).
+    unsafe { game::<SetMaxWanted>(base, WANTED_SET_MAX_LEVEL)(max) };
+}
+
+fn vehicle_dyn_comp52(base: usize) -> Result<(usize, usize), String> {
+    let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+    if vehicle == 0 {
+        return Err("No current vehicle.".to_owned());
+    }
+    let id = peek(vehicle + ENTITY_ID, 4).ok_or("Vehicle entity ID unreadable.")? as u32;
+    // SAFETY: verified `ECS_DYN_KIND52` (`0x1450bb780`).
+    let dyn52 = unsafe { game::<EntityToComponent>(base, ECS_DYN_KIND52)(id) };
+    if dyn52 == 0 {
+        return Err("Vehicle physics component is not active.".to_owned());
+    }
+    Ok((vehicle, dyn52))
+}
+
+fn vehicle_rocket_boost(base: usize) -> Result<String, String> {
+    let (vehicle, dyn52) = vehicle_dyn_comp52(base)?;
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut cur_vel = Vec4([0.0; 4]);
+    type GetVel = unsafe extern "system" fn(usize, *mut Vec4);
+    unsafe { game::<GetVel>(base, ENTITY_GET_VELOCITY)(dyn52, &mut cur_vel) };
+
+    let fwd_x = peek(vehicle + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+    let fwd_y = peek(vehicle + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
+    let cur_fwd = (cur_vel.0[0] * fwd_x + cur_vel.0[1] * fwd_y).max(0.0);
+    let target_mps = (cur_fwd + 45.0).clamp(55.0, 130.0);
+
+    let mut out_vel = Vec4([0.0; 4]);
+    type SetForwardSpeed = unsafe extern "system" fn(usize, *mut Vec4, f32, u8, u8);
+    // SAFETY: verified `VEH_SET_FORWARD_SPEED` (`0x1401e38c0`), 3rd arg `f32` in `xmm2`.
+    unsafe { game::<SetForwardSpeed>(base, VEH_SET_FORWARD_SPEED)(dyn52, &mut out_vel, target_mps, 1, 1) };
+    Ok(format!("Vehicle rocket boost -> {:.0} km/h ({:.0} mph).", target_mps * 3.6, target_mps * 2.236_94))
+}
+
+fn vehicle_super_brake(base: usize) -> Result<String, String> {
+    let (_vehicle, dyn52) = vehicle_dyn_comp52(base)?;
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut out_vel = Vec4([0.0; 4]);
+    type SetForwardSpeed = unsafe extern "system" fn(usize, *mut Vec4, f32, u8, u8);
+    unsafe { game::<SetForwardSpeed>(base, VEH_SET_FORWARD_SPEED)(dyn52, &mut out_vel, 0.0, 1, 1) };
+    let zero = Vec4([0.0; 4]);
+    type SetLinVel = unsafe extern "system" fn(usize, *const Vec4);
+    unsafe { game::<SetLinVel>(base, PHYS_SET_LINEAR_VELOCITY)(dyn52, &zero) };
+    Ok("Vehicle halted (super brake).".to_owned())
+}
+
+fn vehicle_jump(base: usize) -> Result<String, String> {
+    let (_vehicle, dyn52) = vehicle_dyn_comp52(base)?;
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut vel = Vec4([0.0; 4]);
+    type GetVel = unsafe extern "system" fn(usize, *mut Vec4);
+    unsafe { game::<GetVel>(base, ENTITY_GET_VELOCITY)(dyn52, &mut vel) };
+    vel.0[2] = (vel.0[2].max(0.0) + 14.0).min(28.0);
+    type SetLinVel = unsafe extern "system" fn(usize, *const Vec4);
+    // SAFETY: verified `PHYS_SET_LINEAR_VELOCITY` (`0x1401e3b80`), 16-byte aligned `*const Vec4`.
+    unsafe { game::<SetLinVel>(base, PHYS_SET_LINEAR_VELOCITY)(dyn52, &vel) };
+    Ok(format!("Vehicle launched upward (vz = +{:.1} m/s).", vel.0[2]))
+}
+
+fn clear_weather_override(base: usize) -> Result<String, String> {
+    type ClearWeather = unsafe extern "system" fn();
+    // SAFETY: verified `WEATHER_CLEAR_OVERRIDE` (`0x142372030`).
+    unsafe { game::<ClearWeather>(base, WEATHER_CLEAR_OVERRIDE)() };
+    refresh_weather_catalog(base);
+    Ok("Weather override cleared (dynamic weather cycle resumed).".to_owned())
+}
+
+fn trigger_lightning(base: usize, ped: usize, targeted: bool) -> Result<String, String> {
+    if !targeted {
+        type Flash = unsafe extern "system" fn();
+        // SAFETY: verified `FORCE_LIGHTNING_FLASH` (`0x142372290`).
+        unsafe { game::<Flash>(base, FORCE_LIGHTNING_FLASH)() };
+        return Ok("Forced sky lightning flash!".to_owned());
+    }
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut pos = Vec4([0.0; 4]);
+    // SAFETY: `PED_GetPlayerWorldPosition` (`0x144f93c60`) takes ONE argument: `(*mut Vec4)`!
+    type GetPos = unsafe extern "system" fn(*mut Vec4);
+    unsafe { game::<GetPos>(base, PLAYER_WORLD_POS)(&mut pos) };
+    let mut fx = peek(ped + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+    let mut fy = peek(ped + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
+    let len = (fx * fx + fy * fy).sqrt();
+    if len > 1e-4 {
+        fx /= len;
+        fy /= len;
+    } else {
+        fx = 0.0;
+        fy = 1.0;
+    }
+    let tx = pos.0[0] + fx * 25.0;
+    let ty = pos.0[1] + fy * 25.0;
+    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(tx, ty) };
+    let tz = if gz.is_finite() && gz > -190.0 { gz } else { pos.0[2] };
+    let target = Vec4([tx, ty, tz, 0.0]);
+    type StrikeAt = unsafe extern "system" fn(*const Vec4);
+    // SAFETY: verified `FORCE_LIGHTNING_STRIKE` (`0x143387990`), 16-byte aligned `*const Vec4`.
+    unsafe { game::<StrikeAt>(base, FORCE_LIGHTNING_STRIKE)(&target) };
+    Ok(format!("Triggered lightning bolt at ({tx:.0}, {ty:.0}, z={tz:.1})!"))
+}
+
+/// Power-grid zone indices whose `isPowered` bit (bit 0 at `zone + 0x14`) was cleared by City Blackout.
+static BLACKOUT_DISABLED_ZONES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+/// Cuts all currently powered zones across the entire power-grid zone table
+/// (`DAT_1475289ac` / `DAT_1475289b0`), returning `(newly_cut, total_zones)`.
+fn cut_powergrid_zones(base: usize) -> Result<(usize, usize), String> {
+    let count = peek(base + POWERGRID_ZONE_COUNT, 4).ok_or("Power-grid zone count unreadable.")? as usize;
+    let zones = peek(base + POWERGRID_ZONES, 8).unwrap_or(0) as usize;
+    if count == 0 || zones == 0 {
+        return Err("Power-grid zone table is not initialized yet.".to_owned());
+    }
+    let n = count.min(524_288);
+    let mut guard = BLACKOUT_DISABLED_ZONES.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = guard.get_or_insert_with(HashSet::new);
+    let mut cut = 0usize;
+    for i in 0..n {
+        let flag_addr = zones + i * 0x18 + 0x14;
+        if let Some(raw) = peek(flag_addr, 1) {
+            let b = raw as u8;
+            if (b & 1) != 0 {
+                // SAFETY: verified in `FUN_14004bd60`, `FUN_14004be40`, `FUN_144da33f0`, and `FUN_144dd7720`:
+                // clearing bit 0 at `zone + 0x14` makes `FUN_14004bd60` return `0.0f` power
+                // cleanly so `FUN_140225b60` aborts light submission and `FUN_144e699c0` darkens emissives.
+                unsafe { std::ptr::write_volatile(flag_addr as *mut u8, b & !1) };
+                saved.insert(i);
+                cut += 1;
+            }
+        }
+    }
+    Ok((cut, count))
+}
+
+fn set_city_blackout(base: usize, on: bool) -> Result<String, String> {
+    if on {
+        let (cut, total) = cut_powergrid_zones(base)?;
+        LAST_BLACKOUT_RESCAN_MS.store(millis_since_start(), Relaxed);
+        CITY_BLACKOUT.store(true, Relaxed);
+        feed::set_city_blackout(true);
+        sync_ticking();
+        let total_cut = BLACKOUT_DISABLED_ZONES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, HashSet::len);
+        tracing::info!(newly_cut = cut, total_cut, total_zones = total, "title cheats: city blackout enabled");
+        Ok(format!("City blackout enabled ({total_cut}/{total} power-grid zones cut)."))
+    } else {
+        let count = peek(base + POWERGRID_ZONE_COUNT, 4).unwrap_or(0) as usize;
+        let zones = peek(base + POWERGRID_ZONES, 8).unwrap_or(0) as usize;
+        let n = count.min(524_288);
+        let mut guard = BLACKOUT_DISABLED_ZONES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored = 0usize;
+        if let Some(saved) = guard.as_mut() {
+            if zones != 0 {
+                for &i in saved.iter() {
+                    if i < n {
+                        let flag_addr = zones + i * 0x18 + 0x14;
+                        if let Some(raw) = peek(flag_addr, 1) {
+                            unsafe { std::ptr::write_volatile(flag_addr as *mut u8, (raw as u8) | 1) };
+                            restored += 1;
+                        }
+                    }
+                }
+            }
+            saved.clear();
+        }
+        CITY_BLACKOUT.store(false, Relaxed);
+        feed::set_city_blackout(false);
+        sync_ticking();
+        Ok(format!("City power restored ({restored} power-grid zones back online)."))
+    }
+}
+
+fn set_visual_mode(base: usize, hash: u32) -> Result<String, String> {
+    type ClearTc = unsafe extern "system" fn();
+    type SetTc = unsafe extern "system" fn(u32);
+    // Always clear first so strength resets cleanly to 1.0 and fade-out flags are cleared.
+    // SAFETY: verified `TIMECYCLE_CLEAR_MODIFIER` (`0x143c35f40`).
+    unsafe { game::<ClearTc>(base, TIMECYCLE_CLEAR_MODIFIER)() };
+    if hash == 0 {
+        VISUAL_MODE_ACTIVE.store(0, Relaxed);
+        feed::set_visual_mode_hash(0);
+        return Ok("Visual mode cleared (vanilla rendering restored).".to_owned());
+    }
+    // SAFETY: verified `TIMECYCLE_SET_MODIFIER` (`0x143c23680`).
+    unsafe { game::<SetTc>(base, TIMECYCLE_SET_MODIFIER)(hash) };
+    let idx = peek(base + TIMECYCLE_ACTIVE_MOD_IDX, 4).map(|v| v as u32 as i32).unwrap_or(-1);
+    if idx < 0 {
+        VISUAL_MODE_ACTIVE.store(0, Relaxed);
+        feed::set_visual_mode_hash(0);
+        return Err(format!("Timecycle modifier {hash:#010x} was not found in this build's archive."));
+    }
+    VISUAL_MODE_ACTIVE.store(hash, Relaxed);
+    feed::set_visual_mode_hash(hash);
+    Ok(format!("Visual mode applied (modifier #{idx}, hash {hash:#010x})."))
+}
 
 fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, String> {
     let count = peek(base + WEATHER_COUNT, 4).unwrap_or(0) as u32;
@@ -2034,6 +3283,341 @@ fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, 
         .map(|e| e.name.clone())
         .unwrap_or_else(|| format!("Weather #{index}"));
     Ok(format!("Weather set to {label}{}.", if lock { " (locked)" } else { "" }))
+}
+
+/// Default `0x40`-byte `FallenSnow` layer entry matching `FUN_144055b80`, used when
+/// `common:/data/effects/FallenSnow.xml` is absent from the build's archives so
+/// `FUN_140ff9850` and the `CFallenSnow` GPU parameter buffers have valid non-zero values.
+#[repr(C, align(16))]
+struct FallenSnowDefaultEntry([u32; 16]);
+
+static FALLEN_SNOW_DEFAULT_ENTRY: FallenSnowDefaultEntry = FallenSnowDefaultEntry([
+    1.0_f32.to_bits(),   // +0x00: [0] scale / strength
+    0.25_f32.to_bits(),  // +0x04: [1]
+    1.0_f32.to_bits(),   // +0x08: [2]
+    1.0_f32.to_bits(),   // +0x0c: [3]
+    1.25_f32.to_bits(),  // +0x10: [4]
+    2.0_f32.to_bits(),   // +0x14: [5]
+    0.5_f32.to_bits(),   // +0x18: [6]
+    180.8_f32.to_bits(), // +0x1c: [7] fade start distance
+    210.0_f32.to_bits(), // +0x20: [8] fade end distance
+    50.0_f32.to_bits(),  // +0x24: [9]
+    150.0_f32.to_bits(), // +0x28: [10]
+    0.0_f32.to_bits(),   // +0x2c: [11]
+    1,                   // +0x30: [12] enabled
+    0,                   // +0x34: [13] type
+    0,                   // +0x38: [14] layer
+    1.0_f32.to_bits(),   // +0x3c: [15] global coverage scale read by `FUN_140ff9850`
+]);
+
+/// Packs two `0x34`-byte layers into the `0x68`-byte GPU structured buffer layout built by
+/// `FUN_145782540` (`_DAT_149165040` / `_DAT_1491650b0` / `_DAT_149165120`).
+fn pack_fallen_snow_gpu_params(no_distance_fade: bool) -> [f32; 26] {
+    let (inv_span, fade_bias) = if no_distance_fade {
+        (1.0_f32, -9999.0_f32)
+    } else {
+        let inv = 1.0_f32 / (210.0_f32 - 180.8_f32);
+        (inv, -180.8_f32 * inv)
+    };
+    let layer = [
+        1.0,       // +0x00: [0]
+        inv_span,  // +0x04: 1 / (end - start)
+        fade_bias, // +0x08: -start / (end - start)
+        50.0,      // +0x0c: [9]
+        150.0,     // +0x10: [10]
+        1.0,       // +0x14: [12] enabled
+        0.25,      // +0x18: [1]
+        1.0,       // +0x1c: [2]
+        1.0,       // +0x20: [3]
+        1.25,      // +0x24: [4]
+        2.0,       // +0x28: [5]
+        0.5,       // +0x2c: [6]
+        0.0,       // +0x30: [11]
+    ];
+    let mut out = [0.0_f32; 26];
+    out[..13].copy_from_slice(&layer);
+    out[13..].copy_from_slice(&layer);
+    out
+}
+
+/// Ensures `CFallenSnow`'s placed GPU buffers (`+0x2a0`, `+0x2a8`, `+0x2b0`) and global
+/// parameter pointers (`DAT_149165190` / `DAT_1491651b0`) hold valid non-zero defaults when
+/// `common:/data/effects/FallenSnow.xml` is missing from the archives.
+fn ensure_fallen_snow_defaults(base: usize, fallen_snow: usize) {
+    let default_entry_ptr = (&FALLEN_SNOW_DEFAULT_ENTRY as *const FallenSnowDefaultEntry) as usize;
+    for rva in [FALLEN_SNOW_PARAMS_PRIMARY, FALLEN_SNOW_PARAMS_GLOBAL] {
+        if peek(base + rva, 8) == Some(0) {
+            unsafe { std::ptr::write_volatile((base + rva) as *mut usize, default_entry_ptr) };
+        }
+    }
+    let primary_params = pack_fallen_snow_gpu_params(false);
+    let no_fade_params = pack_fallen_snow_gpu_params(true);
+    for (field_off, params) in [
+        (0x2a0usize, &primary_params),
+        (0x2a8usize, &no_fade_params),
+        (0x2b0usize, &no_fade_params),
+    ] {
+        let buf_obj = peek(fallen_snow + field_off, 8).unwrap_or(0) as usize;
+        if buf_obj == 0 {
+            continue;
+        }
+        // `GFX_CreateBufferPlacedMemory` stores the CPU-writable placed buffer pointer at `+0x18`.
+        let backing = peek(buf_obj + 0x18, 8).unwrap_or(0) as usize;
+        if backing == 0 || peek(backing, 4) != Some(0) {
+            continue;
+        }
+        if peek(backing + 0x64, 4).is_some() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(params.as_ptr(), backing as *mut f32, params.len());
+            }
+        }
+    }
+}
+
+/// Saved vanilla GPU emitter entry (`0x110` bytes in `*(DAT_149e6f0e8 + 0x18)`) for
+/// `hail_drop` (`0x62f8_544c`) before snow-flake shading overrides are applied, so turning
+/// snow off restores vanilla hail rendering cleanly.
+static HAIL_EMITTER_BACKUP: Mutex<Option<(usize, [u8; 0x110])>> = Mutex::new(None);
+/// Whether we enabled the wind-speed override for snow/blizzard (so `Off`/`Ground` only
+/// clears our own wind override).
+static SNOW_WIND_OVERRIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// One-time diagnostic dump of the weather particle emitter table on first snow activation.
+static WEATHER_EMITTERS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Patches (or restores) the `hail_drop` (`0x62f8_544c`) entry inside the placed GPU
+/// weather-particle structured buffer (`*(DAT_149e6f0e8 + 0x18)`, stride `0x110`) so falling
+/// precipitation renders as bright white snowflakes under ambient sky light instead of dark
+/// pellets.
+///
+/// In `PS_Weather_Particle`:
+/// - `+0x78` (`[f32; 4]`): `scattering` (`scatter = rgb * lerp(1.0, albedo.rgb, w)`)
+/// - `+0x88` (`[f32; 4]`): `scattering_scale`
+/// - `+0x98` (`[f32; 4]`): `absorption` (`extinction = absorption.rgb * (1 - w * albedo.rgb) + scatter`)
+/// - `+0xa8` (`[f32; 4]`): `absorption_scale`
+/// - `+0xd0` (`f32`): `opaque_alpha_threshold` (`1.0` cleanly disables `opaque_frac * albedo.rgb`
+///   diffuse occlusion so missing/dark albedo textures never turn flakes black, while preserving
+///   the particle's alpha silhouette via volumetric `vol_density`)
+///
+/// With `scattering = [35, 35, 35, 0]` and `absorption = [-25, -25, -25, 0]`, `extinction = +10`
+/// (strictly positive, `exp(-10*d) in (0, 1)`) and `scatter / extinction = 3.5`, which maps
+/// isotropic ambient sky radiance `L_ambient / (4*pi)` to `0.278 * L_ambient` — matching the
+/// white ground snow (`0.85 * L_ambient / pi = 0.270 * L_ambient`) instead of appearing black.
+fn patch_hail_emitter_for_snow(base: usize, enable: bool) {
+    const HAIL_DROP_HASH: u32 = 0x62f8_544c;
+    const RAIN_DROP_HASH: u32 = 0xe947_723d;
+    const CPU_STRIDE: usize = 0x240;
+    const GPU_STRIDE: usize = 0x110;
+
+    let count = peek(base + WEATHER_PTFX_EMITTER_COUNT, 4).unwrap_or(0) as usize;
+    let emitters = peek(base + WEATHER_PTFX_EMITTERS, 8).unwrap_or(0) as usize;
+    let gpu_buf_obj = peek(base + WEATHER_PTFX_GPU_EMITTER_BUF, 8).unwrap_or(0) as usize;
+    if count == 0 || count > 256 || emitters == 0 || gpu_buf_obj == 0 {
+        return;
+    }
+    let backing = peek(gpu_buf_obj + 0x18, 8).unwrap_or(0) as usize;
+    if backing == 0 {
+        return;
+    }
+
+    let mut hail_idx: Option<usize> = None;
+    let log_emitters = !WEATHER_EMITTERS_LOGGED.swap(true, Relaxed);
+    for i in 0..count {
+        let Some(hash) = peek(emitters + i * CPU_STRIDE, 4).map(|v| v as u32) else {
+            break;
+        };
+        if hash == HAIL_DROP_HASH {
+            hail_idx = Some(i);
+        }
+        if log_emitters && (hash == HAIL_DROP_HASH || hash == RAIN_DROP_HASH || count <= 16) {
+            let em = emitters + i * CPU_STRIDE;
+            let gpu = backing + i * GPU_STRIDE;
+            let read_f32 = |addr: usize| peek(addr, 4).map(|v| f32::from_bits(v as u32)).unwrap_or(0.0);
+            tracing::info!(
+                idx = i,
+                hash = format_args!("{hash:#010x}"),
+                tex_albedo = format_args!("{:#018x}", peek(em + 0x08, 8).unwrap_or(0)),
+                tex_normal = format_args!("{:#018x}", peek(em + 0x10, 8).unwrap_or(0)),
+                tex_opacity = format_args!("{:#018x}", peek(em + 0x18, 8).unwrap_or(0)),
+                tex_emissive = format_args!("{:#018x}", peek(em + 0x20, 8).unwrap_or(0)),
+                scatter = ?[read_f32(gpu + 0x78), read_f32(gpu + 0x7c), read_f32(gpu + 0x80), read_f32(gpu + 0x84)],
+                absorb = ?[read_f32(gpu + 0x98), read_f32(gpu + 0x9c), read_f32(gpu + 0xa0), read_f32(gpu + 0xa4)],
+                vol_alpha_scale = read_f32(gpu + 0xcc),
+                opaque_thresh = read_f32(gpu + 0xd0),
+                "title cheats: weather particle emitter"
+            );
+        }
+    }
+
+    let Some(idx) = hail_idx else {
+        return;
+    };
+    let entry_addr = backing + idx * GPU_STRIDE;
+    if peek(entry_addr, 4).is_none() || peek(entry_addr + GPU_STRIDE - 4, 4).is_none() {
+        return;
+    }
+
+    let mut guard = HAIL_EMITTER_BACKUP.lock().unwrap_or_else(|e| e.into_inner());
+    if enable {
+        if guard.is_none() {
+            if let Some(orig) = read(entry_addr, GPU_STRIDE) {
+                if let Ok(arr) = <[u8; GPU_STRIDE]>::try_from(orig) {
+                    *guard = Some((idx, arr));
+                }
+            }
+        }
+        let scatter: [f32; 4] = [35.0, 35.0, 35.0, 0.0];
+        let ones: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+        let absorb: [f32; 4] = [-25.0, -25.0, -25.0, 0.0];
+        unsafe {
+            std::ptr::copy_nonoverlapping(scatter.as_ptr(), (entry_addr + 0x78) as *mut f32, 4);
+            std::ptr::copy_nonoverlapping(ones.as_ptr(), (entry_addr + 0x88) as *mut f32, 4);
+            std::ptr::copy_nonoverlapping(absorb.as_ptr(), (entry_addr + 0x98) as *mut f32, 4);
+            std::ptr::copy_nonoverlapping(ones.as_ptr(), (entry_addr + 0xa8) as *mut f32, 4);
+            std::ptr::write_volatile((entry_addr + 0xd0) as *mut f32, 1.0);
+        }
+    } else if let Some((saved_idx, orig)) = guard.take() {
+        if saved_idx == idx {
+            unsafe {
+                std::ptr::copy_nonoverlapping(orig.as_ptr(), entry_addr as *mut u8, GPU_STRIDE);
+            }
+        }
+    }
+}
+
+/// Switches ground fallen-snow coverage (`CFallenSnow` at `FALLEN_SNOW_PTR`),
+/// weather snow level (`WEATHER_SNOW_OVERRIDE`), freezing temperature
+/// (`WEATHER_TEMP_OVERRIDE`, triggering ped cold breath & exhaust steam below 3°C),
+/// frozen/dry road wetness (`WEATHER_WETNESS_OVERRIDE`), blizzard wind speed
+/// (`WIND_SPEED_OVERRIDE_*`, triggering blowing snow off trees >= 5 m/s), and GPU
+/// precipitation flakes (`WEATHER_PTFX_*`, with white snowflake shading) together:
+/// - `0`: Off (restores normal weather behavior)
+/// - `1`: Ground snow (global fallen-snow coverage + freezing temp + dry roads)
+/// - `2`: Snowfall (ground snow + white falling flakes + gentle breeze & blowing tree snow)
+/// - `3`: Blizzard (deep ground snow + heavy white snowfall + strong blizzard wind & tree snow)
+fn set_snow_mode(base: usize, mode: u8) -> Result<String, String> {
+    let mode = mode.min(3);
+    let fallen_snow = peek(base + FALLEN_SNOW_PTR, 8).unwrap_or(0) as usize;
+    if fallen_snow == 0 {
+        return Err("FallenSnow system is not initialized yet.".to_owned());
+    }
+    if peek(fallen_snow + 0x220, 4).is_none()
+        || peek(fallen_snow + 0x228, 1).is_none()
+        || peek(fallen_snow + 0x840, 8).is_none()
+        || peek(base + FALLEN_SNOW_GLOBAL_TEX, 8).is_none()
+        || peek(base + FALLBACK_WHITE_TEX, 8).is_none()
+        || peek(base + WEATHER_SNOW_OVERRIDE, 4).is_none()
+        || peek(base + WEATHER_TEMP_OVERRIDE, 4).is_none()
+        || peek(base + WEATHER_WETNESS_OVERRIDE, 4).is_none()
+        || peek(base + WIND_SPEED_OVERRIDE_VAL, 4).is_none()
+        || peek(base + WIND_SPEED_OVERRIDE_ENABLED, 1).is_none()
+        || peek(base + WEATHER_PTFX_DENSITY_OVERRIDE, 4).is_none()
+        || peek(base + WEATHER_PTFX_HEAVINESS_OVERRIDE, 4).is_none()
+        || peek(base + WEATHER_PTFX_HAIL_OVERRIDE, 4).is_none()
+        || peek(base + WEATHER_PTFX_EMITTER_OVERRIDE, 4).is_none()
+    {
+        return Err("Snow weather globals are not readable.".to_owned());
+    }
+
+    let (coverage_type, snow_override, temp_c, wetness, wind_mps, ptfx): (
+        u32,
+        f32,
+        f32,
+        f32,
+        Option<f32>,
+        Option<(f32, f32, f32)>,
+    ) = match mode {
+        0 => (0, -1.0, -101.0, -1.0, None, None),
+        1 => (2, 0.5, -2.0, 0.0, None, None),
+        2 => (2, 1.0, -5.0, 0.0, Some(8.0), Some((0.75, 0.60, 1.0))),
+        _ => (3, 1.0, -12.0, 0.0, Some(18.0), Some((1.0, 1.0, 1.0))),
+    };
+
+    type OnCoverageChanged = unsafe extern "system" fn(usize);
+    let cur_cov = peek(fallen_snow + 0x220, 4).unwrap_or(0) as u32;
+    let white_tex = peek(base + FALLBACK_WHITE_TEX, 8).unwrap_or(0) as usize;
+    if cur_cov != coverage_type {
+        // When switching between two global coverage presets (2 <-> 3), pass through
+        // 0 first so `FUN_143a07550` cleanly releases the previous global texture ref
+        // and clears the cached texture pointer before streaming the new preset.
+        if cur_cov >= 2 && coverage_type != 0 {
+            unsafe {
+                std::ptr::write_volatile((fallen_snow + 0x220) as *mut u32, 0);
+                game::<OnCoverageChanged>(base, FALLEN_SNOW_ON_TYPE_CHANGED)(fallen_snow);
+            }
+        }
+        unsafe {
+            if coverage_type > 0 {
+                std::ptr::write_volatile((fallen_snow + 0x228) as *mut u8, 1);
+            }
+            std::ptr::write_volatile((fallen_snow + 0x220) as *mut u32, coverage_type);
+            game::<OnCoverageChanged>(base, FALLEN_SNOW_ON_TYPE_CHANGED)(fallen_snow);
+        }
+    }
+
+    if coverage_type > 0 {
+        // Populate default snow layer parameters if `FallenSnow.xml` is absent.
+        ensure_fallen_snow_defaults(base, fallen_snow);
+        // `FUN_143a07f30` gates the entire `fallen_snow.fx` pass on `*(g_FallenSnow + 0x840) != 0`
+        // (and never dereferences it when already non-null; `FUN_1457810a0` already bound valid
+        // fallback textures at boot). Set a sentinel when the RPF lacks the legacy txd asset.
+        if peek(fallen_snow + 0x840, 8) == Some(0) {
+            unsafe { std::ptr::write_volatile((fallen_snow + 0x840) as *mut usize, 1) };
+        }
+        // `FUN_143a07860` binds `DAT_149165038` as the global snow coverage mask, falling back to
+        // black (0% coverage) when null. Bind the engine's 1x1 white texture when the legacy map
+        // asset isn't present so ground snow covers the scene.
+        if peek(base + FALLEN_SNOW_GLOBAL_TEX, 8) == Some(0) && white_tex != 0 {
+            unsafe { std::ptr::write_volatile((base + FALLEN_SNOW_GLOBAL_TEX) as *mut usize, white_tex) };
+        }
+    } else {
+        // Clean up our fallback sentinels when disabling snow.
+        if peek(fallen_snow + 0x840, 8) == Some(1) {
+            unsafe { std::ptr::write_volatile((fallen_snow + 0x840) as *mut usize, 0) };
+        }
+        if white_tex != 0 && peek(base + FALLEN_SNOW_GLOBAL_TEX, 8) == Some(white_tex as u64) {
+            unsafe { std::ptr::write_volatile((base + FALLEN_SNOW_GLOBAL_TEX) as *mut usize, 0) };
+        }
+    }
+
+    patch_hail_emitter_for_snow(base, ptfx.is_some());
+
+    let (density, heaviness, hail) = ptfx.unwrap_or((-1.0, -1.0, -1.0));
+    unsafe {
+        std::ptr::write_volatile((base + WEATHER_SNOW_OVERRIDE) as *mut f32, snow_override);
+        std::ptr::write_volatile((base + WEATHER_TEMP_OVERRIDE) as *mut f32, temp_c);
+        std::ptr::write_volatile((base + WEATHER_WETNESS_OVERRIDE) as *mut f32, wetness);
+        if let Some(speed) = wind_mps {
+            std::ptr::write_volatile((base + WIND_SPEED_OVERRIDE_VAL) as *mut f32, speed);
+            std::ptr::write_volatile((base + WIND_SPEED_OVERRIDE_ENABLED) as *mut u8, 1);
+            SNOW_WIND_OVERRIDE_ACTIVE.store(true, Relaxed);
+        } else if SNOW_WIND_OVERRIDE_ACTIVE.swap(false, Relaxed) {
+            std::ptr::write_volatile((base + WIND_SPEED_OVERRIDE_ENABLED) as *mut u8, 0);
+        }
+        std::ptr::write_volatile((base + WEATHER_PTFX_DENSITY_OVERRIDE) as *mut f32, density);
+        std::ptr::write_volatile((base + WEATHER_PTFX_HEAVINESS_OVERRIDE) as *mut f32, heaviness);
+        std::ptr::write_volatile((base + WEATHER_PTFX_HAIL_OVERRIDE) as *mut f32, hail);
+        std::ptr::write_volatile((base + WEATHER_PTFX_EMITTER_OVERRIDE) as *mut i32, -1);
+    }
+
+    tracing::info!(
+        mode,
+        coverage_type,
+        temp_c,
+        wetness,
+        wind_mps = wind_mps.unwrap_or(-1.0),
+        txd_840 = peek(fallen_snow + 0x840, 8).unwrap_or(0),
+        global_tex = peek(base + FALLEN_SNOW_GLOBAL_TEX, 8).unwrap_or(0),
+        params_global = peek(base + FALLEN_SNOW_PARAMS_GLOBAL, 8).unwrap_or(0),
+        "title cheats: snow mode updated"
+    );
+
+    feed::set_snow_mode(mode);
+    Ok(match mode {
+        0 => "Snow weather disabled (restored normal weather).".to_owned(),
+        1 => "Ground snow enabled (fallen snow + freezing air/breath).".to_owned(),
+        2 => "Snowfall enabled (ground snow + white flakes + cold breath & tree snow).".to_owned(),
+        _ => "Blizzard enabled (deep snow + heavy white snowfall + blizzard wind & cold breath).".to_owned(),
+    })
 }
 
 fn set_clock_time(base: usize, hour: u8, minute: u8, advance_day: bool) -> Result<String, String> {
@@ -2096,10 +3680,23 @@ fn set_time_scale(base: usize, scale_bits: u32) -> Result<String, String> {
 static ORIG_PED_JUMP_GRAVITY: OnceLock<(f32, f32)> = OnceLock::new();
 /// Saved original player ped jump target heights (`*(jump_cfg + 0x00 / +0x04)`).
 static ORIG_PED_JUMP_HEIGHTS: OnceLock<(f32, f32)> = OnceLock::new();
+/// Saved original player ped jump distances (`*(jump_cfg + 0x08 / +0x0c)`).
+static ORIG_PED_JUMP_DISTS: OnceLock<(f32, f32)> = OnceLock::new();
+/// Saved original player ped jump gravity scale (`*(jump_cfg + 0x10)`).
+static ORIG_PED_JUMP_GSCALE: OnceLock<f32> = OnceLock::new();
 /// Whether a non-default world gravity preset is active (keeps ped jump height scaling synced).
 static CUSTOM_GRAVITY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Active world Z-gravity (`f32::to_bits`, default `-9.8`).
 static CUSTOM_GRAVITY_GZ: AtomicU32 = AtomicU32::new(0xc11c_cccd); // -9.8f32
+
+fn super_jump_mult(level: u8) -> f32 {
+    match level {
+        0 => 1.0,
+        1 => 3.0,
+        2 => 7.5,
+        _ => 16.0,
+    }
+}
 
 /// Computes the target-height multiplier for `FUN_142fe3310` (`v_z = sqrt(2 * mag * h)`)
 /// so low / Moon / Zero-G gravity preserves full normal jump launch speed instead of
@@ -2119,8 +3716,10 @@ fn gravity_jump_height_scale(gz: f32) -> f32 {
     }
 }
 
-/// Scales the player ped's jump target heights (`FUN_141fede30(ped_id) + 0x00 / +0x04`)
-/// to compensate for `FUN_142fe3310` scaling jump launch velocity by `sqrt(DAT_146dd5d7c)`.
+/// Scales the player ped's jump target heights, distances & gravity scale
+/// (`FUN_141fede30(ped_id) + 0x00..+0x10`) for both custom gravity compensation
+/// and Super Jump presets. Handles the engine's `-1.0f` default height sentinel
+/// (which `PED_ApplyJumpLaunchVelocity` blends to `1.0m`).
 fn apply_ped_jump_height_scale(base: usize, ped: usize, gz: f32) -> Option<(f32, f32)> {
     if ped == 0 {
         return None;
@@ -2133,18 +3732,25 @@ fn apply_ped_jump_height_scale(base: usize, ped: usize, gz: f32) -> Option<(f32,
     }
     let cur_h0 = peek(cfg, 4).map(|v| f32::from_bits(v as u32))?;
     let cur_h1 = peek(cfg + 4, 4).map(|v| f32::from_bits(v as u32))?;
-    let &(orig_h0, orig_h1) = match ORIG_PED_JUMP_HEIGHTS.get() {
-        Some(v) => v,
-        None => {
-            if !cur_h0.is_finite() || !cur_h1.is_finite() || !(0.05..=5.0).contains(&cur_h0) || !(0.05..=5.0).contains(&cur_h1) {
-                return None;
-            }
-            ORIG_PED_JUMP_HEIGHTS.get_or_init(|| (cur_h0, cur_h1))
-        }
+    if !cur_h0.is_finite() || !cur_h1.is_finite() {
+        return None;
+    }
+    let &(orig_h0, orig_h1) = ORIG_PED_JUMP_HEIGHTS.get_or_init(|| (cur_h0, cur_h1));
+
+    let sj_level = SUPER_JUMP_LEVEL.load(Relaxed);
+    let sj_mult = super_jump_mult(sj_level);
+    let grav_scale = gravity_jump_height_scale(gz);
+    let restore_exact = sj_level == 0 && (grav_scale - 1.0).abs() < 1e-3;
+
+    let (next_h0, next_h1) = if restore_exact {
+        (orig_h0, orig_h1)
+    } else {
+        // `PED_ApplyJumpLaunchVelocity` treats `h < 0.0` (default `-1.0`) as `1.0m`.
+        let base_h0 = if orig_h0 > 0.05 { orig_h0 } else { 1.0 };
+        let base_h1 = if orig_h1 > 0.05 { orig_h1 } else { 1.25 };
+        let scale = grav_scale * sj_mult;
+        (base_h0 * scale, base_h1 * scale)
     };
-    let scale = gravity_jump_height_scale(gz);
-    let next_h0 = orig_h0 * scale;
-    let next_h1 = orig_h1 * scale;
     if (cur_h0 - next_h0).abs() > 1e-3 || (cur_h1 - next_h1).abs() > 1e-3 {
         // SAFETY: `cfg` is the live ped jump config at `ECS_GetComponentSlot33 + 0xcc0` verified in `FUN_142fe3310`.
         unsafe {
@@ -2152,7 +3758,175 @@ fn apply_ped_jump_height_scale(base: usize, ped: usize, gz: f32) -> Option<(f32,
             std::ptr::write_volatile((cfg + 4) as *mut f32, next_h1);
         }
     }
+    if let (Some(cur_d0), Some(cur_d1)) = (
+        peek(cfg + 8, 4).map(|v| f32::from_bits(v as u32)),
+        peek(cfg + 12, 4).map(|v| f32::from_bits(v as u32)),
+    ) && cur_d0.is_finite()
+        && cur_d1.is_finite()
+    {
+        let &(orig_d0, orig_d1) = ORIG_PED_JUMP_DISTS.get_or_init(|| (cur_d0, cur_d1));
+        let (next_d0, next_d1) = if restore_exact {
+            (orig_d0, orig_d1)
+        } else if orig_d0 > 0.05 && orig_d1 > 0.05 {
+            let d_scale = sj_mult.sqrt();
+            (orig_d0 * d_scale, orig_d1 * d_scale)
+        } else {
+            (orig_d0, orig_d1)
+        };
+        if (cur_d0 - next_d0).abs() > 1e-3 || (cur_d1 - next_d1).abs() > 1e-3 {
+            unsafe {
+                std::ptr::write_volatile((cfg + 8) as *mut f32, next_d0);
+                std::ptr::write_volatile((cfg + 12) as *mut f32, next_d1);
+            }
+        }
+    }
+    if let Some(cur_gs) = peek(cfg + 0x10, 4).map(|v| f32::from_bits(v as u32))
+        && cur_gs.is_finite()
+    {
+        let &orig_gs = ORIG_PED_JUMP_GSCALE.get_or_init(|| cur_gs);
+        let next_gs = if restore_exact {
+            orig_gs
+        } else if orig_gs > 0.05 {
+            orig_gs
+        } else {
+            // `PED_ApplyJumpLaunchVelocity` requires `fVar9 = -g_fWorldGravity * *(cfg + 0x10) < 0.0`.
+            1.0
+        };
+        if (cur_gs - next_gs).abs() > 1e-3 {
+            unsafe { std::ptr::write_volatile((cfg + 0x10) as *mut f32, next_gs) };
+        }
+    }
     Some((next_h0, next_h1))
+}
+
+/// Two-layer Super Jump enforcement running at ~60 Hz while `SUPER_JUMP_LEVEL > 0`:
+/// 1. Native `CTaskJump` (`0x1b5`) override: enables physics-jump flag (`+0x820 |= 0x10`),
+///    clears animation velocity overwrite bit (`+0x862 &= !2` in `FUN_142fdb080`), and triggers
+///    `PED_ApplyJumpLaunchVelocity` (`0x142fe3310`) directly if not yet launched (`+0x861 & 0x40`).
+/// 2. Direct 60 Hz on-foot takeoff velocity boost: detects upward jump takeoff (`prev_vz < 1.2`
+///    -> `cur_vz >= 1.8`, 550 ms cooldown) and applies scaled upward + forward velocity directly to
+///    both `PHYS_SetEntityLinearVelocity` (`dyn52`) and `*(vec4*)(comp32 + 0x620)`.
+fn boost_active_jump_task(base: usize, ped: usize) {
+    let level = SUPER_JUMP_LEVEL.load(Relaxed);
+    if level == 0 {
+        return;
+    }
+    let Some(id_raw) = peek(ped + ENTITY_ID, 4) else {
+        return;
+    };
+    let id = id_raw as u32;
+
+    // Layer 1: Native `CTaskJump` (task type `0x1b5`) override when active.
+    let mut found_jump_task = false;
+    let comp46 = unsafe { game::<EntityToComponent>(base, ECS_SLOT46)(id) };
+    if comp46 != 0 {
+        type TaskTreeFind = unsafe extern "system" fn(usize, u64) -> usize;
+        type ApplyJumpVel = unsafe extern "system" fn(usize, usize, u8);
+        let find = unsafe { game::<TaskTreeFind>(base, TASK_TREE_FIND) };
+        for tree_off in [0x660usize, 0x650usize] {
+            let tree = peek(comp46 + tree_off, 8).unwrap_or(0) as usize;
+            if tree == 0 {
+                continue;
+            }
+            let jump_task = unsafe { find(tree, 0x1b5) };
+            if jump_task != 0 {
+                found_jump_task = true;
+                if let Some(flags) = peek(jump_task + 0x820, 4)
+                    && (flags & 0x10) == 0
+                {
+                    unsafe { std::ptr::write_volatile((jump_task + 0x820) as *mut u32, (flags as u32) | 0x10) };
+                }
+                if let Some(anim_flags) = peek(jump_task + 0x862, 1)
+                    && (anim_flags & 2) != 0
+                {
+                    // Stop `FUN_142fdb080` from overwriting jump velocity with animation root motion.
+                    unsafe { std::ptr::write_volatile((jump_task + 0x862) as *mut u8, (anim_flags as u8) & !2) };
+                }
+                if let Some(launch_flags) = peek(jump_task + 0x861, 1)
+                    && (launch_flags & 0x40) == 0
+                {
+                    // SAFETY: verified `PED_APPLY_JUMP_LAUNCH_VELOCITY` (`0x142fe3310`).
+                    unsafe {
+                        game::<ApplyJumpVel>(base, PED_APPLY_JUMP_LAUNCH_VELOCITY)(jump_task, ped, 1);
+                        std::ptr::write_volatile((jump_task + 0x861) as *mut u8, (launch_flags as u8) | 0x40);
+                    }
+                    tracing::info!(level, tree_off, "title cheats: native CTaskJump super-jump launch fired");
+                }
+            }
+        }
+    }
+
+    // Layer 2: 60 Hz on-foot takeoff velocity boost (guarantees super jump even when
+    // the jump animation/task runs outside the active priority slot or finishes state 0 between ticks).
+    if peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) != 0 {
+        PREV_PED_VZ_BITS.store(0.0f32.to_bits(), Relaxed);
+        return;
+    }
+    let dyn52 = unsafe { game::<EntityToComponent>(base, ECS_DYN_KIND52)(id) };
+    if dyn52 == 0 {
+        return;
+    }
+    #[repr(C, align(16))]
+    struct Vec4([f32; 4]);
+    let mut vel = Vec4([0.0; 4]);
+    type GetVel = unsafe extern "system" fn(usize, *mut Vec4);
+    unsafe { game::<GetVel>(base, ENTITY_GET_VELOCITY)(dyn52, &mut vel) };
+    let cur_vz = vel.0[2];
+    if !cur_vz.is_finite() {
+        return;
+    }
+    let prev_vz = f32::from_bits(PREV_PED_VZ_BITS.swap(cur_vz.to_bits(), Relaxed));
+    let now_ms = millis_since_start();
+    let target_vz = match level {
+        1 => 10.5_f32,
+        2 => 16.0_f32,
+        _ => 23.5_f32,
+    };
+    if prev_vz < 1.2
+        && cur_vz >= 1.8
+        && cur_vz < target_vz * 0.85
+        && now_ms.saturating_sub(LAST_SJ_BOOST_MS.load(Relaxed)) >= 550
+    {
+        LAST_SJ_BOOST_MS.store(now_ms, Relaxed);
+        vel.0[2] = target_vz;
+        let horiz = (vel.0[0] * vel.0[0] + vel.0[1] * vel.0[1]).sqrt();
+        if horiz > 0.5 && horiz < 14.0 {
+            let scale = (1.25_f32).min(14.0 / horiz);
+            vel.0[0] *= scale;
+            vel.0[1] *= scale;
+        }
+        type SetLinVel = unsafe extern "system" fn(usize, *const Vec4);
+        // SAFETY: verified `PHYS_SET_LINEAR_VELOCITY` (`0x1401e3b80`).
+        unsafe { game::<SetLinVel>(base, PHYS_SET_LINEAR_VELOCITY)(dyn52, &vel) };
+        let comp32 = unsafe { game::<EntityToComponent>(base, ECS_GET_COMPONENT_SLOT32)(id) };
+        if comp32 != 0 && peek(comp32 + 0x620, 16).is_some() {
+            // SAFETY: `comp32 + 0x620` is the ped launch velocity Vec4 written by `PED_ApplyJumpLaunchVelocity`.
+            unsafe { std::ptr::write_volatile((comp32 + 0x620) as *mut [f32; 4], vel.0) };
+        }
+        PREV_PED_VZ_BITS.store(target_vz.to_bits(), Relaxed);
+        tracing::info!(level, prev_vz, cur_vz, target_vz, found_jump_task, "title cheats: super jump velocity boost fired");
+    }
+}
+
+fn set_super_jump(base: usize, ped: usize, level: u8) -> Result<String, String> {
+    let level = level.min(3);
+    SUPER_JUMP_LEVEL.store(level, Relaxed);
+    feed::set_super_jump(level);
+    sync_ticking();
+    let gz = f32::from_bits(CUSTOM_GRAVITY_GZ.load(Relaxed));
+    let applied = apply_ped_jump_height_scale(base, ped, gz);
+    Ok(match (level, applied) {
+        (0, _) => "Super jump disabled (normal jump height restored).".to_owned(),
+        (l, Some((h0, h1))) => {
+            let tag = match l {
+                1 => "2×",
+                2 => "4×",
+                _ => "8×",
+            };
+            format!("Super jump {tag} enabled (stand {h0:.1}m, run {h1:.1}m).")
+        }
+        (l, None) => format!("Super jump level {l} enabled."),
+    })
 }
 
 fn set_gravity(base: usize, ped: usize, gz_bits: u32) -> Result<String, String> {
@@ -2407,51 +4181,18 @@ fn set_entity_frozen(target: usize, frozen: bool) {
     }
 }
 
-fn set_entity_world_pos(target: usize, wx: f32, wy: f32, target_z: f32) -> Result<(), String> {
-    let vtable = peek(target, 8).filter(|&v| v != 0).ok_or("Target entity vtable unreadable.")? as usize;
-    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
-
-    let mut fwd_x = peek(target + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
-    let mut fwd_y = peek(target + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
-    let len = (fwd_x * fwd_x + fwd_y * fwd_y).sqrt();
-    if len > 1e-4 {
-        fwd_x /= len;
-        fwd_y /= len;
-    } else {
-        fwd_x = 0.0;
-        fwd_y = 1.0;
-    }
-
-    // Pack world (wx, wy, target_z) into RAGE 32 m sector-relative col3
-    // (matches `CHEAT_PlaceSpawnedVehicleCallback`).
-    let sec_x = (wx / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    let sec_y = (wy / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    let loc_x = wx - f32::from(sec_x) * 32.0;
-    let loc_y = wy - f32::from(sec_y) * 32.0;
-    let w_bits = u32::from(sec_x as u16) | (u32::from(sec_y as u16) << 16);
-
+/// Teleports a ped or vehicle cleanly via the engine's native world-position
+/// setters (`ENTITY_SetWorldPosition` / `VEH_SetVehicleWorldPosition`), which
+/// pack 32 m sector coordinates, update physics & attachments, and reset
+/// vehicle suspension/wheels cleanly.
+fn warp_entity_clean(base: usize, target: usize, in_vehicle: bool, wx: f32, wy: f32, wz: f32) {
     #[repr(C, align(16))]
-    struct Mat4([u8; 64]);
-    let mut m = Mat4([0u8; 64]);
-    let put_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    // Col 0: Right
-    put_f32(&mut m.0, 0x00, fwd_y);
-    put_f32(&mut m.0, 0x04, -fwd_x);
-    // Col 1: Forward
-    put_f32(&mut m.0, 0x10, fwd_x);
-    put_f32(&mut m.0, 0x14, fwd_y);
-    // Col 2: Up
-    put_f32(&mut m.0, 0x28, 1.0);
-    // Col 3: Sector-packed world position
-    put_f32(&mut m.0, 0x30, loc_x);
-    put_f32(&mut m.0, 0x34, loc_y);
-    put_f32(&mut m.0, 0x38, target_z);
-    m.0[0x3c..0x40].copy_from_slice(&w_bits.to_le_bytes());
-
-    type SetMatrix = unsafe extern "system" fn(usize, *const Mat4, u8, u8, u8);
-    // SAFETY: same virtual call (`vtable[+0x170]`) as `flip_vehicle` / `CHEAT_PlaceSpawnedVehicleCallback`.
-    unsafe { std::mem::transmute::<usize, SetMatrix>(set_matrix_fn)(target, &m, 1, 1, 0) };
-    Ok(())
+    struct Vec4([f32; 4]);
+    let pos = Vec4([wx, wy, wz, 0.0]);
+    type SetWorldPos = unsafe extern "system" fn(usize, *const Vec4, u8, u8, u8);
+    let func = if in_vehicle { VEH_SET_WORLD_POS } else { ENTITY_SET_WORLD_POS };
+    // SAFETY: verified `ENTITY_SET_WORLD_POS` (`0x1452ae150`) & `VEH_SET_WORLD_POS` (`0x141a57430`).
+    unsafe { game::<SetWorldPos>(base, func)(target, &pos, 1, 1, 1) };
 }
 
 /// Safe Z clearance above the detected ground surface.
@@ -2492,7 +4233,7 @@ fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
         TELEPORT_PENDING.store(false, Relaxed);
         sync_ticking();
         let target_z = gz + teleport_clearance(in_vehicle);
-        set_entity_world_pos(target, wx, wy, target_z)?;
+        warp_entity_clean(base, target, in_vehicle, wx, wy, target_z);
         set_entity_frozen(target, false);
         return Ok(format!(
             "Teleported {} to waypoint ({wx:.0}, {wy:.0}, z={target_z:.1}).",
@@ -2504,7 +4245,7 @@ fn teleport_to_waypoint(base: usize, ped: usize) -> Result<String, String> {
     // the world streams around (wx, wy) without dropping the player to their
     // death, then let `tick_pending_teleport` snap cleanly onto the ground.
     const INITIAL_HOVER_Z: f32 = 60.0;
-    set_entity_world_pos(target, wx, wy, INITIAL_HOVER_Z)?;
+    warp_entity_clean(base, target, in_vehicle, wx, wy, INITIAL_HOVER_Z);
     set_entity_frozen(target, true);
     let now_ms = millis_since_start();
     if let Ok(mut pending) = PENDING_TELEPORT.lock() {
@@ -2554,7 +4295,7 @@ fn tick_pending_teleport(base: usize, ped: usize, now_ms: u64) {
     let gz = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(state.wx, state.wy) };
     if valid_ground_z(gz, elapsed >= ALLOW_ZERO_AFTER_MS) {
         let target_z = gz + teleport_clearance(in_vehicle);
-        let _ = set_entity_world_pos(target, state.wx, state.wy, target_z);
+        warp_entity_clean(base, target, in_vehicle, state.wx, state.wy, target_z);
         set_entity_frozen(target, false);
         TELEPORT_PENDING.store(false, Relaxed);
         sync_ticking();
@@ -2575,7 +4316,7 @@ fn tick_pending_teleport(base: usize, ped: usize, now_ms: u64) {
         // Fallback for deep water / areas with no ground collision: release
         // safely near sea level instead of dropping from 80 m.
         let fallback_z = 3.0;
-        let _ = set_entity_world_pos(target, state.wx, state.wy, fallback_z);
+        warp_entity_clean(base, target, in_vehicle, state.wx, state.wy, fallback_z);
         set_entity_frozen(target, false);
         TELEPORT_PENDING.store(false, Relaxed);
         sync_ticking();
@@ -2597,7 +4338,7 @@ fn tick_pending_teleport(base: usize, ped: usize, now_ms: u64) {
     state.probe_step += 1;
     if state.probe_step.is_multiple_of(5) {
         let hover_z = HOVER_HEIGHTS[(state.probe_step / 5) % HOVER_HEIGHTS.len()];
-        let _ = set_entity_world_pos(target, state.wx, state.wy, hover_z);
+        warp_entity_clean(base, target, in_vehicle, state.wx, state.wy, hover_z);
         set_entity_frozen(target, true);
     }
     if let Ok(mut g) = PENDING_TELEPORT.lock() {
@@ -2703,39 +4444,7 @@ fn teleport_to_freecam(base: usize, ped: usize) -> Result<String, String> {
     }
     let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
     let (target, in_vehicle) = if vehicle != 0 { (vehicle, true) } else { (ped, false) };
-
-    let vtable = peek(target, 8).filter(|&v| v != 0).ok_or("Target entity vtable unreadable.")? as usize;
-    let set_matrix_fn = peek(vtable + 0x170, 8).filter(|&f| f != 0).ok_or("SetMatrix vtable slot missing.")? as usize;
-
-    let (yaw, _) = {
-        let st = FREECAM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        (st.yaw, st.pitch)
-    };
-    let fwd_x = yaw.sin();
-    let fwd_y = yaw.cos();
-
-    let sec_x = (wx / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    let sec_y = (wy / 32.0).trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-    let loc_x = wx - f32::from(sec_x) * 32.0;
-    let loc_y = wy - f32::from(sec_y) * 32.0;
-    let w_bits = u32::from(sec_x as u16) | (u32::from(sec_y as u16) << 16);
-
-    #[repr(C, align(16))]
-    struct Mat4([u8; 64]);
-    let mut m = Mat4([0u8; 64]);
-    let put_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    put_f32(&mut m.0, 0x00, fwd_y);
-    put_f32(&mut m.0, 0x04, -fwd_x);
-    put_f32(&mut m.0, 0x10, fwd_x);
-    put_f32(&mut m.0, 0x14, fwd_y);
-    put_f32(&mut m.0, 0x28, 1.0);
-    put_f32(&mut m.0, 0x30, loc_x);
-    put_f32(&mut m.0, 0x34, loc_y);
-    put_f32(&mut m.0, 0x38, wz);
-    m.0[0x3c..0x40].copy_from_slice(&w_bits.to_le_bytes());
-
-    type SetMatrix = unsafe extern "system" fn(usize, *const Mat4, u8, u8, u8);
-    unsafe { std::mem::transmute::<usize, SetMatrix>(set_matrix_fn)(target, &m, 1, 1, 0) };
+    warp_entity_clean(base, target, in_vehicle, wx, wy, wz);
     Ok(format!(
         "Teleported {} to Free-Cam ({wx:.0}, {wy:.0}, z={wz:.1}).",
         if in_vehicle { "vehicle" } else { "player" }
@@ -4171,6 +5880,7 @@ fn remove_clothing(base: usize, ped: usize, hash: u32, is_outfit: bool) -> Resul
 
 fn refresh_all_catalogs(base: usize, manual: bool) -> String {
     let veh_count = refresh_vehicle_catalog(base);
+    let ped_count = refresh_ped_catalog(base);
     let weap_count = refresh_weapon_catalog(base);
     let weather_count = refresh_weather_catalog(base);
     let (outfit_count, item_count) = refresh_clothing_catalog(base);
@@ -4178,8 +5888,907 @@ fn refresh_all_catalogs(base: usize, manual: bool) -> String {
         CATALOGS_LOADED.store(true, Relaxed);
         sync_ticking();
     }
-    tracing::info!(veh_count, weap_count, weather_count, outfit_count, item_count, "title cheats: refreshed live catalogs");
-    format!("Loaded {veh_count} vehicles, {weap_count} weapons, {weather_count} weathers, {outfit_count} outfits, {item_count} clothing items.")
+    tracing::info!(veh_count, ped_count, weap_count, weather_count, outfit_count, item_count, "title cheats: refreshed live catalogs");
+    format!("Loaded {veh_count} vehicles, {ped_count} NPCs, {weap_count} weapons, {weather_count} weathers, {outfit_count} outfits, {item_count} clothing items.")
+}
+
+/// Verified `CPedModelInfo + 0x264` species hash for human peds (`JOAAT("SPECIES_human")`,
+/// `-0x958f98a`, verified in `FUN_144ead9f0` and `FUN_145b56080`). Any other non-zero species
+/// hash marks an animal / non-human ped (`JOAAT("SPECIES_<animal>")`, e.g. `0x43f8c23f` = `SPECIES_deer`).
+const PED_SPECIES_HUMAN: u32 = 0xf6a7_0676;
+
+/// Known RAGE / GTA / wildlife animal species tokens hashed as `SPECIES_<key>` (and `<key>` / `a_c_<key>`)
+/// to resolve `CPedModelInfo + 0x264` species hashes into human-readable animal names.
+const KNOWN_PED_SPECIES: &[(&str, &str)] = &[
+    // Reptiles & Amphibians
+    ("alligator", "Alligator"),
+    ("american_alligator", "American Alligator"),
+    ("alligator_small", "Small Alligator"),
+    ("alligator_baby", "Baby Alligator"),
+    ("gator", "Alligator"),
+    ("crocodile", "Crocodile"),
+    ("american_crocodile", "American Crocodile"),
+    ("caiman", "Caiman"),
+    ("iguana", "Iguana"),
+    ("green_iguana", "Green Iguana"),
+    ("lizard", "Lizard"),
+    ("gecko", "Gecko"),
+    ("anole", "Anole"),
+    ("chameleon", "Chameleon"),
+    ("tegu", "Tegu"),
+    ("monitor", "Monitor Lizard"),
+    ("skink", "Skink"),
+    ("snake", "Snake"),
+    ("python", "Python"),
+    ("burmese_python", "Burmese Python"),
+    ("rattlesnake", "Rattlesnake"),
+    ("cottonmouth", "Cottonmouth"),
+    ("water_moccasin", "Water Moccasin"),
+    ("coral_snake", "Coral Snake"),
+    ("viper", "Viper"),
+    ("boa", "Boa"),
+    ("turtle", "Turtle"),
+    ("sea_turtle", "Sea Turtle"),
+    ("snapping_turtle", "Snapping Turtle"),
+    ("softshell_turtle", "Softshell Turtle"),
+    ("box_turtle", "Box Turtle"),
+    ("terrapin", "Terrapin"),
+    ("tortoise", "Tortoise"),
+    ("gopher_tortoise", "Gopher Tortoise"),
+    ("frog", "Frog"),
+    ("tree_frog", "Tree Frog"),
+    ("bullfrog", "Bullfrog"),
+    ("toad", "Toad"),
+    ("cane_toad", "Cane Toad"),
+    ("salamander", "Salamander"),
+    ("newt", "Newt"),
+    // Land Mammals & Wildlife
+    ("deer", "Deer"),
+    ("whitetail_deer", "Whitetail Deer"),
+    ("key_deer", "Key Deer"),
+    ("buck", "Buck"),
+    ("doe", "Doe"),
+    ("fawn", "Fawn"),
+    ("stag", "Stag"),
+    ("elk", "Elk"),
+    ("moose", "Moose"),
+    ("boar", "Boar"),
+    ("wild_boar", "Wild Boar"),
+    ("hog", "Wild Hog"),
+    ("feral_hog", "Feral Hog"),
+    ("panther", "Panther"),
+    ("florida_panther", "Florida Panther"),
+    ("cougar", "Cougar"),
+    ("puma", "Puma"),
+    ("mountain_lion", "Mountain Lion"),
+    ("mtlion", "Mountain Lion"),
+    ("bobcat", "Bobcat"),
+    ("lynx", "Lynx"),
+    ("bear", "Bear"),
+    ("black_bear", "Black Bear"),
+    ("florida_black_bear", "Florida Black Bear"),
+    ("grizzly", "Grizzly Bear"),
+    ("grizzly_bear", "Grizzly Bear"),
+    ("coyote", "Coyote"),
+    ("fox", "Fox"),
+    ("gray_fox", "Gray Fox"),
+    ("grey_fox", "Grey Fox"),
+    ("red_fox", "Red Fox"),
+    ("wolf", "Wolf"),
+    ("raccoon", "Raccoon"),
+    ("opossum", "Opossum"),
+    ("possum", "Opossum"),
+    ("skunk", "Skunk"),
+    ("armadillo", "Armadillo"),
+    ("otter", "Otter"),
+    ("river_otter", "River Otter"),
+    ("beaver", "Beaver"),
+    ("badger", "Badger"),
+    ("mink", "Mink"),
+    ("weasel", "Weasel"),
+    ("ferret", "Ferret"),
+    ("muskrat", "Muskrat"),
+    ("nutria", "Nutria"),
+    ("porcupine", "Porcupine"),
+    ("squirrel", "Squirrel"),
+    ("gray_squirrel", "Gray Squirrel"),
+    ("fox_squirrel", "Fox Squirrel"),
+    ("chipmunk", "Chipmunk"),
+    ("rabbit", "Rabbit"),
+    ("marsh_rabbit", "Marsh Rabbit"),
+    ("cottontail", "Cottontail Rabbit"),
+    ("hare", "Hare"),
+    ("rat", "Rat"),
+    ("mouse", "Mouse"),
+    ("bat", "Bat"),
+    ("fruit_bat", "Fruit Bat"),
+    ("monkey", "Monkey"),
+    ("rhesus", "Rhesus Monkey"),
+    ("chimp", "Chimpanzee"),
+    ("chimpanzee", "Chimpanzee"),
+    ("gorilla", "Gorilla"),
+    ("baboon", "Baboon"),
+    ("capybara", "Capybara"),
+    ("bison", "Bison"),
+    ("buffalo", "Buffalo"),
+    ("pronghorn", "Pronghorn"),
+    ("antelope", "Antelope"),
+    ("lion", "Lion"),
+    ("tiger", "Tiger"),
+    ("leopard", "Leopard"),
+    ("jaguar", "Jaguar"),
+    ("elephant", "Elephant"),
+    ("hippo", "Hippo"),
+    ("rhino", "Rhino"),
+    ("zebra", "Zebra"),
+    ("giraffe", "Giraffe"),
+    // Domestic & Farm Animals
+    ("dog", "Dog"),
+    ("dog_small", "Small Dog"),
+    ("dog_medium", "Medium Dog"),
+    ("dog_large", "Large Dog"),
+    ("canine", "Dog"),
+    ("chop", "Chop"),
+    ("shepherd", "Shepherd"),
+    ("german_shepherd", "German Shepherd"),
+    ("retriever", "Retriever"),
+    ("golden_retriever", "Golden Retriever"),
+    ("labrador", "Labrador"),
+    ("rottweiler", "Rottweiler"),
+    ("husky", "Husky"),
+    ("pug", "Pug"),
+    ("poodle", "Poodle"),
+    ("chihuahua", "Chihuahua"),
+    ("bulldog", "Bulldog"),
+    ("french_bulldog", "French Bulldog"),
+    ("pitbull", "Pitbull"),
+    ("terrier", "Terrier"),
+    ("westy", "Westie"),
+    ("beagle", "Beagle"),
+    ("dalmatian", "Dalmatian"),
+    ("doberman", "Doberman"),
+    ("boxer", "Boxer"),
+    ("corgi", "Corgi"),
+    ("dachshund", "Dachshund"),
+    ("hound", "Hound"),
+    ("bloodhound", "Bloodhound"),
+    ("pomeranian", "Pomeranian"),
+    ("shiba", "Shiba Inu"),
+    ("cat", "Cat"),
+    ("feline", "Cat"),
+    ("kitten", "Kitten"),
+    ("horse", "Horse"),
+    ("equine", "Horse"),
+    ("pony", "Pony"),
+    ("mule", "Mule"),
+    ("donkey", "Donkey"),
+    ("cow", "Cow"),
+    ("cattle", "Cow"),
+    ("bull", "Bull"),
+    ("ox", "Ox"),
+    ("calf", "Calf"),
+    ("pig", "Pig"),
+    ("goat", "Goat"),
+    ("sheep", "Sheep"),
+    ("ram", "Ram"),
+    ("lamb", "Lamb"),
+    ("llama", "Llama"),
+    ("alpaca", "Alpaca"),
+    ("chicken", "Chicken"),
+    ("hen", "Hen"),
+    ("rooster", "Rooster"),
+    ("turkey", "Turkey"),
+    ("wild_turkey", "Wild Turkey"),
+    ("peacock", "Peacock"),
+    ("peafowl", "Peafowl"),
+    // Marine & Aquatic Life
+    ("shark", "Shark"),
+    ("shark_hammerhead", "Hammerhead Shark"),
+    ("sharkhammer", "Hammerhead Shark"),
+    ("hammerhead", "Hammerhead Shark"),
+    ("hammerhead_shark", "Hammerhead Shark"),
+    ("shark_tiger", "Tiger Shark"),
+    ("sharktiger", "Tiger Shark"),
+    ("tiger_shark", "Tiger Shark"),
+    ("bull_shark", "Bull Shark"),
+    ("great_white", "Great White Shark"),
+    ("white_shark", "Great White Shark"),
+    ("reef_shark", "Reef Shark"),
+    ("nurse_shark", "Nurse Shark"),
+    ("lemon_shark", "Lemon Shark"),
+    ("whale_shark", "Whale Shark"),
+    ("dolphin", "Dolphin"),
+    ("bottlenose_dolphin", "Bottlenose Dolphin"),
+    ("porpoise", "Porpoise"),
+    ("whale", "Whale"),
+    ("humpback", "Humpback Whale"),
+    ("humpback_whale", "Humpback Whale"),
+    ("killerwhale", "Orca"),
+    ("killer_whale", "Orca"),
+    ("orca", "Orca"),
+    ("manatee", "Manatee"),
+    ("seal", "Seal"),
+    ("sea_lion", "Sea Lion"),
+    ("stingray", "Stingray"),
+    ("manta_ray", "Manta Ray"),
+    ("eagle_ray", "Eagle Ray"),
+    ("ray", "Ray"),
+    ("fish", "Fish"),
+    ("tropical_fish", "Tropical Fish"),
+    ("reef_fish", "Reef Fish"),
+    ("bass", "Bass"),
+    ("tarpon", "Tarpon"),
+    ("marlin", "Marlin"),
+    ("sailfish", "Sailfish"),
+    ("swordfish", "Swordfish"),
+    ("tuna", "Tuna"),
+    ("snapper", "Snapper"),
+    ("grouper", "Grouper"),
+    ("barracuda", "Barracuda"),
+    ("mahi_mahi", "Mahi Mahi"),
+    ("snook", "Snook"),
+    ("redfish", "Redfish"),
+    ("catfish", "Catfish"),
+    ("gar", "Gar"),
+    ("trout", "Trout"),
+    ("salmon", "Salmon"),
+    ("carp", "Carp"),
+    ("koi", "Koi"),
+    ("eel", "Eel"),
+    ("moray_eel", "Moray Eel"),
+    ("octopus", "Octopus"),
+    ("squid", "Squid"),
+    ("jellyfish", "Jellyfish"),
+    ("starfish", "Starfish"),
+    ("seahorse", "Seahorse"),
+    ("crab", "Crab"),
+    ("blue_crab", "Blue Crab"),
+    ("hermit_crab", "Hermit Crab"),
+    ("horseshoe_crab", "Horseshoe Crab"),
+    ("lobster", "Lobster"),
+    ("shrimp", "Shrimp"),
+    ("crayfish", "Crayfish"),
+    ("crawfish", "Crawfish"),
+    // Birds (Florida / Coastal / Raptors / Urban)
+    ("bird", "Bird"),
+    ("flamingo", "Flamingo"),
+    ("pelican", "Pelican"),
+    ("brown_pelican", "Brown Pelican"),
+    ("white_pelican", "White Pelican"),
+    ("seagull", "Seagull"),
+    ("gull", "Seagull"),
+    ("laughing_gull", "Laughing Gull"),
+    ("heron", "Heron"),
+    ("great_blue_heron", "Great Blue Heron"),
+    ("blue_heron", "Blue Heron"),
+    ("green_heron", "Green Heron"),
+    ("night_heron", "Night Heron"),
+    ("egret", "Egret"),
+    ("great_egret", "Great Egret"),
+    ("snowy_egret", "Snowy Egret"),
+    ("cattle_egret", "Cattle Egret"),
+    ("ibis", "Ibis"),
+    ("white_ibis", "White Ibis"),
+    ("spoonbill", "Spoonbill"),
+    ("roseate_spoonbill", "Roseate Spoonbill"),
+    ("stork", "Stork"),
+    ("wood_stork", "Wood Stork"),
+    ("crane", "Crane"),
+    ("sandhill_crane", "Sandhill Crane"),
+    ("cormorant", "Cormorant"),
+    ("anhinga", "Anhinga"),
+    ("osprey", "Osprey"),
+    ("hawk", "Hawk"),
+    ("chickenhawk", "Chicken Hawk"),
+    ("red_tailed_hawk", "Red-Tailed Hawk"),
+    ("eagle", "Eagle"),
+    ("bald_eagle", "Bald Eagle"),
+    ("falcon", "Falcon"),
+    ("peregrine_falcon", "Peregrine Falcon"),
+    ("kestrel", "Kestrel"),
+    ("owl", "Owl"),
+    ("barn_owl", "Barn Owl"),
+    ("horned_owl", "Great Horned Owl"),
+    ("burrowing_owl", "Burrowing Owl"),
+    ("vulture", "Vulture"),
+    ("turkey_vulture", "Turkey Vulture"),
+    ("black_vulture", "Black Vulture"),
+    ("buzzard", "Buzzard"),
+    ("condor", "Condor"),
+    ("crow", "Crow"),
+    ("raven", "Raven"),
+    ("magpie", "Magpie"),
+    ("jay", "Jay"),
+    ("blue_jay", "Blue Jay"),
+    ("scrub_jay", "Scrub Jay"),
+    ("cardinal", "Cardinal"),
+    ("mockingbird", "Mockingbird"),
+    ("robin", "Robin"),
+    ("sparrow", "Sparrow"),
+    ("finch", "Finch"),
+    ("wren", "Wren"),
+    ("swallow", "Swallow"),
+    ("starling", "Starling"),
+    ("grackle", "Grackle"),
+    ("blackbird", "Blackbird"),
+    ("oriole", "Oriole"),
+    ("woodpecker", "Woodpecker"),
+    ("hummingbird", "Hummingbird"),
+    ("kingfisher", "Kingfisher"),
+    ("pigeon", "Pigeon"),
+    ("dove", "Dove"),
+    ("mourning_dove", "Mourning Dove"),
+    ("parrot", "Parrot"),
+    ("macaw", "Macaw"),
+    ("parakeet", "Parakeet"),
+    ("cockatoo", "Cockatoo"),
+    ("toucan", "Toucan"),
+    ("duck", "Duck"),
+    ("mallard", "Mallard Duck"),
+    ("muscovy_duck", "Muscovy Duck"),
+    ("goose", "Goose"),
+    ("canada_goose", "Canada Goose"),
+    ("swan", "Swan"),
+    ("loon", "Loon"),
+    ("coot", "Coot"),
+    ("moorhen", "Moorhen"),
+    ("plover", "Plover"),
+    ("sandpiper", "Sandpiper"),
+    ("skimmer", "Black Skimmer"),
+    ("tern", "Tern"),
+    ("frigatebird", "Frigatebird"),
+    ("albatross", "Albatross"),
+    ("pheasant", "Pheasant"),
+    ("quail", "Quail"),
+    ("grouse", "Grouse"),
+    ("ostrich", "Ostrich"),
+    ("emu", "Emu"),
+    // Insects & Small Critters
+    ("butterfly", "Butterfly"),
+    ("moth", "Moth"),
+    ("dragonfly", "Dragonfly"),
+    ("bee", "Bee"),
+    ("wasp", "Wasp"),
+    ("beetle", "Beetle"),
+    ("spider", "Spider"),
+    ("scorpion", "Scorpion"),
+    ("cockroach", "Cockroach"),
+    ("roach", "Cockroach"),
+    ("crab_spider", "Crab Spider"),
+];
+
+fn known_ped_species_label(hash: u32) -> Option<&'static str> {
+    static MAP: OnceLock<HashMap<u32, &'static str>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(KNOWN_PED_SPECIES.len() * 3);
+        for &(key, label) in KNOWN_PED_SPECIES {
+            m.insert(joaat(&format!("SPECIES_{key}")), label);
+            m.entry(joaat(key)).or_insert(label);
+            m.entry(joaat(&format!("a_c_{key}"))).or_insert(label);
+        }
+        m
+    });
+    map.get(&hash).copied()
+}
+
+/// Classifies a ped model using its resolved name/role text plus verified
+/// `CPedModelInfo` species (`+0x264`) and gender (`+0x294` bit 2) fields.
+fn classify_ped_category(raw_name: &str, species_hash: u32, is_female: bool) -> &'static str {
+    let lower = raw_name.to_ascii_lowercase();
+    let is_animal = species_hash != 0 && species_hash != PED_SPECIES_HUMAN;
+    if is_animal
+        || lower.starts_with("a_c_")
+        || lower.contains("dog")
+        || lower.contains("cat_")
+        || lower.contains("gator")
+        || lower.contains("alligator")
+        || lower.contains("shark")
+        || lower.contains("deer")
+        || lower.contains("bird")
+        || lower.contains("fish")
+        || lower.contains("boar")
+        || lower.contains("coyote")
+        || lower.contains("dolphin")
+        || lower.contains("iguana")
+        || lower.contains("flamingo")
+        || lower.contains("pelican")
+        || lower.contains("horse")
+        || lower.contains("animal")
+        || lower.contains("wildlife")
+    {
+        return "Animals";
+    }
+    if lower.starts_with("ig_")
+        || lower.starts_with("cs_")
+        || lower.starts_with("csb_")
+        || lower.starts_with("player_")
+        || lower.contains("jason")
+        || lower.contains("lucia")
+    {
+        return "Story";
+    }
+    if lower.contains("cop")
+        || lower.contains("police")
+        || lower.contains("swat")
+        || lower.contains("sheriff")
+        || lower.contains("ranger")
+        || lower.contains("fib")
+        || lower.contains("army")
+        || lower.contains("marine")
+        || lower.contains("security")
+        || lower.contains("paramedic")
+        || lower.contains("medic")
+        || lower.contains("fireman")
+        || lower.contains("fire_")
+        || lower.contains("coastguard")
+        || lower.contains("lifeguard")
+        || lower.contains("law")
+    {
+        return "Law & Emergency";
+    }
+    if lower.starts_with("g_m_")
+        || lower.starts_with("g_f_")
+        || lower.contains("gang")
+        || lower.contains("cartel")
+        || lower.contains("biker")
+        || lower.contains("mafia")
+        || lower.contains("thug")
+    {
+        return "Gangs";
+    }
+    if lower.starts_with("s_m_")
+        || lower.starts_with("s_f_")
+        || lower.contains("worker")
+        || lower.contains("dock")
+        || lower.contains("mech")
+        || lower.contains("pilot")
+        || lower.contains("bar")
+        || lower.contains("waiter")
+        || lower.contains("doctor")
+        || lower.contains("nurse")
+        || lower.contains("chef")
+        || lower.contains("guard")
+    {
+        return "Service";
+    }
+    if is_female || lower.starts_with("a_f_") || lower.starts_with("u_f_") || lower.contains("_f_") {
+        return "Female";
+    }
+    if species_hash == PED_SPECIES_HUMAN || lower.starts_with("a_m_") || lower.starts_with("u_m_") || lower.contains("_m_") {
+        return "Male";
+    }
+    "NPCs"
+}
+
+fn format_ped_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("a_m_y_")
+        .or_else(|| trimmed.strip_prefix("a_m_m_"))
+        .or_else(|| trimmed.strip_prefix("a_m_o_"))
+        .or_else(|| trimmed.strip_prefix("a_f_y_"))
+        .or_else(|| trimmed.strip_prefix("a_f_m_"))
+        .or_else(|| trimmed.strip_prefix("a_f_o_"))
+        .or_else(|| trimmed.strip_prefix("s_m_y_"))
+        .or_else(|| trimmed.strip_prefix("s_m_m_"))
+        .or_else(|| trimmed.strip_prefix("s_f_y_"))
+        .or_else(|| trimmed.strip_prefix("s_f_m_"))
+        .or_else(|| trimmed.strip_prefix("g_m_y_"))
+        .or_else(|| trimmed.strip_prefix("g_m_m_"))
+        .or_else(|| trimmed.strip_prefix("g_f_y_"))
+        .or_else(|| trimmed.strip_prefix("u_m_y_"))
+        .or_else(|| trimmed.strip_prefix("u_m_m_"))
+        .or_else(|| trimmed.strip_prefix("u_f_y_"))
+        .or_else(|| trimmed.strip_prefix("u_f_m_"))
+        .or_else(|| trimmed.strip_prefix("a_c_"))
+        .or_else(|| trimmed.strip_prefix("ig_"))
+        .or_else(|| trimmed.strip_prefix("csb_"))
+        .or_else(|| trimmed.strip_prefix("cs_"))
+        .or_else(|| trimmed.strip_prefix("PED_TYPE_"))
+        .or_else(|| trimmed.strip_prefix("PED_"))
+        .or_else(|| trimmed.strip_prefix("SPECIES_"))
+        .or_else(|| trimmed.strip_prefix("species_"))
+        .or_else(|| trimmed.strip_prefix("REL_"))
+        .unwrap_or(trimmed);
+    let nice = title_case_identifier(stripped);
+    if nice.is_empty() {
+        trimmed.to_owned()
+    } else {
+        nice
+    }
+}
+
+/// Scans the live `CModelInfo` hash bucket table (`DAT_1476d5cd4` / `DAT_1476d5cd0`)
+/// for every registered ped model (`(*(u8*)(info + 0x99) & 7) == 6`).
+fn refresh_ped_catalog(base: usize) -> usize {
+    let bucket_count = (peek(base + MODEL_HASH_BUCKET_COUNT, 4).unwrap_or(0) as usize).min(65536);
+    if bucket_count == 0 {
+        return 0;
+    }
+    type GetBaseInfo = unsafe extern "system" fn(u32) -> usize;
+    type FindOutfitEntry = unsafe extern "system" fn(u32, u32) -> usize;
+    type FindObf = unsafe extern "system" fn(u32) -> usize;
+    type FindNs = unsafe extern "system" fn(u32, u32) -> usize;
+    let ns_ready = peek(base + AT_HASH_NS_TABLES, 8).is_some_and(|v| v != 0)
+        && peek(base + AT_HASH_NS_INFO, 8).is_some_and(|v| v != 0);
+    let item_db = ItemDbIndex::load(base);
+
+    struct RawPedInfo {
+        hash: u64,
+        idx: u32,
+        personality: u32,
+        archetype: u32,
+        voice_group: u32,
+        species: u32,
+        first_outfit: u32,
+        is_female: bool,
+    }
+
+    let mut seen = HashSet::new();
+    let mut raw_peds: Vec<RawPedInfo> = Vec::new();
+    let mut needed_hashes: HashSet<u32> = HashSet::new();
+
+    for b in 0..bucket_count {
+        let bucket = base + MODEL_HASH_BUCKETS_BASE + b * 0x58;
+        let count = (peek(bucket + 0x0c, 4).unwrap_or(0) as usize).min(4096);
+        if count == 0 {
+            continue;
+        }
+        let hashes_ptr = peek(bucket + 0x10, 8).unwrap_or(0) as usize;
+        let indices_ptr = peek(bucket + 0x20, 8).unwrap_or(0) as usize;
+        if hashes_ptr == 0 || indices_ptr == 0 {
+            continue;
+        }
+        let Some(raw_hashes) = read(hashes_ptr, count * 8) else { continue };
+        let Some(raw_indices) = read(indices_ptr, count * 4) else { continue };
+        for i in 0..count {
+            let hash = u64::from_le_bytes(raw_hashes[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+            if hash == 0 || !seen.insert(hash) {
+                continue;
+            }
+            let idx = u32::from_le_bytes(raw_indices[i * 4..i * 4 + 4].try_into().unwrap_or_default()) & NO_MODEL;
+            if idx == NO_MODEL {
+                continue;
+            }
+            // SAFETY: verified `MODEL_GET_BASE_INFO` (`0x144e929d0`).
+            let info = unsafe { game::<GetBaseInfo>(base, MODEL_GET_BASE_INFO)(idx) };
+            if info == 0 {
+                continue;
+            }
+            let model_type = peek(info + 0x99, 1).map_or(0, |v| (v as u8) & 7);
+            if model_type != 6 {
+                continue;
+            }
+            // Verified `CPedModelInfo` fields from `FUN_140b4aad0`, `FUN_140b4aee0`, `FUN_141d6fce0`, `FUN_145b56080`:
+            // - `+0x218`: personality / relationship hash
+            // - `+0x21c`: archetype / outfit-pool key hash
+            // - `+0x234`: ped type / voice-group hash
+            // - `+0x264`: species hash (`0xf6a7_0676` = Human, else Animal/Creature)
+            // - `+0x294` bit 2: `is_male` (copied to `comp12 + 0x2b` bit 3 in `FUN_140b4aad0`/`FUN_140b4aee0`;
+            //   `0` = female, `1` = male — verified via `FUN_142772770` & `FUN_142777b70`)
+            let personality = peek(info + 0x218, 4).unwrap_or(0) as u32;
+            let archetype = peek(info + 0x21c, 4).unwrap_or(0) as u32;
+            let voice_group = peek(info + 0x234, 4).unwrap_or(0) as u32;
+            let species = peek(info + 0x264, 4).unwrap_or(0) as u32;
+            let is_female = peek(info + 0x294, 1).is_some_and(|v| (v & 4) == 0);
+            let outfit_entry = unsafe { game::<FindOutfitEntry>(base, PED_FIND_OUTFIT_ENTRY)(idx, 0) };
+            let first_outfit = if outfit_entry != 0 {
+                peek(outfit_entry, 4).unwrap_or(0) as u32
+            } else {
+                0
+            };
+
+            for h in [archetype, personality, voice_group, species, first_outfit, hash as u32, (hash >> 32) as u32] {
+                if h != 0 {
+                    needed_hashes.insert(h);
+                }
+            }
+            raw_peds.push(RawPedInfo {
+                hash,
+                idx,
+                personality,
+                archetype,
+                voice_group,
+                species,
+                first_outfit,
+                is_female,
+            });
+        }
+    }
+
+    // Harvest matching 32-bit identifier names from `.rdata` once for any unresolved ped hashes.
+    let harvested = harvest_image_identifiers(base, &needed_hashes);
+    let mut name_cache: HashMap<u32, Option<String>> = HashMap::with_capacity(needed_hashes.len());
+    let mut resolve_h32 = |h: u32| -> Option<String> {
+        if h == 0 {
+            return None;
+        }
+        if let Some(hit) = name_cache.get(&h) {
+            return hit.clone();
+        }
+        let resolved = item_db
+            .display_name(base, h)
+            .or_else(|| localized_string(base, h))
+            .or_else(|| {
+                let obf = unsafe { game::<FindObf>(base, PAR_FIND_OBF_NAME)(h) };
+                decode_par_obf_name(obf)
+            })
+            .or_else(|| {
+                if !ns_ready {
+                    return None;
+                }
+                for ns in [0x00u32, 0x1e, 0x01] {
+                    let ptr = unsafe { game::<FindNs>(base, AT_HASH_NS_FIND)(ns, h) };
+                    if let Some(s) = read_cstr(ptr, 96) {
+                        return Some(s);
+                    }
+                }
+                None
+            })
+            .or_else(|| harvested.get(&h).cloned());
+        name_cache.insert(h, resolved.clone());
+        resolved
+    };
+
+    let mut out: Vec<PedEntry> = Vec::with_capacity(raw_peds.len());
+    let mut named_count = 0usize;
+    let mut samples: Vec<String> = Vec::new();
+    let mut unknown_species: HashSet<u32> = HashSet::new();
+    for rp in raw_peds {
+        let arch_s = resolve_h32(rp.archetype);
+        let hlo_s = resolve_h32(rp.hash as u32);
+        let hhi_s = resolve_h32((rp.hash >> 32) as u32);
+        let outfit_s = resolve_h32(rp.first_outfit);
+        let voice_s = resolve_h32(rp.voice_group);
+        let pers_s = resolve_h32(rp.personality);
+        let spec_s = (rp.species != 0 && rp.species != PED_SPECIES_HUMAN)
+            .then(|| known_ped_species_label(rp.species).map(str::to_owned).or_else(|| resolve_h32(rp.species)))
+            .flatten();
+        if rp.species != 0 && rp.species != PED_SPECIES_HUMAN && spec_s.is_none() {
+            unknown_species.insert(rp.species);
+        }
+
+        // Combine all resolved tokens so classification sees personality/voice/species hints too.
+        let mut class_hint = String::new();
+        for s in [&arch_s, &hlo_s, &hhi_s, &spec_s, &outfit_s, &voice_s, &pers_s].into_iter().flatten() {
+            if !class_hint.is_empty() {
+                class_hint.push(' ');
+            }
+            class_hint.push_str(s);
+        }
+        let category = classify_ped_category(&class_hint, rp.species, rp.is_female).to_owned();
+
+        let primary = arch_s
+            .or(hlo_s)
+            .or(hhi_s)
+            .or(spec_s)
+            .or(outfit_s)
+            .or(voice_s)
+            .or(pers_s);
+        let name = match primary {
+            Some(ref raw) if !raw.is_empty() => {
+                named_count += 1;
+                format_ped_display_name(raw)
+            }
+            _ => {
+                let kind = if rp.species != 0 && rp.species != PED_SPECIES_HUMAN {
+                    "Animal"
+                } else if rp.is_female {
+                    "Female"
+                } else {
+                    "Male"
+                };
+                format!("{kind} Ped #{} ({:#010x})", rp.idx, rp.hash as u32)
+            }
+        };
+
+        if samples.len() < 8 {
+            samples.push(format!(
+                "{:#x}={name:?}[{category}] (f={} arch={:#x} pers={:#x} voice={:#x} spec={:#x} out={:#x})",
+                rp.hash, rp.is_female, rp.archetype, rp.personality, rp.voice_group, rp.species, rp.first_outfit
+            ));
+        }
+        out.push(PedEntry {
+            hash: rp.hash,
+            name,
+            category,
+        });
+    }
+
+    // Disambiguate duplicate display names cleanly and sort named entries first.
+    let mut totals: HashMap<(String, String), usize> = HashMap::new();
+    for e in &out {
+        *totals.entry((e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase())).or_insert(0) += 1;
+    }
+    let mut dup_seen: HashMap<(String, String), usize> = HashMap::new();
+    for e in out.iter_mut() {
+        let key = (e.category.to_ascii_lowercase(), e.name.to_ascii_lowercase());
+        if totals.get(&key).copied().unwrap_or(0) > 1 {
+            let n = dup_seen.entry(key).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                e.name = format!("{} ({n})", e.name);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let a_fb = a.name.contains("Ped #");
+        let b_fb = b.name.contains("Ped #");
+        a_fb.cmp(&b_fb)
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    let unknown_spec_log: Vec<String> = unknown_species.iter().take(16).map(|h| format!("{h:#010x}")).collect();
+    tracing::info!(
+        bucket_count,
+        ped_count = out.len(),
+        named_count,
+        harvested = harvested.len(),
+        unknown_species_count = unknown_species.len(),
+        unknown_species = %unknown_spec_log.join(", "),
+        samples = %samples.join(" | "),
+        "title cheats: ped model catalog scan"
+    );
+    let len = out.len();
+    feed::publish_peds(out);
+    len
+}
+
+/// Spawns an NPC ped 3.5 m ahead of the player on the ground facing the player,
+/// using the game's verified script NPC creation path (`PED_CREATION_DESC_INIT`
+/// -> `PED_SPAWN_NPC_ENTITY` with `isPlayer = 0` -> `PED_ADD_TO_WORLD`), which
+/// allocates from the NPC ped pool instead of the 1-slot local `CPlayerInfo` pool.
+fn spawn_ped_by_hash(base: usize, ped: usize, hash: u64) -> Result<String, String> {
+    if hash == 0 {
+        return Err("Select an NPC ped model first.".to_owned());
+    }
+    type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
+    let mut index = NO_MODEL;
+    let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(hash, &mut index, 0) };
+    let model_idx = index & NO_MODEL;
+    if model_idx == NO_MODEL || info == 0 {
+        return Err(format!("Ped model {hash:#018x} is not registered right now."));
+    }
+    if peek(info + 0x99, 1).map_or(0, |v| (v as u8) & 7) != 6 {
+        return Err("Selected model is not a ped model.".to_owned());
+    }
+
+    // Stream the base ped model synchronously (just like vehicles).
+    let mut stream_req = [0u8; 16];
+    type ReqLoad = unsafe extern "system" fn(*mut u8, u32);
+    type IsLoaded = unsafe extern "system" fn(*const u8) -> u8;
+    type ReleaseReq = unsafe extern "system" fn(*mut u8);
+    unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(stream_req.as_mut_ptr(), model_idx) };
+    let loaded = unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(stream_req.as_ptr()) } != 0;
+    if !loaded {
+        unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
+        return Err("Ped model is still streaming in — click Spawn again in a moment.".to_owned());
+    }
+
+    // Resolve default outfit variation & stream it.
+    #[repr(C, align(8))]
+    struct OutfitId([u32; 3]);
+    let mut outfit_id = OutfitId([0; 3]);
+    type DefaultOutfit = unsafe extern "system" fn(*mut OutfitId, u32, u32) -> *mut OutfitId;
+    type FindOutfitEntry = unsafe extern "system" fn(u32, u32) -> usize;
+    type ResolveOutfit = unsafe extern "system" fn(*mut OutfitId, u32, u32) -> *mut OutfitId;
+    type StreamOutfitReq = unsafe extern "system" fn(*mut u8, u32, *mut OutfitId, u8) -> *mut u8;
+    type ReleaseOutfitReq = unsafe extern "system" fn(*mut u8);
+
+    unsafe { game::<DefaultOutfit>(base, PED_DEFAULT_OUTFIT_ID)(&mut outfit_id, model_idx, 0) };
+    let outfit_entry = unsafe { game::<FindOutfitEntry>(base, PED_FIND_OUTFIT_ENTRY)(model_idx, 0) };
+    if outfit_entry != 0
+        && let Some(first_hash) = peek(outfit_entry, 4).filter(|&v| v != 0)
+    {
+        let mut resolved = OutfitId([0; 3]);
+        unsafe { game::<ResolveOutfit>(base, PED_RESOLVE_OUTFIT_ID)(&mut resolved, model_idx, first_hash as u32) };
+        outfit_id = resolved;
+    }
+    let mut outfit_req = [0u8; 32];
+    unsafe { game::<StreamOutfitReq>(base, PED_STREAM_OUTFIT_REQ)(outfit_req.as_mut_ptr(), model_idx, &mut outfit_id, 1) };
+
+    // Compute grounded spawn transform 3.5 m in front of player, facing the player.
+    let mut player_pos = [0.0f32; 4];
+    type GetPos = unsafe extern "system" fn(*mut [f32; 4]);
+    unsafe { game::<GetPos>(base, PLAYER_WORLD_POS)(&mut player_pos) };
+
+    let mut fx = peek(ped + 0x50, 4).map_or(0.0, |v| f32::from_bits(v as u32));
+    let mut fy = peek(ped + 0x54, 4).map_or(1.0, |v| f32::from_bits(v as u32));
+    let len = (fx * fx + fy * fy).sqrt();
+    if len > 1e-4 {
+        fx /= len;
+        fy /= len;
+    } else {
+        fx = 0.0;
+        fy = 1.0;
+    }
+    let spawn_x = player_pos[0] + fx * 3.5;
+    let spawn_y = player_pos[1] + fy * 3.5;
+    type GroundZ = unsafe extern "system" fn(f32, f32) -> f32;
+    let ground_z = unsafe { game::<GroundZ>(base, GET_GROUND_Z)(spawn_x, spawn_y) };
+    let bbox_min_z = peek(info + 0x38, 4)
+        .map(|v| f32::from_bits(v as u32))
+        .filter(|z| z.is_finite() && (-3.0..=0.5).contains(z))
+        .unwrap_or(-1.0);
+    let spawn_z = if ground_z.is_finite() && (ground_z - player_pos[2]).abs() < 25.0 {
+        ground_z - bbox_min_z + 0.05
+    } else {
+        player_pos[2] - bbox_min_z + 0.15
+    };
+
+    // Facing back toward the player (`npc_fwd = (-fx, -fy, 0)`, `npc_right = (-fy, fx, 0)`).
+    #[repr(C, align(16))]
+    struct Mat44([f32; 16]);
+    let xform = Mat44([
+        -fy, fx, 0.0, 0.0, // Right
+        -fx, -fy, 0.0, 0.0, // Forward
+        0.0, 0.0, 1.0, 0.0, // Up
+        spawn_x, spawn_y, spawn_z, 0.0, // Position
+    ]);
+
+    // Build `CPedCreationDesc` (`0x170` bytes) via `PED_CREATION_DESC_INIT` (`FUN_1409ac2e0`),
+    // matching `CREATE_PED_INSIDE_VEHICLE` (`FUN_144c0cc00`) with `isPlayer = 0` (`desc + 0x09 & 3 == 0`)
+    // and `desc + 0xf0 == 0` so `FUN_140dc3fb0` allocates an autonomous NPC cleanly.
+    #[repr(C, align(16))]
+    struct PedCreationDesc([u8; 0x180]);
+    let mut desc = PedCreationDesc([0u8; 0x180]);
+    type InitDesc = unsafe extern "system" fn(*mut u8, *const u32, *const Mat44) -> *mut u8;
+    type SpawnNpc = unsafe extern "system" fn(*mut u8) -> usize;
+    type AddToWorld = unsafe extern "system" fn(usize, u32, u32);
+    // SAFETY: verified `PED_CREATION_DESC_INIT` (`0x1409ac2e0`), `PED_SPAWN_NPC_ENTITY` (`0x143b6a750`),
+    // and `PED_ADD_TO_WORLD` (`0x14128ac60`).
+    unsafe {
+        game::<InitDesc>(base, PED_CREATION_DESC_INIT)(desc.0.as_mut_ptr(), &model_idx, &xform);
+        desc.0[0x00..0x02].copy_from_slice(&1u16.to_le_bytes());
+        desc.0[0x04..0x08].copy_from_slice(&7u32.to_le_bytes());
+        desc.0[0x08] = 6; // autonomous script NPC ped type
+        desc.0[0x54..0x58].copy_from_slice(&outfit_id.0[0].to_le_bytes());
+        desc.0[0x58..0x5c].copy_from_slice(&outfit_id.0[1].to_le_bytes());
+        desc.0[0x5c..0x60].copy_from_slice(&outfit_id.0[2].to_le_bytes());
+        desc.0[0x60] = 1;
+        desc.0[0x64] = 1;
+        desc.0[0x69] = 1;
+    }
+    let spawned = unsafe { game::<SpawnNpc>(base, PED_SPAWN_NPC_ENTITY)(desc.0.as_mut_ptr()) };
+    unsafe {
+        game::<ReleaseOutfitReq>(base, PED_RELEASE_OUTFIT_REQ)(outfit_req.as_mut_ptr());
+        game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr());
+    }
+    if spawned == 0 {
+        return Err("Game could not instantiate this NPC ped right now (ped pool full or assets not resident).".to_owned());
+    }
+    unsafe { game::<AddToWorld>(base, PED_ADD_TO_WORLD)(spawned, 0, 0) };
+    if let Some(id) = peek(spawned + ENTITY_ID, 4).filter(|&v| v != 0) {
+        let mut stack = SPAWNED_PED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if stack.len() >= 64 {
+            stack.remove(0);
+        }
+        stack.push(id as u32);
+    }
+    let label = feed::peds()
+        .into_iter()
+        .find(|p| p.hash == hash)
+        .map(|p| p.name)
+        .unwrap_or_else(|| format!("NPC {hash:#010x}"));
+    Ok(format!("Spawned {label} in front of you."))
+}
+
+fn delete_last_ped(base: usize) -> Result<String, String> {
+    let mut stack = SPAWNED_PED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(id) = stack.pop() {
+        let entity = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(id) };
+        if entity != 0 {
+            unsafe { game::<Entity>(base, ENTITY_DELETE_DEFERRED)(entity) };
+            let remaining = stack.len();
+            return Ok(if remaining > 0 {
+                format!("Deleted last spawned NPC ({remaining} remaining).")
+            } else {
+                "Deleted last spawned NPC.".to_owned()
+            });
+        }
+    }
+    Err("No spawned NPCs left to delete.".to_owned())
 }
 
 /// Resolves the RAGE `eVehicleClass` byte (`*(u8*)(CVehicleModelInfo + 0x3da) & 0x1f`,
@@ -4521,7 +7130,7 @@ fn refresh_weapon_catalog(base: usize) -> usize {
 }
 
 fn refresh_weather_catalog(base: usize) -> usize {
-    let count = (peek(base + WEATHER_COUNT, 4).unwrap_or(0) as usize).min(128);
+    let count = (peek(base + WEATHER_COUNT, 4).unwrap_or(0) as usize).min(256);
     let table = peek(base + WEATHER_TABLE, 8).unwrap_or(0) as usize;
     let from = peek(base + WEATHER_FROM, 4).unwrap_or(0) as u32;
     let to = peek(base + WEATHER_TO, 4).unwrap_or(0) as u32;
@@ -4906,13 +7515,14 @@ fn resolve_category_hash(base: usize, item_db: &ItemDbIndex, hash: u32) -> Optio
 fn current_ped_is_female(base: usize, ped: usize) -> Option<bool> {
     let ped_id = peek(ped + ENTITY_ID, 4)? as u32;
     type GetComp12 = unsafe extern "system" fn(u32) -> usize;
-    // SAFETY: verified `ECS_GetComponentSlot12` (`0x144e59150`); bit 3 of `+0x2b` is female flag
-    // (verified in `FUN_142772770` & `FUN_142f7fc30`).
+    // SAFETY: verified `ECS_GetComponentSlot12` (`0x144e59150`); bit 3 of `+0x2b` is `is_male`
+    // (copied from `CPedModelInfo + 0x294` bit 2 in `FUN_140b4aad0`; `0` = female, `1` = male,
+    // verified in `FUN_142772770` & `FUN_142777b70`).
     let comp = unsafe { game::<GetComp12>(base, PED_GENDER_COMPONENT)(ped_id) };
     if comp == 0 {
         return None;
     }
-    peek(comp + 0x2b, 1).map(|b| (b & 8) != 0)
+    peek(comp + 0x2b, 1).map(|b| (b & 8) == 0)
 }
 
 /// Appends `(2)`, `(3)`, ... only when multiple entries share the exact same `(category, name)`.
@@ -5521,6 +8131,22 @@ mod tests {
         // Weather table lookup globals
         assert_eq!(target(WEATHER_FIND_BY_HASH, 42, 46), WEATHER_COUNT);
         assert_eq!(target(WEATHER_FIND_BY_HASH, 59, 63), WEATHER_TABLE);
+        // Snow weather & fallen-snow coverage globals
+        assert_eq!(target(FALLEN_SNOW_INIT, 40, 44), FALLEN_SNOW_PTR);
+        assert_eq!(target(FALLEN_SNOW_BIND_COV, 3, 7), FALLEN_SNOW_GLOBAL_TEX);
+        assert_eq!(target(FALLEN_SNOW_LOAD_TEX, 22, 26), FALLBACK_WHITE_TEX);
+        assert_eq!(target(FALLEN_SNOW_GET_WET, 3, 8), FALLEN_SNOW_PARAMS_PRIMARY);
+        assert_eq!(target(FALLEN_SNOW_GET_WET2, 3, 7), FALLEN_SNOW_PARAMS_GLOBAL);
+        assert_eq!(target(WEATHER_UPDATE_SNOW, 8, 12), WEATHER_SNOW_OVERRIDE);
+        assert_eq!(target(WEATHER_TEMP_UPDATE, 18, 22), WEATHER_TEMP_OVERRIDE);
+        assert_eq!(target(WEATHER_WETNESS_UPDATE, 10, 14), WEATHER_WETNESS_OVERRIDE);
+        assert_eq!(target(WIND_SET_SPEED, 5, 9), WIND_SPEED_BASE);
+        assert_eq!(target(WEATHER_PTFX_UPDATE_1, 4, 8), WEATHER_PTFX_DENSITY_OVERRIDE);
+        assert_eq!(target(WEATHER_PTFX_UPDATE_2, 4, 8), WEATHER_PTFX_HAIL_OVERRIDE);
+        assert_eq!(target(WEATHER_PTFX_UPDATE_2, 57, 61), WEATHER_PTFX_EMITTER_OVERRIDE);
+        assert_eq!(target(WEATHER_PTFX_BUILD_GPU, 9, 13), WEATHER_PTFX_EMITTER_COUNT);
+        assert_eq!(target(WEATHER_PTFX_STORE_GPU, 8, 12), WEATHER_PTFX_GPU_EMITTER_BUF);
+        assert_eq!(target(WEATHER_PTFX_PACK_EMITTERS, 21, 25), WEATHER_PTFX_EMITTERS);
         // Clock & pause global
         assert_eq!(target(ADVANCE_CLOCK, 0x29, 0x2d), CLOCK_TIME);
         assert_eq!(target(CLOCK_UPDATE, 0x9c, 0xa1), CLOCK_PAUSED);
@@ -5532,9 +8158,11 @@ mod tests {
         assert_eq!(target(CLOTHING_STORE_GET, 26, 30), CLOTHING_STORE);
         assert_eq!(target(ITEMDB_UI_LOOKUP, 0x2e, 0x32), ITEM_DATABASE);
         assert_eq!(target(CATALOG_GET_CATEGORIES, 0x13, 0x17), WARDROBE_CATALOG_DB);
-        // Spawner pool & player
+        // Spawner pool, model hash buckets & player
         assert_eq!(target(SPAWN_VEHICLE_CHEAT, 0x62, 0x66), SPAWN_POOL);
         assert_eq!(target(SPAWN_VEHICLE_CHEAT, 0x99, 0x9d), PLAYER_PED);
+        assert_eq!(target(MODEL_LOOKUP, 12, 16), MODEL_HASH_BUCKET_COUNT);
+        assert_eq!(target(MODEL_LOOKUP, 35, 39), MODEL_HASH_BUCKETS_BASE);
         // Inventory & rewards
         assert_eq!(target(PLAYER_INVENTORY, 3, 7), PLAYER_PED);
         assert_eq!(target(GRANT_REWARD, 0x53, 0x57), NO_TRANSACTION);
@@ -5549,6 +8177,15 @@ mod tests {
         // Weapon metadata store (`FUN_140081790` reads `DAT_14a922fc0` at +0x15..+0x1c)
         assert_eq!(target(WEAPON_META_LOOKUP, 0x18, 0x1c), WEAPONMETA_STORE);
         assert_eq!(std::mem::size_of::<WeaponGiveRequest>(), 0x90);
+        // Native wanted max, weather override, lightning, power-grid blackout & timecycle visual modes
+        assert_eq!(target(WANTED_SET_MAX_LEVEL, 8, 12), WANTED_MAX_LEVEL);
+        assert_eq!(target(WEATHER_CLEAR_OVERRIDE, 2, 7), WEATHER_OVERRIDE_INDEX);
+        assert_eq!(target(FORCE_LIGHTNING_FLASH, 2, 7), LIGHTNING_TRIGGER_FLAG);
+        assert_eq!(target(FORCE_LIGHTNING_STRIKE, 4, 12), LIGHTNING_FORCE_TYPE);
+        assert_eq!(target(POWERGRID_GET_ZONE_POWER, 15, 19), POWERGRID_ZONE_COUNT);
+        assert_eq!(target(POWERGRID_GET_ZONE_POWER, 24, 28), POWERGRID_ZONES);
+        assert_eq!(target(TIMECYCLE_SET_MODIFIER, 20, 24), TIMECYCLE_ACTIVE_MOD_IDX);
+        assert_eq!(target(TIMECYCLE_CLEAR_MODIFIER, 18, 22), TIMECYCLE_ACTIVE_MOD_IDX);
     }
 
     #[test]
@@ -5737,6 +8374,20 @@ mod tests {
     }
 
     #[test]
+    fn obfuscated_health_layer_invincibility_matches_engine_formula() {
+        for key in 0u8..=255 {
+            let c = key.rotate_left(1);
+            let lo = u32::from(c & 3);
+            let inv = encode_layer_invincible(key, true);
+            let dec_inv = ((u32::from(inv ^ c) >> (lo ^ 3)) | (u32::from(inv ^ c) << (lo + 5))) as u8;
+            assert_eq!(dec_inv, 0xef, "key={key:#x} inv");
+            let mort = encode_layer_invincible(key, false);
+            let dec_mort = ((u32::from(mort ^ c) >> (lo ^ 3)) | (u32::from(mort ^ c) << (lo + 5))) as u8;
+            assert_eq!(dec_mort, 0xff, "key={key:#x} mort");
+        }
+    }
+
+    #[test]
     fn gravity_jump_height_scaling_preserves_launch_speed_in_low_and_zero_g() {
         assert_eq!(gravity_jump_height_scale(-9.8), 1.0);
         assert_eq!(gravity_jump_height_scale(-19.6), 1.0);
@@ -5761,5 +8412,15 @@ mod tests {
         assert_eq!(decode_gear(2, 1, 3, 10, 8), (0, 8));
         assert_eq!(decode_gear(3, 1, 3, 10, 8), (1, 8));
         assert_eq!(decode_gear(10, 1, 3, 10, 8), (8, 8));
+    }
+
+    #[test]
+    fn known_ped_species_matches_engine_hashes() {
+        assert_eq!(joaat("SPECIES_human"), PED_SPECIES_HUMAN);
+        assert_eq!(known_ped_species_label(0x43f8_c23f), Some("Deer"));
+        assert_eq!(known_ped_species_label(joaat("SPECIES_alligator")), Some("Alligator"));
+        assert_eq!(known_ped_species_label(joaat("SPECIES_panther")), Some("Panther"));
+        assert_eq!(known_ped_species_label(joaat("SPECIES_flamingo")), Some("Flamingo"));
+        assert_eq!(known_ped_species_label(joaat("SPECIES_shark")), Some("Shark"));
     }
 }
