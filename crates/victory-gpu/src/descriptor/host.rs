@@ -896,7 +896,8 @@ struct Waiting {
     /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
-    checked: (u64, u64, u64, u8, u64, Option<u64>),
+    checked: (u64, u64, u64, u64, Option<u64>),
+    checked_looks: u8,
     /// When the slot first waited for this (`crate::host::now_ms`), for
     /// `crate::texlate`: kept over writes until it is brought up to date;
     /// and whether it waited for its memory meanwhile.
@@ -907,6 +908,11 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn checked_record(&self) -> (u64, u64, u64, u8, u64, Option<u64>) {
+        let (address, bytes, print, uploaded, watch) = self.checked;
+        (address, bytes, print, self.checked_looks, uploaded, watch)
+    }
+
     /// For the census: 1 uploaded in part, 2 waiting for a look again
     /// after a whole upload, 3 its memory was away at the last look, 0 none.
     fn kind(&self) -> usize {
@@ -1066,8 +1072,8 @@ impl Queued {
 }
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// others: the slot and its write's number. Written frames are only used by the census.
+type Due = [Vec<(u32, u64)>; 2];
 
 pub(crate) struct TextureLease<'a>(&'a HostHeap, u32);
 impl Drop for TextureLease<'_> {
@@ -1122,7 +1128,8 @@ impl TextureQueue {
             write,
             looks: 0,
             mapped: 0,
-            checked: (0, 0, 0, 0, 0, None),
+            checked: (0, 0, 0, 0, None),
+            checked_looks: 0,
             since: old.map_or_else(crate::host::now_ms, |w| w.since),
             waited: old.is_some_and(|w| w.waited || w.looks > 0 || w.mapped > 0),
             away: old.map_or(0, |w| w.away),
@@ -1176,18 +1183,17 @@ impl TextureQueue {
     fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
         if max == 0 || (again.is_empty() && fresh.is_empty()) { return Vec::new(); }
         if again.len() + fresh.len() == 1 {
-            let (_,index,write)=again.pop().or_else(||fresh.pop()).unwrap();
-            return vec![(index,write)];
+            return if again.is_empty() { fresh } else { again };
         }
-        again.sort_unstable_by_key(|v| v.2);
-        fresh.sort_unstable_by_key(|v| v.2);
+        again.sort_unstable_by_key(|v| v.1);
+        fresh.sort_unstable_by_key(|v| v.1);
         let count = max.min(again.len() + fresh.len());
         let mut newest = again.is_empty() || frame & 2 == 0;
         let mut retry = frame & 1 == 0;
         let mut fresh = fresh.into_iter();
         let mut order = Vec::with_capacity(count);
         while order.len() < count {
-            let (_, index, write) = if !again.is_empty() && (retry || fresh.len() == 0) {
+            let item = if !again.is_empty() && (retry || fresh.len() == 0) {
                 again.pop().unwrap()
             } else {
                 let next = if newest {
@@ -1198,7 +1204,7 @@ impl TextureQueue {
                 newest = !newest;
                 next.unwrap()
             };
-            order.push((index, write));
+            order.push(item);
             retry = !retry;
         }
         order
@@ -1339,7 +1345,8 @@ impl TextureQueue {
     ) {
         self.edit_wait(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded, watch);
+            w.checked = (at.0, at.1, print, uploaded, watch);
+            w.checked_looks = looks;
         });
     }
 
@@ -1348,7 +1355,7 @@ impl TextureQueue {
     fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64, Option<u64>)> {
         self.slots
             .get(&index)
-            .map(|w| w.checked)
+            .map(Waiting::checked_record)
             .filter(|c| c.2 != 0)
     }
 
@@ -1385,14 +1392,14 @@ impl TextureQueue {
             oldest = oldest.max(frame.saturating_sub(written));
             overdue = overdue.max(frame.saturating_sub(w.due.max(written)));
             if collect {
-                due[usize::from(w.fresh())].push((written, w.slot, w.write));
+                due[usize::from(w.fresh())].push((w.slot, w.write));
             }
             let Some(next) = entries.next().filter(|w| w.due <= frame) else { break; };
             w = next;
         }
         // In slot order, as a walk of slots gives them.
         for d in &mut due {
-            d.sort_unstable_by_key(|v| v.1);
+            d.sort_unstable_by_key(|v| v.0);
         }
         (due, [slots, count, away, partly, oldest, rechecks, overdue])
     }
@@ -1443,7 +1450,7 @@ fn stream_covering_index_mutations_match_slot_oracle() {
                 count+=1;
                 oldest=oldest.max(frame.saturating_sub(w.written));
                 overdue=overdue.max(frame.saturating_sub(w.due.max(w.written)));
-                expected[usize::from(w.looks==0&&w.mapped==0)].push((w.written,slot,w.write));
+                expected[usize::from(w.looks==0&&w.mapped==0)].push((slot,w.write));
             }
         }
         assert_eq!(q.kinds,kinds);
@@ -1479,7 +1486,7 @@ fn stream_covering_index_full_width_frames_and_generations() {
                 count+=1;
                 oldest=oldest.max(frame.saturating_sub(w.written));
                 overdue=overdue.max(frame.saturating_sub(w.due.max(w.written)));
-                expected[usize::from(w.looks==0&&w.mapped==0)].push((w.written,slot,w.write));
+                expected[usize::from(w.looks==0&&w.mapped==0)].push((slot,w.write));
             }
         }
         let [_,partly,rechecks,away]=q.kinds;
@@ -6034,7 +6041,7 @@ mod tests {
                 oldest = oldest.max(frame.saturating_sub(w.written));
                 overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
                 let fresh = usize::from(w.looks == 0 && w.mapped == 0);
-                due[fresh].push((w.written, index, w.write));
+                due[fresh].push((index, w.write));
             }
         }
         let slots = q.slots.len() as u64;
@@ -6090,7 +6097,7 @@ mod tests {
         q.done(5, 5);
         let (due, counts) = q.scan(400, true);
         assert_eq!(counts, [4, 2, 1, 1, 399, 1, 1]);
-        assert_eq!(due[0], [(1, 1, 1), (1, 2, 2)]);
+        assert_eq!(due[0], [(1, 1), (2, 2)]);
         assert!(due[1].is_empty());
         assert_eq!(q.scan(400, false), (Due::default(), counts));
 
@@ -6098,7 +6105,7 @@ mod tests {
         q.later(1, 1, 400, 8);
         assert_eq!(q.census(400), [4, 1, 2, 1, 399, 0, 1]);
         q.changed(1, 401, 401);
-        assert_eq!(q.scan(401, true).0[1], [(401, 1, 6)]);
+        assert_eq!(q.scan(401, true).0[1], [(1, 6)]);
     }
 
     #[test]
