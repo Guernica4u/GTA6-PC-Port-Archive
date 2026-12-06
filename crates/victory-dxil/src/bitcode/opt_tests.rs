@@ -1919,3 +1919,64 @@ fn countbits_mask_pair_and_select_facts_fold() {
     });
     assert!(!has_17336, "add/sub constant pair should cancel");
 }
+
+#[test]
+fn bounded_int_to_fp_respects_source_width_and_float_dest() {
+    let mut k = kit();
+    let (i32t, i64t, f32t, f16t) = (k.m.int(32), k.m.int(64), k.m.float(), k.m.half());
+    let (k0, k1, kabs, kinf) = (k.m.i32(0), k.m.i32(1), k.m.i32(0x7FFF_FFFF), k.m.i32(0x7F80_0000));
+    let k2_80 = k.m.f32(2.0_f32.powi(80).to_bits());
+    let k32 = k.m.int_const(i64t, 32);
+
+    // Dynamic 64-bit unsigned values built from two 32-bit reads can reach ~2^64.
+    // Multiplying by 2^80 can overflow f32 to +Inf, and subtracting two +Infs yields NaN,
+    // so bounded_late must NOT fold the is_nan_f32 check for i64 -> f32.
+    let lo1 = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let hi1 = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let lo2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+    let hi2 = k.m.call(k.b, k.reads, vec![k0, k0]);
+    let lo1_64 = k.m.cast(k.b, Cast::ZExt, lo1, i64t);
+    let hi1_64 = k.m.cast(k.b, Cast::ZExt, hi1, i64t);
+    let hi1_sh = k.m.bin(k.b, Bin::Shl, hi1_64, k32);
+    let u64_a = k.m.bin(k.b, Bin::Or, hi1_sh, lo1_64);
+    let lo2_64 = k.m.cast(k.b, Cast::ZExt, lo2, i64t);
+    let hi2_64 = k.m.cast(k.b, Cast::ZExt, hi2, i64t);
+    let hi2_sh = k.m.bin(k.b, Bin::Shl, hi2_64, k32);
+    let u64_b = k.m.bin(k.b, Bin::Or, hi2_sh, lo2_64);
+
+    let f64_a = k.m.cast(k.b, Cast::UiToFp, u64_a, f32t);
+    let f64_b = k.m.cast(k.b, Cast::UiToFp, u64_b, f32t);
+    let big_a = k.m.bin(k.b, Bin::Mul, f64_a, k2_80);
+    let big_b = k.m.bin(k.b, Bin::Mul, f64_b, k2_80);
+    let diff = k.m.bin(k.b, Bin::Sub, big_a, big_b);
+    let diff_bits = k.m.cast(k.b, Cast::Bitcast, diff, i32t);
+    let diff_abs = k.m.bin(k.b, Bin::And, diff_bits, kabs);
+    let diff_nan = k.m.cmp(k.b, pred::IUGT, diff_abs, kinf);
+
+    // By contrast, i32 -> f32 * 2^80 stays <= 2^112 < 2^126 (always finite) and still folds.
+    let f32_ok = k.m.cast(k.b, Cast::UiToFp, lo1, f32t);
+    let ok_scaled = k.m.bin(k.b, Bin::Mul, f32_ok, k2_80);
+    let ok_bits = k.m.cast(k.b, Cast::Bitcast, ok_scaled, i32t);
+    let ok_abs = k.m.bin(k.b, Bin::And, ok_bits, kabs);
+    let ok_nan = k.m.cmp(k.b, pred::IUGT, ok_abs, kinf);
+
+    // And i32 -> f16 can overflow half's 65504 max finite, so bounded_late must be false.
+    let h_ovf = k.m.cast(k.b, Cast::UiToFp, lo1, f16t);
+    assert!(!k.m.bounded_late(h_ovf), "i32 -> f16 can overflow half and must not be bounded");
+    assert!(!k.m.bounded_late(diff), "(i64 -> f32) * 2^80 diff may be NaN and must not be bounded");
+    assert!(k.m.bounded_late(ok_scaled), "(i32 -> f32) * 2^80 stays finite and remains bounded");
+
+    let diff_z = k.m.cast(k.b, Cast::ZExt, diff_nan, i32t);
+    let ok_z = k.m.cast(k.b, Cast::ZExt, ok_nan, i32t);
+    k.m.call(k.b, k.writes, vec![diff_z, ok_z]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let cmps = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 1, "i64->f32 overflow NaN check must stay while i32->f32 finite check folds");
+    k.m.write();
+}
