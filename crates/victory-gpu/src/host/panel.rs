@@ -463,9 +463,10 @@ impl Panel {
     /// this call.
     pub(super) fn frame(&mut self, line: bool) {
         input::poll();
-        if self.log_hitches {
-            self.log_present();
-        }
+        // The thread that presents is the title's drawing thread from here
+        // (`crate::pipeline::hitch`: a pipeline made on it is a stall).
+        crate::pipeline::hitch::presenting();
+        self.after_present();
         self.line_frames += 1;
         let line_frames = self.line_frames;
         if line {
@@ -511,27 +512,37 @@ impl Panel {
         self.sample(host, now, elapsed);
     }
 
-    fn log_present(&mut self) {
+    /// The interval since the last present: the slow-present line when
+    /// `VICTORY_PANEL_LOG` is on, and the pipeline-hitch line when the frame
+    /// is over `VICTORY_HITCH_LOG_MS` (`crate::pipeline::hitch`).
+    fn after_present(&mut self) {
         let now = Instant::now();
         let frame = crate::frame::current();
-        if input::performance_mark() {
+        if self.log_hitches && input::performance_mark() {
             tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
         }
         let counters = Counters::now();
-        if let Some((before, previous)) = self.previous_present.replace((now, counters))
-            && now.duration_since(before) >= Duration::from_millis(150)
-        {
+        if let Some((before, previous)) = self.previous_present.replace((now, counters)) {
+            let interval = now.duration_since(before);
             let delta = counters.since(previous, 1.0);
-            tracing::info!(
-                target: "victory_gpu::perf",
-                frame,
-                interval_ms = now.duration_since(before).as_secs_f64() * 1e3,
-                submit_work_ms = delta[0] / 1e3,
-                gpu_idle_ms = delta[1] / 1e3,
-                dropped_draws = delta[4] as u64,
-                "SLOW_PRESENT"
-            );
+            if self.log_hitches && interval >= Duration::from_millis(150) {
+                tracing::info!(
+                    target: "victory_gpu::perf",
+                    frame,
+                    interval_ms = interval.as_secs_f64() * 1e3,
+                    submit_work_ms = delta[0] / 1e3,
+                    gpu_idle_ms = delta[1] / 1e3,
+                    dropped_draws = delta[4] as u64,
+                    "SLOW_PRESENT"
+                );
+            }
+            // The copy path is PREPARING[0] (host title-memory copies) and
+            // PREPARING[2] (texture refreshes) over the frame, in ms.
+            crate::pipeline::hitch::presented(frame, interval.as_secs_f64() * 1e3, delta[2] / 1e3, delta[3] / 1e3);
         }
+        // The memory owners summary has a cadence of its own (every 30 s or
+        // 10 s with VICTORY_MEM_OWNERS); a present is what ticks it.
+        crate::memowners::maybe_log();
     }
 
     /// Takes the numbers: `elapsed` since the last time, over `self.frames`.

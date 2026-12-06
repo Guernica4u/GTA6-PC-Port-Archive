@@ -1557,9 +1557,13 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("read-back buffers", caller, false), crate::ledger::buffer_bytes(size), || {
-                format!("a read-back buffer of {} MB", size >> 20)
-            });
+            crate::ledger::note_owned(
+                b,
+                crate::ledger::slot_at("read-back buffers", caller, false),
+                crate::ledger::buffer_bytes(size),
+                crate::memowners::Heap::Readback,
+                || format!("a read-back buffer of {} MB", size >> 20),
+            );
         }
         match made {
             Ok(()) => buffer,
@@ -1620,9 +1624,13 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("upload buffers", caller, false), crate::ledger::buffer_bytes(size), || {
-                format!("an upload buffer of {} MB", size >> 20)
-            });
+            crate::ledger::note_owned(
+                b,
+                crate::ledger::slot_at("upload buffers", caller, false),
+                crate::ledger::buffer_bytes(size),
+                crate::memowners::Heap::Upload,
+                || format!("an upload buffer of {} MB", size >> 20),
+            );
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),

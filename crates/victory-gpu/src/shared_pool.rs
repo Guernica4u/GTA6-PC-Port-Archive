@@ -258,7 +258,7 @@ fn create_slab_heap(
         tracing::warn!(error = %e, size_mb = block_bytes >> 20, "shared buffer pool heap could not be made resident");
         return None;
     }
-    crate::ledger::note(&heap, crate::ledger::slot_at("shared buffer pool", caller, false), block_bytes, || {
+    crate::ledger::note_owned(&heap, crate::ledger::slot_at("shared buffer pool", caller, false), block_bytes, crate::memowners::Heap::Custom, || {
         format!("a {} MB heap of shared buffers", block_bytes >> 20)
     });
     Some(heap)

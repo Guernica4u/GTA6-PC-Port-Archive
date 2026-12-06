@@ -1184,7 +1184,7 @@ fn make_texture_block(
         return None;
     }
     if let Some(h) = &heap {
-        crate::ledger::note(h, crate::ledger::slot_in(slot, category, true), size, || label.into());
+        crate::ledger::note_owned(h, crate::ledger::slot_in(slot, category, true), size, crate::memowners::Heap::Default, || label.into());
     }
     heap
 }
