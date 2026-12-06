@@ -4116,6 +4116,25 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// Whether the bytes `[lo, hi)` of a copy may be taken whole from title
+/// memory: they are title memory (not only the GPU's), and no shader may
+/// hold a write in them that `pending` does not name.
+///
+/// `pending` names the ranges shaders of submissions in the air may write,
+/// but not all of them: [`Shadow::gpu_writes`] returns early for memory only
+/// the GPU uses ([`crate::watch::gpu_only`]), for in-place/port copies, and —
+/// under `-Nvidia` — for write-combined card copies whose shader writes stay
+/// on the card (`VICTORY_WC_NO_BACK=1`), so `gpu_only_writes` says a shader
+/// may hold a write there that `pending` never names. Bytes of such a page
+/// are the card's, and title memory copied over them is wrong. Both ends of
+/// a refresh ask this one predicate ([`Shadow::widen_ends`]).
+fn page_may_be_taken(lo: usize, hi: usize, pending: &[(usize, usize)], gpu_only_writes: bool) -> bool {
+    if lo >= hi {
+        return true;
+    }
+    !gpu_only_writes && !crate::watch::gpu_only(lo, hi) && !pending.iter().any(|&(a, e)| a < hi && e > lo)
+}
+
 /// What one refresh takes of a copy `[start, end)` whose first page is
 /// `base` ([`plan_pages`]).
 #[derive(Default)]
@@ -4348,7 +4367,7 @@ mod stale_tests {
 
 #[cfg(test)]
 mod page_plan_tests {
-    use super::{PAGE, Shadow, plan_pages};
+    use super::{PAGE, Shadow, page_may_be_taken, plan_pages};
 
     /// Copies of `pages` pages from title address 0.
     const START: usize = 0;
@@ -4454,6 +4473,38 @@ mod page_plan_tests {
         assert_eq!(taken(&plan), [2]);
         // Page 1 is held in part: stale, and copied once.
         assert!(!plan.taken.contains(&1));
+    }
+
+    /// `-Nvidia` (`VICTORY_WC_NO_BACK=1`): a shader's writes into a
+    /// write-combined card copy stay on the card, and `gpu_writes` returns
+    /// early instead of naming the page in `pending`. The page a refresh's
+    /// range ends in holds live shader bytes: widened and taken whole, the
+    /// refresh copies title memory over them. The predicate before the fix
+    /// asked `pending` and `watch::gpu_only` apart — and the widened page was
+    /// taken with `VICTORY_PAGE_TAKE_UNION=1`.
+    #[test]
+    fn a_page_with_a_live_gpu_only_write_is_not_taken_whole() {
+        let end = 2 * PAGE;
+        let (from, to) = (PAGE + 10, end - 10);
+        // The union's widening takes the page whole when the ends are the
+        // title's: plan_pages marks it taken and the page goes in once.
+        let widened = Shadow::widened(from, to, START, end, true, true);
+        assert_eq!(widened, (PAGE, end));
+        assert_eq!(taken(&plan_pages(START, end, &[widened], 0, &[0, 0], &[], 0)), [1]);
+        // `pending` says a shader writes the page just below the range.
+        let held = [(PAGE + 5, PAGE + 200)];
+        assert!(!page_may_be_taken(PAGE, from, &held, false));
+        // Nothing in `pending`, but the copy is one whose shader writes stay
+        // on the card: the page holds a live GPU-only write.
+        assert!(!page_may_be_taken(PAGE, from, &[], true));
+        assert_eq!(Shadow::widened(from, to, START, end, false, false), (from, to));
+        // So the refresh keeps to its own bytes and the page is not taken:
+        // what the shader wrote there is not copied over.
+        let kept = plan_pages(START, end, &[Shadow::widened(from, to, START, end, false, false)], 0, &[0, 0], &[], 0);
+        assert!(kept.taken.is_empty());
+        // The page above the range is the same question.
+        assert!(!page_may_be_taken(to, end, &[], true));
+        assert!(page_may_be_taken(end, end, &[], true), "no bytes added");
     }
 }
 
@@ -6144,26 +6195,23 @@ impl Shadow {
 
     /// [`Shadow::update`] of `[from, to)`, inside the copy.
     fn update_in(&self, from: usize, to: usize) -> usize {
-        // The whole page each end lies in may be taken only if the bytes
-        // added are the title's at all: not memory only the GPU uses, whose
-        // bytes are the copy's and nothing may be copied over them.
-        let (own_below, own_above) = if Self::page_take_union() { self.widen_ends(from, to) } else { (false, false) };
         if !self.pending_any.load(Ordering::Acquire) {
-            // Nothing a shader may be writing on the copy: both ends of the
-            // range may take the whole of the page they lie in
-            // ([`page_take_union`]).
-            return self.update_free(from, to, own_below, own_above);
+            // Nothing a shader may be writing on the copy: the ends may take
+            // the whole of the page they lie in, unless its bytes are the
+            // card's ([`page_take_union`], [`Shadow::widen_ends`]).
+            let (below, above) = if Self::page_take_union() { self.widen_ends(from, to, &[]) } else { (false, false) };
+            return self.update_free(from, to, below, above);
         }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        // The ends may widen to their pages only where no range shaders are
-        // writing lies in the part of the page outside the range: that part
-        // is the copy's, newer than title memory, and must not be copied
-        // over.
+        // One predicate for both ends ([`Shadow::widen_ends`]): the bytes the
+        // widening adds are title memory, and no shader may be writing them
+        // that `pending` does not name — `-Nvidia`'s `VICTORY_WC_NO_BACK=1`
+        // leaves a shader's writes on the card and out of `pending`.
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let may_below =
-            own_below && !pending.iter().any(|&(a, e)| a < from && e > (from / PAGE * PAGE).max(start));
-        let may_above = own_above
-            && !pending.iter().any(|&(a, e)| a < to.div_ceil(PAGE).saturating_mul(PAGE).min(end) && e > to);
+        let (may_below, may_above) = if Self::page_take_union() {
+            self.widen_ends(from, to, &pending)
+        } else {
+            (false, false)
+        };
         let mut busy: Vec<(usize, usize)> = pending.iter().copied().filter(|&(a, e)| a < to && e > from).collect();
         drop(pending);
         if !busy.is_empty() {
@@ -6189,13 +6237,32 @@ impl Shadow {
     }
 
     /// Whether the pages a refresh of `[from, to)` begins and ends in may be
-    /// taken whole: the bytes added to the range are title memory (not
-    /// memory only the GPU uses, [`crate::watch::gpu_only`]).
-    fn widen_ends(&self, from: usize, to: usize) -> (bool, bool) {
+    /// taken whole: the bytes each widening adds are title memory, and no
+    /// shader may hold a write in them that `pending` does not name
+    /// ([`page_may_be_taken`]).
+    fn widen_ends(&self, from: usize, to: usize, pending: &[(usize, usize)]) -> (bool, bool) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let below = (from / PAGE * PAGE).max(start);
         let above = to.div_ceil(PAGE).saturating_mul(PAGE).min(end);
-        (!crate::watch::gpu_only(below, from), !crate::watch::gpu_only(to, above))
+        let untracked = self.gpu_only_writes();
+        (page_may_be_taken(below, from, pending, untracked), page_may_be_taken(to, above, pending, untracked))
+    }
+
+    /// Whether this copy's shaders may write it without `pending` naming the
+    /// range: the early returns of [`Shadow::gpu_writes`]. Their bytes are
+    /// the card's, not title memory's, so a page holding one must not be
+    /// taken whole:
+    ///
+    /// - memory only the GPU uses (`gpu_only`);
+    /// - an in-place/port copy, whose shaders write title memory itself;
+    /// - under `-Nvidia` (`VICTORY_WC_NO_BACK=1`), a write-combined card copy
+    ///   large enough for the rule ([`wc_no_back_applies`]): what its shaders
+    ///   write stays on the card, and nothing of it is compared or copied
+    ///   back.
+    fn gpu_only_writes(&self) -> bool {
+        self.gpu_only
+            || self.place.is_some()
+            || (wc_no_back_applies(wc_no_back(), self.card.is_some(), self.len, wc_no_back_min()) && self.write_combined())
     }
 
     /// Lock-free fast subset of [`Shadow::nothing_new`]: returns `true` only
