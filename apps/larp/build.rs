@@ -153,7 +153,10 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    // Each replacement that traces (it has a `.views` file) is compiled a second time with its
+    // ray queries as misses (`ray_miss.hlsli`), for hosts below ray-tracing tier 1.1.
+    let wrappers = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("ray-miss");
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -196,7 +199,28 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.clone(), to, profile, heap_size, opt_flag));
+        }
+        if !path.with_extension("views").is_file() {
+            continue;
+        }
+        let wrapper = wrappers.join(format!("{name}.hlsl"));
+        let include_line = |p: &Path| format!("#include \"{}\"\n", p.display().to_string().replace('\\', "/"));
+        let text = include_line(&sources.join("ray_miss.hlsli")) + &include_line(path);
+        std::fs::create_dir_all(&wrappers)
+            .and_then(|()| std::fs::write(&wrapper, text))
+            .unwrap_or_else(|e| panic!("{}: {e}", wrapper.display()));
+        let miss = out.join("ray-miss");
+        for (dir, heap_size) in [(miss.clone(), uses_layout.then_some(1_000_000))]
+            .into_iter()
+            .chain(uses_layout.then(|| (miss.join("heap-2097152"), Some(2_097_152))))
+        {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((wrapper.clone(), to, profile, heap_size, "-O3"));
         }
     }
     if !jobs.is_empty() {
@@ -208,7 +232,7 @@ fn replacements() {
             .into_iter()
             .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
         for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+            if let Err(e) = compile(&compiler, &from, &to, profile, heap_size, opt_flag) {
                 failed.push(e);
             }
         }
@@ -221,7 +245,7 @@ fn replacements() {
                     scope.spawn(|| {
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+                            let Some(&(ref from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
                                 break;
                             };
                             if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {

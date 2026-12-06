@@ -151,6 +151,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// The same program with every ray query a miss (`ray-miss/`), for hosts
+    /// below ray-tracing tier 1.1 ([`ray_miss`]): it declares no structures.
+    miss: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -387,6 +390,14 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut miss) = load_variant(&dir.join("ray-miss").join(&fname), file, "ray-miss", refused) {
+            miss.views.clear();
+            miss.heap = false;
+            miss.wide =
+                load_variant(&dir.join("ray-miss").join("heap-2097152").join(&fname), &miss, "ray-miss wide", refused)
+                    .map(Box::new);
+            file.miss = Some(Box::new(miss));
+        }
     }
 }
 
@@ -535,6 +546,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        miss: None,
     };
     Ok(((hash, stage), file))
 }
@@ -731,6 +743,51 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Whether replacements that trace run with every ray query a miss:
+/// `LARP_RAY_MISS` (`1` or `0`), else on a host below ray-tracing tier 1.1
+/// (GTX 10 and 16 series), which has no inline ray queries and refuses their
+/// pipelines. Their dispatches then run (light probes see the sky, traced
+/// shadows are lit) instead of being dropped, which left what they write unset.
+fn ray_miss() -> bool {
+    static MISS: OnceLock<bool> = OnceLock::new();
+    *MISS.get_or_init(|| {
+        let asked = std::env::var("LARP_RAY_MISS").ok();
+        let miss = ray_miss_policy(asked.as_deref(), crate::rt::device_tier());
+        if miss {
+            tracing::info!("host ray tracing: the programs that trace run with every ray a miss (LARP_RAY_MISS=0 drops them)");
+        }
+        miss
+    })
+}
+
+/// [`ray_miss`] for a setting and the device's tier (10 is 1.0; none without a device).
+fn ray_miss_policy(asked: Option<&str>, tier: Option<i32>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => tier.is_some_and(|t| t < 11),
+    }
+}
+
+/// `host` without what only the traced form of its program binds: the
+/// structures, the positions and the counters, and title memory by address
+/// (the console's walks) where `file` does not read it. The user data keeps
+/// its dwords' places.
+fn without_structures(host: &HostShader, file: &File) -> HostShader {
+    use larp_shader::emit::{SLOT_FAULTS, SLOT_MEMORY};
+    let binds = |kind: u32, slot: u8| {
+        file.bindings
+            .iter()
+            .any(|b| b.kind == kind && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(slot)))
+    };
+    let memory = binds(4, SLOT_MEMORY) || binds(7, SLOT_FAULTS);
+    let mut with = host.clone();
+    with.root_srvs.retain(|&s| !is_rtas_slot(s) && (memory || s != SLOT_MEMORY));
+    with.root_uavs
+        .retain(|&s| !crate::rt::is_positions_slot(s) && s != SLOT_RT_COUNTS && (memory || s != SLOT_FAULTS));
+    with
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -739,6 +796,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+    // The interface a ray-miss variant binds, in place of the translation's.
+    let mut stripped = None;
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
@@ -780,10 +839,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 o3_variant?
             }
         }
+    } else if (!base.views.is_empty() || base.heap) && ray_miss() {
+        match base.miss.as_deref().and_then(pick_heap_variant) {
+            Some(miss) => {
+                stripped = Some(without_structures(host, miss));
+                miss
+            }
+            None => {
+                tracing::warn!(hash, stage, "no ray-miss variant of this replacement (shader-replace\\ray-miss is missing or old)");
+                o3_variant?
+            }
+        }
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let with = match with_views(stripped.as_ref().unwrap_or(host), &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1015,7 +1085,17 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, nvidia_shadow_policy, ray_miss_policy};
+
+    #[test]
+    fn ray_miss_is_for_hosts_below_tier_1_1() {
+        assert!(ray_miss_policy(None, Some(10)));
+        assert!(ray_miss_policy(None, Some(0)));
+        assert!(!ray_miss_policy(None, Some(11)));
+        assert!(!ray_miss_policy(None, None));
+        assert!(ray_miss_policy(Some("1"), Some(11)));
+        assert!(!ray_miss_policy(Some("0"), Some(10)));
+    }
 
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {

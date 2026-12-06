@@ -131,7 +131,9 @@ void rt_count(uint i, bool lanes)
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
+#ifndef LARP_RAY_MISS // (no host structures: the counters are not bound)
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+#endif
     }
 }
 cbuffer _63_65 : register(b0, space0)

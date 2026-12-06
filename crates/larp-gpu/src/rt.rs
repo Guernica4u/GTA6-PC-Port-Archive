@@ -220,8 +220,8 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-fn make_ready() -> Option<Ready> {
-    let _zone = larp_tracy::zone!("ray tracing: set-up");
+/// The device's ray-tracing tier (10 is 1.0, 11 is 1.1; 0 none); `None` without a host device.
+pub(crate) fn device_tier() -> Option<i32> {
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -232,7 +232,13 @@ fn make_ready() -> Option<Ready> {
             size_of_val(&options) as u32,
         )
     };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    Some(if asked.is_ok() { options.RaytracingTier.0 } else { 0 })
+}
+
+fn make_ready() -> Option<Ready> {
+    let _zone = larp_tracy::zone!("ray tracing: set-up");
+    let host = host()?;
+    let tier = device_tier()?;
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
