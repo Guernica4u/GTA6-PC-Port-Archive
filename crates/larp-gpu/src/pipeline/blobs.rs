@@ -143,6 +143,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    // ReVictory: the pipelines drawn with, beside the list (`super::used`).
+    super::used::save();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -671,7 +673,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::used::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);

@@ -49,6 +49,9 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// An earlier run drew with it (`super::used`): made and kept at the
+    /// start, not released (ReVictory).
+    keep: AtomicBool,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -84,6 +87,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -103,6 +107,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -159,6 +164,7 @@ impl Pending {
             std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
         });
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.keep.load(Ordering::Relaxed)
             && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
         let began = Instant::now();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -184,7 +190,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || self.keep.load(Ordering::Relaxed) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -341,8 +347,13 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    // (ReVictory: the first ask is noted, `super::used`.)
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
+        super::used::note(&p.key);
+    }
+    if first
         && let Some(base) = &p.base
     {
         // The next start makes the variant with its pipeline ([`listed`]).
@@ -894,6 +905,8 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
+        let used = super::used::listed();
+        let mut kept_used = 0u64;
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -906,6 +919,10 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            if used.contains(p.key()) {
+                p.keep.store(true, Ordering::Relaxed);
+                kept_used += 1;
+            }
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
@@ -917,6 +934,7 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            kept_as_drawn_before = kept_used,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
