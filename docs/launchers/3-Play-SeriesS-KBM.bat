@@ -42,6 +42,8 @@ set "LARP_KEYBOARD_DRIVING=1"
 set "LARP_VEHICLE_AUTO_CENTER=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
+set "LARP_PIPELINE_WAIT_MS=8"
+set "LARP_PIPELINE_WAIT_MULTI_DROP=1"
 
 echo Starting Larp (Series S, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%
