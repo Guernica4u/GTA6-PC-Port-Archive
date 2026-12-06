@@ -166,6 +166,10 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
+| `VICTORY_BENCH_HOUR` | Clock hour (`0` to `23`, default `12`) held by `VICTORY_BENCH_ROUTE` so benchmark runs can target reproducible day or night scenes |
+| `VICTORY_BENCH_WEATHER` | Weather type name (ASCII, default `sunny`) held by `VICTORY_BENCH_ROUTE` |
+| `VICTORY_BENCH_SETTLE_S` | Seconds (`0` to `120`, default `15`) to wait after the player enters the world before starting `VICTORY_BENCH_ROUTE` setup |
+| `VICTORY_BENCH_SKIP_S` | Initial seconds (`0` to `120`, default `30`) excluded from `VICTORY_BENCH_ROUTE` frame-rate summary figures |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
