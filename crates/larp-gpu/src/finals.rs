@@ -271,15 +271,19 @@ impl FinalsFast {
         if s1 & 1 != 0 {
             return None;
         }
+        // `Acquire` on each field load + `fence(Acquire)` before the final
+        // sequence re-check both pair with `publish`'s `fence(Release)` after
+        // the odd `seq` store (C++11 `[atomics.fences]` / Boehm 2012 §4),
+        // ordering every bounds load strictly before `self.seq.load(Acquire)`.
         let streamed = ClassBounds {
-            count: self.streamed_count.load(Relaxed),
-            min: self.streamed_min.load(Relaxed),
-            max: self.streamed_max.load(Relaxed),
+            count: self.streamed_count.load(Acquire),
+            min: self.streamed_min.load(Acquire),
+            max: self.streamed_max.load(Acquire),
         };
         let wc = ClassBounds {
-            count: self.wc_count.load(Relaxed),
-            min: self.wc_min.load(Relaxed),
-            max: self.wc_max.load(Relaxed),
+            count: self.wc_count.load(Acquire),
+            min: self.wc_min.load(Acquire),
+            max: self.wc_max.load(Acquire),
         };
         fence(Acquire);
         if self.seq.load(Acquire) != s1 {
@@ -1140,7 +1144,8 @@ mod tests {
 
         fn assert_bounds_exact(idx: &FinalsIndex, context: &str) {
             let snap = idx.fast.snapshot().expect("no concurrent writer");
-            let expected = exact_bounds(&idx.read().map);
+            let table = idx.read();
+            let expected = exact_bounds(&table.map);
             for class in [Class::Streamed, Class::WcHeap] {
                 let a = snap[class as usize];
                 let b = expected[class as usize];
@@ -1149,6 +1154,42 @@ mod tests {
                     (b.count, b.min, b.max),
                     "class={class:?} mismatch after {context}: got={a:?} expected={b:?}"
                 );
+            }
+            // Fast `may_meet` / `may_meet_class` must never return false whenever
+            // the map-based overlap query finds any candidate.
+            for f in table.map.values() {
+                assert!(
+                    idx.may_meet(f.start, f.end),
+                    "false negative may_meet({:#x}..{:#x}) after {context}",
+                    f.start,
+                    f.end
+                );
+                assert!(
+                    idx.may_meet_class(f.class, f.start, f.end),
+                    "false negative may_meet_class({:?}, {:#x}..{:#x}) after {context}",
+                    f.class,
+                    f.start,
+                    f.end
+                );
+                // Probe 1-byte boundaries just inside start and end as well.
+                assert!(idx.may_meet(f.start, f.start + 1));
+                assert!(idx.may_meet(f.end - 1, f.end));
+            }
+            for probe_base in [0x0800usize, 0x1_0000usize] {
+                for slot in 0..16usize {
+                    let from = probe_base + slot * 0x4000;
+                    let to = from + 0x2800;
+                    let hits = overlapping(&table.map, from, to);
+                    if !hits.is_empty() {
+                        assert!(
+                            idx.may_meet(from, to),
+                            "false negative may_meet({from:#x}..{to:#x}) with map candidate after {context}"
+                        );
+                        for f in &hits {
+                            assert!(idx.may_meet_class(f.class, from, to));
+                        }
+                    }
+                }
             }
         }
 
