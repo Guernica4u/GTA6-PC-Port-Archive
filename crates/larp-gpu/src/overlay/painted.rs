@@ -685,37 +685,54 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     // bottom right).
     let plum = super::panels::background();
     let rows = px.len() / (w as usize * 4).max(1);
+    let wide = w.max(2).saturating_sub(1) as f32;
+    // (Each column's top and bottom colours once for the picture, not again at every pixel; a
+    // pixel the picture covers whole has nothing under it and is left as it is.)
+    let columns: Vec<([f32; 3], [f32; 3])> = (0..w)
+        .map(|x| {
+            let fx = x as f32 / wide;
+            (
+                std::array::from_fn(|i| plum[0][i] + (plum[1][i] - plum[0][i]) * fx),
+                std::array::from_fn(|i| plum[2][i] + (plum[3][i] - plum[2][i]) * fx),
+            )
+        })
+        .collect();
     for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
         let s = strength(y).clamp(0.0, 1.0);
         if s <= 0.0 {
             continue;
         }
         let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
+        for (p, (top, bottom)) in row.chunks_exact_mut(4).zip(&columns) {
+            if p[3] == 255 {
+                continue;
+            }
             let a = f32::from(p[3]) / 255.0;
             let under = s * (1.0 - a);
+            // (Rounded by adding a half: `round` is a call at each channel, and these are never
+            // below 0.)
             for i in 0..3 {
-                let top = plum[0][i] + (plum[1][i] - plum[0][i]) * fx;
-                let bottom = plum[2][i] + (plum[3][i] - plum[2][i]) * fx;
-                let plum = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * plum).round().min(255.0) as u8;
+                let plum = top[i] + (bottom[i] - top[i]) * fy;
+                p[i] = (f32::from(p[i]) + under * plum + 0.5).min(255.0) as u8;
             }
-            p[3] = ((a + under) * 255.0).round() as u8;
+            p[3] = ((a + under) * 255.0 + 0.5) as u8;
         }
     }
 }
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
+    // (Without a division at each pixel: what 255 / a is, once for each alpha; an opaque pixel
+    // is as it is.)
+    static UNDO: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let undo = UNDO.get_or_init(|| std::array::from_fn(|a| if a == 0 { 0 } else { (255u32 << 16).div_ceil(a as u32) }));
     px.chunks_exact(4)
-        .map(|p| {
-            let a = p[3];
-            if a == 0 {
-                [0, 0, 0, 0]
-            } else {
-                let un =
-                    |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+        .map(|p| match p[3] {
+            0 => [0, 0, 0, 0],
+            255 => [p[0], p[1], p[2], 255],
+            a => {
+                let k = undo[usize::from(a)];
+                let un = |c: u8| ((u32::from(c) * k + (1 << 15)) >> 16).min(255) as u8;
                 [un(p[0]), un(p[1]), un(p[2]), a]
             }
         })
@@ -952,6 +969,40 @@ pub(crate) mod tests {
         t = add_time(t, 10_000.0);
         assert!((share_of(t[2], t[0]) - 50.0).abs() < 0.01);
         assert_eq!(share_of(0.0, 0.0), 0.0);
+    }
+
+    /// The faster shade and straight give what the plain ones gave (within one step).
+    #[test]
+    fn shade_and_straight_are_as_before() {
+        fn plain_straight(px: &[u8]) -> Vec<[u8; 4]> {
+            px.chunks_exact(4)
+                .map(|p| {
+                    let a = p[3];
+                    if a == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        let un = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                        [un(p[0]), un(p[1]), un(p[2]), a]
+                    }
+                })
+                .collect()
+        }
+        let mut px = Vec::new();
+        for a in 0..=255u8 {
+            for c in (0..=a).step_by(3) {
+                px.extend([c, a / 2, a, a]);
+            }
+        }
+        for (x, y) in straight(&px).iter().zip(plain_straight(&px)) {
+            for i in 0..4 {
+                assert!(x[i].abs_diff(y[i]) <= 1, "{x:?} {y:?}");
+            }
+        }
+        // An opaque pixel keeps its colour; a clear one takes the shade's.
+        let mut px = vec![10u8, 20, 30, 255, 0, 0, 0, 0];
+        shade(&mut px, 2, |_| 0.5);
+        assert_eq!(&px[..4], &[10, 20, 30, 255]);
+        assert_eq!(px[7], 128);
     }
 
     /// The small and the medium panel over a grey picture, at several screens' sizes, written
