@@ -159,9 +159,7 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
         return None;
     }
     let need = bits.div_ceil(8);
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
-    }
+    out.reserve(need);
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -967,10 +965,9 @@ impl Decoder {
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
-            // Whatever the frame held is lost; keep the stream's timing while
-            // preserving the prior frame's overlap half-frame.
+            // Whatever the frame held is lost; keep the stream's timing.
             for c in 0..self.channels {
-                self.ch[c].out[FRAME_SAMPLES / 2..].fill(0.0);
+                self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
         out.reserve(FRAME_SAMPLES * self.channels);
@@ -2445,15 +2442,94 @@ mod tests {
     }
 
     #[test]
-    fn bad_frame_preserves_prior_overlap_tail() {
+    fn read_frame_into_reserves_need_before_reading_bytes() {
+        // Truncated buffer with a valid 512-bit (64-byte) frame header at bit 32:
+        // byte reading fails before pushing all 64 bytes, so `scratch.capacity() >= 64`
+        // proves `read_frame_into` reserved `need` up front rather than `need - cap`.
+        let mut truncated = vec![0u8; 8];
+        put_bits(&mut truncated, HEADER_BITS, LENGTH_BITS, 512);
+        let need = 512usize.div_ceil(8);
+        let mut scratch = vec![0x5Au8; 40];
+        let cap = scratch.capacity();
+        assert!(cap > 0 && cap < need && need - cap < cap);
+        assert!(read_frame_into(&truncated, HEADER_BITS, &mut scratch).is_none());
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= need);
+
+        // Verify a valid 512-bit (64-byte) frame starting from cap=40 < need=64.
+        let mut data = vec![0u8; PACKET_BYTES];
+        put_bits(&mut data, 0, 32, 1 << 26);
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 512);
+        data[6..68].fill(0x5A);
+        let mut scratch = Vec::with_capacity(40);
+        let cap = scratch.capacity();
+        assert!(cap > 0 && cap < need && need - cap < cap);
+        let meta = read_frame_into(&data, HEADER_BITS, &mut scratch).unwrap();
+        let frame = read_frame(&data, HEADER_BITS).unwrap();
+        assert_eq!((meta.bits, meta.start, meta.next), (frame.bits, frame.start, frame.next));
+        assert_eq!(scratch, frame.data);
+        assert!(scratch.capacity() >= need);
+    }
+
+    #[test]
+    fn bad_frame_in_later_subframe_outputs_silence() {
+        let c = codes();
+        let mut frame = vec![0u8; 64];
+        let mut bw = 0usize;
+        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
+            set_bits(buf, *pos, n, bits);
+            *pos += n as usize;
+        };
+        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
+        put_at(&mut frame, &mut bw, 1, 1); // fixed
+        put_at(&mut frame, &mut bw, 1, 1);
+        put_at(&mut frame, &mut bw, 0, 1); // subframe 0 = 256 samples
+        put_at(&mut frame, &mut bw, 1, 1);
+        put_at(&mut frame, &mut bw, 0, 1); // subframe 1 = 256 samples
+        put_at(&mut frame, &mut bw, 0, 8); // drc
+        put_at(&mut frame, &mut bw, 0, 1); // trim
+        // Subframe 0: valid 256-sample subframe with a non-zero coefficient so
+        // `window_overlap` writes non-zero samples into `ch[0].out[..FRAME_SAMPLES / 2]`.
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 0, 1); // reserved = 0
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_coefs = true
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs = true
+        let vec_bits = log2(256usize.div_ceil(4)) + 1;
+        put_at(&mut frame, &mut bw, 0, vec_bits); // num_vec_coeffs = 0
+        put_at(&mut frame, &mut bw, 20, 6); // quant_step delta = +20
         let mut dec = Decoder::new(1, 48_000);
-        for i in 0..FRAME_SAMPLES / 2 {
-            dec.ch[0].out[i] = 0.25;
-        }
+        let bands = dec.num_sfb[1];
+        put_at(&mut frame, &mut bw, 0, 2); // sf step = 1
+        put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32); // all deltas = 0
+        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 2).unwrap();
+        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
+        put_at(&mut frame, &mut bw, 0, 1); // table = 0
+        put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
+        put_at(&mut frame, &mut bw, 1, 1); // positive sign
+        put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
+        // Subframe 1: fail on the reserved bit after subframe 0 already ran.
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 1, 1); // reserved = 1 -> Err("reserved bit")
+        let total_bits = bw + 8;
+        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+
         let mut out = Vec::new();
-        assert!(dec.decode(&[0u8; 4], 16, &mut out).is_err());
+        assert!(dec.decode(&frame, total_bits, &mut out).is_err());
+        assert_eq!((dec.ch[0].cur_subframe, dec.ch[0].prev_block_len), (1, 256));
         assert_eq!(out.len(), FRAME_SAMPLES);
-        assert!(out[..FRAME_SAMPLES / 2].iter().all(|&s| s == to_i16(0.25)));
-        assert!(out[FRAME_SAMPLES / 2..].iter().all(|&s| s == 0));
+        assert!(out.iter().all(|&s| s == 0));
+
+        out.clear();
+        dec.flush(&mut out);
+        assert_eq!(out.len(), FRAME_SAMPLES / 2);
+        assert!(out.iter().all(|&s| s == 0));
+
+        // Even with non-zero prior overlap, a failing frame clears the whole channel output.
+        let mut dec = Decoder::new(1, 48_000);
+        dec.ch[0].out[..FRAME_SAMPLES / 2].fill(0.25);
+        out.clear();
+        assert!(dec.decode(&frame, total_bits, &mut out).is_err());
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        assert!(out.iter().all(|&s| s == 0));
     }
 }
