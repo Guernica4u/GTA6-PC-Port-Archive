@@ -277,20 +277,22 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The effects to send: the title's own effects (from the hook) when it
-/// built any this frame, otherwise the trigger levels GameInput's
-/// `SetRumble` carries.
+/// The effects to send, per trigger: the title's own effect (from the hook)
+/// while that trigger has one, otherwise the trigger level GameInput's
+/// `SetRumble` carries for that side.
 pub(super) fn triggers() -> Triggers {
     match trigger_mode_override() {
         Some("2") => return test_effect(),
         Some("3") => return title_demo_effect(),
         _ => {}
     }
-    let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    let hooked = lock_triggers(&HOOKED);
+    let levels = lock_triggers(&LEVELS);
+    let pick = |hooked: Trigger, level: Trigger| if hooked[0] != 0 { hooked } else { level };
+    Triggers {
+        left: pick(hooked.left, levels.left),
+        right: pick(hooked.right, levels.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -486,7 +488,10 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let mut found = lock_triggers(&HOOKED);
+    // The updates are applied under the lock at the end, each to its own
+    // trigger, so a `stop_rumble()` in between is not overwritten.
+    let mut left: Option<Trigger> = None;
+    let mut right: Option<Trigger> = None;
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -529,20 +534,29 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             continue;
         }
         let slot = match target {
-            2 => &mut found.left,
-            3 => &mut found.right,
+            2 => &mut left,
+            3 => &mut right,
             _ => continue,
         };
-        let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
-            continue;
-        };
+        // A kind with no known encoding (6, see `ps5_trigger::decode`)
+        // releases the trigger rather than leaving its previous effect on.
+        let bytes = super::ps5_trigger::decode(ty, &values)
+            .map_or([0; 11], super::ps5_trigger::encode);
         // A release is no effect: the pad loop sends the pad its release.
-        let bytes = super::ps5_trigger::encode(effect);
-        *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+        *slot = Some(if bytes[0] == 0x05 { [0; 11] } else { bytes });
     }
-    *HOOKED
+    if left.is_none() && right.is_none() {
+        return;
+    }
+    let mut hooked = HOOKED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(effect) = left {
+        hooked.left = effect;
+    }
+    if let Some(effect) = right {
+        hooked.right = effect;
+    }
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
