@@ -437,6 +437,19 @@ pub(crate) fn mouse_axis_context_listed() -> Option<bool> {
     }
 }
 
+/// A context of the mouse axes the title asked for (`0x19cfa60`) in the last
+/// `within_us` (0: none). The stick minigame's HUD may be set up in the frame
+/// of its request, before the next tick sees the context on top of its slot
+/// (measured: asked at frame 4568, on top at 4569, no icon swapped).
+pub(crate) fn mouse_axis_context_asked(within_us: u64) -> u32 {
+    let now = now_us();
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked
+        .iter()
+        .find(|&(&h, a)| now.saturating_sub(a.at_us) <= within_us && is_mouse_axis_context(h))
+        .map_or(0, |(&h, _)| h)
+}
+
 /// A stick minigame whose mouse axes the title reads as the stick's POSITION
 /// is on (`keymap_mouse_axes.tsv`, 4th column `posicao`): that context, from
 /// the slots' tops at the tick or the title's list (0: none).

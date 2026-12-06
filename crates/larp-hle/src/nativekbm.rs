@@ -1368,6 +1368,12 @@ pub(crate) fn esc_route() -> (u32, String) {
     )
 }
 
+/// The parameter a key pressed now reaches the mapper as (only Esc has a
+/// route): what `crate::prompticons` checks a prompt's key against.
+pub(crate) fn route_key(vk: u32) -> u32 {
+    if vk == crate::keymap::KEY_ESCAPE { esc_route().0 } else { vk }
+}
+
 /// The contexts on now for the routes by context (rule R1 of
 /// `crate::contextprobe`; before it is read, the slots' tops and the asks).
 fn contexts_on() -> Vec<u32> {
