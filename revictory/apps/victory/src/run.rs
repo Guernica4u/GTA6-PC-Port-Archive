@@ -179,6 +179,13 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Mods, if this session opted in (`VICTORY_MODS=1`), before the title is
+    // mapped and before any title code runs: what a mod hooks is in place for
+    // the whole run. After `reserve_low_window`, since a mod's `DllMain` may
+    // otherwise allocate where the title's 32-bit graphics heap goes.
+    if execute {
+        crate::mods::load_mods(exe);
+    }
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::fidelityfx::configure_streamline_dir(cfg.streamline_dir.as_deref());
     let mut fsr = fsr_4k::FsrPreset::requested()?;
@@ -377,6 +384,10 @@ pub fn run(
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
         use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
+        // The player's keyboard and mouse bindings (`bindings.txt`), read once
+        // before the title runs: the emulated gamepad and the key-cap prompts
+        // both show and use these.
+        victory_core::bindings::install(victory_core::bindings::load());
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
             Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
@@ -386,40 +397,10 @@ pub fn run(
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
-            if style == Style::KeyCaps
-                && std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-            {
-                use victory_core::pad::{
-                    PadControl as C, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
-                    VK_TAB, VK_UP,
-                };
-                crate::prompts::use_bound_keys(vec![
-                    (C::Menu, vec![VK_ESCAPE, b'P']),
-                    (C::View, vec![b'V']),
-                    (C::A, vec![0xA0, VK_RETURN]), // Shift / Enter
-                    (C::B, vec![b'R', VK_BACK]),
-                    (C::X, vec![0x20, b'X']), // Space / X
-                    (C::Y, vec![b'F']),
-                    (C::Up, vec![VK_UP, b'M']),
-                    (C::Down, vec![VK_DOWN, b'Z']),
-                    (C::Left, vec![VK_LEFT, b'G']),
-                    (C::Right, vec![b'E', VK_RIGHT]),
-                    (C::LeftShoulder, vec![VK_TAB]),
-                    (C::RightShoulder, vec![b'Q']),
-                    (C::LeftStick, vec![0xA2]),  // Ctrl
-                    (C::RightStick, vec![b'C', 0x04]), // C / MMB
-                    (C::LeftTrigger, vec![0x02]),  // RMB
-                    (C::RightTrigger, vec![0x01]), // LMB
-                    (C::LeftStickUp, vec![b'W']),
-                    (C::LeftStickDown, vec![b'S']),
-                    (C::LeftStickLeft, vec![b'A']),
-                    (C::LeftStickRight, vec![b'D']),
-                ]);
+            if style == Style::KeyCaps && victory_core::bindings::enabled() {
+                // The keys the player bound each control to, so the prompts
+                // show the keyboard, mouse and pad they actually use.
+                crate::prompts::use_bound_keys(victory_core::bindings::snapshot().prompt_keys());
             }
             if hash.as_str() == SUPPORTED {
                 let offsets = HookOffsets {
@@ -703,8 +684,11 @@ pub fn run(
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
-        // Opt-in persistent LOD and culling overrides (VICTORY_LOD_SCALE,
-        // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+        // Opt-in persistent LOD, culling and RAGE 9 overrides
+        // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
+        // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,
+        // VICTORY_LOW_VOLUMETRIC, VICTORY_TREE_TESS,
+        // VICTORY_WORLD_DIST_SCALE; each off without it).
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
     // The title's pad effects on a DualSense or DualShock 4
@@ -725,6 +709,12 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    // NVIDIA Streamline is shut down before the process ends its other threads
+    // (so Streamline's and its NGX plugins' own workers are still alive and none
+    // of their locks was left taken) and before its DLLs are detached: otherwise
+    // a run that used DLSS Frame Generation may null-deref at the process's very
+    // end (`victory_gpu::dlss::shutdown_for_exit`; `VICTORY_DLSS_TEARDOWN=0` off).
+    victory_loader::set_before_dll_teardown(victory_gpu::dlss::shutdown_for_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
@@ -750,6 +740,10 @@ pub fn run(
     // Optional: tell the Discord app on this PC what is being played
     // (`VICTORY_DISCORD_APP_ID`; never fails the run).
     crate::discord::start();
+    // The title is mapped and bound: mods that hook it through the VIctory host
+    // ABI (`victory_on_title_mapped`) are told where it is now, before its code
+    // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
+    crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

@@ -65,9 +65,9 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
-/// Views in our heap: egui's textures (it has one, the font atlas, unless
-/// images are shown).
-const VIEWS: u32 = 64;
+/// Views in our heap: egui's font atlas plus cached UI textures (such as
+/// achievement icons).
+const VIEWS: u32 = 256;
 /// Frames a freed texture's view waits before it is used again (frames
 /// still in the air may draw with it).
 const VIEW_REST: u64 = 16;

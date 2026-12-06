@@ -26,6 +26,12 @@
 //! right after. Objects named (pipelines, resources) must live until the list
 //! has run; a recording the title resets or releases without submitting it is
 //! not run any further.
+//!
+//! `VICTORY_THIN_THREADS=<n>` starts `n` translating threads (1 to 32). Unset,
+//! [`default_threads`] scales them to the machine: the logical processors it
+//! has (`std::thread::available_parallelism`) less the two left to the title
+//! and to the thread that submits lists, and never fewer than one or more
+//! than 32. A switch value overrides that exactly, as before.
 
 use super::*;
 use std::collections::VecDeque;
@@ -1190,8 +1196,39 @@ fn back_list(kind: u32) -> This {
     Box::into_raw(super::boxed_lazy(kind)).cast_const().cast()
 }
 
+/// The fewest translating threads there are, even on a machine that cannot
+/// spare one.
+const MIN_THREADS: usize = 1;
+
+/// The most translating threads there are, also with `VICTORY_THIN_THREADS`
+/// set higher (the cap it had before it was scaled to the machine).
+const MAX_THREADS: usize = 32;
+
+/// How many translating threads to start when `VICTORY_THIN_THREADS` is unset,
+/// on a machine with `cpus` logical processors.
+///
+/// The title records and submits lists on its own threads, so two processors
+/// are left to it: `cpus - 2`, at least one and at most 32. A machine with 6
+/// processors gets 4, one with 8 gets 6, and one with 32 gets 30.
+pub fn default_threads(cpus: usize) -> usize {
+    cpus.saturating_sub(2).clamp(MIN_THREADS, MAX_THREADS)
+}
+
+/// [`default_threads`] for this machine, or `VICTORY_THIN_THREADS` if it is
+/// set: a value that does not parse leaves the default, and any value is
+/// clamped to one to 32 as before.
+fn threads_for(setting: Option<&str>, cpus: usize) -> usize {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(MIN_THREADS, MAX_THREADS),
+        None => default_threads(cpus),
+    }
+}
+
 fn start() {
-    let requested = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let requested = threads_for(
+        std::env::var("VICTORY_THIN_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(8, |n| n.get()),
+    );
     let threads = match crate::cores::list_other_cpus() {
         Some(cap) if requested > cap => {
             tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
@@ -1514,6 +1551,23 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Work of ours (`super::external`), boxed.
+const EXTERNAL: u64 = after(17);
+
+/// Writes down work of ours at this place of a title list's stream
+/// ([`super::external`]); gives it back if the list is not written down.
+#[cfg(windows)]
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    if !wanted() || !on() {
+        return Err(work);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(work);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1755,6 +1809,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             held(uploads).push(block);
             continue;
         }
+        #[cfg(windows)]
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (A recording let go of drops it unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
@@ -1941,6 +2005,90 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_THIN_THREADS` unset: two logical processors are left to the
+    /// title and the thread that submits lists, whatever the machine has.
+    #[test]
+    fn the_default_threads_leave_the_title_its_processors() {
+        assert_eq!(default_threads(4), 2);
+        assert_eq!(default_threads(6), 4);
+        assert_eq!(default_threads(8), 6);
+        assert_eq!(default_threads(12), 10);
+        assert_eq!(default_threads(16), 14);
+        assert_eq!(default_threads(32), 30);
+    }
+
+    /// The default never asks for no thread at all (a machine with fewer
+    /// processors than the rule leaves two) and never goes over the 32 the
+    /// switch was capped at before.
+    #[test]
+    fn the_default_threads_stay_between_one_and_thirty_two() {
+        for cpus in 0..=256 {
+            let n = default_threads(cpus);
+            assert!((1..=32).contains(&n), "{cpus} processors gave {n}");
+        }
+        assert_eq!(default_threads(0), 1);
+        assert_eq!(default_threads(1), 1);
+        assert_eq!(default_threads(2), 1);
+        assert_eq!(default_threads(3), 1);
+        assert_eq!(default_threads(64), 32);
+        assert_eq!(default_threads(usize::MAX), 32);
+    }
+
+    /// A set `VICTORY_THIN_THREADS` still decides by itself: trimmed, clamped
+    /// to one to 32, and a value that is not a number leaves the default.
+    #[test]
+    fn the_switch_overrides_the_default() {
+        assert_eq!(threads_for(Some("3"), 32), 3);
+        assert_eq!(threads_for(Some(" 10 "), 32), 10);
+        assert_eq!(threads_for(Some("0"), 32), 1);
+        assert_eq!(threads_for(Some("64"), 32), 32);
+        assert_eq!(threads_for(Some("many"), 32), default_threads(32));
+        assert_eq!(threads_for(None, 6), default_threads(6));
+    }
+
+    /// Work of ours written down in a stream (`EXTERNAL`, the hardware
+    /// ray-tracing structure operations) is taken out of it once: run on the
+    /// list the stream is translated on, or dropped unrun when the recording
+    /// was let go of (or there is no host list). (After VIctory-NVIDIA.)
+    #[cfg(windows)]
+    #[test]
+    fn external_work_is_taken_out_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::Relaxed;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let make = || -> super::super::External {
+            let guard = Counted(dropped.clone());
+            let ran = ran.clone();
+            Box::new(move |_| {
+                let _kept = &guard;
+                ran.fetch_add(1, Relaxed);
+                true
+            })
+        };
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        // (Let go of: nothing runs, both are dropped.)
+        assert_eq!(super::translate(std::ptr::null(), &s, || true), (3, false, 0));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
+        // Not let go of, but without a host list behind it: dropped unrun.
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false, 0));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        f.recording = None;
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

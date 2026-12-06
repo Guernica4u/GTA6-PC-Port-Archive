@@ -49,4 +49,61 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+
+    // The build the F3 panel names (`VICTORY_VERSION`, `VICTORY_BUILD`,
+    // `src/host/panel.rs`): the version of the product this library is part
+    // of (`apps/victory`'s, not this crate's workspace version) and the
+    // commits since its last tag with the commit (`68-g985d218a`), else the
+    // manifest version and no build.
+    let manifest = root.join("apps/victory/Cargo.toml");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let version = manifest_version(&manifest).unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    let build = build_stamp(&root);
+    println!("cargo:rustc-env=VICTORY_VERSION={version}");
+    println!("cargo:rustc-env=VICTORY_BUILD={build}");
+}
+
+/// The `version = "…"` of a package manifest's `[package]`, if it has one.
+fn manifest_version(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("version")?.trim_start().strip_prefix('=')?;
+        let value = value.trim().trim_matches('"');
+        (!value.is_empty() && !value.chars().any(char::is_whitespace)).then(|| value.to_owned())
+    })
+}
+
+/// `git` in `root`, its standard output when it ran and said something.
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).current_dir(root).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The commits since the last `v*` tag and the commit (`68-g985d218a`), from
+/// `git describe` (`v0.6.0-68-g985d218a`); empty at the tag itself, and
+/// without git.
+fn build_stamp(root: &Path) -> String {
+    // Only emit rerun-if-changed for paths that actually exist (missing paths
+    // make Cargo re-run build.rs on every build), and skip `logs/HEAD` so
+    // local commits don't force full `victory-gpu` rebuilds unnecessarily.
+    for path in ["HEAD", "packed-refs", "refs/tags"] {
+        if let Some(path) = git(root, &["rev-parse", "--path-format=absolute", "--git-path", path])
+            && Path::new(&path).exists()
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let Some(described) = git(root, &["describe", "--tags", "--long", "--match", "v*", "HEAD"]) else {
+        return String::new();
+    };
+    let mut parts = described.rsplitn(3, '-');
+    let (hash, since) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    if since == "0" || !hash.starts_with('g') {
+        return String::new();
+    }
+    format!("{since}-{hash}")
 }

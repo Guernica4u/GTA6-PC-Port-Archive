@@ -32,6 +32,15 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
         }
     }
+
+    /// The mode as its own name (`Series X`, `Series S`), for labels that
+    /// already say Xbox.
+    pub const fn mode(self) -> &'static str {
+        match self {
+            Console::SeriesX => "Series X",
+            Console::SeriesS => "Series S",
+        }
+    }
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);

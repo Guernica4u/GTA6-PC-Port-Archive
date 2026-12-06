@@ -1305,6 +1305,20 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// Lets the swap chain and what presents with it go before Streamline is shut
+/// down at process exit ([`crate::dlss::shutdown_for_exit`]): frame generation
+/// is turned off while its swap chain is still alive, the GPU work submitted is
+/// waited for when `settle`, and the presenter is dropped before `slShutdown`
+/// (Streamline's guide asks for the app's swap chains to be released first).
+/// `false` when the presenter's lock is held by another thread (the loader runs
+/// the exit hook before it ends the title's threads): nothing is dropped then.
+pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
+    let Some(host) = made_host() else {
+        return true;
+    };
+    host.drop_presenter_for_shutdown(settle)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -1430,6 +1444,14 @@ fn create() -> windows::core::Result<Host> {
         }
         let detected_nvidia = victory_shader::emit::host::is_nvidia(&device);
         victory_shader::emit::set_host_nvidia(detected_nvidia);
+        // The console's float forms as the card's own (`VICTORY_HOST_FLOAT`):
+        // off unless asked, and only on an NVIDIA host.
+        if detected_nvidia && victory_shader::emit::host_float() != 0 {
+            tracing::info!(
+                bits = victory_shader::emit::host_float(),
+                "the console's float forms written as the card's own (VICTORY_HOST_FLOAT)"
+            );
+        }
         let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
         victory_shader::emit::set_host_native_fp16(fp16_ok);
         let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
@@ -2986,6 +3008,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -3085,6 +3111,7 @@ impl Deferred {
         self.budget_zeroed = false;
         self.copied_into.clear();
         self.indirect_readable = 0;
+        self.held.clear();
     }
 }
 
@@ -4413,6 +4440,24 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`], but without waiting for the submission lock: for the process
+/// exit hook, which runs while another thread (the title's, not yet ended) may
+/// hold it, and waiting on that thread hangs the exit. `false` when a submission
+/// is in flight and cannot be waited for; the caller goes on without settling then.
+pub(crate) fn settle_quietly(why: usize) -> bool {
+    if !late() {
+        return true;
+    }
+    let Some(host) = made_host() else {
+        return true;
+    };
+    let Ok(mut submitted) = host.submitted.try_lock() else {
+        return false;
+    };
+    host.settle(&mut submitted, why);
+    true
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`). Allocators
 /// recycle immediately once their GPU fence has completed; COM/upload
@@ -4945,7 +4990,7 @@ use front::*;
 mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
-mod panel;
+pub(crate) mod panel;
 mod place;
 pub(crate) mod prep;
 pub(crate) mod preludes;
@@ -10089,6 +10134,40 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// A mapped upload buffer of `size` bytes, alive until the list is reset,
+    /// whose contents `fill` writes (given the buffer's CPU address) when the
+    /// list is submitted, in order with its copies; `read` is the title
+    /// memory `fill` reads, `(from, to)` (none: `(0, 0)`). For tables made
+    /// at their place in a title list (`crate::hwrt`).
+    pub(crate) fn plane_upload(
+        &self,
+        size: u64,
+        read: (usize, usize),
+        fill: impl Fn(usize) + Send + 'static,
+    ) -> Option<ID3D12Resource> {
+        let host = host()?;
+        let (buffer, data) = self.upload(host, size)?;
+        let at = data as usize;
+        // A step that reads no title memory must still be a blocker: a
+        // submission that walks only the blockers (`run_deferred`'s
+        // `skip_refreshes`) would never run it, and the card would read
+        // whatever the pooled buffer held before (a stale remap table, old
+        // index bytes under a structure build: a page fault).
+        if read.1 > read.0 {
+            self.defer_host_read(read.0, read.1 - read.0, move || fill(at));
+        } else {
+            self.defer_host(move || fill(at));
+        }
+        Some(buffer)
     }
 
     /// Whether this is the first time since the reset that the list asks

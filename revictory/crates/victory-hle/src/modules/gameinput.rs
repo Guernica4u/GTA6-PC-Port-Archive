@@ -1,8 +1,9 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! stand-in gamepad (`FALLBACK_BUTTONS`, or the player's bindings with the
+//! keyboard and mouse layer on: `victory_core::bindings`). The keyboard is a
+//! device of its own too. A poll thread turns host state into readings (a new
+//! one per change) and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use victory_core::bindings::{Action, Bindings};
 use victory_core::pad::{fallback_key, PadControl};
 
 mod hid;
@@ -96,40 +98,6 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
     (fallback_key(PadControl::LeftStick), LEFT_STICK),
     (fallback_key(PadControl::RightStick), RIGHT_STICK),
-];
-
-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
-    (0x1B, MENU),           // Esc (also unlocks mouse look)
-    (b'P', MENU),           // Pause / Map
-    (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
-    (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
-    (b'X', X),              // X fallback
-    (b'R', B),              // Reload / Melee
-    (0x08, B),              // Backspace: Back / Cancel (menus)
-    (b'F', Y),              // Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
-    (b'H', RIGHT_STICK),    // H fallback (R3)
-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
-    (0x27, RIGHT),          // Right arrow (D-pad Right)
-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (0x25, LEFT),           // Left arrow (D-pad Left)
-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
 ];
 
 /// Whether GTA mouse-look lock (`~` / `F2`) is currently active; read by
@@ -289,9 +257,7 @@ fn parse_env_flag(value: &str) -> bool {
 /// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
 /// Off by default so the existing keyboard table and tests stay unchanged.
 fn gta_kbm() -> bool {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
-    *ENABLED
+    victory_core::bindings::enabled()
 }
 
 /// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
@@ -358,30 +324,34 @@ impl MouseLook {
     }
 }
 
-/// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
-/// chrome or in another app and dragging into the client area never fires
-/// triggers or buttons.
+/// The mouse buttons a binding can name, as virtual keys: left, right,
+/// middle, and the two side buttons.
+const MOUSE_KEYS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+
+/// Edge-captured state for the mouse buttons in [`MOUSE_KEYS`] so holding one
+/// on window chrome or in another app and dragging into the client area never
+/// fires what it is bound to.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseButtons {
     seeded: bool,
-    prev: [bool; 3],
-    captured: [bool; 3],
+    prev: [bool; MOUSE_KEYS.len()],
+    captured: [bool; MOUSE_KEYS.len()],
 }
 
 #[cfg(any(windows, test))]
 impl MouseButtons {
     fn reset(&mut self) {
         self.seeded = false;
-        self.prev = [false; 3];
-        self.captured = [false; 3];
+        self.prev = [false; MOUSE_KEYS.len()];
+        self.captured = [false; MOUSE_KEYS.len()];
     }
 
-    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+    fn update(&mut self, down: [bool; MOUSE_KEYS.len()], eligible: bool) -> [bool; MOUSE_KEYS.len()] {
         if !self.seeded {
             self.seeded = true;
             self.prev = down;
-            self.captured = [false; 3];
+            self.captured = [false; MOUSE_KEYS.len()];
             return self.captured;
         }
         for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
@@ -439,30 +409,72 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_for(keys, gta_kbm())
+    if gta_kbm() {
+        fallback_for(keys, &victory_core::bindings::current())
+    } else {
+        stand_in(keys)
+    }
 }
 
-fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
+/// The stand-in pad from the keys of [`FALLBACK_BUTTONS`] (the KB+M layer off):
+/// W/A/S/D the left stick, I/J/K/L the right, Z and C the triggers.
+fn stand_in(keys: &[KeyState]) -> PadState {
+    let on = |vk: u8| f32::from(u8::from(keys.iter().any(|key| key.virtual_key == vk)));
     PadState {
-        buttons: table
+        buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if gta { 0.0 } else { on(b'Z') },
-        right_trigger: if gta { 0.0 } else { on(b'C') },
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// The stand-in pad from the player's bindings (`bindings.txt`): the buttons
+/// their keys press, the triggers and each stick full while any of its keys
+/// is held.
+fn fallback_for(keys: &[KeyState], bindings: &Bindings) -> PadState {
+    let held = |vk: u8| keys.iter().any(|key| key.virtual_key == vk);
+    let pressed = |action: Action| bindings.held(action, held);
+    let full = |pressed: bool| f32::from(u8::from(pressed));
+    PadState {
+        buttons: button_bits(bindings, &held),
+        left_trigger: full(pressed(Action::Aim)),
+        right_trigger: full(pressed(Action::Shoot)),
+        left_x: full(pressed(Action::Right)) - full(pressed(Action::Left)),
+        left_y: full(pressed(Action::Forward)) - full(pressed(Action::Back)),
+        right_x: full(pressed(Action::LookRight)) - full(pressed(Action::LookLeft)),
+        right_y: full(pressed(Action::LookUp)) - full(pressed(Action::LookDown)),
+    }
+}
+
+/// The buttons the bindings press through `held`: every action that is a
+/// gamepad button (the sticks' directions and the triggers are not).
+fn button_bits(bindings: &Bindings, held: &impl Fn(u8) -> bool) -> u32 {
+    const BUTTONS: [(Action, u32); 14] = [
+        (Action::Sprint, A),
+        (Action::Jump, X),
+        (Action::Crouch, LEFT_STICK),
+        (Action::EnterVehicle, Y),
+        (Action::Interact, RIGHT),
+        (Action::Reload, B),
+        (Action::Cover, RIGHT_SHOULDER),
+        (Action::WeaponWheel, LEFT_SHOULDER),
+        (Action::Phone, UP),
+        (Action::CharacterWheel, DOWN),
+        (Action::Throw, LEFT),
+        (Action::Pause, MENU),
+        (Action::Camera, VIEW),
+        (Action::LookBehind, RIGHT_STICK),
+    ];
+    BUTTONS
+        .iter()
+        .filter(|(action, _)| bindings.held(*action, held))
+        .fold(0, |all, (_, bit)| all | bit)
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -1833,9 +1845,12 @@ mod host {
             }
             self.toggle_was_down = toggle_down;
 
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+            // Esc (0x1B) or the bound Pause key opens the pause menu and frees
+            // the mouse so the user is never trapped in mouse-look mode.
+            let bindings = victory_core::bindings::current();
+            if self.mouse_locked
+                && (key_down(0x1B) || bindings.held(Action::Pause, |vk| key_down(i32::from(vk))))
+            {
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
                 self.mouse_look.reset();
@@ -1944,25 +1959,41 @@ mod host {
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+            let buttons = self.mouse_buttons.update(
+                [
+                    key_down(i32::from(MOUSE_KEYS[0])),
+                    key_down(i32::from(MOUSE_KEYS[1])),
+                    key_down(i32::from(MOUSE_KEYS[2])),
+                    key_down(i32::from(MOUSE_KEYS[3])),
+                    key_down(i32::from(MOUSE_KEYS[4])),
+                ],
                 self.mouse_locked || in_client,
             );
-            let mut pad = PadState {
+            let held = |vk: u8| {
+                MOUSE_KEYS
+                    .iter()
+                    .position(|&key| key == vk)
+                    .is_some_and(|at| buttons[at])
+            };
+            let pressed = |action: Action| bindings.held(action, held);
+            let axis = |pos: Action, neg: Action| {
+                f32::from(u8::from(pressed(pos))) - f32::from(u8::from(pressed(neg)))
+            };
+            let left_x = axis(Action::Right, Action::Left);
+            let left_y = axis(Action::Forward, Action::Back);
+            let right_x = (right_x + axis(Action::LookRight, Action::LookLeft)).clamp(-1.0, 1.0);
+            let right_y = (right_y + axis(Action::LookUp, Action::LookDown)).clamp(-1.0, 1.0);
+            // The mouse's buttons drive whatever the bindings give them; by
+            // default left is shoot (RT), right aim (LT), middle look behind.
+            PadState {
+                left_x,
+                left_y,
                 right_x,
                 right_y,
-                ..Default::default()
-            };
-            if lmb {
-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+                buttons: button_bits(&bindings, &held),
+                left_trigger: f32::from(u8::from(pressed(Action::Aim))),
+                right_trigger: f32::from(u8::from(pressed(Action::Shoot))),
             }
-            if rmb {
-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
-            }
-            if mmb {
-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
-            }
-            pad
         }
     }
 
@@ -2516,7 +2547,9 @@ mod tests {
             key(b'V'), // V -> View (Camera)
             key(0x1B), // Esc -> Menu
         ];
-        let mapped = fallback_for(&keys, true);
+        // The built-in table is the game's PC controls; a file the player
+        // edited is the table the layer reads.
+        let mapped = fallback_for(&keys, &Bindings::built_in());
         assert_eq!(
             mapped.buttons,
             A | X
@@ -2603,21 +2636,31 @@ mod tests {
         // Dragging a held button from outside (chrome / another app) into the
         // client area must not fire triggers until released and pressed fresh.
         let mut buttons = MouseButtons::default();
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
-        assert_eq!(
-            buttons.update([true, false, true], true),
-            [true, false, true]
-        );
-        assert_eq!(
-            buttons.update([true, false, true], false),
-            [true, false, true]
-        );
-        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+        let none = [false; 5];
+        let left = [true, false, false, false, false];
+        let left_and_middle = [true, false, true, false, false];
+        assert_eq!(buttons.update(left, true), none);
+        assert_eq!(buttons.update(left, true), none);
+        assert_eq!(buttons.update(none, true), none);
+        assert_eq!(buttons.update(left, false), none);
+        assert_eq!(buttons.update(left, true), none);
+        assert_eq!(buttons.update(none, true), none);
+        assert_eq!(buttons.update(left_and_middle, true), left_and_middle);
+        assert_eq!(buttons.update(left_and_middle, false), left_and_middle);
+        assert_eq!(buttons.update(none, false), none);
+    }
+
+    #[test]
+    fn the_players_bindings_are_the_action_map_the_pad_reads() {
+        let mut bindings = Bindings::built_in();
+        bindings.set(Action::Forward, vec![0x70]); // F1, re-bound
+        bindings.set(Action::Shoot, vec![b'K']);
+        let pad = fallback_for(&[key(0x70), key(b'K')], &bindings);
+        assert_eq!((pad.left_y, pad.right_trigger), (1.0, 1.0));
+        // The key the file replaced no longer drives the action.
+        assert_eq!(fallback_for(&[key(b'W')], &bindings).left_y, 0.0);
+        // A key the file leaves out keeps its built-in action.
+        assert_eq!(fallback_for(&[key(0x28)], &bindings).buttons, DOWN);
     }
 
     #[test]

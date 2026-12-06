@@ -10,6 +10,8 @@ mod inspect;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
+mod mods;
+#[cfg(windows)]
 mod phone_yt;
 #[cfg(windows)]
 mod prompts;
@@ -21,14 +23,15 @@ mod shader;
 mod translate;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod uma_hooks;
+mod verify;
 #[cfg(windows)]
 mod warm;
 mod ziplogs;
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// D3D12 Agility SDK opt-in. Windows 10's in-box D3D12 runtime stops at
@@ -429,6 +432,45 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Import a save made by the PS5 version of the title as a save slot (experimental).
+    ///
+    /// Takes the readable `ASAV` save file from the PS5's save folder (the one the game has
+    /// mounted; the `sdimg_` files there are encrypted and cannot be imported). It is written
+    /// into the title's save folder as the next free manual slot; a used slot is only written
+    /// with `--replace`. The profile is `VICTORY_SAVE_PROFILE`, the data folder
+    /// `VICTORY_DATA_DIR`, as for `run`.
+    ImportPs5Save {
+        /// The readable PS5 save file (starts with `ASAV`).
+        file: PathBuf,
+        /// Manual slot to use, 1-15 (default: the first free one; slot 1 is `SARC0000`).
+        #[arg(long, value_parser = parse_slot)]
+        slot: Option<u32>,
+        /// Replace the save in `--slot` instead of refusing a used slot.
+        #[arg(long, requires = "slot")]
+        replace: bool,
+    },
+    /// Audit the game dump without changing anything: the top-level archives,
+    /// a complete `pack\` folder, links that resolve, truncated (0-byte)
+    /// archives, every `.rpf`'s RPF9 header (the startup archive named), and
+    /// the dump's own `dump-manifest.log` (for information only). Prints one
+    /// line per check and fails when the game will not boot.
+    Verify {
+        /// The dump's folder (default: the configured game directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Print each check's detail, and the path it concerns, too.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+}
+
+/// `--slot`: a manual slot number as the game's Load menu shows it, 1 to 15 (`SARC0000` is 1).
+fn parse_slot(value: &str) -> Result<u32, &'static str> {
+    let slot: u32 = value.parse().map_err(|_| "expected a slot number from 1 to 15")?;
+    (1..=victory_hle::ps5save::MANUAL_SLOTS)
+        .contains(&slot)
+        .then_some(slot)
+        .ok_or("expected a slot number from 1 to 15")
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -594,9 +636,85 @@ fn main() -> Result<()> {
             all,
             labels,
         } => rpf_scan::run(&archive, &out, &find, all, labels),
+        Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
+        Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
+}
+
+/// `import-ps5-save`: write a readable PS5 save into the title's save folder as a new slot, and
+/// say what was recognised and where it went.
+fn import_ps5_save(file: &Path, slot: Option<u32>, replace: bool) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let title_dir = title_data_dir(&cfg)?;
+    // The same choice `run` makes; a custom profile has its own saves folder.
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    let profile = victory_hle::profiles::display_name(&raw_profile);
+    let saves = victory_hle::profiles::saves_dir_for(&title_dir, &raw_profile);
+    victory_core::ensure_outside_repo(&saves)?;
+    if replace
+        && let Some(backup) = victory_hle::profiles::backup_saves(&title_dir, &raw_profile)?
+    {
+        println!("backup         {}", backup.display());
+    }
+    let imported = victory_hle::ps5save::import(file, &saves, slot.map(|s| s - 1), replace)
+        .map_err(anyhow::Error::msg)?;
+    let save = &imported.save;
+    println!("file           {}", file.display());
+    println!(
+        "save           \"{}\"{}",
+        save.title,
+        save.completion
+            .map_or_else(String::new, |p| format!(" ({p:.1}% complete)"))
+    );
+    println!(
+        "from           {} (the save's own slot number {})",
+        save.slot_name, save.slot
+    );
+    println!("profile        {profile} ({})", saves.display());
+    println!("wrote          {}", imported.container.display());
+    println!(
+        "slot           {} (the game's Load menu slot {})",
+        victory_hle::ps5save::slot_name(imported.slot),
+        imported.slot + 1
+    );
+    if imported.replaced {
+        println!("replaced       the save that was in that slot");
+    }
+    println!("verified       the container reads back: data hash, header check, file checksum");
+    println!(
+        "Start the game and load slot {} (Pause > Load Game).",
+        imported.slot + 1
+    );
+    Ok(())
+}
+
+/// The title's data folder, for the save folder's place under `<data>/<TitleId:08X>`: from the
+/// game's `MicrosoftGame.config` when it can be read, else from an existing title folder.
+fn title_data_dir(cfg: &victory_core::Config) -> Result<PathBuf> {
+    if let Some(game) = &cfg.game_dir {
+        let dir = if game.is_dir() {
+            game.clone()
+        } else if let Some(parent) = game.parent() {
+            parent.to_path_buf()
+        } else {
+            game.clone()
+        };
+        if let Ok(manifest) = std::fs::read_to_string(dir.join("MicrosoftGame.config")) {
+            let title = victory_hle::runtime::Title::from_manifest(&manifest);
+            if title.id != 0 {
+                return Ok(victory_hle::profiles::title_data_dir(&cfg.data_dir, title.id));
+            }
+        }
+    }
+    victory_hle::profiles::resolve_title_data_dir(&cfg.data_dir, None).ok_or_else(|| {
+        anyhow!(
+            "no title data folder under {}: run the game once so it creates its saves, or set \
+             VICTORY_DATA_DIR to the folder the game uses",
+            cfg.data_dir.display()
+        )
+    })
 }
 
 fn show_config() -> Result<()> {
@@ -657,6 +775,16 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_numbers_are_the_games() {
+        // The game shows SARC0000 as slot 1; --slot takes 1 to 15 and the module counts from 0.
+        assert_eq!(parse_slot("1"), Ok(1));
+        assert_eq!(parse_slot("15"), Ok(victory_hle::ps5save::MANUAL_SLOTS));
+        for bad in ["0", "16", "-1", "x", ""] {
+            assert!(parse_slot(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn config_check_fails_on_a_path_inside_the_repo() {

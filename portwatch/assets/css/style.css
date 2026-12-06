@@ -157,6 +157,13 @@ h1, h2, h3, h4 { font-family: var(--display); letter-spacing: -.02em; margin: 0;
 .nav-links .nav-lab circle { fill: currentColor; stroke: none; }
 .nav-links .nav-lab:hover { background: var(--lab-grad); filter: brightness(1.08) saturate(1.1); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .4); }
 .nav-links .nav-lab:focus-visible { outline: 2px solid var(--lab-ink); outline-offset: 2px; }
+/* The fps estimator tab (fps/): its own page, so outlined in the Lab's teal (--lab-ink), but quieter than the Lab tab. */
+.nav-links .nav-fps { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; padding: 5px 12px 5px 9px; color: var(--lab-ink); font-weight: 700; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--lab-ink) 55%, transparent); }
+.nav-links .nav-fps:hover { background: color-mix(in srgb, var(--lab-ink) 9%, transparent); }
+.nav-links .nav-fps svg, .fps-link svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.nav-links .nav-fps circle, .fps-link circle { fill: currentColor; stroke: none; }
+.fps-link { display: inline-flex; align-items: center; gap: 7px; margin-top: 10px; padding: 6px 13px 6px 10px; border-radius: 999px; color: var(--lab-ink); font-weight: 700; font-size: 14px; text-decoration: none; background: color-mix(in srgb, var(--lab-ink) 8%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lab-ink) 30%, transparent); }
+.fps-link:hover { background: color-mix(in srgb, var(--lab-ink) 14%, transparent); }
 .nav-updated { margin-left: auto; font-size: 13px; color: var(--muted); display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 /* Theme setting (built by assets/js/theme.js) */
 .theme-pick { position: relative; margin-left: auto; flex: none; }
@@ -415,7 +422,7 @@ html:not([lang="en"]) .nav-links a { padding-inline: 9px; }
 .ov-leader { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
 .ov-leader a { color: var(--ink); font-weight: 600; text-decoration: none; border-bottom: 1.5px solid rgba(47, 140, 255, .4); }
 .ov-leader a:hover { border-bottom-color: var(--lab-accent); }
-.ov-stats { display: grid; grid-template-columns: repeat(4, auto); gap: 10px; }
+.ov-stats { display: grid; grid-template-columns: repeat(3, auto); gap: 10px; }
 .ov-stat { padding: 12px 16px; border-radius: 16px; background: var(--soft); min-width: 120px; }
 .ov-stat b { display: block; font-family: var(--display); font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
 .ov-stat small { font-size: 12px; color: var(--muted); font-weight: 500; }
@@ -1157,6 +1164,7 @@ a.tag { text-decoration: none; }
   .hero { margin: 6px 6px 0; border-radius: 22px; }
   .overall { padding: 22px 18px; }
   .ov-stats { grid-template-columns: repeat(2, 1fr); width: 100%; }
+  .ov-stat:first-child { grid-column: 1 / -1; }
   .mega-label { font-size: 10.5px; }
   .mega-label b { display: none; }
   .effort { grid-template-columns: 1fr; padding: 18px; }
@@ -1210,3 +1218,68 @@ a.story { text-decoration: none; }
 
 /* The footer's sponsor disclosure. The sponsored placements' own styles are SPONSOR_CSS in assets/js/app.js. */
 .footer-ig { font-size: 12.5px; color: var(--muted); }
+
+/* ---------- Main page for players (2026-12-06) ----------
+   Figures as chips with icons, the wording in their tooltips; RT as a pill that stands out; the Stats button opens
+   the build's stats (assets/css/stats.css) under its card. */
+.ic { width: 15px; height: 15px; flex: none; }
+
+.ov-leader { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ov-lead-k { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.ov-lead-k .ic { color: #f0a020; }
+.ov-leader a.ov-lead-build { display: inline-flex; align-items: center; gap: 7px; padding: 3px 12px 3px 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); text-decoration: none; font-size: 14px; }
+.ov-leader a.ov-lead-build:hover { border-color: var(--lab-accent); }
+.ov-lead-build img { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; background: var(--soft-2); }
+.step-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 11px 3px 8px; border-radius: 999px; background: rgba(22, 163, 106, .12); color: var(--fg-green); font-size: 12.5px; font-weight: 800; }
+.step-chip .ic { width: 14px; height: 14px; stroke-width: 2.6; }
+.rule-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px 4px 9px; border-radius: 999px; background: var(--soft); color: var(--ink-2); font-size: 12.5px; font-weight: 700; cursor: help; }
+.rule-chip .ic { color: var(--lab-accent); }
+.ov-stat small { display: inline-flex; align-items: center; gap: 5px; }
+.ov-stat small .ic { width: 13px; height: 13px; }
+
+.mega-zone span { display: inline-flex; align-items: center; gap: 4px; }
+.mega-zone .lab-part-ic { width: 13px; height: 13px; }
+.trk-label { display: inline-flex; align-items: center; gap: 5px; }
+.trk-label .lab-part-ic { width: 13px; height: 13px; color: var(--lab-accent); }
+
+/* .rt-pill and .vsep live in stats.css, which both pages load. */
+.e-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
+.e-meta .tags { margin-top: 0; align-items: center; }
+.stat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.stat-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px 3px 8px; border-radius: 999px; background: var(--soft); color: var(--ink-2); font-size: 12.5px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: help; }
+.stat-chip .ic { width: 14px; height: 14px; color: var(--muted); }
+.crash-chip.is-ok { background: rgba(22, 163, 106, .12); color: var(--fg-green); }
+.crash-chip.is-warn { background: rgba(255, 194, 77, .2); color: var(--fg-gold); }
+.crash-chip.is-bad { background: rgba(229, 72, 77, .12); color: var(--fg-red); }
+.crash-chip .ic { color: currentColor; }
+
+/* The furthest step most testers confirm: its dot ringed. */
+.lab-effort .ladder .is-furthest { color: var(--ink); font-weight: 800; }
+.lab-effort .ladder .is-furthest::before { width: 9px; height: 9px; box-shadow: 0 0 0 3px rgba(47, 140, 255, .25); }
+
+/* Buttons a little larger; Stats in the Lab's colour with a chevron that turns when the stats are open. */
+.lab-effort .e-foot .lab-btn { padding: 7px 15px; font-size: 13px; gap: 6px; }
+.stats-btn { cursor: pointer; font: inherit; border-color: color-mix(in srgb, var(--lab-accent) 45%, var(--line)) !important; background: var(--lab-tint-2) !important; color: color-mix(in srgb, var(--lab-accent) 85%, var(--ink)) !important; }
+.stats-btn:hover { background: color-mix(in srgb, var(--lab-accent) 14%, var(--surface)) !important; }
+.stats-btn .ic { width: 15px; height: 15px; }
+.stats-btn .chev { transition: transform .3s cubic-bezier(.2, .8, .2, 1); }
+.stats-btn[aria-expanded="true"] .chev { transform: rotate(180deg); }
+.stats-btn .sb-hide, .stats-btn[aria-expanded="true"] .sb-show { display: none; }
+.stats-btn[aria-expanded="true"] .sb-hide { display: inline; }
+.stats-btn[aria-expanded="true"] { background: var(--lab-accent) !important; border-color: var(--lab-accent) !important; color: #fff !important; }
+/* "Estimate my fps": the build on your PC, on the fps page. Teal like the nav tab, an outline so Report stays the main one. */
+.fps-btn { border-color: color-mix(in srgb, var(--lab-ink) 40%, var(--line)); background: color-mix(in srgb, var(--lab-ink) 6%, var(--surface)); color: var(--lab-ink); }
+.fps-btn:hover { background: color-mix(in srgb, var(--lab-ink) 13%, var(--surface)); color: var(--lab-ink); }
+.fps-btn .ic { width: 15px; height: 15px; }
+.fps-btn .ic circle { fill: currentColor; stroke: none; }
+
+/* The stats slide down under the card: the row grows from 0fr to 1fr, the content fades in. */
+.bs-wrap { grid-column: 1 / -1; display: grid; grid-template-rows: 0fr; transition: grid-template-rows .5s cubic-bezier(.2, .8, .2, 1); }
+.bs-wrap.is-open { grid-template-rows: 1fr; }
+.bs-clip { min-height: 0; overflow: hidden; }
+.bs-wrap .bs { margin: 16px 0 6px; padding-top: 20px; border-top: 1px dashed var(--line-2); opacity: 0; transform: translateY(-10px); transition: opacity .35s ease, transform .5s cubic-bezier(.2, .8, .2, 1); }
+.bs-wrap.is-open .bs { opacity: 1; transform: none; transition-delay: .08s; }
+.bs-wrap.no-anim, .bs-wrap.no-anim .bs { transition: none; }
+.effort.has-stats { border-color: color-mix(in srgb, var(--lab-accent) 40%, var(--line)); box-shadow: var(--shadow-lg); }
+@media (prefers-reduced-motion: reduce) { .bs-wrap, .bs-wrap .bs, .stats-btn .chev { transition: none; } }
+@media (max-width: 640px) { .stat-chips { margin-left: 0; } }

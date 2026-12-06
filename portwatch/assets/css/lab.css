@@ -194,6 +194,8 @@ header.lab-top nav a.login { background: var(--btn-grad); color: #fff; border-co
 .b-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .b-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .btn .ic { width: 15px; height: 15px; }
+.btn.fps-pill { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line-2)); background: var(--accent-tint); }
+.btn.fps-pill:hover { border-color: var(--accent); }
 .btn.icon { width: 38px; justify-content: center; padding: 8px 0; color: var(--muted); }
 .btn.icon:hover { color: var(--red); }
 .btn.flagged { color: var(--red); cursor: default; }
@@ -443,89 +445,15 @@ fieldset:disabled .step { opacity: .55; }
 .lab-stats::backdrop { background: rgba(13, 14, 20, .45); backdrop-filter: blur(3px); }
 .lab-stats[open] { animation: ls-in .2s ease-out; } /* opacity only: a transform would move the tooltip */
 @keyframes ls-in { from { opacity: 0; } }
-.ls-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 22px 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
-.ls-kicker { margin: 0; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
-.ls-head h2 { margin: 2px 0 0; font: 800 24px/1.2 var(--display); letter-spacing: -.02em; }
-.ls-close { flex: none; width: 38px; height: 38px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 400 24px/1 var(--body); cursor: pointer; }
+/* The dialog's content is the shared stats view (assets/css/stats.css); this is only its frame. */
+.ls-head { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px 10px 22px; background: var(--bg); border-bottom: 1px solid var(--line); }
+.ls-kicker { margin: 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.ls-close { flex: none; width: 36px; height: 36px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 400 24px/1 var(--body); cursor: pointer; }
 .ls-close:hover { background: var(--soft); }
-.ls-body { padding: 14px 22px 26px; }
-.ls-intro { margin: 0 0 14px; max-width: 78ch; }
-.ls-tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
-.ls-tile { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 14px; }
-.ls-tile b { display: block; font: 800 26px/1.15 var(--display); }
-.ls-tile span { font-size: 13px; color: var(--muted); }
-.ls-filter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 18px 0 0; }
-.ls-filter button { font: 600 14px var(--body); padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); cursor: pointer; }
-.ls-filter button[aria-checked="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-.ls-filter button small { font-weight: 500; opacity: .7; margin-left: 2px; }
-.ls-grid { display: grid; gap: 18px 24px; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); margin-top: 14px; }
-.ls-section { min-width: 0; padding-top: 14px; border-top: 1px solid var(--line); }
-.ls-section h3 { margin: 0 0 2px; font: 700 16px/1.3 var(--display); }
-.ls-sub { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
-.ls-recent { margin-top: 24px; }
-.ls-recent h3 span { font: 500 13px var(--body); margin-left: 6px; }
-.ls-chart { min-width: 0; }
-.ls-meters { display: grid; gap: 7px; }
-.ls-meter { display: grid; grid-template-columns: minmax(88px, 36%) minmax(40px, 1fr) auto; gap: 10px; align-items: center; font-size: 13.5px; }
-.ls-name { min-width: 0; line-height: 1.25; overflow-wrap: anywhere; }
-.ls-track { display: block; height: 10px; border-radius: 999px; background: var(--viz-track); overflow: hidden; }
-.ls-track i { display: block; height: 100%; border-radius: 999px; background: var(--viz-1); }
-.ls-meter:hover .ls-track i { background: var(--viz-hover); }
-.ls-val { text-align: right; white-space: nowrap; font-weight: 600; font-variant-numeric: tabular-nums; }
-.ls-val small { display: inline-block; min-width: 3ch; margin-left: 4px; color: var(--muted); font-weight: 500; }
-/* Median fps by card: plain bars from one baseline, square there, rounded at the value end. */
-.ls-bars .ls-track { height: 12px; border-radius: 0; background: none; border-left: 1px solid var(--viz-axis); overflow: visible; }
-.ls-bars .ls-track i { border-radius: 0 4px 4px 0; }
-/* What works: a thin bar per part, split yes / partly / no with a 2px gap; each part's hover area is taller than the bar. */
-.ls-seg { display: flex; gap: 2px; height: 8px; }
-.ls-seg i { position: relative; display: block; min-width: 3px; }
-.ls-seg i::after { content: ""; position: absolute; inset: -7px 0; }
-.ls-seg i:first-child { border-radius: 999px 0 0 999px; }
-.ls-seg i:last-child { border-radius: 0 999px 999px 0; }
-.ls-seg i:only-child { border-radius: 999px; }
-.ls-seg i:hover { filter: brightness(1.12); }
-.ls-k0 { background: var(--viz-yes); } .ls-k1 { background: var(--viz-partly); } .ls-k2 { background: var(--viz-no); }
-.ls-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 8px; font-size: 13px; color: var(--ink-2); }
-.ls-key { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
-/* SVG charts */
-.ls-svg { display: block; max-width: 100%; height: auto; overflow: visible; }
-.ls-gridline { stroke: var(--line); stroke-width: 1; }
-.ls-base { stroke: var(--viz-axis); stroke-width: 1; }
-.ls-tick { fill: var(--muted); font: 11px var(--body); font-variant-numeric: tabular-nums; }
-.ls-col { fill: var(--viz-1); }
-.ls-hit { outline: none; }
-.ls-hit:hover .ls-col, .ls-hit:focus .ls-col { fill: var(--viz-hover); }
-.ls-hit:focus-visible .ls-col { stroke: var(--ink); stroke-width: 2; }
-.ls-mark { stroke: var(--ink-2); stroke-width: 1; }
-.ls-mark-label { fill: var(--ink-2); font: 600 11px var(--body); }
-/* The last frame-rate bar when it holds everything faster ("30+"). */
-.ls-col-open { opacity: .55; }
-/* A frame-rate bar's count, above it. */
-.ls-col-n { fill: var(--ink-2); font: 700 11px var(--body); font-variant-numeric: tabular-nums; pointer-events: none; }
-.ls-line { fill: none; stroke: var(--viz-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.ls-dot { fill: var(--viz-1); stroke: var(--bg); stroke-width: 2; outline: none; }
-.ls-dot.is-on, .ls-dot:focus { r: 6px; }
-.ls-dot:focus-visible { stroke: var(--ink); }
-.ls-cross { stroke: var(--muted); stroke-width: 1; }
-.ls-end { fill: var(--ink); font: 600 12px var(--body); font-variant-numeric: tabular-nums; }
-.ls-axisnote, .ls-note { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
-.ls-table summary { margin-top: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
-.ls-scroll { overflow-x: auto; }
-.ls-section table { font-size: 13px; }
-.ls-section td, .ls-section th { padding: 6px 8px; }
-.ls-minis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.ls-minis div { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--soft); }
-.ls-minis b { display: block; font: 800 22px/1.2 var(--display); }
-.ls-minis span { font-size: 12.5px; color: var(--muted); }
-.ls-mem { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 10px; }
-.ls-minis b small { font-size: 14px; font-weight: 700; color: var(--muted); }
-.ls-live { margin-left: auto; cursor: help; }
-.ls-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 25%, transparent); }
-.ls-empty { margin: 4px 0; }
+.ls-body { padding: 18px 22px 26px; }
 .ls-tip { position: fixed; z-index: 10; max-width: 260px; padding: 7px 10px; border-radius: 10px; background: var(--ink); color: var(--bg); font-size: 12.5px; line-height: 1.35; pointer-events: none; box-shadow: 0 6px 20px rgba(0, 0, 0, .2); }
 .ls-tip b { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
 .ls-tip span { opacity: .8; }
-@media (max-width: 560px) { .ls-body { padding: 12px 14px 22px; } .ls-head { padding: 14px 14px 10px; } .ls-tile { padding: 8px 10px; } .ls-tile b { font-size: 21px; } .ls-tile span { font-size: 12px; } .ls-meter { grid-template-columns: minmax(80px, 40%) minmax(30px, 1fr) auto; } }
 @media (prefers-reduced-motion: reduce) { .lab-stats[open] { animation: none; } }
 
 /* Builds still short of LAB_MIN_TESTERS (owner, 2026-11-30): first in the list, in a blue gradient outline, with

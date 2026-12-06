@@ -264,12 +264,14 @@ pub fn run(
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
+    let mut detected_nvidia = false;
     let host_caps = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
-        victory_shader::emit::set_host_nvidia(host.is_nvidia());
+        detected_nvidia = host.is_nvidia();
+        victory_shader::emit::set_host_nvidia(detected_nvidia);
         victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
         if victory_shader::emit::hw_bvh_switch()
             && let Some(guard) = host::enable_amd_bvh(&host.device)
@@ -296,6 +298,10 @@ pub fn run(
         || host_caps.is_some_and(|(_, rdna)| rdna),
         |v| v == "1",
     ));
+    // `VICTORY_HOST_NVIDIA=1`: as for an NVIDIA card (`VICTORY_HOST_FLOAT`).
+    victory_shader::emit::set_host_nvidia(
+        std::env::var_os("VICTORY_HOST_NVIDIA").map_or(detected_nvidia, |v| v == "1"),
+    );
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

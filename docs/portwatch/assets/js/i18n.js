@@ -64,6 +64,13 @@ export async function initI18n() {
   mountPicker();
 }
 
+// For a page that stays in English (the Lab): loads en.json so t() has its strings, with no language picker.
+let english;
+export function useEnglish() {
+  english ??= load('en').then((base) => { en = base; }).catch(() => {});
+  return english;
+}
+
 const fill = (s, vars) => (vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s);
 
 // Active language, then English, then the key itself.

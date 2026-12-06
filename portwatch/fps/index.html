@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GTA VI PC fps estimator: how each build runs on your PC | PortWatch</title>
+  <meta name="description" content="Pick your graphics card, processor and RAM to see how each GTA VI PC build runs on PCs like yours, from real PortWatch Lab test reports, and how accurate each estimate has been.">
+  <link rel="canonical" href="https://portwatch-vi.xyz/fps/">
+  <link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#ffffff">
+  <meta property="og:title" content="GTA VI PC fps estimator">
+  <meta property="og:description" content="How each GTA VI PC build runs on PCs like yours, from real PortWatch Lab test reports.">
+  <meta property="og:url" content="https://portwatch-vi.xyz/fps/">
+  <!-- The site's light / dark / system setting (shared with the homepage and the Lab). -->
+  <script src="../assets/js/theme.js"></script>
+  <link rel="stylesheet" href="../assets/css/lab.css">
+  <link rel="stylesheet" href="../assets/css/fps.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="lab-top nav-inner">
+    <a class="brand" href="../">PortWatch <b>FPS</b></a>
+    <nav>
+      <a href="../">Tracker</a>
+      <a href="../lab/">Lab</a>
+      <a href="../lab/#report">Report a test</a>
+    </nav>
+  </header>
+
+  <section class="fps-head">
+    <h1>How will it run on your PC?</h1>
+    <!-- What the numbers rest on, in one line: filled in from the data. -->
+    <p class="lede basis" id="basis" aria-live="polite">From real Lab tests on PCs like yours.</p>
+  </section>
+
+  <form class="card spec" id="spec" autocomplete="off">
+    <div class="spec-grid">
+      <label class="field gpu-field">
+        <span class="field-label">Graphics card <em id="gpu-detected" class="tag" hidden title="Read from your browser on this page. Nothing is sent anywhere.">Detected</em></span>
+        <select name="gpu" required></select>
+      </label>
+      <label class="field">
+        <span class="field-label">Processor</span>
+        <select name="cpu"></select>
+      </label>
+      <label class="field">
+        <span class="field-label">RAM</span>
+        <select name="ram"></select>
+      </label>
+      <fieldset class="field seg-field">
+        <legend class="field-label">System</legend>
+        <div class="seg">
+          <label><input type="radio" name="os" value="Windows" checked><span>Windows</span></label>
+          <label><input type="radio" name="os" value="Linux"><span>Linux</span></label>
+        </div>
+      </fieldset>
+      <fieldset class="field seg-field">
+        <legend class="field-label">Ray tracing</legend>
+        <div class="seg">
+          <label><input type="radio" name="rt" value="off" checked><span>Off</span></label>
+          <label><input type="radio" name="rt" value="on"><span>On</span></label>
+        </div>
+      </fieldset>
+    </div>
+    <div id="my-pcs" class="my-pcs" hidden></div>
+  </form>
+
+  <div id="out" aria-live="polite"><p class="muted">Loading the Lab's reports…</p></div>
+
+  <details class="card how" id="how">
+    <summary><b>How the estimate works</b></summary>
+    <ol class="how-steps">
+      <li><b>Real reports only.</b> Lab testers' latest report on each build in the last 30 days, at the Lab's testing standard: 1440p upscaled to a 4K output, no frame generation. The same reports the Lab's scores use.</li>
+      <li><b>PCs like yours.</b> Each report counts by how alike its PC is: the same card brand, a similar card speed and video memory, then processor, RAM and system. Your exact card on a similar PC counts most.</li>
+      <li><b>Nudged to your parts.</b> A tester's card 10% faster than yours takes a few percent off their number, using how much cards and processors move frame rates across every report.</li>
+      <li><b>The estimate</b> is the middle of those numbers; the likely range holds the middle 80%.</li>
+      <li><b>Accuracy is measured, not claimed.</b> Each real tester with a PC like yours is hidden in turn, guessed from everyone else, and the guess compared with what they really got. The ± figure is how close half of those guesses came.</li>
+    </ol>
+    <p class="small muted">The rows behind every number come from <code>/api/lab/samples</code> (no names, ids or times), and the method is <code>assets/js/fps-estimate.js</code>, so anyone can check them. Your specs stay in this page: nothing you pick is sent anywhere.</p>
+  </details>
+</div>
+<script type="module" src="../assets/js/fps-app.js"></script>
+</body>
+</html>

@@ -69,6 +69,7 @@ fn lower_words(words: &[u32], srv: (u8, u32)) -> Result<lower::Lowered, ShaderEr
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let lowered = lower_words(words, srv)?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

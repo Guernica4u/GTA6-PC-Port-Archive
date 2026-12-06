@@ -24,6 +24,32 @@ use crate::overlay::{self as overlay, input};
 /// How often the numbers are taken.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// The version and build the F3 HUD names (`build.rs`): the product's version
+/// (`apps/victory`) and the commits since its last tag with the commit
+/// (`68-g985d218a`, empty at the tag).
+pub(crate) const VERSION: &str = env!("VICTORY_VERSION");
+pub(crate) const BUILD: &str = env!("VICTORY_BUILD");
+
+/// The F3 HUD's identity labels: the build and the console the title runs as,
+/// then the card and the CPU. A part that is unknown is left out, and a line
+/// with nothing left is empty. Short enough for the HUD's width (the build
+/// line is `v0.6.0 (68-g985d218a) · Series X`). Pure: the strings, not the
+/// HUD.
+pub(crate) fn identity_lines(version: &str, build: &str, console: &str, card: &str, cpu: &str) -> [String; 3] {
+    let mut title = if version.trim().is_empty() { "ReVIctory".to_owned() } else { format!("v{}", version.trim()) };
+    if !build.trim().is_empty() {
+        title.push_str(&format!(" ({})", build.trim()));
+    }
+    if !console.trim().is_empty() {
+        title.push_str(&format!(" · {}", console.trim()));
+    }
+    let hardware = |label: &str, name: &str| {
+        let name = name.trim();
+        if name.is_empty() { String::new() } else { format!("{label}  {name}") }
+    };
+    [title, hardware("GPU", card), hardware("CPU", cpu)]
+}
+
 /// Asks the title to shut down as its own window's close menu does: a
 /// `WM_SYSCOMMAND` with `SC_CLOSE` on our window, which `lifecycle` turns
 /// into the title's own shutdown — its saves and the pipeline cache — and
@@ -373,7 +399,7 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, Option<u32>),
     speedo_seq: u64,
     speedo_metric: bool,
     menu: MenuState,
@@ -418,6 +444,7 @@ impl Panel {
             || overlay::hud_shown()
             || overlay::speedo_shown()
             || banner_on
+            || overlay::achievement_shown()
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
@@ -446,7 +473,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false, false, false),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false, None),
             speedo_seq: 0,
             speedo_metric: false,
             menu: MenuState::default(),
@@ -683,6 +710,7 @@ impl Panel {
         hud: bool,
         speedo: bool,
         speedo_metric: bool,
+        toast: bool,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
@@ -725,6 +753,9 @@ impl Panel {
             }
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
+            }
+            if toast {
+                ui::achievement_toast(ctx);
             }
             if menu && !picker && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
@@ -793,6 +824,13 @@ impl Panel {
             overlay::hud_shown(),
             overlay::speedo_shown(),
         );
+        // Gameplay toasts defer while the F1 menu or Account Picker is open;
+        // explicit preview toasts triggered from the Achievements tab render
+        // right away so the player can test both styles and sounds live.
+        let toast = overlay::achievement_shown()
+            && !picker
+            && (!menu || crate::achieve::toast_is_preview());
+        let toast_id = if toast { crate::achieve::active_toast_id() } else { None };
         if !self.showing() {
             return false;
         }
@@ -814,7 +852,16 @@ impl Panel {
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
         let banner_visible = self.compile_banner.snapshot.is_some();
-        let drawn_for = (pixels_per_point, (width, height), menu, picker, hud, speedo, banner_visible);
+        let drawn_for = (
+            pixels_per_point,
+            (width, height),
+            menu,
+            picker,
+            hud,
+            speedo,
+            banner_visible,
+            toast_id,
+        );
         let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
         let speedo_metric = overlay::speedo_metric();
         let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
@@ -825,6 +872,7 @@ impl Panel {
             || self.fresh
             || speedo_dirty
             || banner_visible
+            || toast
             || self.primitives.is_empty()
             || self.drawn_for != drawn_for
             || marked
@@ -832,7 +880,7 @@ impl Panel {
             self.mark = mark;
             self.speedo_seq = speedo_seq;
             self.speedo_metric = speedo_metric;
-            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, speedo, speedo_metric);
+            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, speedo, speedo_metric, toast);
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {
@@ -965,5 +1013,31 @@ mod tests {
         assert_eq!(busy_pct((10, 156_250), (10, 0)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 900)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
+    }
+
+    /// The F3 HUD's identity: version, build, console, card and CPU, in the
+    /// order the panel shows them.
+    #[test]
+    fn the_f3_identity_names_the_build_the_console_and_the_hardware() {
+        assert!(!VERSION.is_empty(), "the product's version");
+        assert_eq!(
+            identity_lines("0.6.0", "68-g985d218a", "Series X", "AMD Radeon RX 9070 XT", "AMD Ryzen 7 9800X3D"),
+            [
+                "v0.6.0 (68-g985d218a) · Series X".to_owned(),
+                "GPU  AMD Radeon RX 9070 XT".to_owned(),
+                "CPU  AMD Ryzen 7 9800X3D".to_owned(),
+            ]
+        );
+    }
+
+    /// A part the build does not know is left out, not shown as an empty
+    /// label or a doubled separator.
+    #[test]
+    fn unknown_identity_parts_are_left_out() {
+        assert_eq!(identity_lines("", "", "", "", ""), ["ReVIctory".to_owned(), String::new(), String::new()]);
+        assert_eq!(
+            identity_lines("0.6.0", "", "Series S", "RX 9070 XT", ""),
+            ["v0.6.0 · Series S".to_owned(), "GPU  RX 9070 XT".to_owned(), String::new()]
+        );
     }
 }

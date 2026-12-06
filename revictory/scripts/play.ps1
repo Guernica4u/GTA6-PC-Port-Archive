@@ -16,8 +16,9 @@
 # -Dlss         NVIDIA DLSS Super Resolution (quality/balanced/performance -> 4K) via Streamline SDK DLLs in
 #               bin\streamline (or VICTORY_STREAMLINE_DIR / [paths].streamline_dir). Falls back to FSR 3.1 if
 #               not on an NVIDIA RTX GPU.
-# -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4
-#               for 2x (RTX 40+) or 3x/4x Multi Frame Generation (RTX 50+). Implies -Dlss quality if no profile given.
+# -DlssFrameGen NVIDIA DLSS Frame Generation (+ Reflex, requires RTX 40/50 + Windows HAGS). Use -DlssFgMult 2|3|4|5|6
+#               for 2x (RTX 40+) or 3x-6x Multi Frame Generation (RTX 50+; the runtime clamps to the card's max). Implies
+#               -Dlss quality if no profile given.
 # -FrameGen     with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
@@ -30,6 +31,7 @@
 # -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
+#               While playing, F12 switches borderless fullscreen on and off (VICTORY_BORDERLESS_KEY rebinds it).
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
@@ -160,7 +162,7 @@ param(
     [ValidateSet('native', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Dlss,
     [switch]$FrameGen,
     [switch]$DlssFrameGen,
-    [ValidateSet('2', '3', '4')][string]$DlssFgMult = '2',
+    [ValidateSet('2', '3', '4', '5', '6')][string]$DlssFgMult = '2',
     [switch]$Borderless,
     [switch]$SkipIntro,
     [switch]$DualSense,
@@ -281,7 +283,8 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
     $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
-    $settings.VICTORY_THIN_THREADS = '12'; $settings.VICTORY_PLACED_ORDER = '1'
+    # VICTORY_THIN_THREADS left unset: the game scales it to the machine's CPUs.
+    $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
     $settings.VICTORY_PIPELINE_WAIT_MS = '5'; $settings.VICTORY_PIPELINE_BOOK = '1'
     $settings.VICTORY_PICKED_WRITES = '2'

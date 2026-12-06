@@ -9,7 +9,7 @@
 //! presenting thread looks at the keys and the cursor itself ([`poll`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU16, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -56,6 +56,48 @@ static SEEN: AtomicBool = AtomicBool::new(false);
 static HIGH: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 /// The cursor egui asks for ([`Cursor`]).
 static CURSOR: AtomicU8 = AtomicU8::new(0);
+
+/// The F1 menu's Keyboard & Mouse page waits for a key or mouse button: the
+/// next fresh one is kept for [`take_captured`] and kept from the title.
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+/// The virtual key taken while [`CAPTURE`] was set; `0` when none.
+static CAPTURED: AtomicU16 = AtomicU16::new(0);
+
+/// Waits for the next key or mouse button (the F1 menu's rebind page). A key
+/// taken already is left for [`take_captured`].
+pub(crate) fn capture_next() {
+    CAPTURE.store(true, Relaxed);
+}
+
+/// Stops waiting for a key or button (the page was left, or the menu closed).
+pub(crate) fn capture_cancel() {
+    CAPTURE.store(false, Relaxed);
+    CAPTURED.store(0, Relaxed);
+}
+
+/// Whether the F1 menu waits for a key.
+pub(crate) fn capture_armed() -> bool {
+    CAPTURE.load(Relaxed)
+}
+
+/// The key or mouse button pressed while the page waited, if one was.
+pub(crate) fn take_captured() -> Option<u16> {
+    let vk = CAPTURED.swap(0, Relaxed);
+    (vk != 0).then_some(vk)
+}
+
+/// Keeps `vk` for [`take_captured`] and says whether the page was waiting.
+fn capture(vk: u16) -> bool {
+    if !CAPTURE.swap(false, Relaxed) {
+        return false;
+    }
+    CAPTURED.store(vk, Relaxed);
+    true
+}
+
+/// Mouse buttons as the virtual keys a binding names: left, right and middle,
+/// and the two side buttons (taken from `WM_XBUTTON`).
+const MOUSE_KEYS: [u16; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
 /// The cursors the menu shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,6 +205,11 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if !super::overlay_active() {
             return None;
         }
+        // The F1 rebind page takes the next fresh key for itself, before Esc
+        // can close the menu or the title can see it.
+        if key_down && !repeat && capture(vk) {
+            return Some(0);
+        }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
             if super::picker::is_open() {
                 super::picker::cancel();
@@ -195,6 +242,9 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
                 _ => 2,
             };
             let pressed = !matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP);
+            if pressed && capture(MOUSE_KEYS[usize::from(button)]) {
+                return Some(0);
+            }
             // SAFETY: our own window, on its thread.
             unsafe {
                 if pressed {
@@ -206,7 +256,16 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             push(Raw::Button { at: share(window, x, y), button, pressed }, mods());
             Some(0)
         }
-        WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => Some(1),
+        WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
+            // The side buttons are bindable while the F1 menu waits for one.
+            let pressed = msg != WM_XBUTTONUP;
+            let key = if (wparam >> 16) & 0xFFFF == 1 { MOUSE_KEYS[3] } else { MOUSE_KEYS[4] };
+            if pressed && capture(key) {
+                Some(0)
+            } else {
+                Some(1)
+            }
+        }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
             let delta = if msg == WM_MOUSEWHEEL { [0.0, notches] } else { [-notches, 0.0] };
@@ -264,6 +323,7 @@ pub(crate) fn menu_changed(open: bool) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     HIGH.store(0, Relaxed);
     if !open {
+        capture_cancel();
         set_cursor(Cursor::Arrow);
     }
     let hwnd = WINDOW.load(Relaxed) as HWND;
@@ -302,6 +362,9 @@ pub(crate) fn poll() {
             (1, true) => super::toggle_hud(),
             (2, true) if super::picker::is_open() => super::picker::cancel(),
             (2, true) if super::captured() => super::set_menu(false),
+            (3, true) if capture_armed() => {
+                capture(MOUSE_KEYS[0]);
+            }
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
                 push(Raw::Button { at, button: 0, pressed: down }, mods_async());
@@ -402,6 +465,25 @@ mod tests {
         assert!(!marks_issue(VK_F10, false, false), "released");
         assert!(!marks_issue(VK_F1, true, false));
         assert!(!marks_issue(VK_F11, true, false));
+    }
+
+    #[test]
+    fn a_captured_key_is_taken_once_and_cancel_drops_it() {
+        capture_next();
+        assert!(capture_armed());
+        assert_eq!(take_captured(), None);
+        // The first fresh key is the one kept, and the page stops waiting.
+        assert!(capture(MOUSE_KEYS[0]));
+        assert!(!capture(0x20));
+        assert!(!capture_armed());
+        assert_eq!(take_captured(), Some(MOUSE_KEYS[0]));
+        assert_eq!(take_captured(), None);
+        // Cancelling forgets a key taken but not yet read.
+        capture_next();
+        assert!(capture(0x20));
+        capture_cancel();
+        assert!(!capture_armed());
+        assert_eq!(take_captured(), None);
     }
 
     #[test]

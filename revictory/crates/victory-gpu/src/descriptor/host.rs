@@ -1,4 +1,4 @@
-﻿//! Host descriptor heaps behind the title's shader-visible heaps (decision
+//! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). Translated shaders index the heaps directly at the
 //! title's descriptor positions, so each host heap keeps the title heap's
 //! order: slot `i` is made from what the title wrote at slot `i`, when it
@@ -206,7 +206,7 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, per lane (the
     /// threads that translate lists each have their own, [`lane`]; every
     /// other thread the first), and which are taken (by lists not yet reset).
-    next: Mutex<([u32; LANES], Vec<bool>)>,
+    next: Mutex<([u32; LANES], SlotBits)>,
     /// Per chunk of [`CHUNK`] dynamic slots a translating thread took whole
     /// ([`HostHeap::dynamic_chunked`]): the slots it handed out and not got
     /// back, plus one while the thread still takes from it; 0: the chunk is
@@ -291,6 +291,13 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the title's slots holding a
+    /// ray-tracing structure's view, by the console structure's address, so
+    /// [`HostHeap::refresh_tlas`] points them at the host structure when it
+    /// is built again elsewhere (a larger buffer). Empty without the switch.
+    /// (Port of VIctory-NVIDIA PR #3706, GPL-3.0.)
+    has_tlas_slots: std::sync::atomic::AtomicBool,
+    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -580,32 +587,112 @@ enum Stand {
 }
 
 /// The stand-ins made so far, for [`HostHeap::neutral_census`]: the five
-/// shapes with alpha 0.5, then with alpha 1 ([`standin_opaque`]).
+/// shapes with transparent alpha 0, then with alpha 1 ([`standin_opaque`]).
 static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 10] = [const { std::sync::OnceLock::new() }; 10];
 
-/// Whether the gray stand-in is opaque, alpha 1 (`VICTORY_STANDIN_OPAQUE`,
-/// on; `0`: alpha 0.5, as before; A/B-able).
+/// Whether the gray stand-in is opaque, alpha 1, for alpha-capable formats
+/// (`VICTORY_STANDIN_OPAQUE=1`; off: alpha 0, transparent).
 ///
-/// Leaves, grass and fences are cut out by their textures' alpha: a slot of
-/// theirs that shows the stand-in for a frame while its texture is replaced
-/// (play-20261128-020321: 190,053 stand-ins given to slots that had shown a
-/// texture, gray road patches seen, a class of trees gone for one frame) can
-/// leave every tree that reads it out of that frame where their test asks
-/// for more than one half. Opaque, they are gray for that frame instead.
-const fn standin_opaque() -> bool {
-    true
+/// A slot that shows the stand-in for a frame while its texture is being
+/// replaced must not draw what the texture used to: smoke, particle and decal
+/// billboards are alpha-blended and were drawn as gray quads around emitters,
+/// and alpha-tested cutouts (leaves, grass, fences) as solid gray cards once
+/// the stand-in's alpha passed their test (MiniVI #420). Transparent, both
+/// vanish until the real texture is there. Opaque is the opposite trade, kept
+/// as the switch: cutouts are gray for that frame instead of gone. Formats
+/// with no alpha channel are always opaque, whatever this says
+/// ([`format_without_alpha`]), since their hardware views read alpha 1.
+fn standin_opaque() -> bool {
+    crate::switch::on("VICTORY_STANDIN_OPAQUE")
 }
 
 /// A 1x1 gray texture of shape `stand`, in the place of one that is not there
-/// yet; made at its first use.
-fn neutral_of(stand: Stand) -> Option<&'static ID3D12Resource> {
-    let opaque = standin_opaque();
+/// yet; made at its first use. `opaque`: alpha 1 ([`neutral_is_opaque`]).
+fn neutral_of(stand: Stand, opaque: bool) -> Option<&'static ID3D12Resource> {
     NEUTRALS[stand as usize + 5 * usize::from(opaque)].get_or_init(|| make_neutral(stand, opaque)).as_ref()
 }
 
-/// The texel of the stand-in: gray, with alpha 1 if `opaque`, else 0.5.
+/// Whether the stand-in for `format` is opaque: asked for
+/// ([`standin_opaque`]) or a format whose views' alpha is 1 whatever the
+/// texel holds ([`format_without_alpha`]), so it stays gray rather than
+/// becoming transparent with the alpha-capable formats' 0.
+const fn neutral_is_opaque(format: u32, asked: bool) -> bool {
+    asked || format_without_alpha(format)
+}
+
+/// Whether DXGI `format` (the host's numbering) has no alpha channel in its
+/// shader resource view, so hardware reads 1 in alpha: the formats a gray
+/// stand-in must stay opaque for.
+const fn format_without_alpha(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_BC5_SNORM
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R32G32B32_TYPELESS
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// The texel of the stand-in: gray, with alpha 1 if `opaque`, else 0
+/// (transparent: smoke and other alpha-blended billboards must not draw as
+/// gray quads, MiniVI #420).
 const fn standin_texel(opaque: bool) -> [u8; 4] {
-    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x80 }]
+    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x00 }]
 }
 
 fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
@@ -1292,8 +1379,13 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         _ => (0, 0),
     };
     let kinds = neutral_kinds();
-    let integer = kinds && integer_format(crate::resource::pc_format(format));
-    let data = !integer && standin_pictures() && !gray_fits(crate::resource::pc_format(format));
+    let pc_fmt = crate::resource::pc_format(format);
+    let integer = kinds && integer_format(pc_fmt);
+    let data = !integer && standin_pictures() && !gray_fits(pc_fmt);
+    // Alpha-capable formats get the transparent stand-in (0), so smoke and
+    // other billboards vanish rather than drawing gray; a format without an
+    // alpha channel keeps the opaque gray one (MiniVI #420).
+    let opaque = neutral_is_opaque(pc_fmt, standin_opaque());
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: dimension,
@@ -1374,7 +1466,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             null_other(view, dimension);
         }
         // The CPU occlusion image: far, not 0 ([`OCCLUSION_SIZE`]).
-        if why == 4 && is_occlusion_image(view, crate::resource::pc_format(format), dimension) {
+        if why == 4 && is_occlusion_image(view, pc_fmt, dimension) {
             let far = if crate::live::OCCLUSION_FAR.get() { far_occlusion().zip(host()) } else { None };
             note_occlusion_null(far.is_some());
             if let Some((texture, host)) = far {
@@ -1394,7 +1486,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         null_for(view, at);
         return None;
     };
-    let (Some(texture), Some(host)) = (neutral_of(stand), host()) else {
+    let (Some(texture), Some(host)) = (neutral_of(stand, opaque), host()) else {
         null_for(view, at);
         return None;
     };
@@ -3136,7 +3228,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -3501,7 +3593,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
-            next: Mutex::new(([u32::MAX; LANES], vec![false; extra as usize])),
+            next: Mutex::new(([u32::MAX; LANES], SlotBits::new(extra as usize))),
             chunk_out: (0..extra.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             lane_chunks: (0..LANES).map(|_| LaneChunk(Mutex::new((u32::MAX, 0)))).collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3538,6 +3630,8 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_slots: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3638,9 +3732,6 @@ fn lane() -> usize {
     crate::list::thin::lane().min(LANES - 1)
 }
 
-/// Dynamic slots a translating thread takes at a time ([`HostHeap::dynamic_chunked`]).
-const CHUNK: u32 = 1024;
-
 /// A lane's chunk and its next free slot, on a line of its own.
 #[repr(align(64))]
 struct LaneChunk(Mutex<(u32, u32)>);
@@ -3678,8 +3769,7 @@ impl HostHeap {
         Some(self.count + c * CHUNK)
     }
 
-    /// A chunk whose slots are all free, taken whole for `lane`, if one of
-    /// the first few looked at is.
+    /// A chunk whose slots are all free, taken whole for `lane`.
     fn take_chunk(&self, lane: usize) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         let whole = self.dynamic / CHUNK;
@@ -3691,19 +3781,11 @@ impl HostHeap {
         if cursors[lane] == u32::MAX {
             cursors[lane] = (u64::from(self.dynamic) * lane as u64 / LANES as u64) as u32;
         }
-        let start = cursors[lane] / CHUNK;
-        for step in 0..whole.min(64) {
-            let c = (start + step) % whole;
-            let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
-            if taken[range.clone()].iter().any(|t| *t) {
-                continue;
-            }
-            taken[range].fill(true);
-            self.free.fetch_sub(CHUNK, Relaxed);
-            cursors[lane] = ((c + 1) % whole) * CHUNK;
-            return Some(c);
-        }
-        None
+        let start = (cursors[lane] / CHUNK) as usize;
+        let c = taken.take_free_chunk(start)? as u32;
+        self.free.fetch_sub(CHUNK, Relaxed);
+        cursors[lane] = ((c + 1) % whole) * CHUNK;
+        Some(c)
     }
 
     /// `n` slots of chunk `c` (or its lane's own count) given back: the
@@ -3717,10 +3799,8 @@ impl HostHeap {
             return;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let range = (c * CHUNK) as usize..((c + 1) * CHUNK) as usize;
-        if let Some(slots) = guard.1.get_mut(range) {
-            let given = slots.iter().filter(|t| **t).count() as u32;
-            slots.fill(false);
+        if (c as usize) < (self.dynamic / CHUNK) as usize {
+            let given = guard.1.clear_chunk(c as usize);
             self.free.fetch_add(given, Relaxed);
             self.too_long.store(u32::MAX, Relaxed);
         }
@@ -3779,7 +3859,7 @@ impl HostHeap {
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let found = if enough { find_free_run(&taken[..end], cursor, n) } else { None };
+        let found = if enough { taken.find_free_run(cursor, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3796,7 +3876,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set_range(first, first + n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -4956,6 +5036,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                self.note_tlas_slot(f.index, None);
                 self.keep(f.index, kept);
                 self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
@@ -5229,6 +5310,7 @@ impl HostHeap {
             return;
         };
         self.made.set(index, 0);
+        self.note_tlas_slot(index, None);
         if key == 0 {
             return;
         }
@@ -5657,13 +5739,63 @@ impl HostHeap {
             self.chunk_let_go(at / CHUNK, n);
             return;
         }
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if (at as usize) >= end {
+            return;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let given = guard.1.clear_range(at as usize, end);
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        }
+    }
+
+    /// Gives back many `(first, n)` dynamic ranges on this heap under at most
+    /// a single `self.next` lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if let &[(first, n)] = ranges {
+            self.release(first, n);
+            return;
+        }
+        let mut freed_chunks: Vec<u32> = Vec::new();
+        let mut unchunked: Vec<(usize, usize)> = Vec::new();
+        for &(first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let c = at / CHUNK;
+            if let Some(out) = self.chunk_out.get(c as usize)
+                && out.load(Acquire) > 0
+            {
+                if out.fetch_sub(n, AcqRel) == n {
+                    freed_chunks.push(c);
+                }
+                continue;
+            }
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if (at as usize) < end {
+                unchunked.push((at as usize, end));
+            }
+        }
+        if freed_chunks.is_empty() && unchunked.is_empty() {
+            return;
+        }
+        let whole_chunks = (self.dynamic / CHUNK) as usize;
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_given = 0u32;
+        for c in freed_chunks {
+            if (c as usize) < whole_chunks {
+                total_given += guard.1.clear_chunk(c as usize);
+            }
+        }
+        for (start, end) in unchunked {
+            total_given += guard.1.clear_range(start, end);
+        }
+        if total_given > 0 {
+            self.free.fetch_add(total_given, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
         }
     }
 
@@ -5711,7 +5843,7 @@ impl HostHeap {
             // them while we null their descriptors and swap out `self.kept`.
             let runs = {
                 let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-                let (runs, claimed) = claim_free_runs_in(&mut guard.1, win_start, win_end, |rel| {
+                let (runs, claimed) = guard.1.claim_free_runs_in(win_start, win_end, |rel| {
                     !self.kept[base + rel].load(Ordering::Acquire).is_null()
                 });
                 if claimed != 0 {
@@ -5783,10 +5915,7 @@ impl HostHeap {
                 let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
                 let mut given = 0u32;
                 for (rel_start, run_len) in runs {
-                    if let Some(slots) = guard.1.get_mut(rel_start..rel_start + run_len) {
-                        given = given.saturating_add(slots.iter().filter(|t| **t).count() as u32);
-                        slots.fill(false);
-                    }
+                    given = given.saturating_add(guard.1.clear_range(rel_start, rel_start + run_len));
                 }
                 if given != 0 {
                     self.free.fetch_add(given, Ordering::Relaxed);
@@ -5895,8 +6024,10 @@ impl HostHeap {
                     return None;
                 }
                 let mut at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if matches!(view, View::Constant(..)) {
+                // (A constant buffer's bytes are copied for each draw; the host
+                // structure of a ray-tracing structure's view may change with a
+                // build in the same list.)
+                if matches!(view, View::Constant(..)) || (crate::hwrt::requested() && tlas_view_va(&view).is_some()) {
                     return None;
                 }
                 if at >= ListViews::SLOTS {
@@ -6535,6 +6666,7 @@ impl HostHeap {
         self.note_buffer_meta(index, meta, true, true, true, false);
         self.quick_is(index, 0);
         self.made.set(index, key);
+        self.note_tlas_slot(index, None);
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -6612,6 +6744,7 @@ impl HostHeap {
         self.note_buffer_meta(index, meta, true, true, true, false);
         self.quick_is(index, 0);
         self.made.set(index, key);
+        self.note_tlas_slot(index, None);
         let bytes = u64::from(constant_bytes(size)).min(room) & !3;
         let dst_twin = self.cpu(self.raw + index);
         // SAFETY: valid CPU descriptor handle of our shader-visible heap;
@@ -6761,6 +6894,7 @@ impl HostHeap {
         self.note_buffer_meta(index, meta, true, note_change, tabled_read, true);
         self.quick_is(index, 0);
         self.made.set(index, key);
+        self.note_tlas_slot(index, None);
         // SAFETY: a slot of a heap the card does not see, and one of ours.
         unsafe {
             if twinned && let Some(dst_twin) = dst_twin {
@@ -6980,6 +7114,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.note_tlas_slot(index, None);
                 let _ = self.note_buffer_with(index, None, false, note_change, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -7127,6 +7262,7 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             // (What the slot keeps, kept as soon as it is made: lent by this
             // thread's cache of made views where it can be, `keep_lent`.)
             let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
@@ -7269,6 +7405,56 @@ impl HostHeap {
             && index < self.count
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && super::record_live(i, generation)
+    }
+
+    /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
+    /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing on the
+    /// card: otherwise nothing is kept and nothing is locked.
+    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(index, va);
+            self.has_tlas_slots.store(true, Release);
+        } else if self.has_tlas_slots.load(Acquire) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.has_tlas_slots.store(false, Release);
+            }
+        }
+    }
+
+    /// Makes every slot whose view names the console structure at
+    /// `console_va` a view of the host structure at `host_va` (just built,
+    /// or made again in a larger buffer), holding `kept`.
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let matching: Vec<u32> = {
+            let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = tlas_srv(host_va);
+        for index in matching {
+            let _held = self.made.lock(index);
+            let still = {
+                let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.get(&index) == Some(&console_va)
+            };
+            if !still {
+                continue;
+            }
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+        }
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -7513,6 +7699,31 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
             Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
         }
         _ => buffer_range(view).map(|range| range.0),
+    }
+}
+
+/// The console structure's address in a ray-tracing structure's view (an
+/// SRV of no resource whose description holds it), or none for any other
+/// view (hardware ray tracing, `crate::hwrt`).
+fn tlas_view_va(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
+        _ => None,
+    }
+}
+
+/// A view of the host structure at `host_va`.
+fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+        },
     }
 }
 
@@ -8863,6 +9074,19 @@ fn make_twinned(
         .flatten(),
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Hardware ray tracing: the view of a console structure is a view
+            // of the host structure built for it (an empty one until then),
+            // which a lifted ray query picks from the heap. Never a raw twin.
+            // Without the switch such a view is made as before.
+            if crate::hwrt::requested()
+                && let Some(console_va) = tlas_view_va(view)
+                && crate::hwrt::active()
+            {
+                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                return Some(Some(kept));
+            }
             let direct_source = crate::resource::direct_alias_of(resource);
             let view_resource = direct_source.unwrap_or(resource);
             if let Some(copy) = crate::resource::host_copy(view_resource) {
@@ -9766,38 +9990,6 @@ fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 /// Total idle dynamic-slot COM resource references unpinned by
 /// [`HostHeap::unpin_free_dynamic_slots`].
 static DYN_KEPT_CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Temporarily marks free slots in `taken[start..end]` that satisfy `pred(index)`
-/// as taken, returning coalesced contiguous `(first, len)` runs and the total
-/// count claimed. Callers must later clear every returned run back to `false`.
-fn claim_free_runs_in(
-    taken: &mut [bool],
-    start: usize,
-    end: usize,
-    mut pred: impl FnMut(usize) -> bool,
-) -> (Vec<(usize, usize)>, u32) {
-    let end = end.min(taken.len());
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut claimed = 0u32;
-    for (idx, slot) in taken[start..end].iter_mut().enumerate() {
-        if *slot {
-            continue;
-        }
-        let abs = start + idx;
-        if pred(abs) {
-            *slot = true;
-            claimed += 1;
-            if let Some(last) = runs.last_mut()
-                && last.0 + last.1 == abs
-            {
-                last.1 += 1;
-            } else {
-                runs.push((abs, 1));
-            }
-        }
-    }
-    (runs, claimed)
-}
 
 const NULL_SRV_RUN_LEN: u32 = 256;
 

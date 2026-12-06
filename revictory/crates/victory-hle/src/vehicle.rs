@@ -43,6 +43,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::modules::gameinput::{A, KeyState, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER};
+use victory_core::bindings::Action;
 
 /// BLAKE3 of build 1.0.2.1's original executable: the same value the adjacent
 /// hooks and `run.rs`'s `SUPPORTED` accept.
@@ -473,22 +474,27 @@ pub fn seat() -> Seat {
 
 /// The stand-in pad while the player drives, else `pad` unchanged.
 ///
-/// In the driver's seat of a car, boat or bike: W / S are the right / left
-/// triggers (gas / brake, added to whatever the pad has), Shift / Ctrl the
-/// left stick's up / down (lean, replacing W / S there), and the mouse's left
-/// / right buttons the right / left shoulders instead of the triggers. The
-/// keys' on-foot bindings (Shift sprints, Ctrl crouches) yield while they
-/// lean. With `VICTORY_KEYBOARD_DRIVING` unset this is one atomic load, and
-/// no title memory is read.
+/// In the driver's seat of a car, boat or bike: the keys bound to Forward /
+/// Back are the right / left triggers (gas / brake, added to whatever the pad
+/// has), those bound to Sprint / Crouch the left stick's up / down (lean,
+/// replacing gas / brake there), and the mouse's left / right buttons the
+/// right / left shoulders instead of the triggers. The keys' on-foot
+/// bindings (Sprint sprints, Crouch crouches) yield while they lean. With
+/// `VICTORY_KEYBOARD_DRIVING` unset this is one atomic load, and no title
+/// memory is read.
 pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadState {
     if !keyboard_driving() || seat() != Seat::Driver {
         return pad;
     }
     let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
-    // Shift and Ctrl are reported as their left / right keys (`0xA0..=0xA3`);
-    // the GTA bindings use those, not the generic `0x10..=0x12`.
-    let shift = held(0xA0) || held(0xA1);
-    let ctrl = held(0xA2) || held(0xA3);
+    let bindings = victory_core::bindings::current();
+    let bound = |action| bindings.held(action, held);
+    // The bindings name Sprint and Crouch apart from their sides; the GTA
+    // bindings use the sides (`0xA0..=0xA3`), not the generic `0x10..=0x12`.
+    // Exclude Enter (`0x0D`) from driving lean so Enter still confirms in
+    // pause/phone/shop menus while seated in a vehicle.
+    let shift = bindings.held(Action::Sprint, |vk| vk != 0x0D && held(vk));
+    let ctrl = bound(Action::Crouch);
     let mut pad = pad;
     if shift {
         pad.buttons &= !A; // sprint yields to lean
@@ -496,27 +502,27 @@ pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadSt
     if ctrl {
         pad.buttons &= !LEFT_STICK; // crouch / horn yields to lean
     }
-    pad.left_y = f32::from(shift as u8) - f32::from(ctrl as u8);
-    let gas = held(b'W');
-    let brake = held(b'S');
-    // The mouse pad's triggers are LMB (RT) and RMB (LT): at the wheel they
-    // are the shoulders, so they do not stay on the triggers.
-    let lmb = mouse.right_trigger > 0.5;
-    let rmb = mouse.left_trigger > 0.5;
-    pad.right_trigger = if lmb {
-        f32::from(gas as u8)
+    pad.left_y = f32::from(u8::from(shift)) - f32::from(u8::from(ctrl));
+    let gas = bound(Action::Forward);
+    let brake = bound(Action::Back);
+    // At the wheel the mouse buttons that shoot and aim are the shoulders, so
+    // they do not stay on the triggers.
+    let shoot = mouse.right_trigger > 0.5;
+    let aim = mouse.left_trigger > 0.5;
+    pad.right_trigger = if shoot {
+        f32::from(u8::from(gas))
     } else {
-        pad.right_trigger.max(f32::from(gas as u8))
+        pad.right_trigger.max(f32::from(u8::from(gas)))
     };
-    pad.left_trigger = if rmb {
-        f32::from(brake as u8)
+    pad.left_trigger = if aim {
+        f32::from(u8::from(brake))
     } else {
-        pad.left_trigger.max(f32::from(brake as u8))
+        pad.left_trigger.max(f32::from(u8::from(brake)))
     };
-    if lmb {
+    if shoot {
         pad.buttons |= RIGHT_SHOULDER;
     }
-    if rmb {
+    if aim {
         pad.buttons |= LEFT_SHOULDER;
     }
     pad

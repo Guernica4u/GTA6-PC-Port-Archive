@@ -335,7 +335,7 @@ impl<'a> Lower<'a> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::super::rdna::MAX_MIN != 0 {
+        if float_forms() & super::super::rdna::MAX_MIN != 0 {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -675,7 +675,7 @@ impl<'a> Lower<'a> {
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::super::rdna::MED3 != 0 {
+        if float_forms() & super::super::rdna::MED3 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -715,7 +715,7 @@ impl<'a> Lower<'a> {
     pub(super) fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if host_rdna() & super::super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+        if float_forms() & super::super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -772,7 +772,8 @@ impl<'a> Lower<'a> {
         if form == LegacyMul::Plain {
             return self.s.m.bin_flags(c, Bin::Mul, a, b, fm);
         }
-        if host_rdna() & super::super::rdna::LEGACY != 0 {
+        let bits = float_forms();
+        if bits & super::super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -780,7 +781,14 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms,
+            // `VICTORY_HOST_FLOAT`): +0 exactly where a factor is 0, asked of
+            // the factors and not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0 as on the console);
+            // so no plain product of two finite factors (0 times -1 is -0).
+            // A value times itself is never -0. (Lesloo/longroad 630bdb4.)
+            let exact = form == LegacyMul::Exact && bits & super::super::rdna::ZERO_SIGN != 0;
+            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 if fm != 0 {
                     self.s.m.set_flags(m, fm);
                 }
@@ -806,8 +814,10 @@ impl<'a> Lower<'a> {
                 return r;
             }
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ if form == LegacyMul::Or => {
                     // Each factor's test is its own (shared by the products
                     // it is in), the two joined in the lanes' mask.

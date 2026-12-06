@@ -720,7 +720,10 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         let (lanes, rdna) = host.translation_caps().unwrap_or((64, true));
         victory_shader::emit::set_host_max_wave(lanes);
         victory_shader::emit::set_host_rdna(rdna);
-        victory_shader::emit::set_host_nvidia(host.is_nvidia());
+        // `VICTORY_HOST_NVIDIA=1`: as for an NVIDIA card (`VICTORY_HOST_FLOAT`).
+        victory_shader::emit::set_host_nvidia(
+            std::env::var_os("VICTORY_HOST_NVIDIA").map_or_else(|| host.is_nvidia(), |v| v == "1"),
+        );
         victory_shader::emit::set_host_native_fp16(host.native_fp16_supported());
         if victory_shader::emit::hw_bvh_switch()
             && let Some(guard) = victory_shader::emit::host::enable_amd_bvh(&host.device)

@@ -5,8 +5,14 @@
 //!    a hash of all that its host description holds (the translated
 //!    shaders' code, which changes when a translation does, our root
 //!    signature, the graphics state). The library is saved under the cache
-//!    folder; the host refuses a library of another adapter or driver, and
-//!    an entry whose description differs, so neither is ever used.
+//!    folder, one file for each adapter and driver: its name holds the
+//!    adapter's vendor and device, the driver's version and the adapter's
+//!    place in DXGI's enumeration, so a machine with two adapters keeps a
+//!    library for each and a driver update starts a new one
+//!    (`VICTORY_LIBRARY_PER_ADAPTER=0`: the one shared file of earlier
+//!    versions). A library of another key is never read; the host refuses a
+//!    library of another adapter or driver, and an entry whose description
+//!    differs, so neither is ever used.
 //! 2. The title pipelines a run drew or dispatched with are listed by a key
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
@@ -22,6 +28,22 @@
 //! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
 //! still being loaded 46 s into the opening cutscene.
 //! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
+//!
+//! The library belongs to one translator build. Its entries are named by the
+//! code the translator produced, so after a change of the translator (its
+//! version, or a switch that changes the translation) none of them can be
+//! found again, while every load from the stale library still costs the
+//! driver work: stale libraries can stretch preloads to ~80 minutes against
+//! ~10 from empty (MiniVI's measurement). Beside each library file the
+//! translator's [`crate::shader_cache`] build key is kept
+//! ([`translator_name`]), written with every replacement; a library whose key
+//! differs (or that predates the key file) is not loaded: an empty library is
+//! started, and its first save replaces the stale one. The legacy shared
+//! library an adapter-keyed one is migrated from is checked the same way
+//! ([`loads_legacy`]), so a stale migration source is not loaded either.
+//! `VICTORY_LIBRARY_KEEP_OLD=1` loads it anyway, as before.
+//! Ported from MiniVI PR #421 (GPL-3.0), which took it from
+//! `TrustNo1/Darner` commit `34b0ba7` (#188, GPL-3.0).
 //!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host
 //! keeps pointing into the bytes it was made from for as long as it lives,
@@ -52,7 +74,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -274,39 +298,225 @@ pub(crate) fn has_loaded_blob() -> bool {
     BLOB.load(Ordering::Relaxed) > 0
 }
 
-/// Filenames for `(library, next, slow)` in the pipeline cache directory.
-/// When `VICTORY_NVIDIA` is active, keys files by PCI `(vendor, device)` so
-/// switching between AMD and NVIDIA adapters never rejects or overwrites the
-/// other adapter's pipeline library. When `VICTORY_NVIDIA` is off, preserves
-/// the legacy shared filenames unchanged.
-fn library_names(nvidia_mode: bool, adapter_ids: Option<(u32, u32)>) -> (String, String, String) {
-    if !nvidia_mode {
-        return (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned());
-    }
-    match adapter_ids {
-        Some((vendor, device)) => (
-            format!("host-pipelines-{vendor:04x}-{device:04x}.bin"),
-            format!("host-pipelines-{vendor:04x}-{device:04x}.next"),
-            format!("slow-pipelines-{vendor:04x}-{device:04x}.txt"),
-        ),
-        None => (
-            "host-pipelines-nvidia.bin".to_owned(),
-            "host-pipelines-nvidia.next".to_owned(),
-            "slow-pipelines-nvidia.txt".to_owned(),
-        ),
-    }
+/// What a host pipeline library is made for: the adapter and the driver that
+/// made its pipelines. A library is only ever read under its own key, so one
+/// of another adapter or another driver is not loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdapterKey {
+    /// The adapter's PCI vendor and device (`DXGI_ADAPTER_DESC1`).
+    vendor: u32,
+    device: u32,
+    /// The user-mode driver's version, as [`crate::host::Host::driver`] gives
+    /// it (0: not known). A driver update makes a new key, so the pipelines
+    /// it compiled are not read as if it had not happened.
+    driver: u64,
+    /// The adapter's place in DXGI's enumeration of the machine's adapters
+    /// (`None`: not known): the same from one run to the next for a machine's
+    /// adapters, and it tells two cards of one model apart. (The adapter's
+    /// LUID would do the same, but Windows promises it only for one session:
+    /// a key made of it would not find the last run's library after a
+    /// reboot.)
+    index: Option<u32>,
 }
 
-fn current_adapter_ids() -> Option<(u32, u32)> {
-    let adapter = crate::host::host()?.adapter.as_ref()?;
+/// Whether host pipeline libraries are keyed per adapter and driver. On by
+/// default; `VICTORY_LIBRARY_PER_ADAPTER=0` reads and writes the one shared
+/// library file of earlier versions instead.
+fn per_adapter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| per_adapter_from(std::env::var("VICTORY_LIBRARY_PER_ADAPTER").ok().as_deref()))
+}
+
+/// [`per_adapter`]'s rule, for its test.
+fn per_adapter_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// The `(library, next)` filenames for `key` in the pipeline cache
+/// directory: one name per adapter and driver, so two adapters (an
+/// integrated one and a discrete one, two cards) keep a library each instead
+/// of replacing the other's file. With `per_adapter` off
+/// (`VICTORY_LIBRARY_PER_ADAPTER=0`), the shared names of earlier versions,
+/// which every adapter uses.
+fn library_names(per_adapter: bool, key: Option<&AdapterKey>) -> (String, String) {
+    if !per_adapter {
+        return (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned());
+    }
+    let Some(key) = key else {
+        // No adapter to ask: a library of its own, never the shared one,
+        // which may be another adapter's.
+        return ("host-pipelines-unknown.bin".to_owned(), "host-pipelines-unknown.next".to_owned());
+    };
+    let stem = match key.index {
+        Some(index) => format!("host-pipelines-{:04x}-{:04x}-{:016x}-{index}", key.vendor, key.device, key.driver),
+        None => format!("host-pipelines-{:04x}-{:04x}-{:016x}", key.vendor, key.device, key.driver),
+    };
+    (format!("{stem}.bin"), format!("{stem}.next"))
+}
+
+/// The key of the adapter the host device is on: vendor, device, the driver's
+/// version and the adapter's place in DXGI's enumeration.
+fn current_adapter_key() -> Option<AdapterKey> {
+    let host = crate::host::host()?;
+    let adapter = host.adapter.as_ref()?;
     // SAFETY: plain read-only DXGI adapter descriptor query.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
-    Some((desc.VendorId, desc.DeviceId))
+    Some(AdapterKey {
+        vendor: desc.VendorId,
+        device: desc.DeviceId,
+        driver: host.driver() as u64,
+        index: adapter_index(desc.VendorId, desc.DeviceId, &desc.AdapterLuid),
+    })
 }
 
-fn active_names() -> &'static (String, String, String) {
-    static NAMES: OnceLock<(String, String, String)> = OnceLock::new();
-    NAMES.get_or_init(|| library_names(victory_shader::emit::nvidia_mode(), current_adapter_ids()))
+/// The adapter's place in DXGI's enumeration of the machine's adapters
+/// (`EnumAdapters1`), matched by LUID — returned only when more than one
+/// adapter on the machine shares `(vendor, device)`. Single-card and hybrid
+/// (iGPU + dGPU) setups therefore avoid invalidating their 1 GB pipeline
+/// library if an external display or MUX switch reorders `EnumAdapters1`.
+fn adapter_index(vendor: u32, device: u32, luid: &LUID) -> Option<u32> {
+    // SAFETY: plain read-only DXGI enumeration queries.
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let mut found = None;
+    let mut same_model = 0u32;
+    for index in 0u32.. {
+        // SAFETY: plain read-only DXGI enumeration query.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+        // SAFETY: plain query.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if desc.VendorId == vendor && desc.DeviceId == device {
+            same_model += 1;
+        }
+        if desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart {
+            found = Some(index);
+        }
+    }
+    (same_model > 1).then_some(found).flatten()
+}
+
+fn active_names() -> &'static (String, String) {
+    static NAMES: OnceLock<(String, String)> = OnceLock::new();
+    NAMES.get_or_init(|| library_names(per_adapter(), current_adapter_key().as_ref()))
+}
+
+/// Whether a per-adapter run must leave the shared library of earlier
+/// versions unread: it is there, this adapter has no library (nor pending
+/// `.next`) yet, and the shared one may be another adapter's or another
+/// driver's (the one line the log gets about it). `VICTORY_LIBRARY_PER_ADAPTER=0`
+/// reads it, as before.
+fn shared_ignored(per_adapter: bool, dir: &std::path::Path, file_name: &str, next_name: &str) -> bool {
+    per_adapter
+        && file_name != LIBRARY_FILE
+        && !dir.join(file_name).exists()
+        && !dir.join(next_name).exists()
+        && dir.join(LIBRARY_FILE).exists()
+}
+
+/// Removes superseded `host-pipelines-<vendor>-<device>-<old_driver>*` files
+/// from older driver versions of the same adapter so driver updates do not
+/// accumulate multi-GB dead caches in `dir`. Never touches other adapters or
+/// the current driver's files.
+fn prune_older_drivers(dir: &std::path::Path, key: &AdapterKey) -> usize {
+    if key.driver == 0 {
+        return 0;
+    }
+    let model_prefix = format!("host-pipelines-{:04x}-{:04x}-", key.vendor, key.device);
+    let current_driver = format!("{:016x}", key.driver);
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(&model_prefix) else { continue };
+        if rest.len() < 16 || !rest.as_bytes()[..16].iter().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if rest[..16].eq_ignore_ascii_case(&current_driver) {
+            continue;
+        }
+        let is_lib_artifact = name.ends_with(".bin")
+            || name.ends_with(".next")
+            || name.ends_with(".tmp")
+            || name.ends_with(".translator");
+        if is_lib_artifact && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The file beside the library file `file` naming the translator build that
+/// wrote it (`host-pipelines.bin` -> `host-pipelines.translator`).
+fn translator_name(file: &str) -> String {
+    format!("{}.translator", file.strip_suffix(".bin").unwrap_or(file))
+}
+
+/// The build key of the translator now ([`crate::shader_cache`]'s translation
+/// key: its version or sources, the switches that pick the form of a program,
+/// and what the host can do). The host is probed first, as the shader cache
+/// does; `library()` has the host made already.
+fn translator_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(crate::shader_cache::translation_hex).as_str()
+}
+
+/// `VICTORY_LIBRARY_KEEP_OLD=1`: load a library another translator wrote, as
+/// before this guard (its entries are still never found; only the load cost
+/// comes back).
+fn keep_old() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_KEEP_OLD").is_some_and(|v| v == "1"))
+}
+
+/// Whether the library `(file, next)` in `dir` was written by another build's
+/// translator (or by a build before the translator file). A library with no
+/// file at all is nobody's, so not another build's.
+fn made_by_another_build_with(
+    dir: &std::path::Path,
+    keep_old: bool,
+    ours: &str,
+    file: &str,
+    next: &str,
+) -> bool {
+    if keep_old {
+        return false;
+    }
+    let pending = dir.join(next);
+    if !dir.join(file).exists() && !pending.exists() {
+        return false;
+    }
+    let theirs = std::fs::read_to_string(dir.join(translator_name(file))).unwrap_or_default();
+    theirs.trim() != ours.trim()
+}
+
+/// The library in `dir` to load: [`Blob::of_names`], unless another build's
+/// translator wrote it, in which case an empty one is started (with a log line,
+/// once per library file) and the first save replaces the stale one.
+fn blob_to_load(dir: &std::path::Path, file: &str, next: &str) -> Blob {
+    blob_to_load_with(dir, keep_old(), translator_id(), file, next)
+}
+
+/// [`blob_to_load`], with the environment and the translator named (for the
+/// tests).
+fn blob_to_load_with(
+    dir: &std::path::Path,
+    keep_old: bool,
+    ours: &str,
+    file: &str,
+    next: &str,
+) -> Blob {
+    if made_by_another_build_with(dir, keep_old, ours, file, next) {
+        tracing::info!(
+            path = %dir.display(),
+            file,
+            "host pipeline library made by another build's translator: starting an empty one \
+             (VICTORY_LIBRARY_KEEP_OLD=1 keeps it)"
+        );
+        return Blob::None;
+    }
+    Blob::of_names(dir, file, next)
 }
 
 impl Blob {
@@ -314,41 +524,27 @@ impl Blob {
     /// ([`NEXT_FILE`]) takes its place first.
     #[cfg(test)]
     fn of(dir: &std::path::Path) -> Blob {
-        Self::of_names(dir, LIBRARY_FILE, NEXT_FILE, false).0
+        Self::of_names(dir, LIBRARY_FILE, NEXT_FILE)
     }
 
-    /// Loads `(file, next)` in `dir`; when `fallback_legacy` is true and the
-    /// adapter-keyed file does not exist yet, tries reading legacy
-    /// [`LIBRARY_FILE`] once (returning `migrated = true` so the next save
-    /// writes the adapter-keyed file without recompiling).
-    fn of_names(dir: &std::path::Path, file_name: &str, next_name: &str, fallback_legacy: bool) -> (Blob, bool) {
+    /// The library `(file, next)` in `dir`: `next` takes `file`'s place
+    /// first. Only these names are looked at: a library of another adapter,
+    /// driver or the shared file of earlier versions is not read.
+    fn of_names(dir: &std::path::Path, file_name: &str, next_name: &str) -> Blob {
         let path = dir.join(file_name);
         let next = dir.join(next_name);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
-        let open_one = |p: &std::path::Path| -> Blob {
-            if mapped()
-                && let Some(file) = Mapped::open(p)
-            {
-                return Blob::Mapped(file);
-            }
-            match std::fs::read(p) {
-                Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-                _ => Blob::None,
-            }
-        };
-        let blob = open_one(&path);
-        if !blob.bytes().is_empty() {
-            return (blob, false);
+        if mapped()
+            && let Some(file) = Mapped::open(&path)
+        {
+            return Blob::Mapped(file);
         }
-        if fallback_legacy && file_name != LIBRARY_FILE {
-            let legacy = open_one(&dir.join(LIBRARY_FILE));
-            if !legacy.bytes().is_empty() {
-                return (legacy, true);
-            }
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+            _ => Blob::None,
         }
-        (Blob::None, false)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -714,23 +910,28 @@ fn library() -> Option<&'static Library> {
                     tracing::info!(others, "other processes of this executable running (AMD's driver keeps the cache of 10)");
                 }
             }
-            let (file_name, next_name, _) = active_names();
+            let per_adapter = per_adapter();
+            let (file_name, next_name) = active_names();
             let (delta_file, delta_next) = delta_names(file_name);
-            let fallback_legacy = victory_shader::emit::nvidia_mode();
-            let (base_blob, migrated) = DIR
-                .get()
-                .map_or((Blob::None, false), |d| Blob::of_names(d, file_name, next_name, fallback_legacy));
-            let delta_blob = DIR
-                .get()
-                .map_or(Blob::None, |d| Blob::of_names(d, &delta_file, &delta_next, false).0);
-            let library = open(&device, base_blob, delta_blob, migrated);
-            if let Some(lib) = &library
-                && migrated
-                && BLOB.load(Ordering::Relaxed) > 0
-            {
-                // Persist the migrated blob under the adapter-keyed filename on the next save.
-                lib.added.fetch_add(1, Ordering::Relaxed);
+            if let Some(dir) = DIR.get() {
+                if per_adapter
+                    && let Some(key) = current_adapter_key()
+                {
+                    let pruned = prune_older_drivers(dir, &key);
+                    if pruned > 0 {
+                        tracing::info!(pruned, "host pipeline library: pruned superseded cache file(s) from older driver version(s)");
+                    }
+                }
+                if shared_ignored(per_adapter, dir, file_name, next_name) {
+                    tracing::info!(
+                        "host pipeline library: leaving the shared host-pipelines.bin unread, as it may be another adapter's or \
+                         another driver's; VICTORY_LIBRARY_PER_ADAPTER=0 reads it"
+                    );
+                }
             }
+            let base_blob = DIR.get().map_or(Blob::None, |d| blob_to_load(d, file_name, next_name));
+            let delta_blob = DIR.get().map_or(Blob::None, |d| blob_to_load(d, &delta_file, &delta_next));
+            let library = open(&device, base_blob, delta_blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -741,41 +942,15 @@ fn library() -> Option<&'static Library> {
 
 /// Opens the two-tier `(base, delta)` pipeline libraries. `base` stays
 /// read-only so periodic saves only serialize the small `delta` library.
-/// When `base_blob` is absent/rejected (or being migrated from a legacy name),
-/// `delta` holds the primary library and saves directly to `file_name`.
-fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob, migrated: bool) -> Option<Library> {
+/// When `base_blob` is absent/rejected, `delta` holds the primary library and
+/// saves directly to `file_name`.
+fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
             device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
         }
     };
-
-    // If migrating from legacy shared filename, load it as writable `delta` with
-    // `base: None` so the next save writes it out under the adapter-keyed name.
-    if migrated && !base_blob.bytes().is_empty() {
-        match make(base_blob.bytes()) {
-            Ok(delta) => {
-                let bytes = base_blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(base_blob, Blob::Mapped(_)), "host pipeline library loaded (migrating)");
-                if let Blob::Mapped(file) = &base_blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
-                    base: None,
-                    _base_blob: Blob::None,
-                    delta,
-                    _delta_blob: base_blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
-            }
-            Err(e) => tracing::info!(error = %e, "legacy host pipeline library rejected; starting an empty one"),
-        }
-    }
 
     let (base, base_blob, base_bytes) = if !base_blob.bytes().is_empty() {
         match make(base_blob.bytes()) {
@@ -954,7 +1129,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let (base_file, base_next, slow_name) = active_names();
+    let (base_file, base_next) = active_names();
     let (delta_file, delta_next) = delta_names(base_file);
     // When `base` is loaded, only serialize the small `delta` library instead
     // of rewriting the entire 800 MB – 1.35 GB `base` file every minute.
@@ -994,6 +1169,15 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library_names(dir, &tmp, save_file, save_next) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
+        // The translator that wrote it ([`made_by_another_build`]): written with
+        // every replacement, and a failure only costs the next start an empty
+        // library.
+        if let Err(e) = write_atomically(&dir.join(translator_name(save_file)), translator_id().as_bytes()) {
+            tracing::warn!(
+                error = %e,
+                "the pipeline library's translator file was not written; the next start starts an empty library"
+            );
+        }
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(save_next).exists();
         if in_place && library.base.is_none() && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -1009,7 +1193,7 @@ pub(crate) fn save(now: bool) {
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(slow_name), slow.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
@@ -1049,9 +1233,25 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library_names(dir: &std::path::Path, tmp: &std::path::Path, file_name: &str, next_name: &str) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(file_name)).or_else(|_| std::fs::rename(tmp, dir.join(next_name)))
+/// is left beside it as the next file for the next start.
+///
+/// A next file already there takes precedence over the library's file at the
+/// next start ([`Blob::of_names`] renames it first), so the new library is
+/// renamed over it then, not over the library's file: otherwise the older
+/// pending one would replace it at the next start and the newest save would
+/// be lost.
+fn replace_library_names(
+    dir: &std::path::Path,
+    tmp: &std::path::Path,
+    file_name: &str,
+    next_name: &str,
+) -> std::io::Result<()> {
+    let next = dir.join(next_name);
+    if !next.try_exists()? && std::fs::rename(tmp, dir.join(file_name)).is_ok() {
+        Ok(())
+    } else {
+        std::fs::rename(tmp, &next)
+    }
 }
 
 #[cfg(test)]
@@ -1102,7 +1302,9 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 }
 
 /// How long each title pipeline that took long to make took, in ms (beside
-/// the early list; a key may be there more than once).
+/// the early list; a key may be there more than once). One file for every
+/// adapter: its keys name the title's pipelines (their shaders and state),
+/// which do not depend on the adapter, and `victory warm` writes it.
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
@@ -1111,8 +1313,7 @@ static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
-        let slow_name = &active_names().2;
-        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(slow_name)).ok()).unwrap_or_default();
+        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
         *slow = Some(
             listed
                 .lines()
@@ -1202,36 +1403,152 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_pipeline_library_names_are_adapter_keyed_and_amd_keeps_legacy() {
+    fn every_adapter_keeps_its_own_library_keyed_by_card_and_driver() {
+        let amd = AdapterKey {
+            vendor: 0x1002,
+            device: 0x7550,
+            driver: 0x0020_0000_7d1d_0000,
+            index: Some(0),
+        };
+        let nvidia = AdapterKey {
+            vendor: 0x10de,
+            device: 0x2783,
+            driver: 0x0020_0000_000f_19ec,
+            index: Some(1),
+        };
+        // Every adapter is keyed, AMD's too (it used the shared names before).
         assert_eq!(
-            library_names(false, Some((0x1002, 0x7550))),
-            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
-        );
-        assert_eq!(
-            library_names(false, Some((0x10de, 0x2783))),
-            (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned(), SLOW_FILE.to_owned())
-        );
-        assert_eq!(
-            library_names(true, Some((0x10de, 0x2783))),
+            library_names(true, Some(&amd)),
             (
-                "host-pipelines-10de-2783.bin".to_owned(),
-                "host-pipelines-10de-2783.next".to_owned(),
-                "slow-pipelines-10de-2783.txt".to_owned(),
+                "host-pipelines-1002-7550-002000007d1d0000-0.bin".to_owned(),
+                "host-pipelines-1002-7550-002000007d1d0000-0.next".to_owned(),
             )
         );
+        assert_eq!(
+            library_names(true, Some(&nvidia)),
+            (
+                "host-pipelines-10de-2783-00200000000f19ec-1.bin".to_owned(),
+                "host-pipelines-10de-2783-00200000000f19ec-1.next".to_owned(),
+            )
+        );
+        // An adapter DXGI cannot name does not fall back to the shared file
+        // either: it may be another adapter's.
         assert_eq!(
             library_names(true, None),
-            (
-                "host-pipelines-nvidia.bin".to_owned(),
-                "host-pipelines-nvidia.next".to_owned(),
-                "slow-pipelines-nvidia.txt".to_owned(),
-            )
+            ("host-pipelines-unknown.bin".to_owned(), "host-pipelines-unknown.next".to_owned())
         );
         assert_eq!(nvidia_load_limit(false, None), None);
         assert_eq!(nvidia_load_limit(false, Some("4")), None);
         assert_eq!(nvidia_load_limit(true, None), Some(2));
         assert_eq!(nvidia_load_limit(true, Some("4")), Some(4));
         assert_eq!(nvidia_load_limit(true, Some("0")), None);
+    }
+
+    /// A library file of `key`, written to `dir` as a save writes it.
+    fn write_library(dir: &std::path::Path, key: &AdapterKey, bytes: &[u8]) -> (String, String) {
+        let (file, next) = library_names(true, Some(key));
+        let tmp = dir.join("library.tmp");
+        std::fs::write(&tmp, bytes).unwrap();
+        replace_library_names(dir, &tmp, &file, &next).unwrap();
+        (file, next)
+    }
+
+    #[test]
+    fn two_adapters_get_two_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let integrated = AdapterKey { vendor: 0x1002, device: 0x164e, driver: 1, index: Some(0) };
+        let discrete = AdapterKey { vendor: 0x1002, device: 0x7550, driver: 1, index: Some(1) };
+        let (a, a_next) = write_library(dir.path(), &integrated, b"integrated adapter's pipelines");
+        let (b, b_next) = write_library(dir.path(), &discrete, b"discrete adapter's pipelines");
+        assert_ne!(a, b);
+        assert!(dir.path().join(&a).exists() && dir.path().join(&b).exists());
+        assert_eq!(Blob::of_names(dir.path(), &a, &a_next).bytes(), b"integrated adapter's pipelines");
+        assert_eq!(Blob::of_names(dir.path(), &b, &b_next).bytes(), b"discrete adapter's pipelines");
+        // Two cards of one model are told apart by their place too.
+        let twin = AdapterKey { index: Some(2), ..discrete };
+        assert_ne!(library_names(true, Some(&twin)).0, b);
+    }
+
+    #[test]
+    fn a_library_of_another_adapter_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = AdapterKey { vendor: 0x10de, device: 0x2783, driver: 1, index: Some(0) };
+        let other = AdapterKey { vendor: 0x10de, device: 0x2783, driver: 1, index: Some(1) };
+        let (other_file, other_next) = write_library(dir.path(), &other, b"the other adapter's pipelines");
+        let (file, next) = library_names(true, Some(&ours));
+        assert_ne!(file, other_file);
+        assert!(
+            Blob::of_names(dir.path(), &file, &next).bytes().is_empty(),
+            "another adapter's library was read"
+        );
+        // It is there, under its own name, and left alone.
+        assert_eq!(
+            Blob::of_names(dir.path(), &other_file, &other_next).bytes(),
+            b"the other adapter's pipelines"
+        );
+        // The shared library of earlier versions may be another adapter's too:
+        // one line in the log says it is left unread.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"a shared library").unwrap();
+        assert!(shared_ignored(true, dir.path(), &file, &next));
+        assert!(Blob::of_names(dir.path(), &file, &next).bytes().is_empty(), "the shared library was read");
+        // Once a pending `.next` exists for this adapter, the shared file is no longer reported ignored.
+        std::fs::write(dir.path().join(&next), b"pending").unwrap();
+        assert!(!shared_ignored(true, dir.path(), &file, &next));
+    }
+
+    #[test]
+    fn a_driver_version_change_starts_a_new_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let before =
+            AdapterKey { vendor: 0x10de, device: 0x2783, driver: 0x0020_0000_000f_19ec, index: Some(0) };
+        let after = AdapterKey { driver: 0x0020_0000_0010_2748, ..before };
+        let (file, next) = write_library(dir.path(), &before, b"driver 32.0.15.6636's pipelines");
+        let (new_file, new_next) = library_names(true, Some(&after));
+        assert_ne!(new_file, file);
+        assert!(
+            Blob::of_names(dir.path(), &new_file, &new_next).bytes().is_empty(),
+            "the old driver's library was read"
+        );
+        assert_eq!(
+            Blob::of_names(dir.path(), &file, &next).bytes(),
+            b"driver 32.0.15.6636's pipelines"
+        );
+    }
+
+    #[test]
+    fn the_per_adapter_switch_restores_the_shared_library() {
+        assert!(per_adapter_from(None));
+        assert!(per_adapter_from(Some("1")));
+        assert!(!per_adapter_from(Some("0")));
+        let key = AdapterKey { vendor: 0x1002, device: 0x7550, driver: 1, index: Some(0) };
+        assert_eq!(library_names(false, Some(&key)), (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"the shared library").unwrap();
+        assert_eq!(Blob::of_names(dir.path(), LIBRARY_FILE, NEXT_FILE).bytes(), b"the shared library");
+        // With the switch off the shared file is the library, not a file left
+        // unread for another adapter's sake.
+        let (per_file, per_next) = library_names(true, Some(&key));
+        assert!(!shared_ignored(false, dir.path(), &per_file, &per_next));
+    }
+
+    #[test]
+    fn older_driver_libraries_for_same_adapter_are_pruned_without_touching_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = AdapterKey { vendor: 0x10de, device: 0x2684, driver: 0x0020_0000_000f_1234, index: None };
+        let cur = AdapterKey { driver: 0x0020_0000_000f_5678, ..old };
+        let other = AdapterKey { vendor: 0x1002, device: 0x744c, driver: 0x0020_0000_000f_1234, index: None };
+        let (old_f, old_n) = library_names(true, Some(&old));
+        let (cur_f, _) = library_names(true, Some(&cur));
+        let (other_f, _) = library_names(true, Some(&other));
+        std::fs::write(dir.path().join(&old_f), b"old").unwrap();
+        std::fs::write(dir.path().join(&old_n), b"old-next").unwrap();
+        std::fs::write(dir.path().join(&cur_f), b"cur").unwrap();
+        std::fs::write(dir.path().join(&other_f), b"other").unwrap();
+        assert_eq!(prune_older_drivers(dir.path(), &cur), 2);
+        assert!(!dir.path().join(&old_f).exists());
+        assert!(!dir.path().join(&old_n).exists());
+        assert!(dir.path().join(&cur_f).exists());
+        assert!(dir.path().join(&other_f).exists());
     }
 
     #[test]
@@ -1241,16 +1558,16 @@ mod tests {
             ("host-pipelines-delta.bin".to_owned(), "host-pipelines-delta.next".to_owned())
         );
         assert_eq!(
-            delta_names("host-pipelines-10de-2783.bin"),
+            delta_names("host-pipelines-1002-7550-002000007d1d0000-0.bin"),
             (
-                "host-pipelines-10de-2783-delta.bin".to_owned(),
-                "host-pipelines-10de-2783-delta.next".to_owned()
+                "host-pipelines-1002-7550-002000007d1d0000-0-delta.bin".to_owned(),
+                "host-pipelines-1002-7550-002000007d1d0000-0-delta.next".to_owned()
             )
         );
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)), Blob::None, false)
+        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)), Blob::None)
             .expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.delta.GetSerializedSize() } > 0);
@@ -1400,6 +1717,77 @@ mod tests {
         // Changed bytes replace the file.
         write_atomically(&target, b"gamma").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"gamma");
+    }
+
+    #[test]
+    fn a_library_from_another_builds_translator_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        // No library: nothing to leave out.
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A library from a build before the translator file.
+        std::fs::write(dir.path().join(LIBRARY_FILE), b"old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // Opting in with VICTORY_LIBRARY_KEEP_OLD=1 keeps loading it.
+        assert!(!made_by_another_build_with(dir.path(), true, ours, LIBRARY_FILE, NEXT_FILE));
+        // Another translator.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), b"translator 0").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // Ours.
+        std::fs::write(dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A pending save alone has no translator file beside it: taken for
+        // another build's.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending-old").unwrap();
+        assert!(made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // The adapter-keyed and delta libraries get their own translator files.
+        assert_eq!(
+            translator_name("host-pipelines-10de-2783.bin"),
+            "host-pipelines-10de-2783.translator"
+        );
+        assert_eq!(translator_name("host-pipelines-delta.bin"), "host-pipelines-delta.translator");
+    }
+
+    #[test]
+    fn the_adapter_keyed_library_is_checked_against_its_translator() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        let file = "host-pipelines-1002-7550-002000007d1d0000.bin";
+        let next = "host-pipelines-1002-7550-002000007d1d0000.next";
+        std::fs::write(dir.path().join(file), b"adapter").unwrap();
+        // No translator file yet: rejected unless VICTORY_LIBRARY_KEEP_OLD=1.
+        assert!(blob_to_load_with(dir.path(), false, ours, file, next).bytes().is_empty());
+        assert_eq!(blob_to_load_with(dir.path(), true, ours, file, next).bytes(), b"adapter");
+        // Another translator's sidecar: rejected.
+        std::fs::write(dir.path().join(translator_name(file)), b"translator 0").unwrap();
+        assert!(blob_to_load_with(dir.path(), false, ours, file, next).bytes().is_empty());
+        // Matching translator sidecar: loaded.
+        std::fs::write(dir.path().join(translator_name(file)), ours.as_bytes()).unwrap();
+        assert_eq!(blob_to_load_with(dir.path(), false, ours, file, next).bytes(), b"adapter");
+    }
+
+    #[test]
+    fn a_pending_library_is_superseded_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = "translator 1";
+        // A save left a pending library; its translator file says ours.
+        std::fs::write(dir.path().join(NEXT_FILE), b"pending-old").unwrap();
+        write_atomically(&dir.path().join(translator_name(LIBRARY_FILE)), ours.as_bytes()).unwrap();
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
+        // A save now: with the pending file there, the new library takes its
+        // place, not the library's own file (the pending one would be renamed
+        // over the library's file first at the next start, losing this save).
+        let tmp = dir.path().join("test.tmp");
+        std::fs::write(&tmp, b"pending-new").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"pending-new");
+        assert!(!dir.path().join(LIBRARY_FILE).exists());
+        // The next start promotes it and finds the translator's own file.
+        let blob = Blob::of_names(dir.path(), LIBRARY_FILE, NEXT_FILE);
+        assert_eq!(blob.bytes(), b"pending-new");
+        assert!(!dir.path().join(NEXT_FILE).exists());
+        assert!(!made_by_another_build_with(dir.path(), false, ours, LIBRARY_FILE, NEXT_FILE));
     }
 
     #[test]

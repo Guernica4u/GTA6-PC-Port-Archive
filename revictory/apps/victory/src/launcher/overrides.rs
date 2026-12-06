@@ -97,6 +97,48 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["1.0", "1.35", "1.75"],
     },
     OverrideSpec {
+        key: "VICTORY_LOW_SHADOWS",
+        default: "1024",
+        category: "Graphics & Lighting",
+        desc: "Pin the sun's shadow map to 512, 768, 1024, 1280, 1536 or 2048 px.",
+        hints: &["512", "768", "1024", "1536"],
+    },
+    OverrideSpec {
+        key: "VICTORY_SHADOW_CASCADES",
+        default: "2",
+        category: "Graphics & Lighting",
+        desc: "Cascades the sun's shadow is drawn in: 1 to 3 (the title's 4).",
+        hints: &["1", "2", "3"],
+    },
+    OverrideSpec {
+        key: "VICTORY_SHADOW_DIST",
+        default: "low",
+        category: "Graphics & Lighting",
+        desc: "Both shadow distances at their minimum (low; unset leaves the title's).",
+        hints: &["low"],
+    },
+    OverrideSpec {
+        key: "VICTORY_LOW_VOLUMETRIC",
+        default: "1",
+        category: "Graphics & Lighting",
+        desc: "Volumetric/reflection map at 128 px and 7 mips (1 = on).",
+        hints: &["1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_TREE_TESS",
+        default: "0",
+        category: "Graphics & Lighting",
+        desc: "Disable tree tessellation (0/off = off, unset/1 = title default on).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_WORLD_DIST_SCALE",
+        default: "0.75",
+        category: "Graphics & Lighting",
+        desc: "Scale the world LOD distances: 0.05 to 1.0 (the title's 1.0).",
+        hints: &["0.5", "0.75", "1.0"],
+    },
+    OverrideSpec {
         key: "VICTORY_VIGNETTE",
         default: "0",
         category: "Graphics & Lighting",
@@ -127,10 +169,10 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
     // --- Performance & GPU ---
     OverrideSpec {
         key: "VICTORY_THIN_THREADS",
-        default: "12",
+        default: "auto",
         category: "Performance & GPU",
-        desc: "Command-list translator thin worker thread count.",
-        hints: &["8", "12", "16"],
+        desc: "Command-list translator thin worker thread count (default: CPUs - 2, 1-32).",
+        hints: &["8", "12", "16", "24"],
     },
     OverrideSpec {
         key: "VICTORY_WIDE_THREADS",
@@ -446,6 +488,36 @@ mod tests {
         assert!(diag.iter().all(|s| s.category == "Diagnostics"));
         let lod = filter_catalog("lod", 0);
         assert!(lod.iter().any(|s| s.key == "VICTORY_LOD_SCALE"));
+    }
+
+    #[test]
+    fn catalog_carries_the_rage9_switches() {
+        let keys = [
+            "VICTORY_SMALL_CULL",
+            "VICTORY_LOW_SHADOWS",
+            "VICTORY_SHADOW_CASCADES",
+            "VICTORY_SHADOW_DIST",
+            "VICTORY_LOW_VOLUMETRIC",
+            "VICTORY_TREE_TESS",
+            "VICTORY_WORLD_DIST_SCALE",
+        ];
+        for key in keys {
+            let spec = lookup(key).unwrap_or_else(|| panic!("{key} is not offered"));
+            assert_eq!(spec.category, "Graphics & Lighting", "{key}");
+            assert!(!spec.desc.is_empty(), "{key}");
+        }
+        // The editor's text carries them into the run as they are typed.
+        let text = "VICTORY_SMALL_CULL=1.35; VICTORY_LOW_SHADOWS=1024; \
+                    VICTORY_SHADOW_CASCADES=2; VICTORY_SHADOW_DIST=low; \
+                    VICTORY_LOW_VOLUMETRIC=1; VICTORY_TREE_TESS=1; \
+                    VICTORY_WORLD_DIST_SCALE=0.75";
+        let parsed = parse_extra(text);
+        assert_eq!(parsed.len(), keys.len(), "{parsed:?}");
+        assert_eq!(format_extra(&parsed), text);
+        // And the picker finds them by their names.
+        let found = filter_catalog("shadow", 0);
+        assert!(found.iter().any(|s| s.key == "VICTORY_LOW_SHADOWS"));
+        assert!(found.iter().any(|s| s.key == "VICTORY_SHADOW_CASCADES"));
     }
 
     #[test]

@@ -890,22 +890,29 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
-    for &(heap, first, n) in ranges {
-        let host = if heap == last.0 {
-            last.1
-        } else {
-            let found = heaps
-                .iter()
-                .any(|&(_, _, h)| h == heap)
-                // SAFETY: registered heaps are live (removed when dropped).
-                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
-                .flatten();
-            last = (heap, found);
-            found
-        };
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < ranges.len() {
+        let heap = ranges[i].0;
+        let start = i;
+        i += 1;
+        while i < ranges.len() && ranges[i].0 == heap {
+            i += 1;
+        }
+        let host = heaps
+            .iter()
+            .any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
+            .flatten();
         if let Some(host) = host {
-            host.release(first, n);
+            if i - start == 1 {
+                host.release(ranges[start].1, ranges[start].2);
+            } else {
+                batch.clear();
+                batch.extend(ranges[start..i].iter().map(|&(_, first, n)| (first, n)));
+                host.release_batch(&batch);
+            }
         }
     }
 }
@@ -953,6 +960,28 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .filter_map(|heap| heap.host.get()?.as_ref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
+}
+
+/// Hardware ray tracing: points the shader-visible heaps' slots that view the
+/// console structure at `console_va` at the host structure `host_va`, just
+/// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Port of
+/// VIctory-NVIDIA PR #3706, GPL-3.0.)
+#[cfg(windows)]
+pub(crate) fn refresh_tlas_views(
+    console_va: u64,
+    host_va: u64,
+    kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.refresh_tlas(console_va, host_va, kept);
+        }
+    }
 }
 
 /// For the frame recording: what the record at `handle` views, in short.

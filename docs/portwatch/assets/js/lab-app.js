@@ -27,6 +27,7 @@ const ICON = {
   flag: svg('<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>'),
   clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
   chart: svg('<path d="M3 3v18h18"/><path d="M8 16v-4M13 16V8M18 16v-6"/>'),
+  gauge: svg('<path d="M4 17a8 8 0 1 1 16 0"/><path d="m12 17 4.2-5.6"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/>'),
   file: svg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>'),
   lock: svg('<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
   out: svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/>'),
@@ -281,6 +282,7 @@ function renderBuilds() {
         <div class="b-actions">
           <a class="btn primary" href="#report/${esc(b.id)}">Report a test <span class="earn${short ? ' hot' : ''}" title="${esc(ptsTip)}">+${shown}</span></a>
           <a class="btn" href="#stats/${esc(b.id)}">${ICON.chart}Stats</a>
+          <a class="btn fps-pill" href="../fps/#build=${encodeURIComponent(b.id)}${r?.rt === 'on' || r?.rt === 'off' ? `&amp;rt=${r.rt}` : ''}" title="How this build runs on your PC, from testers with PCs like yours">${ICON.gauge}Estimate fps</a>
         </div>
       </div>
     </article>`;
@@ -596,9 +598,12 @@ function route() {
   const s = location.hash.match(/^#stats\/([a-z0-9-]+)/)?.[1];
   if (!s && statsOpenFor()) closeStats(); // Back, or a link inside the stats, left the stats route
   if (s && statsOpenFor() !== s) {
+    const entry = state.community?.builds?.[s];
+    const build = state.builds.find((x) => x.id === s);
+    const ownerName = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(build?.repo || '') ? build.repo.split('/')[0] : '';
     openStats(s, {
-      preferMode: state.community?.builds?.[s]?.rt,
-      scoredAt: state.community?.updated,
+      preferMode: entry?.rt,
+      card: { name: build?.name || entry?.name, score: entry?.lab?.score, avatar: ownerName ? `https://github.com/${encodeURIComponent(ownerName)}.png?size=88` : '' },
       onClose: () => { if (location.hash.startsWith('#stats/')) history.replaceState(null, '', `${location.pathname}${location.search}#builds`); },
     });
   }

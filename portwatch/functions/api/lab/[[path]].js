@@ -16,7 +16,7 @@
 //   LAB_ADMIN_TOKEN                          another long random string, shared with the bot and the GitHub Action
 //   optional: FLUXER_API (default https://fluxer.com/api/v1), FLUXER_AUTHORIZE_URL, LAB_INVITE_URL,
 //             LAB_WEBHOOK_NOMINATIONS, LAB_WEBHOOK_TESTING, LAB_WEBHOOK_STAFF (webhook URLs for those channels)
-import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, LEVELS, POINTS, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
+import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, osFamily, LEVELS, POINTS, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
 import { findGpu, findCpu, frameStats, framePrints, LOG_RULE } from '../../../assets/js/lab-hardware.js';
 
 const DAY = 864e5;
@@ -838,6 +838,105 @@ async function buildStats(req, env, ctx, id) {
   return statsReply(result, 'fresh');
 }
 
+// ---------- public samples: GET /api/lab/samples, for the fps estimator (fps/) ----------
+// Every build open for testing, each ray-tracing mode: one row per tester (their latest report, as the scores
+// count them), with the PC and what they got. Plain descriptive numbers like the Stats view: no names, ids or
+// times, the rows sorted by hardware so their order says nothing either, and nothing about how the scores weight
+// reports. The same reports the scores use: the testing rule (checkReport), no testers staff marked untrusted, and
+// identical-to-the-last-digit copies from different accounts kept once. The estimator (assets/js/fps-estimate.js)
+// does the rest in the browser, so anyone can check its numbers against these rows. Kept 10 minutes, like Stats.
+// Row: [gpu, cpu, ram, os, reached, fps, low, flags], gpu and cpu indexing `gpus` and `cpus` (cpu -1 when the
+// processor isn't in the tables; cards that aren't are left out, as nothing can be compared with them), os 0 unknown
+// / 1 Windows / 2 Linux, reached a LADDER index, fps and low null below "In the world", flags = evidence (0-3) |
+// 4 ran out of video memory | 8 ran out of RAM.
+const SAMPLES_TTL = 10 * 60e3;
+let samplesMemo = null;
+
+function sampleRows(rows, at) {
+  const latest = new Map();
+  for (const r of rows) {
+    let d = null;
+    try { d = JSON.parse(r.data); } catch { continue; }
+    if (!d?.reached || !checkReport({ ...d, at: r.at, evidence: r.evidence }, at).ok) continue;
+    const key = `${r.user_id}|${r.build_id}|${r.rt}`;
+    if (!latest.has(key) || latest.get(key).at < r.at) latest.set(key, { ...r, d });
+  }
+  const copies = new Set();
+  const gpus = [], cpus = [], gi = new Map(), ci = new Map();
+  const slot = (list, map, name) => { if (!map.has(name)) { map.set(name, list.length); list.push(name); } return map.get(name); };
+  const builds = new Map();
+  for (const x of latest.values()) {
+    const { d } = x;
+    const gpu = findGpu(d.rig?.gpu);
+    if (!gpu) continue;
+    const world = inWorld({ d }) && fpsOf(d) > 0;
+    if (world) {
+      const key = [x.build_id, x.rt, d.fps?.avg, d.fps?.low, d.fps?.max, d.ramUsed, d.vramUsed, d.minutes, d.crashes, d.picture].join('|');
+      if (copies.has(key)) continue;
+      copies.add(key);
+    }
+    const cpu = findCpu(d.rig?.cpu);
+    const os = osFamily(d.rig?.os ?? x.rig_os);
+    const row = [
+      slot(gpus, gi, gpu.name), cpu ? slot(cpus, ci, cpu.name) : -1,
+      Math.round(finite(d.rig?.ram) || 0), os === 'Windows' ? 1 : os === 'Linux' ? 2 : 0, stepOf(d.reached),
+      world ? round1(fpsOf(d)) : null, world ? round1(lowOf(d)) : null,
+      Math.min(3, Math.max(0, Math.round(x.evidence || 0))) | (d.vramOut ? 4 : 0) | (d.ramOut ? 8 : 0),
+    ];
+    const b = builds.get(x.build_id) || builds.set(x.build_id, { off: [], on: [] }).get(x.build_id);
+    b[x.rt === 'on' ? 'on' : 'off'].push(row);
+  }
+  const order = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || (a[5] ?? -1) - (b[5] ?? -1) || a[4] - b[4];
+  for (const b of builds.values()) { b.off.sort(order); b.on.sort(order); }
+  return { gpus, cpus, builds };
+}
+
+async function samples(req, env, ctx) {
+  const fresh = (m) => m && Date.now() - m.at < SAMPLES_TTL;
+  const reply = ({ body, at }, source) => new Response(body, {
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': `public, max-age=${Math.max(1, Math.ceil((at + SAMPLES_TTL - Date.now()) / 1000))}`,
+      'X-Lab-Cache': source,
+    },
+  });
+  if (fresh(samplesMemo)) return reply(samplesMemo, 'memo');
+  const cache = globalThis.caches?.default;
+  const key = new Request(new URL('/api/lab/samples', req.url).toString());
+  try {
+    const hit = cache && await cache.match(key);
+    if (hit) {
+      const m = { body: await hit.text() };
+      m.at = Number(JSON.parse(m.body).at);
+      if (fresh(m)) { samplesMemo = m; return reply(m, 'cache'); }
+    }
+  } catch { /* a cache problem must not stop the answer */ }
+  const at = Date.now();
+  const open = await env.LAB_DB.prepare("SELECT id, name FROM builds WHERE status = 'testing'").all();
+  const names = new Map((open.results || []).map((b) => [b.id, b.name]));
+  // Page by id, like admin/export: about 6,000 reports in 30 days on 2026-12-06.
+  const rows = [];
+  for (let after = 0, i = 0; i < 25; i++) {
+    const page = await env.LAB_DB.prepare(`SELECT r.id, r.user_id, r.build_id, r.rt, r.at, r.evidence, r.data, g.os AS rig_os
+      FROM reports r JOIN users u ON u.id = r.user_id LEFT JOIN rigs g ON g.id = r.rig_id
+      WHERE r.at >= ? AND r.id > ? AND u.untrusted = 0 AND r.build_id IN (SELECT id FROM builds WHERE status = 'testing')
+      ORDER BY r.id LIMIT 2000`).bind(at - STATS_DAYS * DAY, after).all();
+    const got = page.results || [];
+    rows.push(...got);
+    if (got.length < 2000) break;
+    after = got[got.length - 1].id;
+  }
+  const { gpus, cpus, builds } = sampleRows(rows, at);
+  // Every build open for testing, reports or not, so an "Estimate my fps" pill on a brand-new build still finds it.
+  const body = JSON.stringify({
+    at, days: STATS_DAYS, gpus, cpus,
+    builds: [...names].map(([id, name]) => ({ id, name, modes: builds.get(id) || { off: [], on: [] } })),
+  });
+  samplesMemo = { body, at };
+  if (cache) ctx.waitUntil(cache.put(key, reply(samplesMemo, 'cache')).catch(() => {}));
+  return reply(samplesMemo, 'fresh');
+}
+
 // ---------- admin (the GitHub Action, the bot and the owner) ----------
 
 async function adminExport(req, env) {
@@ -1169,6 +1268,7 @@ export async function onRequest(context) {
     if (path === 'builds' && method === 'GET') return builds(req, env);
     if (path.startsWith('user/') && method === 'GET') return publicUser(env, path.slice(5).replace(/\D/g, ''));
     if (path.startsWith('stats/') && method === 'GET') return buildStats(req, env, context, path.slice(6));
+    if (path === 'samples' && method === 'GET') return samples(req, env, context);
     if (path === 'admin/stats') {
       // Cross-origin from the local dashboard, so every answer (errors too) carries its CORS headers.
       const cors = dashboardCors(req);

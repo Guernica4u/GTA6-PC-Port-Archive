@@ -28,6 +28,7 @@ pub(super) const SOURCE_EXT: &str = r#"
 #define PROBE_AT 208
 #define BOUNCE_AT 224
 #define INT_MEAN_AT 240
+#define EXT_MEAN_AT 16
 #define INDOOR_AT 48
 #define CAM_INDOOR_AT 52
 #define OUT_FROM 0.1
@@ -109,6 +110,26 @@ bool is_sky_tinted(float3 c) {
 float title_light() { return asfloat(stats.Load(TITLE_AT)); }
 
 float4 sky_probe_mean() { return asfloat(stats.Load4(PROBE_AT)); }
+
+float4 ext_daylight_mean() { return asfloat(stats.Load4(EXT_MEAN_AT)); }
+
+// Best available outdoor daylight reference: uses the title's 6-face sky probe
+// (`PROBE_AT`) when `CS_RayMiss` ran, and falls back/complements with the
+// exterior+sky cell average (`EXT_MEAN_AT`) so daylight portal bounce still
+// works identically when `reflectionQuality=0` skips `CS_RayMiss`.
+float4 daylight_reference() {
+    float4 sp = sky_probe_mean();
+    float4 em = ext_daylight_mean();
+    float sp_e = (sp.w > 0.0 && ok3(sp.rgb)) ? energy(max(sp.rgb, 0.0)) : 0.0;
+    float em_e = (em.w > 0.0 && ok3(em.rgb)) ? energy(max(em.rgb, 0.0)) * 2.0 : 0.0;
+    if (sp_e >= em_e && sp_e > 1e-5) {
+        return float4(max(sp.rgb, 0.0), sp_e);
+    }
+    if (em_e > 1e-5) {
+        return float4(max(em.rgb, 0.0) * 2.0, em_e);
+    }
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
 
 float outdoors_of(float t) {
     float shown = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
@@ -257,6 +278,36 @@ float cached_interior_at(float2 uv, float ref_z) {
     return wsum > 0.0 ? saturate(isum / wsum) : 0.0;
 }
 
+// Depth-aware multi-radius interior blend: smoothly transitions across open
+// doorways / hangar thresholds where interior and exterior geometry lie at the
+// same depth (`dz ~ 0`, eliminating hard 1-pixel lighting splits across
+// characters), while rejecting distant exterior/sky pixels seen through closed
+// windows (`dz >> 0`) so indoor walls next to windows stay cleanly interior.
+float smooth_interior_at(float2 uv, float ref_z) {
+    if (!stencil_cache_ready()) return 0.0;
+    float center = cached_interior_at(uv, ref_z);
+    int2 c = int2(uv * float2(CACHED_W, CACHED_H));
+    float isum = center * 2.0;
+    float wsum = 2.0;
+    static const int2 OFFSETS[8] = {
+        int2(-10,  0), int2( 10,  0), int2(0, -10), int2(0,  10),
+        int2(-24, -10), int2( 24,  10), int2(-24, 10), int2(24, -10)
+    };
+    float inv_z = rcp(max(ref_z, 0.35));
+    for (int i = 0; i < 8; i++) {
+        float sz = cached_signed_z_at(c + OFFSETS[i]);
+        float az = abs(sz);
+        if (az > 900.0) continue;
+        float dz = abs(az - ref_z) * inv_z;
+        // Tight depth similarity kernel: full weight at same surface depth,
+        // near-zero across a window/wall depth discontinuity.
+        float dw = exp(-dz * dz * 18.0) * (i < 4 ? 1.0 : 0.65);
+        isum += dw * (sz < 0.0 ? 1.0 : 0.0);
+        wsum += dw;
+    }
+    return saturate(isum / wsum);
+}
+
 // `VICTORY_AMBIENT_WINDOW_AIR`: with the camera in a room, a column that sees
 // the outdoors through a window or open door still holds the room's air in
 // front of the glass. The volume passes bound those froxels like the room's,
@@ -399,47 +450,55 @@ float3 decode_oct13_ws(uint packed) {
     return normalize(float3(ox, oy, oz));
 }
 
-// Camera-angle-invariant daylight bounce through windows/doors for interiors,
-// anchored to the game's 6-face sky probe (`PROBE_AT`) and slowly decaying
-// window visibility memory (`INT_MEAN_AT.a`). Drops smoothly to 0 at night and
-// in windowless underground/closed rooms.
+// Camera-angle-invariant daylight bounce through windows/doors/skylights for
+// interiors, anchored to `daylight_reference()` (sky probe OR exterior cell
+// daylight mean, so it still works when `reflectionQuality=0`) and slowly
+// decaying portal visibility memory (`INT_MEAN_AT.a`). Drops cleanly to 0 at
+// night and in windowless underground/closed rooms.
 float3 interior_portal_floor(float window_mem) {
     if (window_mem <= 1e-4) return float3(0, 0, 0);
-    float4 sp = sky_probe_mean();
-    if (sp.w <= 0.0) return float3(0, 0, 0);
-    float sp_luma = energy(max(sp.rgb, 0.0));
-    float day_gate = smoothstep(0.15, 1.2, sp_luma);
+    float4 day = daylight_reference();
+    float day_e = day.w;
+    if (day_e <= 0.0) return float3(0, 0, 0);
+    float day_gate = smoothstep(0.15, 1.0, day_e);
     if (day_gate <= 0.0) return float3(0, 0, 0);
-    float3 day_tint = lerp(float3(1.02, 0.99, 0.94) * sp_luma, max(sp.rgb, 0.0), 0.18);
-    float3 portal = day_tint * (0.105 * day_gate * window_mem);
+    float3 day_tint = lerp(float3(1.02, 0.99, 0.94) * day_e, day.rgb, 0.16);
+    float3 portal = day_tint * (0.20 * day_gate * window_mem);
     float pl = dot(portal, LUMA);
-    if (pl > 0.85) portal *= 0.85 / pl;
+    if (pl > 1.35) portal *= 1.35 / pl;
     return portal;
 }
 
 // Compute warm/neutral indoor room floor color from interior-only slow mean +
-// multi-bounce buffer + camera-invariant daylight portal floor so turning away
-// from windows never plunges sunlit rooms into darkness.
+// upper-half lit interior bounce + camera-invariant daylight portal floor so
+// dark-albedo hangars/warehouses never collapse in a dark feedback loop and
+// turning away from windows never plunges sunlit rooms into darkness.
 float3 room_bounce_base() {
     float4 im4 = asfloat(stats.Load4(INT_MEAN_AT));
     float3 slow_int = ok3(im4.rgb) ? max(im4.rgb, 0.0) : float3(0, 0, 0);
     float3 slow_glob = max(cells[CELLS].rgb, 0.0);
     float3 slow = dot(slow_int, LUMA) > 1e-6 ? slow_int : slow_glob;
     float4 b4 = asfloat(stats.Load4(BOUNCE_AT));
-    float3 bounce = b4.a > 0.0 ? max(b4.rgb, 0.0) : slow;
-    float3 base = lerp(slow, bounce, 0.25);
+    float3 bounce = (b4.a > 0.0 && ok3(b4.rgb)) ? max(b4.rgb, 0.0) : slow;
+    // Weight toward `BOUNCE_AT` (which incorporates upper-half lit patches such
+    // as sunlit floors, skylights, and ceiling fluorescent lamps) and apply a
+    // gentle albedo-recovery factor so `radiance = albedo * irradiance` does
+    // not exponentially decay dark-walled hangars/warehouses to black.
+    float3 base = lerp(slow, bounce, 0.55) * 1.45;
+    float bl0 = dot(base, LUMA);
+    if (bl0 > 1.6) base *= 1.6 / bl0;
     // Desaturate excessive sky-blue bleed in the room average itself so indoor
     // corners stay warm/neutral rather than inheriting window sky tint.
     float bl = dot(base, LUMA);
-    if (base.b > 1.2 * max(base.r, base.g) && bl > 1e-5) {
+    if (base.b > 1.18 * max(base.r, base.g) && bl > 1e-5) {
         float3 neutral = float3(1.02, 0.99, 0.94) * bl;
         base = lerp(base, neutral, 0.65);
     }
     float wmem = ok1(im4.a) ? saturate(im4.a) : 0.0;
     base = max(base, interior_portal_floor(wmem));
-    // Gentle dark-adaptation floor so windowless interiors are grounded, never
-    // crushed to pure #000000 black.
-    return max(base, float3(0.018, 0.017, 0.015));
+    // Gentle dark-adaptation floor so dim/windowless interiors stay grounded
+    // and readable without triggering extreme +5 EV auto-exposure blowouts.
+    return max(base, float3(0.055, 0.052, 0.048));
 }
 
 #if defined(RAYMISS) || defined(RAISE_EXT) || defined(SECONDARY_U32) || defined(SECONDARY_F32) || defined(SECONDARY_F16) || defined(ADD_LIGHTS) || defined(CACHE_DEPTH) || defined(TALLY_RAW) || defined(PLACE_EXT) || defined(GATHER_EXT)
@@ -540,7 +599,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float sky_whole = 0, sky_share_acc = 0;
     float3 sky_toward = 0, sky_open = 0;
     GroupMemoryBarrierWithGroupSync();
-    float ext_cap = max(3.5 * gs_gint_base_l, 0.45);
+    float ext_cap = max(5.0 * gs_gint_base_l, 1.8);
     for (uint base = 0u; base < CELLS; base += 64u) {
         gs_gpos[gi] = cells[CELLS + 1 + base + gi];
         gs_gcol[gi] = cells[base + gi];
@@ -560,12 +619,21 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 float w = w_raw;
                 if (p_int) {
                     if (is_sky) {
-                        w = w_raw * 0.02;
+                        // Gentle warm-neutralized skylight contribution so open
+                        // skylights and wide hangar doors actually illuminate
+                        // shaded interiors without turning walls neon blue.
+                        w = w_raw * 0.06;
+                        float ll = energy(L);
+                        if (ll > ext_cap) L *= ext_cap / max(ll, 1e-6);
+                        float l_luma = dot(L, LUMA);
+                        if (L.b > 1.15 * max(L.r, L.g) && l_luma > 1e-5) {
+                            L = lerp(L, float3(1.02, 0.99, 0.94) * l_luma, 0.72);
+                        }
                     } else if (!cell_int) {
-                        // Exterior surface seen through a window/doorway: bound
-                        // spatial area (no 200m ocean dominating a 3m room) and
-                        // softly cap + warm-neutralize luminance.
-                        w = min(cw, 25.0) * inv_dr * 0.12;
+                        // Exterior surface seen through an open hangar door or
+                        // window: allow natural near-doorway daylight bounce
+                        // with distance attenuation while bounding distant sea.
+                        w = min(cw, 45.0) * inv_dr * 0.35;
                         float ll = energy(L);
                         if (ll > ext_cap) {
                             L *= ext_cap / max(ll, 1e-6);
@@ -602,7 +670,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     whole /= scale;
     light /= whole;
     if (p_int) {
-        light = max(light, gs_gint_base * 0.50);
+        light = max(light, gs_gint_base * 0.65);
     }
     uint idx = at.y * PX + at.x;
     uint at0 = idx * 3u;
@@ -696,9 +764,9 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
     if (gi == 0u) {
         gs_pcf = decode_view288(view_buf);
         gs_proom_base = room_bounce_base();
-        float4 sp = sky_probe_mean();
-        float se = sp.w > 0.0 ? energy(sp.rgb) : 6.0;
-        gs_sky_cap = clamp(6.0 * se, 2.0, 48.0);
+        float4 day = daylight_reference();
+        float se = day.w > 0.0 ? day.w : 4.0;
+        gs_sky_cap = clamp(5.0 * se, 2.5, 32.0);
         uint rad_len = 0u, dist_len = 0u, dir_len = 0u, hdr_bytes = 0u;
         probe_rad.GetDimensions(rad_len);
         probe_dist.GetDimensions(dist_len);
@@ -717,34 +785,45 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
     bool bad = !ok3(rad) || garbage(rad);
     float has = bad ? 0.0 : energy(rad);
 
-    // Real screen-space hit (`dist < 50 m`): preserve real bounce light (sunlit
-    // floors, lamps, neon), clamping only NaN/garbage/absurd white fireflies.
-    if (ok1(dist) && dist > 0.0 && dist < 50.0) {
-        if (bad) {
-            probe_rad[ray_idx] = 0u;
-        } else if (has > gs_sky_cap * 1.5) {
-            probe_rad[ray_idx] = pack(rad * (gs_sky_cap * 1.5 / has));
-        }
-        return;
-    }
-
-    // Missed ray written by `CS_ScreenProbe_RayMiss` (`dist >= 50 m` or invalid).
     uint probe_idx = ray_idx >> 7u;
     uint3 hdr = probe_headers.Load3(probe_idx * 12u);
     uint px = hdr.x & 0x1fffu;
     uint py = (hdr.x >> 13u) & 0x1fffu;
     float probe_z = asfloat(hdr.y);
-    if (px >= width || py >= height || !ok1(probe_z) || probe_z <= 0.01 || probe_z > 900.0) {
+    bool valid_probe = px < width && py < height && ok1(probe_z) && probe_z > 0.01 && probe_z <= 900.0;
+    float2 uv = valid_probe ? (float2(px, py) + 0.5) / float2(width, height) : float2(0.5, 0.5);
+    float interior = valid_probe ? smooth_interior_at(uv, probe_z) : 0.0;
+
+    // Real screen-space hit (`dist < 50 m`): preserve genuine bounce light
+    // (sunlit floors, lamps, neon), while softly compressing extreme single-ray
+    // spikes on interior probes (e.g. fluorescent ceiling tubes in dark hangars)
+    // so they cannot spray white firefly stars into `light` and `rough_spec`.
+    if (ok1(dist) && dist > 0.0 && dist < 50.0) {
+        if (bad) {
+            probe_rad[ray_idx] = 0u;
+            return;
+        }
+        float hit_cap = interior > 0.35
+            ? lerp(gs_sky_cap, max(12.0 * energy(gs_proom_base), 5.0), smoothstep(0.35, 0.70, interior))
+            : gs_sky_cap * 1.25;
+        float hit_knee = hit_cap * 0.5;
+        if (has > hit_knee) {
+            float excess = has - hit_knee;
+            float compressed = hit_knee + (hit_cap - hit_knee) * (excess / (excess + (hit_cap - hit_knee)));
+            probe_rad[ray_idx] = pack(rad * (compressed / max(has, 1e-6)));
+        }
+        return;
+    }
+
+    // Missed ray written by `CS_ScreenProbe_RayMiss` (`dist >= 50 m` or invalid).
+    if (!valid_probe) {
         if (bad || has > gs_sky_cap) {
             probe_rad[ray_idx] = bad ? 0u : pack(rad * (gs_sky_cap / max(has, 1e-6)));
         }
         return;
     }
 
-    float2 uv = (float2(px, py) + 0.5) / float2(width, height);
-    float interior = cached_interior_at(uv, probe_z);
-
-    if (interior <= 0.35) {
+    if (interior <= 0.25) {
         // Exterior probe: keep full natural sky/cloud/atmosphere GI; clamp only
         // extreme sun-disk white fireflies that cause 1-px sparkles.
         if (bad) {
@@ -772,23 +851,27 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
     float3 all = max(float3(sr.w, sg.w, sb.w), 0.0);
     float3 room_dir = all + 1.2 * float3(dot(sr.xyz, r_vs), dot(sg.xyz, r_vs), dot(sb.xyz, r_vs));
     room_dir = clamp(room_dir, 0.2 * all, 2.5 * all);
-    float3 room_rad = lerp(room_dir, gs_proom_base, 0.40) * max(level, 0.5);
+    float3 room_rad = lerp(room_dir, gs_proom_base, 0.45) * max(level, 0.65);
 
-    // Only let modest bounded daylight through if this ray points forward
-    // toward visible sky through a doorway/window, keeping ceilings and floors
-    // free of bright sky patches.
+    // Allow bounded warm-neutral daylight through open doors/skylights along
+    // the visible sky direction (without requiring `r_vs.z > 0`, so open hangar
+    // doors behind or beside the camera still naturally spill daylight in).
     float near_open = saturate(so.w + 2.0 * dot(so.xyz, r_vs));
-    float window_open = saturate((near_open - 0.18) * 2.5) * saturate(r_vs.z * 2.0);
-    float indoor_sky_cap = min(gs_sky_cap, max(6.0 * energy(gs_proom_base), 1.5));
+    float window_open = saturate((near_open - 0.14) * 2.5);
+    float indoor_sky_cap = min(gs_sky_cap, max(5.0 * energy(gs_proom_base), 2.5));
     float3 sky_clamped = bad ? room_rad : (has > indoor_sky_cap ? rad * (indoor_sky_cap / has) : rad);
-    float3 replacement = lerp(room_rad, sky_clamped, window_open * 0.28);
-    float3 out_rad = lerp(sky_clamped, replacement, smoothstep(0.35, 0.65, interior));
+    float sc_luma = dot(sky_clamped, LUMA);
+    if (is_sky_tinted(sky_clamped) && sc_luma > 1e-5) {
+        sky_clamped = lerp(sky_clamped, float3(1.02, 0.99, 0.94) * sc_luma, 0.55);
+    }
+    float3 replacement = lerp(room_rad, sky_clamped, window_open * 0.52);
+    float3 out_rad = lerp(sky_clamped, replacement, smoothstep(0.25, 0.72, interior));
 
     probe_rad[ray_idx] = pack(out_rad);
     // Bring missed indoor ray distance from ~1000 m down to a realistic room
     // radius so ScreenProbe prefilter/upscale weights behave naturally and
     // repeated dispatches in the same frame remain idempotent.
-    if (interior > 0.5 && window_open < 0.35) {
+    if (interior > 0.5 && window_open < 0.45) {
         probe_dist[ray_idx] = 4.0;
     }
 }
@@ -797,13 +880,14 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
 #ifdef RAISE_EXT
 // Full-resolution Diffuse GI + Rough-Surface Specular GI stand-in right after
 // `CS_ScreenProbes_TemporalResolve*`:
-// - Exact current-frame Scene Stencil `(0, 464)` bit 3 (`0x08`) = IS_INTERIOR
+// - Exact current-frame Scene Stencil `(0, 464)` bit 3 (`0x08`) = IS_INTERIOR,
+//   blended smoothly across same-depth open doorways via `smooth_interior_at`
 // - Exact current-frame GBuffer World Normal `(1, 16)` (12+12-bit octahedral)
-// - 3x3 cross firefly suppressor eliminating 1-2 px white sparkles
+// - Race-free 10x10 groupshared 3x3 `hi3` firefly suppressor on BOTH diffuse
+//   GI (`u0`) AND rough-specular GI (`u6`) eliminating 1-3 px white star dots
 // - 2-ring multi-radius horizon-based contact + corner AO
-// - Clean indoor sky-blue removal & multi-bounce fill without suppressing dark
-//   rooms by outdoor `typical`
-// - Simultaneous Rough-Surface Specular GI cleanup in `u6` (`(1, 160)`/`(1, 168)`)
+// - Clean indoor sky-blue removal, albedo-compensated warm multi-bounce fill,
+//   and bounded indoor window-reflection ceiling
 Texture2D<uint2> stencil_tex : register(t1);
 Texture2D<float4> gbuf_normal : register(t2);
 RWTexture2D<uint> light : register(u0);
@@ -813,6 +897,8 @@ groupshared float3 gs_room_base;
 groupshared float gs_typical;
 groupshared float gs_ramp;
 groupshared float gs_ext_firefly_cap;
+groupshared float gs_dluma[100];
+groupshared float gs_sluma[100];
 
 // 2-ring horizon-based AO: 5 tight contact taps (0.35 * radius) + 7 room
 // corner taps (1.0 * radius) using the exact surface normal.
@@ -846,20 +932,49 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     return saturate(1.0 - strength * 2.15 * occ);
 }
 
-// 4-neighbor firefly suppressor: rejects isolated 1-2 px white/bright spikes
-// by comparing against the 2nd-brightest cardinal neighbor.
-float3 suppress_firefly(int2 p, int2 lim, float3 center, bool is_interior, out bool clipped) {
+// 3rd-brightest of the 8 surrounding neighbors in a 10x10 groupshared tile:
+// eliminates isolated 1-3 px firefly clusters while preserving thin lines and
+// real specular highlights.
+float tile_hi3_diffuse(uint2 gtid) {
+    float m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float v = gs_dluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
+            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
+            else if (v > m2) { m3 = m2; m2 = v; }
+            else if (v > m3) { m3 = v; }
+        }
+    }
+    return m3;
+}
+
+float tile_hi3_spec(uint2 gtid) {
+    float m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float v = gs_sluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
+            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
+            else if (v > m2) { m3 = m2; m2 = v; }
+            else if (v > m3) { m3 = v; }
+        }
+    }
+    return m3;
+}
+
+float3 suppress_firefly_hi3(float3 center, float hi3, float int_w, bool is_spec, out bool clipped) {
     clipped = false;
     float ce = energy(center);
-    if (ce < 0.06) return center;
-    float e0 = energy(unpack(light[clamp(p + int2(-1, 0), int2(0, 0), lim)]));
-    float e1 = energy(unpack(light[clamp(p + int2( 1, 0), int2(0, 0), lim)]));
-    float e2 = energy(unpack(light[clamp(p + int2( 0,-1), int2(0, 0), lim)]));
-    float e3 = energy(unpack(light[clamp(p + int2( 0, 1), int2(0, 0), lim)]));
-    float hi1 = max(max(e0, e1), max(e2, e3));
-    float hi2 = max(min(max(e0, e1), max(e2, e3)), max(min(e0, e1), min(e2, e3)));
-    float cap = is_interior ? (2.6 * hi2 + 0.05) : (3.5 * hi2 + 0.25);
-    cap = min(cap, is_interior ? (3.5 * hi1 + 0.08) : gs_ext_firefly_cap);
+    float min_e = is_spec ? 0.03 : 0.04;
+    if (ce < min_e) return center;
+    float cap_int = is_spec ? (2.0 * hi3 + 0.025) : (2.1 * hi3 + 0.035);
+    float cap_ext = is_spec ? (3.0 * hi3 + 0.14) : (2.8 * hi3 + 0.14);
+    float cap = min(lerp(cap_ext, cap_int, int_w), gs_ext_firefly_cap);
     if (ce > cap) {
         clipped = true;
         return center * (cap / max(ce, 1e-6));
@@ -869,29 +984,49 @@ float3 suppress_firefly(int2 p, int2 lim, float3 center, bool is_interior, out b
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
-void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    bool has_stencil = (extra_u & 1u) != 0u;
+    bool has_normal = (extra_u & 2u) != 0u;
+    bool has_rough_spec = (extra_u & 4u) != 0u;
+    int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+
     if (gi == 0u) {
         gs_rcam = load_cam();
         gs_room_base = room_bounce_base();
         float ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
         gs_ramp = ramp;
         gs_typical = title_light() * ramp;
-        float4 sp = sky_probe_mean();
-        gs_ext_firefly_cap = sp.w > 0.0 ? max(8.0 * energy(sp.rgb), 32.0) : 48.0;
+        float4 day = daylight_reference();
+        gs_ext_firefly_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
+    }
+
+    // Race-free load of 10x10 neighborhood energies before any thread writes.
+    int2 tile_base = int2(gid.xy) * 8 - 1;
+    for (uint s = gi; s < 100u; s += 64u) {
+        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+        float3 dc = unpack(light[tp]);
+        gs_dluma[s] = garbage(dc) ? 0.0 : energy(dc);
+        if (has_rough_spec) {
+            float3 sc = unpack(rough_spec[tp]);
+            gs_sluma[s] = garbage(sc) ? 0.0 : energy(sc);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= width || at.y >= height) return;
 
     float2 size = float2(width, height);
-    int2 lim = int2(width - 1u, height - 1u);
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     if (c.z > 900.0) return;
 
-    bool has_stencil = (extra_u & 1u) != 0u;
-    bool has_normal = (extra_u & 2u) != 0u;
-    bool has_rough_spec = (extra_u & 4u) != 0u;
-    bool is_interior = has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
+    bool px_interior = has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
+    float2 uv = (float2(p) + 0.5) / size;
+    // Smooth depth-aware interior blend across open doorways/hangar thresholds
+    // (eliminates hard 1-pixel splits across characters straddling a doorway)
+    // while staying crisp across window depth discontinuities.
+    float int_w = has_stencil
+        ? (stencil_cache_ready() ? lerp(px_interior ? 1.0 : 0.0, smooth_interior_at(uv, c.z), 0.70) : (px_interior ? 1.0 : 0.0))
+        : 0.0;
 
     // Exact GBuffer world normal -> view space; fallback to depth-derivative.
     float3 n;
@@ -933,9 +1068,10 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Blend directional bounce with stable warm/neutral room base & hemisphere
     // tint so turning the camera away from windows never collapses room light.
     float hemi = 0.65 + 0.35 * saturate(n.y * 0.5 + 0.5);
-    float3 found_u = lerp(dir_est, gs_room_base * hemi, is_interior ? 0.42 : 0.15);
-    if (is_interior) {
-        found_u = max(found_u, gs_room_base * (0.65 * hemi));
+    float3 found_u = lerp(dir_est, gs_room_base * hemi, lerp(0.15, 0.45, int_w));
+    if (int_w > 0.01) {
+        float3 int_floor = gs_room_base * (0.72 * hemi);
+        found_u = lerp(found_u, max(found_u, int_floor), int_w);
     }
     found_u *= level;
 
@@ -945,7 +1081,8 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float left = dot(was, LUMA);
 
     bool ff_clipped = false;
-    was = suppress_firefly(p, lim, was, is_interior, ff_clipped);
+    float d_hi3 = tile_hi3_diffuse(gtid.xy);
+    was = suppress_firefly_hi3(was, d_hi3, int_w, false, ff_clipped);
 
     float typical = gs_typical;
     float est_u = max(dot(found_u, LUMA), 1e-6);
@@ -955,84 +1092,70 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float3 written = was;
     bool modified = is_bad || ff_clipped;
     float open = 1.0;
-
-    if (is_interior) {
-        // Interior pixel: ALWAYS apply crisp GBuffer-normal contact + corner AO
-        // and NEVER let outdoor `typical` suppress dark room / corner bounce!
+    float has_ext_l = dot(was, LUMA);
+    float hole_ext = typical > 0.0 ? 1.0 - smoothstep(0.06, 0.28, has_ext_l / typical) : 1.0;
+    bool need_ao = int_w > 0.02 || is_probe || typical < est_u || hole_ext > 0.0 || typical * most < est_u * most_r;
+    if (need_ao) {
         open = compute_ao(p, size, c, n, noise, px);
-        float3 found = found_u * open;
-        float estimate = max(dot(found, LUMA), 1e-6);
-        float has_e = energy(was);
+    }
+    float3 found = found_u * open;
+    float estimate = max(dot(found, LUMA), 1e-6);
 
-        // Allow genuine screen-space bounce (e.g. sunlit floor patches, ceiling
-        // lamps) up to `most_r * estimate`, while stripping residual sky-blue
-        // radiance from missed ScreenProbe rays.
+    float3 written_int = was;
+    if (int_w > 0.01) {
+        float3 w_int = was;
+        float has_e = energy(w_int);
         float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, n) / sum);
-        float window_allow = saturate((near_open - 0.18) * 2.5);
-        float sky_cap = max(estimate * max(most_r, 2.5), 0.06);
-        bool cool_leak = was.b > 1.08 * was.r && has_e > sky_cap * 0.85 && window_allow < 0.45;
-        bool sky_leak = (is_sky_tinted(was) && has_e > estimate * 1.25 && window_allow < 0.5) || cool_leak;
+        float window_allow = saturate((near_open - 0.16) * 2.5);
+        float sky_cap = max(estimate * max(most_r, 3.0), 0.12);
+        bool cool_leak = w_int.b > 1.10 * w_int.r && has_e > sky_cap * 0.90 && window_allow < 0.45;
+        bool sky_leak = (is_sky_tinted(w_int) && has_e > estimate * 1.45 && window_allow < 0.5) || cool_leak;
         if (sky_leak) {
-            float target_l = min(has_e, sky_cap * 0.75);
+            float target_l = min(has_e, sky_cap * 0.85);
             float3 warm = found * (target_l / estimate);
-            was = lerp(was * (target_l / max(has_e, 1e-6)), warm, 0.85 * (1.0 - window_allow));
-            modified = true;
-        } else if (has_e > sky_cap * (1.0 + window_allow)) {
-            float cap = sky_cap * (1.0 + window_allow);
-            was *= cap / max(has_e, 1e-6);
-            modified = true;
+            w_int = lerp(w_int * (target_l / max(has_e, 1e-6)), warm, 0.80 * (1.0 - window_allow));
+        } else if (has_e > sky_cap * (1.0 + 1.5 * window_allow)) {
+            float cap = sky_cap * (1.0 + 1.5 * window_allow);
+            w_int *= cap / max(has_e, 1e-6);
         }
-
-        // Lift shadowed walls, ceilings, cabinets, shelves, and character backs
-        // smoothly to the directional AO-shaded bounce while preserving brighter
-        // real screen-space bounces on top.
-        float3 lifted = max(was, found);
-        if (any(lifted > was + 1e-5)) {
-            written = lifted;
-            modified = true;
-        } else {
-            written = was;
-        }
-    } else {
-        // Exterior pixel: preserve the title's natural daylight/sunset/night
-        // sky GI, filling only black BVH occlusion holes (porches, under cars,
-        // bridges) with AO-shaded bounce.
-        float has = dot(was, LUMA);
-        float hole = typical > 0.0 ? 1.0 - smoothstep(0.05, 0.25, has / typical) : 1.0;
-        if (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r) {
-            open = compute_ao(p, size, c, n, noise, px);
-        }
-        float3 found = found_u * open;
-        float estimate = max(dot(found, LUMA), 1e-6);
-        float top = max(estimate * most_r, typical * most);
-        float lack = saturate(1.0 - typical / estimate);
-        float lift = max(lack, hole);
-        if (has > top) {
-            was *= top / max(has, 1e-6);
-            modified = true;
-        }
-        if (lift > 0.0) {
-            written = max(was, found * lift);
-            modified = true;
-        } else {
-            written = was;
-        }
+        written_int = max(w_int, found);
     }
 
-    if (modified) {
+    float3 written_ext = was;
+    if (int_w < 0.99) {
+        float3 w_ext = was;
+        float top = max(estimate * most_r, typical * most);
+        float lack = saturate(1.0 - typical / estimate);
+        float lift = max(lack, hole_ext);
+        if (has_ext_l > top) {
+            w_ext *= top / max(has_ext_l, 1e-6);
+        }
+        if (lift > 0.0) {
+            w_ext = max(w_ext, found * lift);
+        }
+        written_ext = w_ext;
+    }
+
+    written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
+    if (modified || any(abs(written - was) > 1e-5)) {
         light[p] = pack(written);
     }
 
     // Simultaneously clean Rough-Surface Specular GI (`u6`, `(1, 160)`/`(1, 168)`)
-    // written by `CS_ScreenProbes_TemporalResolve*`! Eliminates electric sky-
-    // blue glow on wooden floors, countertops, tables, and matte/satin indoor
-    // materials that smooth `sr_tracing` does not overwrite.
+    // written by `CS_ScreenProbes_TemporalResolve*`! Applies race-free 3x3 `hi3`
+    // firefly suppression (killing white star dots in dark hangars & TVs),
+    // removes sky-blue indoor glow, and bounds indoor window-facing specular so
+    // floors/tables/cardboard never blow out to solid white slabs.
     if (has_rough_spec) {
         float3 raw_sp = unpack(rough_spec[p]);
         bool sp_bad = garbage(raw_sp);
         float3 sp = sp_bad ? float3(0, 0, 0) : raw_sp;
+        bool sp_ff = false;
+        float s_hi3 = tile_hi3_spec(gtid.xy);
+        sp = suppress_firefly_hi3(sp, s_hi3, int_w, true, sp_ff);
         float sp_e = energy(sp);
-        if (is_interior && (sp_bad || sp_e > 1e-4)) {
+        bool sp_mod = sp_bad || sp_ff;
+        if (int_w > 0.20 && (sp_bad || sp_e > 1e-4)) {
             float3 r = reflect(normalize(c), n);
             float3 sp_dir = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
             sp_dir = clamp(sp_dir, 0.15 * all, 3.0 * all);
@@ -1040,18 +1163,25 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float sp_fl = max(dot(sp_found, LUMA), 1e-5);
             float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
             float win_open = saturate((near_open - 0.18) * 2.5) * saturate(r.z * 2.0);
-            float sp_cap = max(most * 0.85 * sp_fl, 0.025);
-            float sp_top = lerp(sp_cap, max(sp_e, sp_cap), win_open * 0.35);
+            float sp_cap = max(most * 0.85 * sp_fl, 0.04);
+            // Bounded window specular ceiling instead of unbounded `max(sp_e, sp_cap)`.
+            float sp_win_cap = min(max(sp_cap * 2.5, 1.0), 3.0);
+            float sp_top = lerp(sp_cap, min(max(sp_e, sp_cap), sp_win_cap), win_open * 0.45);
             if (sp_bad || sp_e > sp_top || (is_sky_tinted(sp) && sp_e > sp_fl * 1.15 && win_open < 0.4)) {
-                float scale = sp_top / max(sp_e, 1e-6);
-                float3 out_sp = sp * min(scale, 1.0);
+                float scale = min(sp_top / max(sp_e, 1e-6), 1.0);
+                float3 out_sp = sp * scale;
                 float3 room_tint = sp_found * (min(sp_e, sp_top) / sp_fl);
                 float tint_w = is_sky_tinted(sp) ? 0.85 : smoothstep(0.5, 0.1, scale);
                 out_sp = lerp(out_sp, room_tint, tint_w * (1.0 - win_open * 0.6));
-                rough_spec[p] = pack(out_sp);
+                sp = lerp(sp, out_sp, smoothstep(0.20, 0.60, int_w));
+                sp_mod = true;
             }
-        } else if (!is_interior && (sp_bad || sp_e > gs_ext_firefly_cap)) {
-            rough_spec[p] = sp_bad ? 0u : pack(sp * (gs_ext_firefly_cap / sp_e));
+        } else if (int_w <= 0.20 && (sp_bad || sp_e > gs_ext_firefly_cap)) {
+            sp = sp_bad ? float3(0, 0, 0) : sp * (gs_ext_firefly_cap / max(sp_e, 1e-6));
+            sp_mod = true;
+        }
+        if (sp_mod) {
+            rough_spec[p] = pack(sp);
         }
     }
 
@@ -1083,6 +1213,7 @@ groupshared float gs_rsky_open;
 groupshared float gs_rglobal_open;
 groupshared float3 gs_rroom_base;
 groupshared float gs_rfirefly_cap;
+groupshared float gs_rluma[100];
 
 void around_cached(int2 p, float2 size, float z, float noise, out uint q[4], out float w[4]) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -1098,15 +1229,38 @@ void around_cached(int2 p, float2 size, float z, float noise, out uint q[4], out
     }
 }
 
+float raymiss_hi3(uint2 gtid) {
+    float m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float v = gs_rluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
+            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
+            else if (v > m2) { m3 = m2; m2 = v; }
+            else if (v > m3) { m3 = v; }
+        }
+    }
+    return m3;
+}
+
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
-void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
     if (gi < BANDS) gs_rbands[gi] = sky[PX * PY + gi];
     if (gi == 0u) {
         gs_rcf = decode_view288(view_buf);
         gs_rroom_base = room_bounce_base();
-        float4 sp = sky_probe_mean();
-        gs_rfirefly_cap = sp.w > 0.0 ? max(10.0 * energy(sp.rgb), 36.0) : 64.0;
+        float4 day = daylight_reference();
+        gs_rfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+    }
+    int2 tile_base = int2(gid.xy) * 8 - 1;
+    for (uint s = gi; s < 100u; s += 64u) {
+        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+        float3 rc = ray_out[tp];
+        gs_rluma[s] = garbage_refl(rc) ? 0.0 : energy(rc);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
@@ -1143,7 +1297,10 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // storefronts and indoor rooms looking outside).
     float interior = is_glass
         ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
-        : cached_interior_at(uv, c.z);
+        : smooth_interior_at(uv, c.z);
+
+    float r_hi3 = raymiss_hi3(gtid.xy);
+    float ff_cap = min(lerp(3.2 * r_hi3 + 0.16, 2.2 * r_hi3 + 0.035, interior), gs_rfirefly_cap);
 
     // Exterior pixel (or outdoor camera viewing exterior glass) fast-path:
     // preserve natural sky/street reflections, only sanitize NaN/negative/fireflies.
@@ -1151,8 +1308,8 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float3 rw = ray_out[p];
         bool bad = garbage_refl(rw);
         float re = bad ? 0.0 : energy(rw);
-        if (bad || re > gs_rfirefly_cap) {
-            ray_out[p] = bad ? float3(0, 0, 0) : rw * (gs_rfirefly_cap / re);
+        if (bad || re > ff_cap) {
+            ray_out[p] = bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6));
         }
         return;
     }
@@ -1222,9 +1379,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool bad = garbage_refl(raw_was);
     float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
-    if (has > gs_rfirefly_cap) {
-        was *= gs_rfirefly_cap / has;
-        has = gs_rfirefly_cap;
+    if (has > ff_cap) {
+        was *= ff_cap / max(has, 1e-6);
+        has = ff_cap;
         bad = true;
     }
     if (open >= 1.0 && air <= 0.0) {
@@ -1234,8 +1391,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
     float fl = max(dot(found, LUMA), 1e-5);
     float cap = most * max(fl, place_title);
-    if (interior >= 0.5) cap = max(cap, 0.03);
-    float top = lerp(cap, max(has, cap), open);
+    if (interior >= 0.5) cap = max(cap, 0.04);
+    float open_hi = interior >= 0.35 ? min(max(has, cap), min(max(cap * 2.5, 1.2), 3.5)) : max(has, cap);
+    float top = lerp(cap, open_hi, open);
     bool modified = bad;
     if (has > top || (interior >= 0.5 && is_sky_tinted(was) && has > fl * 1.15 && open < 0.35)) {
         float scale = min(top / max(has, 1e-6), 1.0);
@@ -1271,6 +1429,23 @@ groupshared float gs_msky_open;
 groupshared float gs_mglobal_open;
 groupshared float3 gs_mroom_base;
 groupshared float gs_mfirefly_cap;
+groupshared float gs_mluma[100];
+
+float mirror_hi3(uint2 gtid) {
+    float m1 = 0.0, m2 = 0.0, m3 = 0.0;
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float v = gs_mluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
+            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
+            else if (v > m2) { m3 = m2; m2 = v; }
+            else if (v > m3) { m3 = v; }
+        }
+    }
+    return m3;
+}
 
 float3 seen_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1) {
     int2 dp = is_glass
@@ -1301,12 +1476,19 @@ void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1,
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
-void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
     if (gi < BANDS) gs_mbands[gi] = sky[PX * PY + gi];
     if (gi == 0u) {
         gs_mroom_base = room_bounce_base();
-        float4 sp = sky_probe_mean();
-        gs_mfirefly_cap = sp.w > 0.0 ? max(10.0 * energy(sp.rgb), 36.0) : 64.0;
+        float4 day = daylight_reference();
+        gs_mfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+    }
+    int2 tile_base = int2(gid.xy) * 8 - 1;
+    for (uint s = gi; s < 100u; s += 64u) {
+        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+        float3 mc = unpack(light[tp]);
+        gs_mluma[s] = garbage_refl(mc) ? 0.0 : energy(mc);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
@@ -1342,7 +1524,10 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float2 uv = (float2(p) + 0.5) / size;
     float interior = is_glass
         ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
-        : cached_interior_at(uv, c.z);
+        : smooth_interior_at(uv, c.z);
+
+    float m_hi3 = mirror_hi3(gtid.xy);
+    float ff_cap = min(lerp(3.2 * m_hi3 + 0.16, 2.2 * m_hi3 + 0.035, interior), gs_mfirefly_cap);
 
     // Exterior fast-path (and outdoor camera viewing exterior glass): preserve
     // natural reflections and only sanitize corruption/fireflies.
@@ -1350,8 +1535,8 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float3 rw = unpack(light[p]);
         bool bad = garbage_refl(rw);
         float re = bad ? 0.0 : energy(rw);
-        if (bad || re > gs_mfirefly_cap) {
-            light[p] = pack(bad ? float3(0, 0, 0) : rw * (gs_mfirefly_cap / re));
+        if (bad || re > ff_cap) {
+            light[p] = pack(bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6)));
         }
         return;
     }
@@ -1376,7 +1561,15 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float lit = sky_lit_of(place_title);
         if (constant >= 0.0) view_open = max(view_open, lit * gs_msky_open);
         if (constant > -1.5) view_open = max(view_open, lit * outdoors_of(place_title));
-        if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) return;
+        if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) {
+            float3 rw = unpack(light[p]);
+            bool bad = garbage_refl(rw);
+            float re = bad ? 0.0 : energy(rw);
+            if (bad || re > ff_cap) {
+                light[p] = pack(bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6)));
+            }
+            return;
+        }
     }
 
     int2 step_px = is_glass ? max(int2(1, 1), int2(size / float2(dsize) + 0.5)) : int2(1, 1);
@@ -1419,23 +1612,26 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float ext_open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
         open = lerp(ext_open, win_open, smoothstep(0.2, 0.5, interior));
     }
-    if (open >= 1.0 && air <= 0.0) return;
-
     float3 raw_was = unpack(light[p]);
     bool bad = garbage_refl(raw_was);
     float3 was = bad ? float3(0, 0, 0) : raw_was;
     float has = energy(was);
     bool modified = bad;
-    if (has > gs_mfirefly_cap) {
-        was *= gs_mfirefly_cap / has;
-        has = gs_mfirefly_cap;
+    if (has > ff_cap) {
+        was *= ff_cap / max(has, 1e-6);
+        has = ff_cap;
         modified = true;
+    }
+    if (open >= 1.0 && air <= 0.0) {
+        if (modified) light[p] = pack(was);
+        return;
     }
 
     float fl = max(dot(found, LUMA), 1e-5);
     float cap = most * max(fl, place_title);
-    if (interior >= 0.5) cap = max(cap, 0.03);
-    float top = lerp(cap, max(has, cap), open);
+    if (interior >= 0.5) cap = max(cap, 0.04);
+    float open_hi = interior >= 0.35 ? min(max(has, cap), min(max(cap * 2.5, 1.2), 3.5)) : max(has, cap);
+    float top = lerp(cap, open_hi, open);
     if (has > top || (interior >= 0.5 && is_sky_tinted(was) && has > fl * 1.15 && open < 0.35)) {
         float scale = min(top / max(has, 1e-6), 1.0);
         was *= scale;

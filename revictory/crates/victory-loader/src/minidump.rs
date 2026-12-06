@@ -274,22 +274,62 @@ mod tests {
         assert!(!stall.tick(8, s(200)));
     }
 
+    /// In a child process of the next test: writes a dump of this process
+    /// (this process runs only this test) where `VICTORY_DUMP_CHILD` says.
     #[test]
-    fn a_dump_of_this_process_is_written_with_its_threads() {
-        // A dump suspends every thread: no test may be in `LoadLibraryEx`
-        // then (it would hold the loader lock the dump needs).
-        let _quiet_loads = crate::TEST_LOAD_LOCK.write().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
+    fn dump_child() {
+        let Some(dir) = std::env::var_os("VICTORY_DUMP_CHILD") else {
+            return;
+        };
+        // Nothing else runs here, so the write lock only keeps up the shape
+        // of the fix (`TEST_LOAD_LOCK`): no load can be suspended mid-dump.
+        let _quiet_loads = crate::TEST_LOAD_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::path::PathBuf::from(dir);
         let blocked = std::sync::Arc::new(std::sync::Barrier::new(2));
         let other = blocked.clone();
         let waiter = std::thread::spawn(move || other.wait());
         // SAFETY: no exception.
-        let path = unsafe { write_to(dir.path(), "test", Kind::Normal, std::ptr::null()) }
+        let path = unsafe { write_to(&dir, "test", Kind::Normal, std::ptr::null()) }
             .expect("dump written");
         blocked.wait();
         waiter.join().unwrap();
-        assert!(path.file_name().unwrap().to_string_lossy().ends_with("-test.dmp"));
-        let bytes = std::fs::read(&path).unwrap();
+        assert!(path.is_file(), "{}", path.display());
+    }
+
+    /// `MiniDumpWriteDump` suspends every thread of the process, and one
+    /// suspended inside `LoadLibraryEx` (or holding a heap lock) deadlocks
+    /// the dump. The suite runs tests in parallel, so the dump is written by
+    /// a child copy of this test binary that runs only [`dump_child`]: the
+    /// same dump of a process with its threads, with no other test to race.
+    #[test]
+    fn a_dump_of_this_process_is_written_with_its_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "minidump::tests::dump_child", "--nocapture"])
+            .env("VICTORY_DUMP_CHILD", dir.path())
+            .output()
+            .expect("run the dump child");
+        assert!(
+            out.status.success(),
+            "dump child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dumps: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "dmp"))
+            .collect();
+        assert_eq!(dumps.len(), 1, "{dumps:?}");
+        let path = &dumps[0];
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-test.dmp")
+        );
+        let bytes = std::fs::read(path).unwrap();
         assert_eq!(&bytes[..4], b"MDMP");
         // The stream directory names a thread list (stream type 3).
         let streams = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -300,4 +340,3 @@ mod tests {
         assert!(types.contains(&3), "{types:?}");
     }
 }
-

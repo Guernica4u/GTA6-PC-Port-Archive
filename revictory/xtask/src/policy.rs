@@ -103,6 +103,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "apps/victory/assets/icon.ico",
         "Launcher and game window application icon, not from the game (owner's decision, 2026-12-04)",
     ),
+    (
+        "crates/victory-gpu/assets/achieve-xbox.wav",
+        "Achievement notification chime (Xbox style), not from the game (owner's decision, 2026-12-06)",
+    ),
+    (
+        "crates/victory-gpu/assets/achieve-ps5.wav",
+        "Achievement notification chime (PS5 style), not from the game (owner's decision, 2026-12-06)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

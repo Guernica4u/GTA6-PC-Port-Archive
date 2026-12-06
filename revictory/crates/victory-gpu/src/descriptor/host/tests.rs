@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 
 /// A round asks for one pass, however many slots it wrote; none where it
 /// wrote none; and what it wrote with the switch off is not asked for
@@ -167,7 +167,11 @@ fn a_texture_not_there_yet_has_a_neutral_stand_in() {
                 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256),
                 8 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
                 9 | 10 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
-                _ => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1),
+                4 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1),
+                // A 2D array stands in for up to 256 slices, so a view of a
+                // slice past 0 samples gray rather than out of bounds
+                // (`NEUTRAL_SLICES`).
+                _ => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, NEUTRAL_SLICES as u16),
             };
             assert_eq!((desc.Dimension, desc.DepthOrArraySize), (want, slices), "dimension {dimension}");
         }
@@ -768,11 +772,54 @@ fn a_slot_kept_as_another_texture_holds_for_its_time() {
     assert_eq!(view_shape(&View::Placed(false, buffer, desc)), None);
     assert_eq!(view_shape(&View::Shader(0, Some([71, 4, 0, 0, 0, 0, 0, 0, 0, 0]))), Some((71, 4)));
 }
-/// The stand-in is gray; opaque by default, half transparent as before.
+/// The stand-in is gray; transparent by default (smoke and other alpha-blended
+/// billboards must not draw as gray quads, MiniVI #420), opaque when asked.
 #[test]
-fn the_stand_in_is_gray_and_opaque_or_half() {
+fn the_stand_in_is_gray_and_transparent_or_opaque() {
     assert_eq!(standin_texel(true), [0x80, 0x80, 0x80, 0xff]);
-    assert_eq!(standin_texel(false), [0x80; 4]);
+    assert_eq!(standin_texel(false), [0x80, 0x80, 0x80, 0x00]);
+}
+
+/// A stand-in for a format whose views have no alpha channel stays opaque:
+/// only the alpha-capable formats go transparent, and the opt-in makes every
+/// one of them opaque.
+#[test]
+fn only_the_alpha_capable_formats_take_the_transparent_stand_in() {
+    // No alpha in the view: 1 whatever the texel holds (BC4, BC5, BC6H, R8,
+    // R8G8, R11G11B10, R9G9B9E5, B8G8R8X8, B5G6R5, etc.).
+    for format in [
+        DXGI_FORMAT_BC4_TYPELESS.0 as u32,
+        DXGI_FORMAT_BC4_UNORM.0 as u32,
+        DXGI_FORMAT_BC5_TYPELESS.0 as u32,
+        DXGI_FORMAT_BC5_UNORM.0 as u32,
+        DXGI_FORMAT_BC6H_UF16.0 as u32,
+        DXGI_FORMAT_R8_UNORM.0 as u32,
+        DXGI_FORMAT_R8G8_TYPELESS.0 as u32,
+        DXGI_FORMAT_R8G8_UNORM.0 as u32,
+        DXGI_FORMAT_R11G11B10_FLOAT.0 as u32,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32,
+        DXGI_FORMAT_B8G8R8X8_TYPELESS.0 as u32,
+        DXGI_FORMAT_B8G8R8X8_UNORM.0 as u32,
+        DXGI_FORMAT_B8G8R8X8_UNORM_SRGB.0 as u32,
+        DXGI_FORMAT_B5G6R5_UNORM.0 as u32,
+    ] {
+        assert!(format_without_alpha(format), "{format}");
+        assert!(neutral_is_opaque(format, false), "{format} stays gray");
+    }
+    // Alpha-capable pictures: transparent, unless asked for opaque.
+    for format in [
+        DXGI_FORMAT_BC1_UNORM.0 as u32,
+        DXGI_FORMAT_BC2_UNORM.0 as u32,
+        DXGI_FORMAT_BC3_UNORM.0 as u32,
+        DXGI_FORMAT_BC7_UNORM.0 as u32,
+        DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+        DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+        DXGI_FORMAT_R10G10B10A2_UNORM.0 as u32,
+    ] {
+        assert!(!format_without_alpha(format), "{format}");
+        assert!(!neutral_is_opaque(format, false), "{format} goes transparent");
+        assert!(neutral_is_opaque(format, true), "{format} when asked for opaque");
+    }
 }
 
 #[test]
@@ -2072,23 +2119,25 @@ fn raw_layouts_are_found_or_left_alone() {
 
 #[test]
 fn claim_free_runs_skips_taken_and_coalesces() {
-    let mut taken = vec![false; 140];
-    taken[0..60].fill(true);
-    taken[70..80].fill(true);
-    let (runs, claimed) = claim_free_runs_in(&mut taken, 0, 140, |i| (58..72).contains(&i) || i == 100);
+    let mut taken = SlotBits::new(1024);
+    taken.set_range(0, 60);
+    taken.set_range(70, 80);
+    let (runs, claimed) = taken.claim_free_runs_in(0, 140, |i| (58..72).contains(&i) || i == 100);
     assert_eq!(claimed, 11);
     assert_eq!(runs, vec![(60, 10), (100, 1)]);
     for i in 60..70 {
-        assert!(taken[i]);
+        assert_eq!(taken.get(i), Some(true));
     }
-    assert!(taken[100]);
+    assert_eq!(taken.get(100), Some(true));
+    // Chunk 0 has claimed slots so take_free_chunk must not hand it out.
+    assert_eq!(taken.take_free_chunk(0), None);
     for (first, len) in runs {
-        taken[first..first + len].fill(false);
+        taken.clear_range(first, first + len);
     }
-    assert!(taken[59]);
-    assert!(!taken[60]);
-    assert!(taken[70]);
-    assert!(!taken[100]);
+    assert_eq!(taken.get(59), Some(true));
+    assert_eq!(taken.get(60), Some(false));
+    assert_eq!(taken.get(70), Some(true));
+    assert_eq!(taken.get(100), Some(false));
 }
 
 #[test]

@@ -60,6 +60,9 @@
 *.cso
 *.spv
 *.wav
+# Achievement notification UI sounds (Xbox and PS5 styles, not from the game).
+!/crates/victory-gpu/assets/achieve-xbox.wav
+!/crates/victory-gpu/assets/achieve-ps5.wav
 *.xma
 *.ogg
 *.opus

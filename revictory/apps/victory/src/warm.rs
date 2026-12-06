@@ -285,9 +285,10 @@ pub fn run(
     let others = known::others_of_this_executable();
     let asked = std::env::var("VICTORY_WARM_PROCESSES").ok().and_then(|v| v.trim().parse().ok());
     // On NVIDIA, warming `--used` (or when `VICTORY_WARM_LIBRARY=1`) runs in a
-    // single persistent multithreaded worker that saves directly into
-    // `host-pipelines-<vendor>-<device>.bin`, avoiding DXCache eviction and
-    // giving ~1 ms PSO loads on the very first game launch.
+    // single persistent multithreaded worker that saves directly into the
+    // adapter- and driver-keyed `host-pipelines-<vendor>-<device>-<driver>-<index>.bin`
+    // (the run's own), avoiding DXCache eviction and giving ~1 ms PSO loads on
+    // the very first game launch.
     let want_library = std::env::var_os("VICTORY_WARM_LIBRARY")
         .map_or(is_nvidia && used && asked.is_none(), |v| v == "1");
     let (processes, threads) = if want_library {

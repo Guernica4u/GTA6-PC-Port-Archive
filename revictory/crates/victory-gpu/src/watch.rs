@@ -6634,6 +6634,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     note_our_write(at, len);
     crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
+    // (Host ray-tracing structures there go, `VICTORY_HW_RT=1` only.)
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     forget_views(first, last);
     if len != 0 {
@@ -6672,6 +6675,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     forget_watch_reservations(at, len);
+    // (As at an unmapping; a free of a whole allocation, no length, is left
+    // to the BLAS budget.)
+    #[cfg(windows)]
+    crate::hwrt::title_memory_freed(at, len);
     if len != 0 {
         note_our_write(at, len);
         crate::recomp_mem::invalidate_synced(at as u64, len as u64);

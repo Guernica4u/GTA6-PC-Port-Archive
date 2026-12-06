@@ -186,6 +186,7 @@ pub(super) fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, more: &[
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2076,6 +2077,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2224,6 +2226,72 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+}
+
+/// The NVIDIA host's forms (`VICTORY_HOST_FLOAT`, modelled here on the test
+/// thread by [`lower::TEST_FORMS`]): the console's max/min, med3 and legacy
+/// product are written as the card's own, `v_fract_f32` never is (`FRACT` is
+/// not one of [`super::HOST_FLOAT_ALL`]), and `ZERO_SIGN` makes the one-test
+/// legacy product ask its factors where a plain product of two finite numbers
+/// would keep a -0. No card is needed: what the forms write is what is
+/// compared.
+#[test]
+fn nvidia_forms_are_written_on_an_nvidia_host() {
+    use super::rdna::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let written = |body: &[u32], bits: u32| {
+        lower::TEST_FORMS.set(Some(bits));
+        let shader = build_valu_cs(body);
+        lower::TEST_FORMS.set(None);
+        shader.dxil
+    };
+    let forms = super::HOST_FLOAT_ALL;
+    // The four float instructions ask `float_forms`: each form's bits alone
+    // write what every form together writes and what every host's spelled-out
+    // form does not.
+    let bodies: [(&str, Vec<u32>, u32); 8] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), LEGACY | ZERO_SIGN),
+    ];
+    for (name, body, bit) in bodies {
+        let off = written(&body, 0);
+        assert_ne!(off, written(&body, bit), "{name}: the host's own form");
+        assert_eq!(written(&body, forms), written(&body, bit), "{name}: its bits alone");
+    }
+    // Never the host's Frc: `FRACT` is left out of `HOST_FLOAT_ALL`, so no
+    // `VICTORY_HOST_FLOAT` value writes it (the RDNA switch's Frc is not asked
+    // of this host), though the site does consult the bits it is given.
+    let fract = vec![vop1(0x020, 0, a)];
+    assert_eq!(forms & FRACT, 0, "FRACT is not one of HOST_FLOAT_ALL");
+    assert_eq!(written(&fract, 0), written(&fract, forms), "v_fract_f32");
+    assert_ne!(written(&fract, 0), written(&fract, FRACT), "the site asks float_forms");
+    // `ZERO_SIGN` asks the factors of the one-test legacy product where the
+    // other factor is a finite number that is not 0: `mul_legacy by -1` is +0
+    // on the console where the plain product is -0. A value times itself is
+    // never -0, so there the form stays the plain product. Without `LEGACY`
+    // the bit writes nothing new.
+    let by_const = vop3(0x107, 0, a, MINUS_ONE, 0).to_vec();
+    assert_ne!(
+        written(&by_const, LEGACY),
+        written(&by_const, LEGACY | ZERO_SIGN),
+        "the factor test is asked"
+    );
+    let by_itself = vop3(0x107, 0, a, a, 0).to_vec();
+    assert_eq!(
+        written(&by_itself, LEGACY),
+        written(&by_itself, LEGACY | ZERO_SIGN),
+        "a value times itself is never -0"
+    );
+    let mul = vop3(0x107, 0, a, b, 0).to_vec();
+    assert_eq!(written(&mul, 0), written(&mul, ZERO_SIGN), "ZERO_SIGN alone");
 }
 
 /// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), mode`: the rounding of

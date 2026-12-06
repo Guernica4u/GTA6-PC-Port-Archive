@@ -138,7 +138,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/revictory/<name>` (elsewhere the XDG or home cache). It was
 /// `victory` until 2026-11-28; nothing there is looked for any more.
-fn default_dir(name: &str) -> Result<PathBuf> {
+pub(crate) fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)

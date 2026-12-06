@@ -163,12 +163,17 @@ pub(super) struct Meter {
     #[cfg(feature = "diagnostics")]
     pub(super) copy_stats_frames: u64,
     pub(super) drawn: u64,
+    pub(super) last_frame_drawn: u64,
+    pub(super) last_sub_cpu_us: u64,
+    pub(super) last_sub_gpu_us: u64,
+    pub(super) last_pres_us: u64,
     pub(super) logged: std::time::Instant,
 }
 
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
@@ -177,7 +182,11 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
+            last_sub_cpu_us: SUBMISSION_US[0].load(Ordering::Relaxed),
+            last_sub_gpu_us: SUBMISSION_US[1].load(Ordering::Relaxed),
+            last_pres_us: PRESENT_US.load(Ordering::Relaxed),
             logged: now,
         }
     }
@@ -210,6 +219,30 @@ impl Meter {
         let now = std::time::Instant::now();
         let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
+        if victory_core::logging::stats_enabled() {
+            let cur_drawn = crate::draw::drawn();
+            let cur_cpu = SUBMISSION_US[0].load(Ordering::Relaxed);
+            let cur_gpu = SUBMISSION_US[1].load(Ordering::Relaxed);
+            let cur_pres = PRESENT_US.load(Ordering::Relaxed);
+            let d_draws = cur_drawn.saturating_sub(self.last_frame_drawn);
+            let prep_ms = cur_cpu.saturating_sub(self.last_sub_cpu_us) as f64 / 1000.0;
+            let gpu_wait_ms = cur_gpu.saturating_sub(self.last_sub_gpu_us) as f64 / 1000.0;
+            let pres_ms = cur_pres.saturating_sub(self.last_pres_us) as f64 / 1000.0;
+            self.last_frame_drawn = cur_drawn;
+            self.last_sub_cpu_us = cur_cpu;
+            self.last_sub_gpu_us = cur_gpu;
+            self.last_pres_us = cur_pres;
+            if self.frames > 0 && dt_ms >= 50.0 {
+                let making = crate::pipeline::making();
+                let token = crate::frame::current();
+                meter_lines(move || {
+                    tracing::info!(
+                        target: victory_core::logging::STATS_TARGET,
+                        "stutter: frame={dt_ms:.1}ms (prep {prep_ms:.1}ms, gpu_wait {gpu_wait_ms:.1}ms, present {pres_ms:.1}ms) | draws={d_draws} | pipe_making={making} | token={token}"
+                    );
+                });
+            }
+        }
         if self.frame_ms.len() < 2048 {
             self.frame_ms.push(dt_ms);
         }
@@ -423,6 +456,8 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                // (Only with `VICTORY_HW_RT=1`.)
+                crate::hwrt::report_line(frames);
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -1252,6 +1287,41 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Lets the swap chain, frame generation, and what presents with them go
+    /// before Streamline is shut down at process exit
+    /// ([`crate::host::release_presenter_for_shutdown`]): DLSS-G is turned off
+    /// while its proxied swap chain is still alive, the GPU work submitted is
+    /// waited for when `settle` (not when the device was removed), FFX frame
+    /// generation is retired while the swap chain still lives, and the presenter
+    /// is dropped before `slShutdown` (Streamline's guide asks for the app's
+    /// swap chains to be released first). `false` when the presenter's lock
+    /// could not be had at once (another thread is presenting; the exit hook
+    /// runs before the loader ends the title's threads): nothing is dropped
+    /// then.
+    pub(super) fn drop_presenter_for_shutdown(&self, settle: bool) -> bool {
+        let Ok(mut presenter) = self.presenter.try_lock() else {
+            return false;
+        };
+        let Some(p) = presenter.as_mut() else {
+            return true;
+        };
+        if let Some(fg) = p.dlss_fg.as_mut() {
+            fg.resizing();
+        }
+        if settle && !crate::host::settle_quietly(WHY_SYNC) {
+            tracing::warn!(
+                "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
+            );
+        }
+        // FSR frame generation retires while the swap chain and its textures
+        // are still alive, as at a resize.
+        if let Some(fg) = p.framegen.as_mut() {
+            fg.resizing();
+        }
+        *presenter = None;
+        true
     }
 
     pub(super) fn presenter(

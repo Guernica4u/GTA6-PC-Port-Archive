@@ -33,6 +33,7 @@
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Inter+Tight:wght@600;700;800;900&display=swap" rel="stylesheet"></noscript>
   <link rel="preload" as="image" href="assets/img/hero-miami.jpg" fetchpriority="high">
   <link rel="stylesheet" href="assets/css/style.css">
+  <link rel="stylesheet" href="assets/css/stats.css">
   <script src="assets/js/theme.js"></script>
   <script type="module" src="assets/js/app.js"></script>
 </head>
@@ -52,10 +53,10 @@
       <nav class="nav-links" aria-label="Sections" data-i18n-attr="aria-label:nav.sections">
         <a href="#race" data-i18n="nav.race">Race</a>
         <a href="#news" data-i18n="nav.news">News</a>
-        <a href="#watchlist" data-i18n="nav.watchlist">Watchlist</a>
-        <a href="#toolkit" data-i18n="nav.toolkit">Toolkit</a>
         <a href="#method" data-i18n="nav.scoring">Scoring</a>
         <!-- The Lab is a page of its own, so its tab wears the Lab's colours. -->
+        <!-- The fps estimator (fps/) is a page of its own too: outlined in the Lab's teal, quieter than the Lab tab. -->
+        <a class="nav-fps" href="fps/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 17a8 8 0 1 1 15 0"/><path d="m12 13 3.5-4"/><circle cx="12" cy="13" r="1.3"/></svg><span data-i18n="nav.fps">FPS estimator</span></a>
         <a class="nav-lab" href="lab/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 3h5M10.5 3v6.1L5 18.2A1.9 1.9 0 0 0 6.6 21h10.8a1.9 1.9 0 0 0 1.6-2.8L13.5 9.1V3"/><path d="M7.6 14.5h8.8"/><circle cx="10.4" cy="17.4" r=".9"/><circle cx="13.8" cy="16.6" r=".6"/></svg><span data-i18n="nav.lab">Lab</span></a>
       </nav>
       <span class="nav-updated" id="nav-updated" data-i18n="common.loading">Loading…</span>
@@ -202,15 +203,14 @@
       <div class="card overall" id="overall">
         <div class="overall-head">
           <div class="ov-main">
-            <p class="kicker" id="ov-title" data-i18n="ov.title">Overall progress · community-tested in PortWatch Lab</p>
+            <p class="kicker" id="ov-title" data-i18n="ov.title">Overall progress | community-tested in PortWatch Lab</p>
             <div class="big-score"><span id="ov-score">0</span><span class="pct">%</span></div>
             <p class="ov-leader" id="ov-leader">&nbsp;</p>
           </div>
           <div class="ov-stats">
-            <div class="ov-stat"><b id="ov-stage">-</b><small data-i18n="ov.furthest">Furthest milestone</small></div>
-            <div class="ov-stat"><b id="ov-top3">-</b><small data-i18n="ov.top3">Top-3 average</small></div>
-            <div class="ov-stat"><b id="ov-testers">-</b><small data-i18n="ov.testers">Testers</small></div>
-            <div class="ov-stat"><b id="ov-builds">-</b><small data-i18n="ov.builds">Builds ranked</small></div>
+            <div class="ov-stat"><b id="ov-stage">-</b><small><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></svg><span data-i18n="ov.furthest">Furthest milestone</span></small></div>
+            <div class="ov-stat"><b id="ov-testers">-</b><small><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3 19.5c.6-3.3 3-5.2 6-5.2s5.4 1.9 6 5.2"/><path d="M16 5.2a3 3 0 0 1 0 5.6M18 14.6c1.6.7 2.7 2.4 3 4.9"/></svg><span data-i18n="ov.testers">Testers</span></small></div>
+            <div class="ov-stat"><b id="ov-builds">-</b><small><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg><span data-i18n="ov.builds">Builds ranked</span></small></div>
           </div>
         </div>
         <!-- PortWatch Lab's community-tested scores (data/community.json), drawn by renderOverall in app.js. -->
@@ -225,19 +225,13 @@
       <div class="team-bars" id="team-bars" hidden></div>
     </section>
 
-    <section class="wrap section changes-section" id="changes" aria-labelledby="changes-title">
-      <div class="changes-card card">
-        <h2 class="mini-title" id="changes-title" data-i18n="changes.title">What changed</h2>
-        <ol class="changes" id="changes-list"></ol>
-      </div>
-    </section>
-
     <section class="wrap section" id="race" aria-labelledby="race-title">
       <div class="section-head">
         <div>
           <p class="kicker" data-i18n="race.kicker">Leaderboard</p>
           <h2 id="race-title" data-i18n="race.title">The race</h2>
           <p class="sub" data-i18n="race.sub">The builds being tested in PortWatch Lab, ranked by their community-tested score. Testers run each one at 1440p upscaled to 4K with no frame generation and report how far it gets, how fast it runs, how it looks and how much memory it needs.</p>
+          <a class="fps-link" href="fps/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 17a8 8 0 1 1 15 0"/><path d="m12 13 3.5-4"/><circle cx="12" cy="13" r="1.3"/></svg><span data-i18n="race.fpsLink">How will they run on your PC? Estimate your fps</span><span aria-hidden="true">→</span></a>
         </div>
         <div class="controls">
           <!-- Ray tracing: each build in its better mode, or only RT on / RT off (renderRace in app.js). -->
@@ -268,6 +262,13 @@
       <ol class="race" id="race-list"></ol>
     </section>
 
+    <section class="wrap section changes-section" id="changes" aria-labelledby="changes-title">
+      <div class="changes-card card">
+        <h2 class="mini-title" id="changes-title" data-i18n="changes.title">What changed</h2>
+        <ol class="changes" id="changes-list"></ol>
+      </div>
+    </section>
+
     <section class="wrap section" id="news" aria-labelledby="news-title">
       <div class="section-head">
         <div>
@@ -284,34 +285,6 @@
       <button class="reader-close" id="reader-close" aria-label="Close article" data-i18n-attr="aria-label:news.close">×</button>
       <div id="reader-body"></div>
     </dialog>
-
-    <section class="wrap section" id="watchlist" aria-labelledby="watch-title">
-      <div class="section-head">
-        <div>
-          <p class="kicker" data-i18n="watch.kicker">Further back</p>
-          <h2 id="watch-title" data-i18n="watch.title">Watchlist</h2>
-          <p class="sub" data-i18n="watch.sub">Projects further back: early, stalled or taking a different route. They move up to the race when they catch up with the leaders.</p>
-        </div>
-      </div>
-      <details class="fold">
-        <summary class="more-link" id="watch-toggle"></summary>
-        <div class="watch card" id="watch-list" role="table" aria-label="Watchlist" data-i18n-attr="aria-label:watch.title"></div>
-      </details>
-    </section>
-
-    <section class="wrap section" id="toolkit" aria-labelledby="tool-title">
-      <div class="section-head">
-        <div>
-          <p class="kicker" data-i18n="tools.kicker">The asset side</p>
-          <h2 id="tool-title" data-i18n="tools.title">Toolkit</h2>
-          <p class="sub" data-i18n="tools.sub">These won't run the game, but every port leans on them: archive explorers, texture codecs and format notes.</p>
-        </div>
-      </div>
-      <details class="fold">
-        <summary class="more-link" id="tools-toggle"></summary>
-        <div class="tools" id="tools-list"></div>
-      </details>
-    </section>
 
     <section class="wrap section" id="method" aria-labelledby="method-title">
       <div class="section-head">

@@ -187,7 +187,7 @@ pub fn host_settings() -> [u32; 5] {
         host_max_wave(),
         super::super::shader::view_heap_limit(),
         super::super::shader::raw_views(),
-        host_rdna(),
+        host_key(),
         u32::from(heap_first_lane()),
     ]
 }
@@ -363,6 +363,9 @@ pub fn host_native_fp16() -> bool {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(crate) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`float_forms`] alone (the wave code still sees
+    /// [`host_rdna`]), for its thread only.
+    pub(crate) static TEST_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bits of [`super::super::rdna`] that count on this host.
@@ -372,6 +375,35 @@ pub(crate) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::super::rdna_float() } else { 0 }
+}
+
+/// Which of [`super::super::rdna`]'s float forms are written on this host: an
+/// RDNA host's ([`host_rdna`]), else on an NVIDIA host those
+/// `VICTORY_HOST_FLOAT` asks for ([`super::super::host_float`]), else none.
+/// Only the float instructions ask this ([`Lower::max_min`], [`Lower::med3`],
+/// [`Lower::fract`], [`Lower::legacy_mul`]); the wave code and the 16-bit
+/// float shortcut still ask [`host_rdna`] whether the host is RDNA.
+pub(crate) fn float_forms() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_FORMS.get() {
+        return bits;
+    }
+    let rdna = host_rdna();
+    if rdna != 0 {
+        rdna
+    } else if host_nvidia() {
+        super::super::host_float()
+    } else {
+        0
+    }
+}
+
+/// What the cache keys on of the host's float forms: an RDNA host's bits as
+/// before, NVIDIA's [`super::super::host_float`] bits above them (0 when off,
+/// so a cache made without them still serves).
+pub(crate) fn host_key() -> u32 {
+    let rdna = host_rdna();
+    if rdna != 0 { rdna } else { float_forms() << 8 }
 }
 
 /// The refusal of a first half of an interpolation whose result is read

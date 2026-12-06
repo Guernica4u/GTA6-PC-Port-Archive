@@ -687,8 +687,10 @@ pub(crate) fn early(p: &Arc<Pending>) {
 
 /// Shader hashes whose pipelines are left out in every build
 /// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; unset/empty on AMD, set under
-/// `-Nvidia` to skip face relocation `02384a60fda6f2d0` and heat-haze
-/// `731a39171b568298` which produces dark/warped silhouette blocks with DLSS).
+/// `-Nvidia` to skip the VFX triangle-clip heap defrag `02384a60fda6f2d0`
+/// (`vfx_triangleClip:CS_DefragHeap_ComputeRelocations`) and heat-haze `731a39171b568298`
+/// (`CS_IndirectApplyDiffusionInScattering_HeatHaze`, dark/warped silhouette blocks with
+/// DLSS)).
 fn parse_leave_out(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|h| h.trim().to_ascii_lowercase())
@@ -721,6 +723,35 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| water_light_left_out_for(nvidia, max_wave, force_on, s.hash.as_str()))
 }
 
+/// Strand-hair draws (`VS_HairStrandGeometry` x6, `PS_HairStrandGBuffer` x2,
+/// `PS_HairStrandVBuffer` x1): on NVIDIA the driver compiler crashes on every
+/// `CS_InterpolateStrands`, leaving strand positions unwritten so these draws
+/// smear dark scribbles across characters and the frame while hair's painted
+/// underlayer stays intact. Left out under `VICTORY_NVIDIA` unless
+/// `VICTORY_STRAND_HAIR=1` is explicitly set; AMD is untouched.
+const STRAND_HAIR: [&str; 9] = [
+    "f9f378aa4d487320",
+    "e38865315b050ed9",
+    "643101624bd14159",
+    "1df91ec81a678fd0",
+    "ae6c164eea5aa84b",
+    "43cfb5b69105e332",
+    "0ce887704e52e51d",
+    "4454eab1bf64eca9",
+    "2d0cace65bc05bb2",
+];
+
+fn strand_hair_left_out_for(nvidia_mode: bool, force_on: bool, hash: &str) -> bool {
+    nvidia_mode && !force_on && STRAND_HAIR.contains(&hash)
+}
+
+fn strand_hair_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static FORCE_ON: OnceLock<bool> = OnceLock::new();
+    let force_on = *FORCE_ON.get_or_init(|| std::env::var_os("VICTORY_STRAND_HAIR").is_some_and(|v| v == "1"));
+    let nvidia = victory_shader::emit::nvidia_mode();
+    shaders.iter().any(|s| strand_hair_left_out_for(nvidia, force_on, s.hash.as_str()))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let listed = leave_out();
     if !listed.is_empty() && shaders.iter().any(|s| listed.contains(&s.hash)) {
@@ -728,6 +759,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if water_light_left_out(shaders) {
         return Some("water tiled light on NVIDIA wave32 (dark tile blocks; VICTORY_WATER_LIGHT=1 runs it)");
+    }
+    if strand_hair_left_out(shaders) {
+        return Some("strand-hair draw on NVIDIA (unwritten CS_InterpolateStrands; VICTORY_STRAND_HAIR=1 runs it)");
     }
     None
 }

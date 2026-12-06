@@ -584,14 +584,21 @@ extern "system" fn token_async(
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::info!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    tracing::info!(url, "token and signature: offline");
+    // The achievements the title reached: offline no service takes them, but
+    // the title sends each one as an update whose token it asks for here, so
+    // the request's body is kept on this PC (`victory_gpu::achieve`).
+    #[cfg(windows)]
+    if !body.is_null() && (1..(1usize << 20)).contains(&body_size) {
+        // SAFETY: the title hands a body of `body_size` bytes for the call.
+        let bytes = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
+        victory_gpu::achieve::noted_update(&url, bytes);
+    }
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
@@ -782,5 +789,55 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+    }
+
+    /// Calls the token call's slot with `body` and says how the async ended.
+    fn token_with(url: &std::ffi::CStr, body: &[u8]) -> HRESULT {
+        type Token = extern "system" fn(
+            This,
+            Handle,
+            u32,
+            *const c_char,
+            *const c_char,
+            usize,
+            *const c_void,
+            usize,
+            *const c_void,
+            *mut AsyncBlock,
+        ) -> HRESULT;
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let this: This = &OBJECT;
+        let hr = slot::<Token>(&OBJECT, 0xb8)(
+            this,
+            std::ptr::null(),
+            0,
+            c"POST".as_ptr(),
+            url.as_ptr(),
+            0,
+            std::ptr::null(),
+            body.len(),
+            body.as_ptr().cast(),
+            &mut block,
+        );
+        if hr != S_OK {
+            return hr;
+        }
+        xasync::XAsyncGetStatus(&mut block, true)
+    }
+
+    #[test]
+    fn the_achievements_update_of_a_token_request_is_read() {
+        // A part-done one: the request's body is read (a whole one is the
+        // achievement module's to keep), and the token still fails offline.
+        let update = c"https://achievements.xboxlive.com/users/xuid(1)/achievements/scid/update";
+        let body = br#"{"achievements":[{"id":"8","percentComplete":40}]}"#;
+        assert_eq!(token_with(update, body), FAILED_TO_GET_TOKEN);
+        // No body at all: the call is the same, nothing read.
+        assert_eq!(token_with(update, b""), FAILED_TO_GET_TOKEN);
     }
 }

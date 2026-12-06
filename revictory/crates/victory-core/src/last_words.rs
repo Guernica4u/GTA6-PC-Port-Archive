@@ -58,6 +58,28 @@ pub fn out_of_memory(size: usize) -> bool {
     }
 }
 
+/// Closes `last_words`'s append handle to `path` before log rotation so
+/// Windows NTFS can rename over `<name>.1.log` on Turn #2+. Returns `true`
+/// if a handle was closed and [`reopen_log_after_rotate`] should reopen it.
+pub(crate) fn close_log_for_rotate(path: &Path) -> bool {
+    #[cfg(windows)]
+    return imp::close_log_for_rotate(path);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Reopens `last_words`'s append handle on the newly created log file `path`
+/// after rotation so subsequent crash/OOM notes land in the current log file.
+pub(crate) fn reopen_log_after_rotate(path: &Path) {
+    #[cfg(windows)]
+    imp::reopen_log_after_rotate(path);
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 /// Text into a fixed buffer, cut at its end.
 struct Line {
     bytes: [u8; 1024],
@@ -92,10 +114,14 @@ mod imp {
     use super::Line;
     use std::fmt::Write as _;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{
+        AtomicU32, AtomicUsize,
+        Ordering::{AcqRel, Relaxed, Release},
+    };
     use windows_sys::Win32::Foundation::{
-        EXCEPTION_STACK_OVERFLOW, HANDLE, INVALID_HANDLE_VALUE, STATUS_NO_MEMORY,
+        CloseHandle, EXCEPTION_STACK_OVERFLOW, HANDLE, INVALID_HANDLE_VALUE, STATUS_NO_MEMORY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -123,6 +149,8 @@ mod imp {
 
     /// The log file and the crash log, opened for appending (0: none).
     static FILES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    /// Path of `FILES[0]` so log rotation only releases our handle for that file.
+    static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
     /// The committed reserve given back at the first failure (0: none).
     static RESERVE: AtomicUsize = AtomicUsize::new(0);
     /// Its bytes (`VICTORY_RESERVE_MB`, 64 by default; 0: none).
@@ -153,9 +181,29 @@ mod imp {
         }
     }
 
+    pub(super) fn close_log_for_rotate(path: &Path) -> bool {
+        if LOG_PATH.get().is_none_or(|p| p != path) {
+            return false;
+        }
+        let old = FILES[0].swap(0, AcqRel);
+        if old != 0 {
+            // SAFETY: handle opened by `open_append` and owned exclusively by `FILES[0]`.
+            unsafe { CloseHandle(old as HANDLE) };
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn reopen_log_after_rotate(path: &Path) {
+        FILES[0].store(open_append(path), Release);
+    }
+
     pub(super) fn init(crash_log: Option<&Path>) {
         if let Some(log) = std::env::var_os("VICTORY_LOG_FILE").filter(|v| !v.is_empty()) {
-            FILES[0].store(open_append(Path::new(&log)), Relaxed);
+            let log_path = PathBuf::from(&log);
+            let _ = LOG_PATH.set(log_path.clone());
+            FILES[0].store(open_append(&log_path), Release);
         }
         if let Some(crash) = crash_log {
             FILES[1].store(open_append(crash), Relaxed);

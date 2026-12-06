@@ -303,6 +303,7 @@ fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) ->
         Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
         None => crate::shader_cache::host_shader(container)?,
     };
+    crate::hwrt::note_program(container, &host.ray_queries);
 
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
@@ -422,12 +423,25 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-in for traced light (`crate::ambient`)
+/// stands aside then. Without `VICTORY_HW_RT` this is [`builder_runs`].
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
+/// [`Builder`]). Never with hardware ray tracing, which replaces the
+/// title's builder ([`crate::hwrt::requested`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !*ALLOWED.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            && !crate::hwrt::requested()
+    }) {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());

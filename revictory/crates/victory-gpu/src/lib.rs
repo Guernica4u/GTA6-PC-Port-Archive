@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
+pub mod achieve;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
@@ -63,6 +65,10 @@ mod book;
 pub mod hdr;
 #[cfg(windows)]
 mod host;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -175,8 +181,18 @@ pub fn frame_phase() -> u32 {
 /// (3840x2160 on a 5120x2160 screen: 640 black columns each side); where it
 /// does not, it is scaled to the window as without the switch.
 pub fn borderless() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch::on("VICTORY_BORDERLESS"))
+    borderless_cell().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Updates the runtime borderless fullscreen flag (called by `lifecycle` on F12
+/// toggle so ultrawide pillarboxing tracks runtime transitions).
+pub fn set_borderless(on: bool) {
+    borderless_cell().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn borderless_cell() -> &'static std::sync::atomic::AtomicBool {
+    static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::sync::atomic::AtomicBool::new(switch::on("VICTORY_BORDERLESS")))
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

@@ -41,6 +41,10 @@ pub(super) const SOURCE: &str = r#"
 // Stats slot storing the interior-only temporal mean RGB + slowly decaying
 // window/daylight portal memory (`w`) so camera rotation never darkens rooms.
 #define INT_MEAN_AT 240
+// Stats slot storing the temporally smoothed exterior + sky daylight reference
+// (`float4(slow_ext.rgb, ext_vis_mem)`), so interiors know daylight brightness
+// even when `CS_RayMiss` (and thus `PROBE_AT`) does not run (e.g. reflectionQuality=0).
+#define EXT_MEAN_AT 16
 // Stats slot storing the share of the 64x36 cells that are interior this
 // frame (`mean`), read by the volume passes for `VICTORY_AMBIENT_WINDOW_AIR`.
 #define INDOOR_AT 48
@@ -200,10 +204,13 @@ groupshared uint gs_mbins[BINS];
 groupshared uint gs_ibins[BINS];
 groupshared float gs_mcap;
 groupshared float gs_mmed;
+groupshared float gs_imed;
 groupshared float gs_int_cap;
 groupshared float4 gs_msum[64];
 groupshared float4 gs_mbsum[64];
 groupshared float4 gs_isum[64];
+groupshared float4 gs_ihigh[64];
+groupshared float4 gs_esum[64];
 groupshared uint4 gs_icnt[64];
 groupshared float2 gs_near_int[64];
 
@@ -240,10 +247,12 @@ void mean(uint3 gtid : SV_GroupThreadID) {
         gs_mcap = robust ? max(max(p90, 4.0 * med), 1e-6) : 3.4e38;
         float imed = quantile(ibins, 0.5);
         float ip90 = quantile(ibins, 0.9);
+        gs_imed = imed;
         gs_int_cap = max(max(ip90, 4.0 * imed), 0.08);
     }
     GroupMemoryBarrierWithGroupSync();
     float cap = gs_mcap;
+    float imed = gs_imed;
     float int_cap = gs_int_cap;
     float3 sum = 0;
     float wsum = 0;
@@ -251,6 +260,10 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float bwsum = 0;
     float3 isum = 0;
     float iwsum = 0;
+    float3 ihsum = 0;
+    float ihwsum = 0;
+    float3 esum = 0;
+    float ewsum = 0;
     uint3 cnts = uint3(0u, 0u, 0u);
     float2 near_int = float2(0.0, 0.0);
     for (uint j = tid; j < CELLS; j += 64u) {
@@ -272,10 +285,25 @@ void mean(uint3 gtid : SV_GroupThreadID) {
             isum += c * k;
             iwsum += 1.0;
             cnts.x += 1u;
+            // Track brighter lit interior patches (sunlit floors, skylights,
+            // ceiling lamps) above median so dark-albedo walls do not drag room
+            // bounce into a pitch-black feedback spiral.
+            if (l >= imed) {
+                float hi_cap = max(int_cap * 3.0, 1.2);
+                float hk = l > hi_cap ? hi_cap / l : 1.0;
+                ihsum += c * hk;
+                ihwsum += 1.0;
+            }
         } else if (is_sky) {
             cnts.z += 1u;
+            float sk = l > 18.0 ? 18.0 / l : 1.0;
+            esum += c * sk * 0.65;
+            ewsum += 0.65;
         } else if (z_prev > 0.05) {
             cnts.y += 1u;
+            float ek = l > 18.0 ? 18.0 / l : 1.0;
+            esum += c * ek;
+            ewsum += 1.0;
         }
         // Track a warm/neutral multi-bounce estimate from non-sky surfaces and
         // a near-camera weighted indoor ratio (player, floor, nearby walls).
@@ -290,6 +318,8 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     gs_msum[tid] = float4(sum, wsum);
     gs_mbsum[tid] = float4(bsum, bwsum);
     gs_isum[tid] = float4(isum, iwsum);
+    gs_ihigh[tid] = float4(ihsum, ihwsum);
+    gs_esum[tid] = float4(esum, ewsum);
     gs_icnt[tid] = uint4(cnts, 0u);
     gs_near_int[tid] = near_int;
     GroupMemoryBarrierWithGroupSync();
@@ -298,6 +328,8 @@ void mean(uint3 gtid : SV_GroupThreadID) {
             gs_msum[tid] += gs_msum[tid + stride];
             gs_mbsum[tid] += gs_mbsum[tid + stride];
             gs_isum[tid] += gs_isum[tid + stride];
+            gs_ihigh[tid] += gs_ihigh[tid + stride];
+            gs_esum[tid] += gs_esum[tid + stride];
             gs_icnt[tid] += gs_icnt[tid + stride];
             gs_near_int[tid] += gs_near_int[tid + stride];
         }
@@ -332,7 +364,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float4 prev_im = asfloat(stats.Load4(INT_MEAN_AT));
     float prev_il = dot(prev_im.rgb, LUMA);
     float step_dt = clamp(dt > 0.0 ? dt : 0.016, 0.001, 0.1);
-    float frame_portal = saturate(float(ext_cnt + sky_cnt) / (0.08 * float(CELLS)));
+    float frame_portal = saturate(float(ext_cnt + sky_cnt) / (0.06 * float(CELLS)));
     float3 slow_int = prev_im.rgb;
     float wmem = prev_im.a;
     float int_scale = 1.0;
@@ -345,7 +377,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
         float tau = ai > bi ? 0.45 : 2.0;
         float alpha_i = (init_int || cut_int) ? 1.0 : saturate(1.0 - exp(-step_dt / tau));
         slow_int = lerp(prev_im.rgb, now_int, alpha_i);
-        float wtau = frame_portal > prev_im.a ? 0.35 : 12.0;
+        float wtau = frame_portal > prev_im.a ? 0.35 : 18.0;
         wmem = init_int ? frame_portal : lerp(prev_im.a, frame_portal, saturate(1.0 - exp(-step_dt / wtau)));
         int_scale = clamp(max(dot(slow_int, LUMA), 1e-5) / ai, 0.55, 1.45);
     } else {
@@ -358,8 +390,31 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     stats.Store4(INT_MEAN_AT, asuint(float4(slow_int, wmem)));
     stats.Store(INT_SCALE_AT, asuint(int_scale));
 
+    // Track exterior/sky daylight luminance independently of `CS_RayMiss` so
+    // indoor portal bounce stays accurate even when `reflectionQuality=0`.
+    float4 prev_em = asfloat(stats.Load4(EXT_MEAN_AT));
+    float3 slow_ext = (any(isnan(prev_em.rgb)) || any(isinf(prev_em.rgb))) ? float3(0, 0, 0) : max(prev_em.rgb, 0.0);
+    float em_valid = (isnan(prev_em.a) || isinf(prev_em.a)) ? 0.0 : saturate(prev_em.a);
+    if ((ext_cnt + sky_cnt) >= 24u && gs_esum[0].a > 1.0) {
+        float3 now_ext = gs_esum[0].rgb / gs_esum[0].a;
+        float ae = max(energy(now_ext), 1e-5);
+        float be = max(energy(slow_ext), 1e-5);
+        float etau = ae > be ? 0.45 : 6.0;
+        float alpha_e = em_valid <= 0.0 ? 1.0 : saturate(1.0 - exp(-step_dt / etau));
+        slow_ext = lerp(slow_ext, now_ext, alpha_e);
+        em_valid = 1.0;
+    } else if (em_valid > 0.0) {
+        // Slowly hold exterior daylight memory when facing deep into a room.
+        slow_ext *= exp(-step_dt / 45.0);
+    }
+    stats.Store4(EXT_MEAN_AT, asuint(float4(slow_ext, em_valid)));
+
+    // Use upper-half lit interior cells (sunlit floor patches, skylights, lamps)
+    // blended with `slow_int` so dark charcoal walls/planes still receive warm
+    // bounce from lit surfaces in the same room/hangar.
+    float3 hi_int = gs_ihigh[0].a >= 8.0 ? (gs_ihigh[0].rgb / gs_ihigh[0].a) : slow_int;
     float3 bounce = (int_cnt >= 64u)
-        ? slow_int
+        ? lerp(slow_int, hi_int, 0.45)
         : (gs_mbsum[0].a > 1.0 ? (gs_mbsum[0].rgb / gs_mbsum[0].a) : slow);
     float4 prev_b = asfloat(stats.Load4(BOUNCE_AT));
     float3 smooth_b = prev_b.a > 0.0 ? lerp(prev_b.rgb, bounce, jumped ? 1.0 : share) : bounce;

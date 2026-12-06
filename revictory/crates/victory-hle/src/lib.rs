@@ -30,6 +30,8 @@ mod title_settings;
 mod title_cheats;
 pub mod bench;
 pub mod profiles;
+/// Importing a save made by the PS5 version of the title (`victory import-ps5-save`).
+pub mod ps5save;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]

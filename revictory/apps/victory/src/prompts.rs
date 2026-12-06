@@ -7,16 +7,15 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. The key caps follow the player's bindings
+//! (`victory_core::bindings`) as they were at the start of the run; a rebind
+//! from the F1 menu shows from the next start, and the title's animated
+//! prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use victory_core::pad::{
-    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
-};
+use victory_core::pad::{PadControl, fallback_key};
 use victory_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
@@ -167,42 +166,15 @@ pub(crate) struct Glyph {
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
+/// [`victory_core::bindings::key_label`] names every key, so the key-cap
+/// prompts and the F1 menu show the same cap for the same key; letters come
+/// from the player's layout ([`use_printed_letters`]) when it is known.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
-    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const DIGITS: &str = "0123456789";
-    Some(match virtual_key {
-        0x01 => "LMB",
-        0x02 => "RMB",
-        0x04 => "MMB",
-        0x05 => "M4",
-        0x06 => "M5",
-        VK_BACK => "\u{232B}",
-        VK_TAB => "Tab",
-        VK_RETURN => "\u{21B5}",
-        0x10 | 0xA0 | 0xA1 => "Shift",
-        0x11 | 0xA2 | 0xA3 => "Ctrl",
-        0x12 | 0xA4 | 0xA5 => "Alt",
-        VK_ESCAPE => "Esc",
-        0x20 => "Space",
-        VK_LEFT => "\u{2190}",
-        VK_UP => "\u{2191}",
-        VK_RIGHT => "\u{2192}",
-        VK_DOWN => "\u{2193}",
-        b'0'..=b'9' => {
-            let at = usize::from(virtual_key - b'0');
-            DIGITS.get(at..=at)?
-        }
-        b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
-            LETTERS.get(at..=at)?
-        }
-        _ => return None,
-    })
+    let letter = match virtual_key {
+        b'A'..=b'Z' => PRINTED.get().map_or(virtual_key, |printed| printed[usize::from(virtual_key - b'A')]),
+        _ => virtual_key,
+    };
+    victory_core::bindings::key_label(letter)
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -217,15 +189,15 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
+/// The keys the player's bindings (`%LOCALAPPDATA%\revictory\bindings.txt`)
+/// give each control, when the keyboard and mouse layer is on: the prompts
+/// show those in place of the stand-in pad's.
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// (unbound: the right stick is the mouse) keeps its gamepad picture.
 #[allow(dead_code)]
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()

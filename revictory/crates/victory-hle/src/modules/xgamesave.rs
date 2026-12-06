@@ -63,7 +63,7 @@ pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 /// Per user and title, as documented.
 const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
-const MAX_UPDATE: usize = 16 << 20;
+pub(crate) const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;

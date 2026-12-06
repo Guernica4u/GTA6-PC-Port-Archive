@@ -4,12 +4,14 @@
 //! each of these is this same executable with the arguments
 //! `scripts/play.ps1` gives it.
 
+mod achievements;
 mod agility;
 mod choices;
 mod last_run;
 mod overrides;
 mod pagefile;
 mod profile_dialog;
+mod support;
 mod window;
 
 use std::collections::BTreeMap;
@@ -750,6 +752,18 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
+    // The adapter the run will use, as the top bar reports it: a card this
+    // build cannot drive is named before anything is built or started, where
+    // the game would otherwise die at its first pipeline with nothing said.
+    if let Some(refused) = support::unsupported(selected_gpu(&c.adapter).as_ref()) {
+        BUSY.store(false, Ordering::Release);
+        let message = refused.message();
+        tracing::warn!("{message}");
+        eprintln!("{message}");
+        window::status(window, &message);
+        window::say(window, &message);
+        return;
+    }
     CANCELLED.store(false, Ordering::Release);
     let target = window as usize;
     let prep_steps = jobs.iter().filter(|j| **j != Job::Play).count();
@@ -800,6 +814,13 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
     let here = here();
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
+        // First-play action: cache official achievement names & icons into
+        // `%LOCALAPPDATA%\revictory` once before hiding the launcher (non-fatal
+        // when offline; instant no-op on every subsequent launch).
+        achievements::sync_if_needed(&home, &log_path, window);
+        if CANCELLED.load(Ordering::Acquire) {
+            return Ok(CANCELLED_CODE);
+        }
         window::hide(window);
         // A run asked to start again is a new run: a new stamp (its own play
         // log) and the settings the game's menu saved meanwhile (`overlay.txt`)

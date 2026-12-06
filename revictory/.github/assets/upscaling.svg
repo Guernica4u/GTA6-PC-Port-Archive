@@ -104,7 +104,7 @@
 
     <rect x="305" y="266" width="270" height="46" rx="6" fill="#10131b" stroke="#1e2432"/>
     <text x="317" y="284" fill="#bef264" font-size="11" font-weight="700">NVIDIA Streamline SDK 2.14.1</text>
-    <text x="317" y="301" fill="#8b95a7" font-size="10">DLSS SR/DLAA · 2x/3x/4x FG + Reflex</text>
+    <text x="317" y="301" fill="#8b95a7" font-size="10">DLSS SR/DLAA · 2x/3x/4x/5x/6x FG + Reflex</text>
 
     <rect x="586" y="266" width="270" height="46" rx="6" fill="#10131b" stroke="#1e2432"/>
     <text x="598" y="284" fill="#4ade80" font-size="11" font-weight="700">HUD-Less Interpolation</text>

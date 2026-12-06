@@ -711,51 +711,297 @@ pub(super) fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
     });
 }
 
-/// Finds the first contiguous run of `n` `false` entries in `taken`, searching
-/// `[cursor, len)` and then `[0, (cursor + n - 1).min(len))` without wrapping a
-/// single run past `len`. Skips 8-byte all-`true` words in one comparison so
-/// fragmented 393K-slot NVIDIA heaps scan ~8-12x faster than byte-by-byte.
-pub(super) fn find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
-    fn scan_slice(slice: &[bool], n: usize) -> Option<usize> {
-        let len = slice.len();
-        if n == 0 || len < n {
+/// Dynamic slots taken at a time by a translating thread (one 16-word bitmap
+/// group).
+pub(super) const CHUNK: u32 = 1024;
+const CHUNK_WORDS: usize = (CHUNK as usize) / 64;
+
+/// Compact 1-bit-per-slot dynamic allocation bitmap with per-chunk occupancy
+/// summaries (`1` = taken, `0` = free).
+///
+/// Compared to `Vec<bool>`, this shrinks the locked allocator state by 8x
+/// (48.8 KiB on 393K NVIDIA heaps, 130.1 KiB on uncapped 1M AMD heaps), scans
+/// 64 free or full slots at once, and makes whole-chunk selection O(chunks / 64).
+pub(super) struct SlotBits {
+    len: usize,
+    whole_chunks: usize,
+    bits: Vec<u64>,
+    chunk_used: Vec<u16>,
+    chunk_free: Vec<u64>,
+}
+
+impl SlotBits {
+    pub(super) fn new(len: usize) -> Self {
+        let mut bits = vec![0u64; len.div_ceil(64)];
+        if !len.is_multiple_of(64)
+            && let Some(last) = bits.last_mut()
+        {
+            *last = !0u64 << (len % 64);
+        }
+        let whole_chunks = len / CHUNK as usize;
+        let chunk_used = vec![0u16; whole_chunks];
+        let mut chunk_free = vec![u64::MAX; whole_chunks.div_ceil(64)];
+        if !whole_chunks.is_multiple_of(64)
+            && let Some(last) = chunk_free.last_mut()
+        {
+            *last = (1u64 << (whole_chunks % 64)) - 1;
+        }
+        Self {
+            len,
+            whole_chunks,
+            bits,
+            chunk_used,
+            chunk_free,
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn get(&self, idx: usize) -> Option<bool> {
+        (idx < self.len).then(|| (self.bits[idx / 64] >> (idx % 64)) & 1 != 0)
+    }
+
+    /// Temporarily marks free slots in `[start, end)` that satisfy `pred(index)`
+    /// as taken (updating `chunk_used`/`chunk_free` so concurrent `take_free_chunk`
+    /// cannot claim those chunks), returning coalesced contiguous `(first, len)`
+    /// runs and the total count claimed. Callers must later free every returned
+    /// run with [`Self::clear_range`].
+    pub(super) fn claim_free_runs_in(
+        &mut self,
+        start: usize,
+        end: usize,
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> (Vec<(usize, usize)>, u32) {
+        let end = end.min(self.len);
+        if start >= end {
+            return (Vec::new(), 0);
+        }
+        let first_w = start / 64;
+        let last_w = (end - 1) / 64;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut claimed = 0u32;
+        for w in first_w..=last_w {
+            let lo = if w == first_w { start % 64 } else { 0 };
+            let hi = if w == last_w { (end - 1) % 64 + 1 } else { 64 };
+            let range_mask = (!0u64 << lo) & (!0u64 >> (64 - hi));
+            let mut free_bits = (!self.bits[w]) & range_mask;
+            if free_bits == 0 {
+                continue;
+            }
+            let mut set_mask = 0u64;
+            while free_bits != 0 {
+                let bit = free_bits.trailing_zeros() as usize;
+                free_bits &= free_bits - 1;
+                let abs = w * 64 + bit;
+                if pred(abs) {
+                    set_mask |= 1u64 << bit;
+                    claimed += 1;
+                    if let Some(last) = runs.last_mut()
+                        && last.0 + last.1 == abs
+                    {
+                        last.1 += 1;
+                    } else {
+                        runs.push((abs, 1));
+                    }
+                }
+            }
+            if set_mask != 0 {
+                self.bits[w] |= set_mask;
+                self.inc_chunk_used(w / CHUNK_WORDS, set_mask.count_ones());
+            }
+        }
+        (runs, claimed)
+    }
+
+    #[inline]
+    fn inc_chunk_used(&mut self, c: usize, delta: u32) {
+        if c < self.whole_chunks && delta > 0 {
+            if self.chunk_used[c] == 0 {
+                self.chunk_free[c / 64] &= !(1u64 << (c % 64));
+            }
+            self.chunk_used[c] += delta as u16;
+        }
+    }
+
+    #[inline]
+    fn dec_chunk_used(&mut self, c: usize, delta: u32) {
+        if c < self.whole_chunks && delta > 0 {
+            self.chunk_used[c] -= delta as u16;
+            if self.chunk_used[c] == 0 {
+                self.chunk_free[c / 64] |= 1u64 << (c % 64);
+            }
+        }
+    }
+
+    fn update_range(&mut self, start: usize, end: usize, mark: bool) -> u32 {
+        let end = end.min(self.len);
+        if start >= end {
+            return 0;
+        }
+        let first_w = start / 64;
+        let last_w = (end - 1) / 64;
+        let mut changed = 0u32;
+        for w in first_w..=last_w {
+            let lo = if w == first_w { start % 64 } else { 0 };
+            let hi = if w == last_w { (end - 1) % 64 + 1 } else { 64 };
+            let mask = (!0u64 << lo) & (!0u64 >> (64 - hi));
+            let old = self.bits[w];
+            let delta = if mark {
+                (!old & mask).count_ones()
+            } else {
+                (old & mask).count_ones()
+            };
+            if delta > 0 {
+                if mark {
+                    self.bits[w] = old | mask;
+                    self.inc_chunk_used(w / CHUNK_WORDS, delta);
+                } else {
+                    self.bits[w] = old & !mask;
+                    self.dec_chunk_used(w / CHUNK_WORDS, delta);
+                }
+                changed += delta;
+            }
+        }
+        changed
+    }
+
+    /// Marks `[start, end)` taken and returns how many previously free slots
+    /// were marked.
+    pub(super) fn set_range(&mut self, start: usize, end: usize) -> u32 {
+        self.update_range(start, end, true)
+    }
+
+    /// Marks `[start, end)` free and returns how many previously taken slots
+    /// were freed (idempotent on already-free slots).
+    pub(super) fn clear_range(&mut self, start: usize, end: usize) -> u32 {
+        self.update_range(start, end, false)
+    }
+
+    fn find_free_chunk_in(&self, from: usize, to: usize) -> Option<usize> {
+        if from >= to {
             return None;
         }
-        // SAFETY: `bool` has size 1, alignment 1, and representation `0` or `1`.
-        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), len) };
-        const ALL_TAKEN: u64 = 0x0101_0101_0101_0101;
-        let mut i = 0usize;
-        let mut run = 0usize;
-        while i < len {
-            if run == 0 && i + 8 <= len {
-                let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-                if word == ALL_TAKEN {
-                    i += 8;
-                    continue;
+        let first_w = from / 64;
+        let last_w = (to - 1) / 64;
+        for (i, &w_bits) in self.chunk_free[first_w..=last_w].iter().enumerate() {
+            let mut word = w_bits;
+            if i == 0 {
+                word &= !0u64 << (from % 64);
+            }
+            if word != 0 {
+                let c = (first_w + i) * 64 + word.trailing_zeros() as usize;
+                if c < to {
+                    return Some(c);
                 }
             }
-            if bytes[i] == 0 {
-                run += 1;
-                if run == n {
-                    return Some(i + 1 - n);
-                }
-            } else {
-                run = 0;
-            }
-            i += 1;
         }
         None
     }
-    let end = taken.len();
-    if n == 0 || n > end {
-        return None;
+
+    /// Finds the first completely free chunk starting from `start_chunk`
+    /// (wrapping around `whole_chunks`), marks all its slots taken, and returns
+    /// its chunk index.
+    pub(super) fn take_free_chunk(&mut self, start_chunk: usize) -> Option<usize> {
+        if self.whole_chunks == 0 {
+            return None;
+        }
+        let start = start_chunk % self.whole_chunks;
+        let c = self
+            .find_free_chunk_in(start, self.whole_chunks)
+            .or_else(|| self.find_free_chunk_in(0, start))?;
+        let base = c * CHUNK_WORDS;
+        self.bits[base..base + CHUNK_WORDS].fill(u64::MAX);
+        self.chunk_used[c] = CHUNK as u16;
+        self.chunk_free[c / 64] &= !(1u64 << (c % 64));
+        Some(c)
     }
-    let cursor = cursor.min(end);
-    if let Some(off) = scan_slice(&taken[cursor..end], n) {
-        return Some(cursor + off);
+
+    /// Frees every slot in chunk `c` and returns how many taken slots were freed.
+    pub(super) fn clear_chunk(&mut self, c: usize) -> u32 {
+        if c >= self.whole_chunks {
+            return 0;
+        }
+        let base = c * CHUNK_WORDS;
+        let mut given = 0u32;
+        for word in &mut self.bits[base..base + CHUNK_WORDS] {
+            if *word != 0 {
+                given += word.count_ones();
+                *word = 0;
+            }
+        }
+        if given > 0 {
+            self.chunk_used[c] = 0;
+            self.chunk_free[c / 64] |= 1u64 << (c % 64);
+        }
+        given
     }
-    let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-    scan_slice(&taken[..second_end], n)
+
+    fn scan_range(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        if n == 0 || end.saturating_sub(start) < n {
+            return None;
+        }
+        let first_w = start / 64;
+        let last_w = (end - 1) / 64;
+        let mut run_start = 0usize;
+        let mut run = 0usize;
+        for (i, &taken) in self.bits[first_w..=last_w].iter().enumerate() {
+            let w = first_w + i;
+            let lo = if w == first_w { start % 64 } else { 0 };
+            let hi = if w == last_w { (end - 1) % 64 + 1 } else { 64 };
+            if lo == 0 && hi == 64 {
+                if taken == u64::MAX {
+                    run = 0;
+                    continue;
+                }
+                if taken == 0 {
+                    if run == 0 {
+                        run_start = w * 64;
+                    }
+                    run += 64;
+                    if run >= n {
+                        return Some(run_start);
+                    }
+                    continue;
+                }
+            }
+            let mut pos = lo;
+            while pos < hi {
+                let rem_len = hi - pos;
+                let rem = taken >> pos;
+                if rem & 1 != 0 {
+                    let ones = (!rem).trailing_zeros() as usize;
+                    pos += ones.min(rem_len);
+                    run = 0;
+                } else {
+                    let zeros = rem.trailing_zeros() as usize;
+                    let z = zeros.min(rem_len);
+                    if run == 0 {
+                        run_start = w * 64 + pos;
+                    }
+                    run += z;
+                    if run >= n {
+                        return Some(run_start);
+                    }
+                    pos += z;
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds the first contiguous run of `n` free slots, searching
+    /// `[cursor, len)` and then `[0, (cursor + n - 1).min(len))` without
+    /// wrapping a single run past `len`.
+    pub(super) fn find_free_run(&self, cursor: usize, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        let cursor = cursor.min(self.len);
+        if let Some(found) = self.scan_range(cursor, self.len, n) {
+            return Some(found);
+        }
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(self.len);
+        self.scan_range(0, second_end, n)
+    }
 }
 
 #[cfg(test)]
@@ -773,19 +1019,204 @@ pub(super) fn portable_view_heaps_reserve_enough_dynamic_slots_for_nvidia() {
 #[cfg(test)]
 #[test]
 pub(super) fn find_free_run_matches_linear_scan_with_word_skip_and_wraparound() {
-    let mut taken = vec![true; 64];
+    let mut taken = SlotBits::new(64);
+    taken.set_range(0, 64);
     // Free run crossing cursor=5 without wrapping end.
-    taken[3..8].fill(false);
-    assert_eq!(find_free_run(&taken, 5, 5), Some(3));
-    assert_eq!(find_free_run(&taken, 5, 6), None);
-    // Free run near end after multiple all-true 8-byte words.
-    taken[57..62].fill(false);
-    assert_eq!(find_free_run(&taken, 10, 5), Some(57));
+    taken.clear_range(3, 8);
+    assert_eq!(taken.find_free_run(5, 5), Some(3));
+    assert_eq!(taken.find_free_run(5, 6), None);
+    // Free run near end after multiple all-taken slots.
+    taken.clear_range(57, 62);
+    assert_eq!(taken.find_free_run(10, 5), Some(57));
     // Must not wrap a single run across index 63 -> 0.
-    taken.fill(true);
-    taken[61..64].fill(false);
-    taken[0..3].fill(false);
-    assert_eq!(find_free_run(&taken, 32, 4), None);
-    assert_eq!(find_free_run(&taken, 32, 3), Some(61));
-    assert_eq!(find_free_run(&taken, 62, 3), Some(0));
+    taken.set_range(0, 64);
+    taken.clear_range(61, 64);
+    taken.clear_range(0, 3);
+    assert_eq!(taken.find_free_run(32, 4), None);
+    assert_eq!(taken.find_free_run(32, 3), Some(61));
+    assert_eq!(taken.find_free_run(62, 3), Some(0));
+}
+
+#[cfg(test)]
+fn oracle_find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
+    fn scan(slice: &[bool], n: usize) -> Option<usize> {
+        if n == 0 || slice.len() < n {
+            return None;
+        }
+        let mut run = 0usize;
+        for (i, &t) in slice.iter().enumerate() {
+            if !t {
+                run += 1;
+                if run == n {
+                    return Some(i + 1 - n);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
+    let end = taken.len();
+    if n == 0 || n > end {
+        return None;
+    }
+    let cursor = cursor.min(end);
+    if let Some(off) = scan(&taken[cursor..end], n) {
+        return Some(cursor + off);
+    }
+    let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+    scan(&taken[..second_end], n)
+}
+
+#[cfg(test)]
+fn assert_slot_bits_match_oracle(bits: &SlotBits, oracle: &[bool]) {
+    assert_eq!(bits.len, oracle.len());
+    for (idx, &want) in oracle.iter().enumerate() {
+        let got = (bits.bits[idx / 64] >> (idx % 64)) & 1 != 0;
+        assert_eq!(got, want, "slot {idx} mismatch (len={})", oracle.len());
+    }
+    for (c, &used) in bits.chunk_used.iter().enumerate() {
+        let chunk = &oracle[c * CHUNK as usize..(c + 1) * CHUNK as usize];
+        let want_used = chunk.iter().filter(|&&t| t).count() as u16;
+        assert_eq!(used, want_used, "chunk {c} used mismatch");
+        let is_free = (bits.chunk_free[c / 64] >> (c % 64)) & 1 != 0;
+        assert_eq!(is_free, want_used == 0, "chunk {c} free bit mismatch");
+    }
+}
+
+#[cfg(test)]
+#[test]
+pub(super) fn slot_bits_matches_vec_bool_oracle_across_random_operations() {
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for &len in &[1usize, 63, 64, 65, 1023, 1024, 1025, 2500, 4096] {
+        let mut bits = SlotBits::new(len);
+        let mut oracle = vec![false; len];
+        assert_slot_bits_match_oracle(&bits, &oracle);
+
+        for step in 0..800 {
+            let op = next_u64() % 5;
+            match op {
+                0 | 1 => {
+                    let cursor = (next_u64() as usize) % (len + 4);
+                    let max_n = (len / 4).clamp(1, 300);
+                    let n = if next_u64() % 8 == 0 {
+                        0
+                    } else if next_u64() % 10 == 0 {
+                        len + 1
+                    } else {
+                        1 + (next_u64() as usize) % max_n
+                    };
+                    let got = bits.find_free_run(cursor, n);
+                    let want = oracle_find_free_run(&oracle, cursor, n);
+                    assert_eq!(got, want, "find_free_run len={len} step={step} cursor={cursor} n={n}");
+                    if let Some(first) = got {
+                        let got_added = bits.set_range(first, first + n);
+                        let mut want_added = 0u32;
+                        for slot in &mut oracle[first..first + n] {
+                            if !*slot {
+                                *slot = true;
+                                want_added += 1;
+                            }
+                        }
+                        assert_eq!(got_added, want_added);
+                    }
+                }
+                2 => {
+                    // Arbitrary overlapping / double-free / out-of-bounds range clear.
+                    let start = (next_u64() as usize) % (len + 2);
+                    let count = (next_u64() as usize) % 256;
+                    let end = start.saturating_add(count);
+                    let got_cleared = bits.clear_range(start, end);
+                    let mut want_cleared = 0u32;
+                    let clamped_end = end.min(len);
+                    if start < clamped_end {
+                        for slot in &mut oracle[start..clamped_end] {
+                            if *slot {
+                                *slot = false;
+                                want_cleared += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(got_cleared, want_cleared, "clear_range len={len} step={step}");
+                }
+                3 => {
+                    let start_chunk = (next_u64() as usize) % (len / CHUNK as usize).max(1).saturating_add(2);
+                    let got_chunk = bits.take_free_chunk(start_chunk);
+                    let whole = len / CHUNK as usize;
+                    let want_chunk = if whole == 0 {
+                        None
+                    } else {
+                        let s = start_chunk % whole;
+                        (0..whole)
+                            .map(|d| (s + d) % whole)
+                            .find(|&c| !oracle[c * CHUNK as usize..(c + 1) * CHUNK as usize].iter().any(|&t| t))
+                    };
+                    assert_eq!(got_chunk, want_chunk, "take_free_chunk len={len} step={step}");
+                    if let Some(c) = want_chunk {
+                        oracle[c * CHUNK as usize..(c + 1) * CHUNK as usize].fill(true);
+                    }
+                }
+                _ => {
+                    let whole = len / CHUNK as usize;
+                    let c = (next_u64() as usize) % whole.saturating_add(2).max(1);
+                    let got_given = bits.clear_chunk(c);
+                    let want_given = if c < whole {
+                        let slice = &mut oracle[c * CHUNK as usize..(c + 1) * CHUNK as usize];
+                        let cnt = slice.iter().filter(|&&t| t).count() as u32;
+                        slice.fill(false);
+                        cnt
+                    } else {
+                        0
+                    };
+                    assert_eq!(got_given, want_given, "clear_chunk len={len} step={step}");
+                }
+            }
+            assert_slot_bits_match_oracle(&bits, &oracle);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+pub(super) fn slot_bits_edge_cases_across_word_and_chunk_boundaries() {
+    // Non-64-aligned length with multi-word & cross-chunk free runs.
+    let len = 2100usize;
+    let mut bits = SlotBits::new(len);
+    assert_eq!(bits.find_free_run(0, 2100), Some(0));
+    assert_eq!(bits.find_free_run(0, 2101), None);
+    // Tail sentinel bits past `len` must prevent overrun.
+    assert_eq!(bits.set_range(0, 2000), 2000);
+    assert_eq!(bits.find_free_run(2000, 100), Some(2000));
+    assert_eq!(bits.find_free_run(2000, 101), None);
+
+    // Run crossing 64-bit word boundary (bits 60..132 = 72 slots) and chunk boundary (1020..1036).
+    bits.set_range(0, len);
+    assert_eq!(bits.clear_range(60, 132), 72);
+    assert_eq!(bits.find_free_run(0, 72), Some(60));
+    assert_eq!(bits.find_free_run(61, 72), Some(60));
+    assert_eq!(bits.find_free_run(61, 73), None);
+    // Idempotent double-clear of a partially already-free cross-chunk range.
+    assert_eq!(bits.clear_range(1020, 1036), 16);
+    assert_eq!(bits.clear_range(1016, 1040), 8);
+    assert_eq!(bits.find_free_run(900, 24), Some(1016));
+
+    // Chunk free summary across >64 chunks (multi-word `chunk_free` bitmap).
+    let big_chunks = 70usize;
+    let mut big = SlotBits::new(big_chunks * CHUNK as usize);
+    for c in 0..68 {
+        assert_eq!(big.take_free_chunk(c), Some(c));
+    }
+    // Wrap around from chunk 69 -> chunk 68 -> none -> release chunk 3 -> take wraps to 3.
+    assert_eq!(big.take_free_chunk(69), Some(69));
+    assert_eq!(big.take_free_chunk(69), Some(68));
+    assert_eq!(big.take_free_chunk(0), None);
+    assert_eq!(big.clear_chunk(3), CHUNK);
+    assert_eq!(big.take_free_chunk(50), Some(3));
 }

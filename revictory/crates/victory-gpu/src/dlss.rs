@@ -34,8 +34,11 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
@@ -615,6 +618,25 @@ unsafe impl Sync for Api {}
 static STREAMLINE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static API: OnceLock<Option<Api>> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Set once Streamline's teardown begins: no Streamline call is made after it
+/// (DLSS evaluation and swap-chain creation check [`shutting_down`]).
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Read-locked around Streamline FFI entry points (`evaluate_dlss`,
+/// `dlss_estimated_vram_bytes`, `DlssSwap::before_present`, `after_present`);
+/// `teardown()` takes `try_write()` before `slShutdown()` so teardown never
+/// unloads Streamline underneath an in-flight call.
+static SL_CALL_GATE: RwLock<()> = RwLock::new(());
+
+/// The `slShutdown` of the library `slInit` initialised. Kept apart from
+/// [`API`], which is only stored once a feature was found supported: a run
+/// that initialised Streamline and then found nothing to turn on (or failed
+/// to bind the device to it) still has to shut the library down
+/// ([`shutdown`], [`shutdown_for_exit`]).
+struct Teardown {
+    _module: usize,
+    shutdown: ffi::SlShutdown,
+}
+static TEARDOWN: OnceLock<Teardown> = OnceLock::new();
 static FRAME_COUNTER: AtomicU32 = AtomicU32::new(1);
 static LAST_FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static FG_STATUS_TEXT: Mutex<Option<String>> = Mutex::new(None);
@@ -693,15 +715,41 @@ pub fn fg_requested() -> bool {
     std::env::var_os("VICTORY_DLSS_FRAMEGEN").is_some_and(|v| v == "1")
 }
 
-/// Requested DLSS Frame Generation multiplier (`VICTORY_DLSS_FG_MULT`: 2, 3, or 4; default 2).
-pub fn fg_multiplier() -> u32 {
+/// Multiplier the run starts with: `VICTORY_DLSS_FG_MULT` takes 2, 3, 4, 5 or
+/// 6 (optionally with a trailing `x`); default 2.
+pub fn fg_multiplier_at_start() -> u32 {
     parse_fg_multiplier(std::env::var("VICTORY_DLSS_FG_MULT").ok().as_deref())
+}
+
+/// Requested DLSS Frame Generation multiplier now (2..=6), from the F1 menu's
+/// live value (`live::DLSS_FG_MULT`, itself starting at
+/// [`fg_multiplier_at_start`]). [`clamp_fg_multiplier`] applies the
+/// driver-reported maximum where generation is set up.
+pub fn fg_multiplier() -> u32 {
+    crate::live::DLSS_FG_MULT.get().round().clamp(2.0, 6.0) as u32
+}
+
+/// The multiplier the card actually allows: 2x through `max_gen + 1`x, where
+/// `max_gen` is Streamline's `num_frames_to_generate_max` (1 = 2x on RTX 40,
+/// up to 5 = 6x Multi Frame Gen on RTX 50). Cards without multi-frame support
+/// report 1, so a request of 3x..6x there clamps to 2x.
+pub fn clamp_fg_multiplier(requested: u32, max_gen: u32) -> u32 {
+    requested.clamp(2, max_gen.saturating_add(1).max(2))
+}
+
+/// Effective `(clamped_multiplier, max_multiplier)` based on the current live
+/// request and the GPU's Streamline-reported `dlssg_max_gen`.
+pub fn effective_fg_multiplier() -> (u32, u32) {
+    let max_gen = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).dlssg_max_gen;
+    (clamp_fg_multiplier(fg_multiplier(), max_gen), max_gen.saturating_add(1).max(2))
 }
 
 pub fn parse_fg_multiplier(val: Option<&str>) -> u32 {
     match val.map(str::trim) {
         Some("3") | Some("3x") | Some("3X") => 3,
         Some("4") | Some("4x") | Some("4X") => 4,
+        Some("5") | Some("5x") | Some("5X") => 5,
+        Some("6") | Some("6x") | Some("6X") => 6,
         _ => 2,
     }
 }
@@ -763,12 +811,20 @@ pub fn find_streamline_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 
 /// Whether NVIDIA Streamline DLSS Super Resolution initialized and is supported.
 pub fn dlss_ready() -> bool {
-    API.get().and_then(Option::as_ref).is_some_and(|a| a.dlss_supported && a.dlss_set_options.is_some())
+    !shutting_down()
+        && API
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|a| a.dlss_supported && a.dlss_set_options.is_some())
 }
 
 /// Whether NVIDIA Streamline DLSS Frame Generation initialized and is supported.
 pub fn fg_ready() -> bool {
-    API.get().and_then(Option::as_ref).is_some_and(|a| a.dlssg_supported && a.dlssg_set_options.is_some())
+    !shutting_down()
+        && API
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|a| a.dlssg_supported && a.dlssg_set_options.is_some())
 }
 
 /// Human-readable DLSS version string (e.g. `"3.7.20"` or `"Streamline"`).
@@ -788,7 +844,7 @@ pub fn fg_status_line() -> Option<(String, bool)> {
     let text = FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if fg_ready() {
         let state = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        let mult = fg_multiplier().min(state.dlssg_max_gen.saturating_add(1).max(2));
+        let mult = clamp_fg_multiplier(fg_multiplier(), state.dlssg_max_gen);
         let msg = if let Some(t) = text {
             t
         } else if state.dlssg_active {
@@ -1058,7 +1114,13 @@ fn init_api(device: &ID3D12Device) -> Option<Api> {
         set_fg_status(format!("Streamline slInit failed (code {res})"));
         return None;
     }
-    INITIALIZED.store(true, Relaxed);
+    // `slInit` succeeded: store `TEARDOWN` before publishing `INITIALIZED`
+    // with Release ordering so `teardown()`'s Acquire load always sees it.
+    let _ = TEARDOWN.set(Teardown {
+        _module: module as usize,
+        shutdown,
+    });
+    INITIALIZED.store(true, Release);
 
     // Query feature support against this exact adapter's LUID.
     let mut luid = unsafe { device.GetAdapterLuid() };
@@ -1278,6 +1340,12 @@ fn tag_resources(
 /// Evaluates NVIDIA DLSS Super Resolution on the title's command list and caches
 /// the frame token + buffer metadata for DLSS Frame Generation at `Present`.
 pub fn evaluate_dlss(list: &crate::external::Recording<'_>, inputs: &DlssDispatch) -> bool {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+        return false;
+    };
+    if shutting_down() {
+        return false;
+    }
     let Some(api) = API.get().and_then(Option::as_ref) else {
         return false;
     };
@@ -1473,6 +1541,12 @@ pub fn evaluate_dlss(list: &crate::external::Recording<'_>, inputs: &DlssDispatc
 
 /// Queries estimated DLSS VRAM usage in bytes (0 if unavailable).
 pub fn dlss_estimated_vram_bytes() -> u64 {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+        return 0;
+    };
+    if shutting_down() {
+        return 0;
+    }
     let Some(api) = API.get().and_then(Option::as_ref) else {
         return 0;
     };
@@ -1513,6 +1587,9 @@ pub(crate) struct DlssSwap {
 /// every frame (avoiding the `"presentCommon() was not observed"` error and
 /// freeing retired internal resources on presents and resizes).
 pub(crate) fn upgrade_swap_chain(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
+    if shutting_down() {
+        return swap_chain;
+    }
     let Some(api) = API.get().and_then(Option::as_ref) else {
         return swap_chain;
     };
@@ -1561,6 +1638,9 @@ impl DlssSwap {
         queue: &ID3D12CommandQueue,
     ) -> Option<(Self, IDXGISwapChain3)> {
         if !fg_requested() {
+            return None;
+        }
+        if shutting_down() {
             return None;
         }
         let api = API.get().and_then(Option::as_ref)?;
@@ -1659,7 +1739,7 @@ impl DlssSwap {
         }
         RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).dlssg_max_gen = max_gen;
 
-        let mult = fg_multiplier().min(max_gen + 1);
+        let mult = clamp_fg_multiplier(fg_multiplier(), max_gen);
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -1668,7 +1748,9 @@ impl DlssSwap {
             max_multiplier = max_gen + 1,
             "NVIDIA DLSS Frame Generation swap chain active (toggles live in F1 menu)"
         );
-        set_fg_status(format!("NVIDIA DLSS Frame Generation ({mult}x + Reflex)"));
+        // Clear any prior static error/status string so `fg_status_line()`
+        // formats dynamically from the live clamped multiplier and active state.
+        *FG_STATUS_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         Some((
             Self {
@@ -1730,9 +1812,24 @@ impl DlssSwap {
             dynamic_target_frame_rate: 0.0,
         };
         let _ = unsafe { set_opts(&viewport, &opts) };
-        let mut st = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        st.dlssg_active = false;
-        st.dlssg_applied_gen = 0;
+        // During process-exit teardown, take the runtime state without waiting
+        // so an exited thread holding it cannot stall shutdown; during normal
+        // live resizes, block normally so `dlssg_active` is never left stale.
+        if shutting_down() {
+            match RUNTIME.try_lock() {
+                Ok(mut st) => {
+                    st.dlssg_active = false;
+                    st.dlssg_applied_gen = 0;
+                }
+                Err(_) => tracing::warn!(
+                    "the DLSS-G runtime state is held by another thread; not updating it while turning frame generation off"
+                ),
+            }
+        } else {
+            let mut st = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            st.dlssg_active = false;
+            st.dlssg_applied_gen = 0;
+        }
     }
 
     /// Configures DLSS-G and tags optional HUD-less + overlay UI buffers before `Present`.
@@ -1744,6 +1841,12 @@ impl DlssSwap {
         hudless: Option<&ID3D12Resource>,
         ui_tex: Option<&ID3D12Resource>,
     ) -> bool {
+        let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+            return false;
+        };
+        if shutting_down() {
+            return false;
+        }
         let Some(api) = API.get().and_then(Option::as_ref) else {
             return false;
         };
@@ -1806,7 +1909,7 @@ impl DlssSwap {
         let generate = switched_on && dispatched && !token.is_null();
         let viewport = ffi::ViewportHandle::new(0);
         let want_gen = if generate {
-            fg_multiplier().saturating_sub(1).clamp(1, max_gen)
+            clamp_fg_multiplier(fg_multiplier(), max_gen).saturating_sub(1).clamp(1, max_gen)
         } else {
             0
         };
@@ -2106,6 +2209,10 @@ impl DlssSwap {
     }
 
     pub(crate) fn after_present(&mut self, generated: bool) {
+        let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return };
+        if shutting_down() {
+            return;
+        }
         let Some(api) = API.get().and_then(Option::as_ref) else { return };
         if self.active_token != 0
             && let Some(marker) = api.pcl_set_marker
@@ -2177,19 +2284,120 @@ impl DlssSwap {
     }
 }
 
+/// Parses `VICTORY_DLSS_TEARDOWN` (on unless `0`): whether Streamline is shut
+/// down before a clean process exit ([`shutdown_for_exit`]).
+fn parse_teardown_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether Streamline's teardown should run: it was initialised, it is enabled,
+/// and no caller is shutting it down already.
+fn should_run_shutdown(initialized: bool, enabled: bool, shutting_down: bool) -> bool {
+    initialized && enabled && !shutting_down
+}
+
+/// Whether Streamline is being or has been shut down: nothing of it is called
+/// after that.
+pub(crate) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Acquire)
+}
+
 /// Shuts down NVIDIA Streamline cleanly if initialized.
+///
+/// Idempotent and safe to call from more than one thread: the first caller runs
+/// the teardown, later ones do nothing. `VICTORY_DLSS_TEARDOWN` has no effect
+/// here: it only switches off the process-exit hook ([`shutdown_for_exit`]).
 pub fn shutdown() {
+    let _ = teardown(false);
+}
+
+/// Shuts NVIDIA Streamline down before this process ends, from the loader's
+/// last hook (`victory` registers it in `run`). The hook runs before the loader
+/// ends the process's other threads, so Streamline's, its NGX plugins' and the
+/// driver's own workers are still alive and none of their locks was left taken
+/// by `TerminateThread`: DLSS Frame Generation is turned off, the swap chain and
+/// what presents with it let go, the GPU work submitted waited for when the
+/// device is healthy, and `slShutdown` called while `sl.dlss_g.dll`'s NGX
+/// feature handle can still be released and before `DLL_PROCESS_DETACH` tears
+/// the plugins down. Without it a run that used DLSS-G may null-deref at its
+/// very end
+/// (`DLSSGInstanceManager::ReleaseInstance`, as MiniVI saw); the title has
+/// already quit by then, so the crash is the process's last act only.
+///
+/// `VICTORY_DLSS_TEARDOWN=0` switches this off (an escape hatch, e.g. for a
+/// driver whose `slShutdown` hangs). Skipped when the D3D12 device was removed:
+/// `slShutdown` against a removed device may hang, and the process is ending
+/// anyway.
+pub fn shutdown_for_exit() {
+    let enabled = parse_teardown_enabled(std::env::var("VICTORY_DLSS_TEARDOWN").ok().as_deref());
+    if !should_run_shutdown(INITIALIZED.load(Acquire), enabled, shutting_down()) {
+        return;
+    }
+    if let Some(host) = crate::host::made_host() {
+        // SAFETY: a plain query of the host device.
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            tracing::warn!("process exit: the D3D12 device was removed; not shutting NVIDIA Streamline down");
+            return;
+        }
+    }
+    tracing::info!("process exit: shutting NVIDIA Streamline down");
+    let _ = teardown(true);
+}
+
+/// Runs Streamline's teardown once: nulls the interface proxies, lets the
+/// presenter go when asked ([`shutdown_for_exit`]), and calls `slShutdown`.
+fn teardown(release_presenter: bool) -> Option<i32> {
+    if !INITIALIZED.load(Acquire) || SHUTTING_DOWN.swap(true, AcqRel) {
+        return None;
+    }
+    if release_presenter {
+        // Let the proxied swap chain and frame generation go while Streamline
+        // is still alive: its guide asks for the app's swap chains to be
+        // released before `slShutdown`, and `slShutdown` itself may release the
+        // devices under them. If another thread holds the presenter (e.g. mid-
+        // Present), abort teardown rather than calling `slShutdown` underneath it.
+        if !crate::host::release_presenter_for_shutdown(true) {
+            tracing::warn!(
+                "process exit: the presenter is held by another thread; skipping Streamline shutdown"
+            );
+            return None;
+        }
+    }
+    let Ok(_sl_write_guard) = SL_CALL_GATE.try_write() else {
+        tracing::warn!(
+            "process exit: a Streamline FFI call is still in flight on another thread; skipping Streamline shutdown"
+        );
+        return None;
+    };
     {
-        let mut proxies = PROXIES.lock().unwrap_or_else(|e| e.into_inner());
+        // Take the proxy table without waiting: this runs at process exit, where
+        // a thread that ended inside one of these calls could hold the lock
+        // forever (and this thread may be one it waits for). If it is held, skip
+        // the shutdown: calling Streamline while another thread is in its
+        // proxies is no safer than not shutting it down.
+        let Ok(mut proxies) = PROXIES.try_lock() else {
+            tracing::warn!(
+                "process exit: the Streamline proxy table is held by another thread; not shutting Streamline down"
+            );
+            return None;
+        };
         proxies.factory = None;
         proxies.queue = None;
         proxies.device = None;
     }
-    if INITIALIZED.swap(false, Relaxed)
-        && let Some(api) = API.get().and_then(Option::as_ref)
-    {
-        let _ = unsafe { (api.shutdown)() };
+    if !INITIALIZED.swap(false, AcqRel) {
+        return None;
     }
+    let shutdown = API
+        .get()
+        .and_then(Option::as_ref)
+        .map(|api| api.shutdown)
+        .or_else(|| TEARDOWN.get().map(|t| t.shutdown))?;
+    // SAFETY: `slInit` succeeded once (see `INITIALIZED`), the swap chain is
+    // gone, and nothing of Streamline is called afterwards (`SHUTTING_DOWN`).
+    let code = unsafe { shutdown() };
+    tracing::info!(code, "NVIDIA Streamline shut down");
+    Some(code)
 }
 
 #[cfg(test)]
@@ -2207,9 +2415,33 @@ mod tests {
         assert_eq!(parse_fg_multiplier(Some("2")), 2);
         assert_eq!(parse_fg_multiplier(Some("3x")), 3);
         assert_eq!(parse_fg_multiplier(Some("4")), 4);
+        assert_eq!(parse_fg_multiplier(Some("5")), 5);
+        assert_eq!(parse_fg_multiplier(Some("5X")), 5);
+        assert_eq!(parse_fg_multiplier(Some("6x")), 6);
+        // Out of range or not a number: the 2x default.
+        for bad in ["0", "1", "7", "8", "-2", "two", "", "  "] {
+            assert_eq!(parse_fg_multiplier(Some(bad)), 2, "{bad:?}");
+        }
         assert_eq!(parse_dlss_preset(None), ffi::DLSS_PRESET_DEFAULT);
         assert_eq!(parse_dlss_preset(Some("K")), ffi::DLSS_PRESET_K);
         assert_eq!(parse_dlss_preset(Some("m")), ffi::DLSS_PRESET_M);
+    }
+
+    #[test]
+    fn clamps_the_multiplier_to_what_the_card_reports() {
+        // Streamline's `num_frames_to_generate_max`: 1 on RTX 40 (2x only),
+        // 2/3/4 on RTX 50 (3x/4x/5x), 5 for 6x Multi Frame Gen.
+        assert_eq!(clamp_fg_multiplier(2, 1), 2);
+        assert_eq!(clamp_fg_multiplier(3, 1), 2);
+        assert_eq!(clamp_fg_multiplier(6, 1), 2);
+        assert_eq!(clamp_fg_multiplier(6, 2), 3);
+        assert_eq!(clamp_fg_multiplier(6, 3), 4);
+        assert_eq!(clamp_fg_multiplier(6, 4), 5);
+        assert_eq!(clamp_fg_multiplier(6, 5), 6);
+        assert_eq!(clamp_fg_multiplier(3, 5), 3);
+        // Nothing known yet (the probe did not answer): the 2x floor.
+        assert_eq!(clamp_fg_multiplier(6, 0), 2);
+        assert_eq!(clamp_fg_multiplier(0, 5), 2);
     }
 
     #[test]
@@ -2232,6 +2464,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn teardown_parser_defaults_on_and_disables_only_when_zero() {
+        assert!(parse_teardown_enabled(None));
+        assert!(parse_teardown_enabled(Some("1")));
+        assert!(parse_teardown_enabled(Some("true")));
+        assert!(parse_teardown_enabled(Some("")));
+        assert!(!parse_teardown_enabled(Some("0")));
+        assert!(!parse_teardown_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn shutdown_runs_only_when_initialised_enabled_and_not_already_shutting_down() {
+        assert!(should_run_shutdown(true, true, false));
+        assert!(!should_run_shutdown(false, true, false));
+        assert!(!should_run_shutdown(true, false, false));
+        assert!(!should_run_shutdown(true, true, true));
+        assert!(!should_run_shutdown(false, false, true));
+    }
+
+    #[test]
+    fn shutdown_is_a_no_op_without_streamline_and_idempotent_afterwards() {
+        // No hardware test ran in this process: Streamline was never initialised,
+        // so shutdown does nothing (and does not mark it as shutting down).
+        assert!(!INITIALIZED.load(Acquire));
+        assert!(!shutting_down());
+        assert!(!dlss_ready());
+        assert!(!fg_ready());
+        shutdown();
+        shutdown();
+        assert!(!shutting_down());
+        shutdown_for_exit();
+        assert!(!shutting_down());
     }
 
     #[test]

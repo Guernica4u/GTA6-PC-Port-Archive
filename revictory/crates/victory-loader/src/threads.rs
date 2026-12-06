@@ -79,17 +79,34 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
 static BEFORE_THREAD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
+static BEFORE_DLL_TEARDOWN: OnceLock<fn()> = OnceLock::new();
 
 /// Runs the title runner's final save while worker threads can still release locks.
 pub fn set_before_thread_shutdown(save: fn()) {
     let _ = BEFORE_THREAD_SHUTDOWN.set(save);
 }
 
+/// Runs `hook` after the title's exit functions have run and while every other
+/// thread is still running — the title's, and the ones Streamline, its NGX
+/// plugins and the driver started — just before this handler ends those threads
+/// and detaches the images. It does not run title code. For NVIDIA Streamline's
+/// `slShutdown`, which has to run while those worker threads are alive: ending
+/// them first leaves their internal locks taken, and the teardown then waits for
+/// them until the exit watchdog ends the process. The process's own DLLs
+/// (Streamline, its NGX plugins, the driver) are detached after this handler
+/// returns, so the hook still runs before that.
+pub fn set_before_dll_teardown(hook: fn()) {
+    let _ = BEFORE_DLL_TEARDOWN.set(hook);
+}
+
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
 /// order: the title's exit functions have run; every other thread ends
 /// (title threads and ours); every attached image gets
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
-/// exe's TLS callbacks; then the CRT ends the process.
+/// exe's TLS callbacks; then the CRT ends the process. The one step before
+/// that order: [`BEFORE_DLL_TEARDOWN`] runs before the other threads end, not
+/// after (see its documentation), because the libraries it tears down have
+/// worker threads among them.
 extern "C" fn detach_all() {
     let attached: Vec<_> = images()
         .iter_mut()
@@ -139,6 +156,17 @@ extern "C" fn detach_all() {
     if let Some(save) = BEFORE_THREAD_SHUTDOWN.get() {
         save();
     }
+    // Our own last hook, still with every other thread running: it talks to
+    // Streamline (and through it to the driver), whose worker threads are among
+    // the ones `end_other_threads` below ends. `TerminateThread` leaves a lock a
+    // thread held when it ended taken forever, so running this after it would
+    // have the teardown wait for such a lock until the watchdog ends the
+    // process. It runs no title code, so it neither needs the title's images
+    // detached (they are, below, once no other thread uses them) nor the other
+    // threads ended.
+    if let Some(hook) = BEFORE_DLL_TEARDOWN.get() {
+        hook();
+    }
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
@@ -151,6 +179,9 @@ extern "C" fn detach_all() {
             )
         };
     }
+    // The title's images are gone; the DLLs this process loaded (Streamline and
+    // its NGX plugins among them) are detached when the CRT ends the process,
+    // after this returns. Nothing of the title runs from here on.
 }
 
 /// Ends this process when the title images do not detach in time. It does
