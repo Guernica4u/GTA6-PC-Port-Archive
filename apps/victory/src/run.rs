@@ -612,6 +612,12 @@ pub fn run(
         // SAFETY: same as above; per-frame camera frame hook for live FOV & Free-Cam.
         unsafe { victory_loader::camera_hook::apply_asked(image.base(), size, cam_hook as usize) };
         victory_hle::sync_camera_hook_state();
+        // Native 1:1 mouse camera (VICTORY_MOUSE_CAMERA=direct|native|1, with
+        // VICTORY_KBM_GTA=1; off by default): the title's look function adds
+        // raw mouse motion to its camera deltas. Build hash and hook bytes are
+        // checked; a different build is left on the right stick.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
     }
     // The output size, ultrawide aspect-ratio patch, and (when PC FSR/DLSS is
     // not already patching the upscaler) render scale / upscaler picker

@@ -23,6 +23,8 @@ use crate::{HleExport, HleModule};
 use victory_core::pad::{fallback_key, PadControl};
 
 mod hid;
+#[cfg(windows)]
+pub mod mousehook;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1767,7 +1769,9 @@ mod host {
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
 
-            let (right_x, right_y) = if self.mouse_locked {
+            // Raw mouse counts this poll, before the stick's smoothing.
+            let mut raw = (0, 0);
+            let (mut right_x, mut right_y) = if self.mouse_locked {
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
                 let (dx, dy) = if self.just_locked {
@@ -1798,6 +1802,7 @@ mod host {
                     }
                 };
                 if self.mouse_locked {
+                    raw = (dx, dy);
                     self.mouse_look
                         .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
                 } else {
@@ -1807,6 +1812,22 @@ mod host {
                 self.mouse_look.reset();
                 (0.0, 0.0)
             };
+
+            // `VICTORY_MOUSE_CAMERA` (requires `VICTORY_KBM_GTA=1`): while the
+            // title asks for its look camera and no wheel or menu may be up,
+            // the raw counts go to the camera hook and the right stick reads
+            // rest. Otherwise the counts stay on the stick as before, and
+            // anything banked is dropped so the view cannot jump later.
+            if self.mouse_locked && super::mousehook::active() {
+                super::mousehook::refresh_radial_wheel_cache();
+                if super::mousehook::camera_live() {
+                    super::mousehook::add_motion(raw.0, raw.1);
+                    right_x = 0.0;
+                    right_y = 0.0;
+                } else {
+                    super::mousehook::clear_motion();
+                }
+            }
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);

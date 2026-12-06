@@ -81,6 +81,11 @@ pub fn sync_camera_hook_state() {
     #[cfg(target_arch = "x86_64")]
     title_cheats::sync_camera_hook_state();
 }
+/// Native 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct|native|1`, with
+/// `VICTORY_KBM_GTA=1`; off by default): the title's look function adds raw
+/// mouse motion to its camera deltas instead of the stand-in right stick.
+#[cfg(windows)]
+pub use modules::gameinput::mousehook;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;

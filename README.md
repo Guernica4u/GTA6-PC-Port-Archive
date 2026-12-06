@@ -224,6 +224,8 @@ Useful `-More` overrides:
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_KBM_GTA = '1'` | PC keyboard + mouse controls on the stand-in pad (`F2`/`` ` `` toggles mouse look; `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y`) |
+| `VICTORY_MOUSE_CAMERA = 'direct'` | Native 1:1 mouse camera (`'native'` / `'1'` too): the mouse turns the look camera directly, no stick, dead zone or smoothing; requires `VICTORY_KBM_GTA = '1'`, and the weapon wheel, pause menu and map keep the mouse on the stick |
+| `VICTORY_MOUSE_CAMERA_SENS = '0.0015'` | Radians per mouse count for `VICTORY_MOUSE_CAMERA` (default `0.0015`, clamped to `0.00005`–`0.05`) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 
 ---
