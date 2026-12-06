@@ -45,11 +45,13 @@ const BITS_PER_SAMPLE: u16 = 16;
 const BLOCK_ALIGN: u16 = CHANNELS * (BITS_PER_SAMPLE / 8);
 const AVG_BYTES_PER_SEC: u32 = SAMPLE_RATE * BLOCK_ALIGN as u32;
 
-/// Upper bound on synthesized PCM per stream (~131 seconds at 16 kHz mono 16-bit)
-/// so malformed or unbounded text cannot exhaust memory.
-const MAX_PCM_BYTES: usize = 4 * 1024 * 1024;
-/// Upper bound on text length passed to the speech backend.
+/// Upper bound on text length passed to the speech backend, which bounds
+/// in-memory SAPI synthesis work per utterance.
 const MAX_INPUT_CHARS: usize = 8_192;
+/// Maximum PCM byte length retained from SAPI's in-memory `IStream` after
+/// synthesis finishes (~131 seconds at 16 kHz mono 16-bit); oversized buffers
+/// are truncated cleanly on a sample boundary with a debug log.
+const MAX_PCM_BYTES: usize = 4 * 1024 * 1024;
 
 /// A WAVE file of 16 kHz mono 16-bit PCM with no samples: RIFF size 36,
 /// a 16-byte format chunk (PCM, 1 channel, 16,000 Hz, 32,000 bytes/s,
@@ -175,11 +177,13 @@ fn strip_ssml_tags(input: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode `&amp;` last so double-escaped entities like `&amp;lt;` become
+    // `&lt;` rather than `<`.
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -323,9 +327,9 @@ extern "system" fn close_stream(_: This, handle: *const u8) -> HRESULT {
 }
 
 extern "system" fn stream_size(_: This, handle: *const u8, out: *mut usize) -> HRESULT {
-    let len = lock_streams()
-        .get(&(handle as usize))
-        .map_or(SILENCE.len(), |s| s.wav.len());
+    let Some(len) = lock_streams().get(&(handle as usize)).map(|s| s.wav.len()) else {
+        return super::xasync::E_INVALIDARG;
+    };
     put(out, len)
 }
 
@@ -337,9 +341,10 @@ extern "system" fn stream_data(
     used: *mut usize,
 ) -> HRESULT {
     let guard = lock_streams();
-    let data: &[u8] = guard
-        .get(&(handle as usize))
-        .map_or(&SILENCE[..], |s| &s.wav[..]);
+    let Some(stream) = guard.get(&(handle as usize)) else {
+        return super::xasync::E_INVALIDARG;
+    };
+    let data = &stream.wav[..];
     if buffer.is_null() || size < data.len() {
         return super::xasync::E_NOT_SUFFICIENT_BUFFER;
     }
@@ -380,7 +385,8 @@ static VTABLE: Methods<22> = Methods([
 #[cfg(windows)]
 mod backend {
     use std::sync::OnceLock;
-    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+    use std::time::Duration;
 
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Media::Audio::WAVEFORMATEX;
@@ -402,8 +408,12 @@ mod backend {
 
     /// `SPDFID_WaveFormatEx` (`{C31ADBAE-527F-4FF5-A230-F62BB61FF70C}`).
     const SPDFID_WAVE_FORMAT_EX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+    /// Maximum wait on the COM worker thread before returning a silent fallback
+    /// so a stalled SAPI or third-party voice engine can never wedge the title.
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
+    const WORKER_QUEUE_CAPACITY: usize = 32;
 
-    enum Request {
+    pub(super) enum Request {
         Enumerate(mpsc::Sender<Vec<InstalledVoice>>),
         Synthesize {
             text: String,
@@ -418,7 +428,7 @@ mod backend {
     fn worker() -> Option<&'static SyncSender<Request>> {
         WORKER
             .get_or_init(|| {
-                let (tx, rx) = mpsc::sync_channel::<Request>(32);
+                let (tx, rx) = mpsc::sync_channel::<Request>(WORKER_QUEUE_CAPACITY);
                 match std::thread::Builder::new()
                     .name("larp-speech".into())
                     .spawn(move || worker_loop(rx))
@@ -433,28 +443,76 @@ mod backend {
             .as_ref()
     }
 
-    pub(super) fn enumerate_voices() -> Vec<InstalledVoice> {
-        let Some(tx) = worker() else {
-            return Vec::new();
-        };
+    pub(super) fn enumerate_voices_via(
+        tx: &SyncSender<Request>,
+        timeout: Duration,
+    ) -> Vec<InstalledVoice> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(Request::Enumerate(reply_tx)).is_err() {
-            return Vec::new();
+        match tx.try_send(Request::Enumerate(reply_tx)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!("speech: worker queue saturated; skipping voice enumeration");
+                return Vec::new();
+            }
+            Err(TrySendError::Disconnected(_)) => return Vec::new(),
         }
-        reply_rx.recv().unwrap_or_default()
+        match reply_rx.recv_timeout(timeout) {
+            Ok(voices) => voices,
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "speech: voice enumeration timed out"
+                );
+                Vec::new()
+            }
+            Err(RecvTimeoutError::Disconnected) => Vec::new(),
+        }
     }
 
-    pub(super) fn synthesize(text: &str, is_ssml: bool, voice_id: Option<&str>) -> Option<Vec<u8>> {
-        let tx = worker()?;
+    pub(super) fn synthesize_via(
+        tx: &SyncSender<Request>,
+        text: &str,
+        is_ssml: bool,
+        voice_id: Option<&str>,
+        timeout: Duration,
+    ) -> Option<Vec<u8>> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(Request::Synthesize {
+        match tx.try_send(Request::Synthesize {
             text: text.to_owned(),
             is_ssml,
             voice_id: voice_id.map(str::to_owned),
             reply: reply_tx,
-        })
-        .ok()?;
-        reply_rx.recv().ok().flatten()
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!("speech: worker queue saturated; falling back to silence");
+                return None;
+            }
+            Err(TrySendError::Disconnected(_)) => return None,
+        }
+        match reply_rx.recv_timeout(timeout) {
+            Ok(pcm) => pcm,
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "speech: synthesis timed out; falling back to silence"
+                );
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    pub(super) fn enumerate_voices() -> Vec<InstalledVoice> {
+        let Some(tx) = worker() else {
+            return Vec::new();
+        };
+        enumerate_voices_via(tx, WORKER_TIMEOUT)
+    }
+
+    pub(super) fn synthesize(text: &str, is_ssml: bool, voice_id: Option<&str>) -> Option<Vec<u8>> {
+        let tx = worker()?;
+        synthesize_via(tx, text, is_ssml, voice_id, WORKER_TIMEOUT)
     }
 
     fn worker_loop(rx: mpsc::Receiver<Request>) {
@@ -672,7 +730,15 @@ mod backend {
 
         let mut stat = STATSTG::default();
         unsafe { mem_stream.Stat(&mut stat, STATFLAG_NONAME) }.ok()?;
-        let total = (stat.cbSize as usize).min(MAX_PCM_BYTES);
+        let raw_bytes = stat.cbSize as usize;
+        if raw_bytes > MAX_PCM_BYTES {
+            tracing::debug!(
+                raw_bytes,
+                capped_bytes = MAX_PCM_BYTES,
+                "speech: truncating synthesized PCM stream to retention cap"
+            );
+        }
+        let total = raw_bytes.min(MAX_PCM_BYTES);
         if total == 0 {
             return Some(Vec::new());
         }
@@ -793,6 +859,11 @@ mod tests {
             ),
             "Play & Settings"
         );
+        // `&amp;` must be decoded last so double-escaped entities are not decoded twice.
+        assert_eq!(
+            strip_ssml_tags(r#"<speak>&amp;lt;tag&amp;gt; &amp;amp;</speak>"#),
+            "&lt;tag&gt; &amp;"
+        );
     }
 
     #[test]
@@ -845,12 +916,61 @@ mod tests {
         assert_eq!(used, wav_b.len());
         assert_eq!(buf_b, wav_b);
 
-        // Closing frees the handles cleanly and closing again is a safe no-op.
+        // Closing invalidates `ha` for subsequent reads while leaving `hb` intact;
+        // closing an already-closed handle again is a safe no-op.
         assert_eq!(close_stream(&OBJECT, ha), S_OK);
+        assert_eq!(
+            stream_size(&OBJECT, ha, &mut sz_a),
+            super::super::xasync::E_INVALIDARG
+        );
+        assert_eq!(
+            stream_data(&OBJECT, ha, buf_a.len(), buf_a.as_mut_ptr(), &mut used),
+            super::super::xasync::E_INVALIDARG
+        );
+        assert_eq!(stream_size(&OBJECT, hb, &mut sz_b), S_OK);
+        assert_eq!(sz_b, wav_b.len());
         assert_eq!(close_stream(&OBJECT, ha), S_OK);
         assert_eq!(close_stream(&OBJECT, hb), S_OK);
         assert_eq!(close_synthesizer(&OBJECT, s1), S_OK);
         assert_eq!(close_synthesizer(&OBJECT, s2), S_OK);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_calls_fail_fast_when_queue_full_or_worker_stalls() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // 1. Saturated bounded queue must fail fast via `try_send` without blocking.
+        let (full_tx, _full_rx) = mpsc::sync_channel::<backend::Request>(1);
+        let (dummy_tx, _dummy_rx) = mpsc::channel();
+        full_tx
+            .try_send(backend::Request::Enumerate(dummy_tx))
+            .unwrap();
+
+        let start = Instant::now();
+        assert!(backend::enumerate_voices_via(&full_tx, Duration::from_secs(5)).is_empty());
+        assert!(
+            backend::synthesize_via(&full_tx, "Hello", false, None, Duration::from_secs(5))
+                .is_none()
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "saturated queue blocked caller for {:?}",
+            start.elapsed()
+        );
+
+        // 2. Stalled worker (request accepted, no reply) must expire at `recv_timeout`.
+        let (stalled_tx, _stalled_rx) = mpsc::sync_channel::<backend::Request>(4);
+        let timeout = Duration::from_millis(25);
+        let t0 = Instant::now();
+        assert!(backend::enumerate_voices_via(&stalled_tx, timeout).is_empty());
+        assert!(backend::synthesize_via(&stalled_tx, "Hello", false, None, timeout).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "stalled worker exceeded bounded timeout: {:?}",
+            t0.elapsed()
+        );
     }
 
     #[cfg(windows)]
