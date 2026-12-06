@@ -64,8 +64,9 @@
 //! 10 dB). `VICTORY_HAPTICS_LOG=1` logs the levels and frame counts every few
 //! seconds.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -81,6 +82,8 @@ const GROUP_CREATE: usize = 0x0180_e380;
 const GROUP_CREATE_PROLOGUE: [u8; 12] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
 ];
+/// Where the route stub's `imm32` starts: after the `mov eax, imm32` opcode.
+const ROUTE_STUB_IMM: usize = 1;
 /// The effect-route lookup (`0x4de7250`) and its jump table for routes 2..14
 /// (`0x674f470`, one i32 displacement per route, relative to the table).
 /// Route 7 returns the `PadHaptics` index; route 6, the PS5 build's pad-speaker
@@ -106,6 +109,13 @@ const PAD_BRANCH_EXPECTED: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
 /// flag). A group created without it crashes the mixer when a positional
 /// voice is mixed into it.
 const GROUP_CHAN_SETUP: usize = 0x83f_cd0;
+/// The first 20 bytes of `GROUP_CHAN_SETUP`: the stack frame and the mono
+/// channel config it builds. Verified before the function is called, so a
+/// different build never reaches it.
+const GROUP_CHAN_SETUP_PROLOGUE: [u8; 21] = [
+    0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x44, 0x24, 0x2c, 0xc7, 0x00, 0x38, 0x00, 0x00, 0x03, 0x89,
+    0x50, 0x04, 0x48, 0x89, 0xc2,
+];
 /// The PS5 build's controller-speaker mix group.
 const PAD_NAME: &[u8] = b"Pad\0";
 /// Lower-case joaat of `Pad`, the name hash the title stores at group+0x810.
@@ -151,6 +161,8 @@ const DEFAULT_HAPTICS_GAIN_DB: f32 = 8.0;
 const DEFAULT_SPEAKER_GAIN_DB: f32 = 10.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
+/// The image's `SizeOfImage`, for bounds checks that happen after startup.
+static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static CREATE_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 /// Whether effect route 6 is sent to the `Pad` group (the controller speaker).
@@ -161,7 +173,7 @@ static SCANNER_ON: AtomicBool = AtomicBool::new(false);
 static PAD_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The manager the current `Pad` group belongs to.
 static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
-/// The immediate of the route-6 stub, where the `Pad` group's index is written.
+/// The route-6 stub's address (the `mov eax, imm32`, not the immediate).
 static PAD_STUB: AtomicUsize = AtomicUsize::new(0);
 /// Whether a stream of ours is playing on the controller's audio endpoint now;
 /// the route-6 voices only leave the TV while one plays.
@@ -173,84 +185,171 @@ static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0);
 /// Whether the speaker path is asked for.
 static SPEAKER_ON: AtomicBool = AtomicBool::new(false);
 
-/// Stereo frames from the mixer to the player.
+/// Stereo frames from the mixer to the player: one producer (the title's
+/// mixer thread) and one consumer (our player thread). The ring is allocated
+/// once at startup; [`take`] only writes slots and publishes an index, with no
+/// mutex and no heap allocation on the audio thread.
 struct Ring {
-    data: Box<[[f32; 2]]>,
-    start: usize,
-    len: usize,
+    data: Box<[UnsafeCell<[f32; 2]>]>,
+    /// Monotonic counters (wrapping); `write - read` is the frame count.
+    read: AtomicUsize,
+    write: AtomicUsize,
     /// For the log: mixer frames seen, frames dropped, peak before gain.
-    frames: u64,
-    dropped: u64,
-    peak: f32,
+    frames: AtomicU64,
+    dropped: AtomicU64,
+    peak: AtomicU32,
 }
+
+// SAFETY: the producer writes a slot before publishing it in `write`, and the
+// consumer only reads slots below the `write` it loaded. `read` is published
+// back the same way, and the capacity is fixed, so the two sides never touch
+// the same slot at once.
+unsafe impl Sync for Ring {}
 
 impl Ring {
     fn new(capacity: usize) -> Self {
+        debug_assert!(capacity.is_power_of_two());
+        let data = (0..capacity)
+            .map(|_| UnsafeCell::new([0.0; 2]))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            data: vec![[0.0; 2]; capacity].into_boxed_slice(),
-            start: 0,
-            len: 0,
-            frames: 0,
-            dropped: 0,
-            peak: 0.0,
+            data,
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
+            frames: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            peak: AtomicU32::new(0),
         }
     }
 
-    fn push(&mut self, left: &[f32], right: &[f32]) {
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The slot for a monotonic frame index. The capacity is a power of two.
+    fn slot(&self, index: usize) -> *mut [f32; 2] {
+        self.data[index & (self.data.len() - 1)].get()
+    }
+
+    fn push(&self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
+        let write = self.write.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Acquire);
+        let len = write.wrapping_sub(read).min(cap);
+        let n = left.len().min(right.len());
+        let take = n.min(cap - len);
+        let mut peak = 0.0f32;
+        for (i, (&l, &r)) in left.iter().zip(right).take(take).enumerate() {
+            // SAFETY: this producer owns `write + i`; it is beyond the
+            // consumer's published `read` and not visible until the store
+            // below.
+            unsafe { std::ptr::write(self.slot(write.wrapping_add(i)), [l, r]) };
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        if take > 0 {
+            self.write
+                .store(write.wrapping_add(take), Ordering::Release);
+            if peak > 0.0 {
+                self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
             }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
         }
-        self.frames += 1;
+        if take < n {
+            self.dropped.fetch_add((n - take) as u64, Ordering::Relaxed);
+        }
+        self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Takes up to `out.len()` frames; returns how many.
-    fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
-        let n = out.len().min(self.len);
-        let cap = self.data.len();
+    /// Takes up to `out.len()` frames; returns how many. This runs on the
+    /// player thread and is a pure read of the preallocated slots.
+    fn pop_into(&self, out: &mut [[f32; 2]]) -> usize {
+        let read = self.read.load(Ordering::Relaxed);
+        let write = self.write.load(Ordering::Acquire);
+        let n = out.len().min(write.wrapping_sub(read));
         for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = self.data[(self.start + i) % cap];
+            // SAFETY: the producer published these slots before `write` and
+            // does not reuse them until `read` passes them.
+            *o = unsafe { std::ptr::read(self.slot(read.wrapping_add(i))) };
         }
-        self.start = (self.start + n) % cap;
-        self.len -= n;
+        self.read.store(read.wrapping_add(n), Ordering::Release);
         n
     }
 
     /// Drops the oldest frames beyond `max`, so latency stays bounded when
     /// the mixer runs a little faster than the controller.
-    fn trim(&mut self, max: usize) {
-        if self.len > max {
-            let extra = self.len - max;
-            self.start = (self.start + extra) % self.data.len();
-            self.len = max;
-            self.dropped += extra as u64;
+    fn trim(&self, max: usize) {
+        let read = self.read.load(Ordering::Relaxed);
+        let write = self.write.load(Ordering::Acquire);
+        let len = write.wrapping_sub(read);
+        if len > max {
+            let extra = len - max;
+            self.read.store(read.wrapping_add(extra), Ordering::Release);
+            self.dropped.fetch_add(extra as u64, Ordering::Relaxed);
         }
     }
 
-    fn clear(&mut self) {
-        self.start = 0;
-        self.len = 0;
+    fn clear(&self) {
+        let write = self.write.load(Ordering::Acquire);
+        self.read.store(write, Ordering::Release);
+    }
+
+    fn stats(&self) -> (u64, u64, f32) {
+        (
+            self.frames.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            f32::from_bits(self.peak.load(Ordering::Relaxed)),
+        )
+    }
+
+    fn reset_stats(&self) -> (u64, u64, f32) {
+        (
+            self.frames.swap(0, Ordering::Relaxed),
+            self.dropped.swap(0, Ordering::Relaxed),
+            f32::from_bits(self.peak.swap(0, Ordering::Relaxed)),
+        )
     }
 }
 
+/// The rings the mixer fills. The speaker has one fixed ring per captured
+/// group so the mixer thread never allocates a ring or grows a list.
+const SPEAKER_SLOTS: usize = 3;
+const _: () = assert!(SPEAKER_SLOTS == 3);
+
 struct Rings {
     haptics: Ring,
-    /// One ring per selected group, so several groups can be summed on
-    /// playback without needing a shared frame boundary on the mixer thread.
-    speaker: Vec<(usize, Ring)>,
+    speaker: [Ring; SPEAKER_SLOTS],
 }
 
-static RINGS: Mutex<Option<Rings>> = Mutex::new(None);
+impl Rings {
+    fn new(capacity: usize) -> Self {
+        Self {
+            haptics: Ring::new(capacity),
+            speaker: std::array::from_fn(|_| Ring::new(capacity)),
+        }
+    }
 
-fn rings() -> std::sync::MutexGuard<'static, Option<Rings>> {
-    RINGS.lock().unwrap_or_else(|e| e.into_inner())
+    fn ring(&self, target: Target) -> &Ring {
+        match target {
+            Target::Haptics => &self.haptics,
+            Target::Speaker => &self.speaker[0],
+            Target::ScannerPos => &self.speaker[1],
+            Target::ScannerFe => &self.speaker[2],
+        }
+    }
+
+    fn clear(&self) {
+        self.haptics.clear();
+        for ring in &self.speaker {
+            ring.clear();
+        }
+    }
+}
+
+static RINGS: OnceLock<Rings> = OnceLock::new();
+
+fn rings() -> Option<&'static Rings> {
+    RINGS.get()
 }
 
 /// Writes the haptics and speaker frames into `out`, an interleaved buffer of
@@ -386,6 +485,16 @@ unsafe fn create_pad_group(base: usize, manager: usize) {
     if !PAD_ROUTE_ON.load(Ordering::Relaxed) || base == 0 || manager == 0 {
         return;
     }
+    // The mono mix-bus setup is a hardcoded RVA. Verify its prologue again
+    // here, on the thread that is about to call it: a different build must
+    // never reach a guessed function.
+    let size = IMAGE_SIZE.load(Ordering::Acquire);
+    if !group_chan_setup_ok(base, size) {
+        tracing::warn!(
+            "audio: the mono mix-bus setup is not the expected code; not creating the pad-speaker group"
+        );
+        return;
+    }
     // Keep the group across a re-created `PadHaptics` while it is still the
     // group we made; recreate it if the manager was rebuilt.
     if PAD_MANAGER.load(Ordering::Relaxed) == manager {
@@ -418,22 +527,24 @@ unsafe fn create_pad_group(base: usize, manager: usize) {
     }
     // SAFETY: fields of the group the title just made.
     let index = unsafe { std::ptr::read_volatile((group + GROUP_INDEX) as *const u32) };
-    // SAFETY: the title's own mono mix-bus setup, exactly as `HdSt` and
-    // `ScannerPos` get it. Without it the mixer faults when a positional
-    // voice (cop scanner, radio) is mixed into the group.
+    // SAFETY: the prologue was just verified inside the image; this is the
+    // title's own mono mix-bus setup, exactly as `HdSt` and `ScannerPos` get
+    // it. Without it the mixer faults when a positional voice (cop scanner,
+    // radio) is mixed into the group.
     unsafe {
         std::mem::transmute::<usize, unsafe extern "system" fn(u32, u32, u8)>(
             base + GROUP_CHAN_SETUP,
         )(index, 1, 1)
     };
     PAD_MANAGER.store(manager, Ordering::Relaxed);
-    PAD_INDEX.store(index, Ordering::Relaxed);
+    PAD_INDEX.store(index, Ordering::Release);
     // SAFETY: the title's manager and render list are live on this thread.
     let active = unsafe { activate(base, group) };
-    // The group exists now: point route 6 at it if a stream already plays,
-    // and leave the Xbox routing alone otherwise.
+    // The group exists now: ask the single patch writer to point route 6 at
+    // it if a stream already plays. This is the title's mixer/audio thread, so
+    // it never writes code itself.
     #[cfg(windows)]
-    set_pad_route(PLAYING.load(Ordering::Relaxed));
+    request_pad_route(PLAYING.load(Ordering::Acquire));
     tracing::info!(
         index,
         group = format_args!("{group:#x}"),
@@ -455,7 +566,12 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 #[derive(Clone, Copy)]
 enum Target {
     Haptics,
+    /// The `Pad` group's mono frame (the pad-speaker effects).
     Speaker,
+    /// The cop scanner's positional and front-end buses, captured for the
+    /// optional `VICTORY_DUALSENSE_SPEAKER_SCANNER` path.
+    ScannerPos,
+    ScannerFe,
 }
 
 /// In front of the mixer's per-group output step.
@@ -473,20 +589,23 @@ unsafe extern "system" fn output_step(group: usize) {
         } else {
             None
         };
-        if SPEAKER_ON.load(Ordering::Relaxed) && playing && pad == Some(group) {
+        if SPEAKER_ON.load(Ordering::Acquire) && playing && pad == Some(group) {
             take(group, Target::Speaker);
         }
         // The cop scanner is captured at `SFX Mix`, which the engine renders
         // after its children (they all send into it): once per frame, with
         // this frame's buffers complete.
-        if SPEAKER_ON.load(Ordering::Relaxed)
+        if SPEAKER_ON.load(Ordering::Acquire)
             && playing
             && SCANNER_ON.load(Ordering::Relaxed)
             && group_by_id(base, SFX_MIX_ID) == Some(group)
         {
-            for id in [SCANNER_POS_ID, SCANNER_FE_ID] {
+            for (id, target) in [
+                (SCANNER_POS_ID, Target::ScannerPos),
+                (SCANNER_FE_ID, Target::ScannerFe),
+            ] {
                 if let Some(other) = group_by_id(base, id) {
-                    take(other, Target::Speaker);
+                    take(other, target);
                 }
             }
         }
@@ -559,36 +678,117 @@ unsafe fn take(group: usize, target: Target) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        let mut guard = rings();
-        let Some(state) = guard.as_mut() else {
+        // The rings were allocated once before the title ran; this path only
+        // writes preallocated slots. It must never lock or allocate: it runs
+        // on the title's mixer thread.
+        let Some(state) = rings() else {
             return;
         };
-        match target {
-            Target::Haptics => state.haptics.push(left, right),
-            Target::Speaker => {
-                if let Some((_, ring)) = state.speaker.iter_mut().find(|(g, _)| *g == group) {
-                    ring.push(left, right);
-                } else {
-                    let mut ring = Ring::new(RING);
-                    ring.push(left, right);
-                    state.speaker.push((group, ring));
-                }
-            }
-        }
+        state.ring(target).push(left, right);
     }
 }
 
-/// A 12-byte absolute jump (`mov rax, imm64; jmp rax`).
+/// An RVA and length that are wholly inside the image, or `None`.
+fn checked_site(size: usize, rva: usize, len: usize) -> Option<usize> {
+    let end = rva.checked_add(len)?;
+    (end <= size).then_some(rva)
+}
+
+/// The route-6 patch sites, after bounds and byte checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PadRoutePlan {
+    entry: usize,
+    remap: usize,
+    branch: usize,
+    lookup: usize,
+}
+
+fn read_u32(bytes: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*bytes)
+}
+
+fn read_i32(bytes: &[u8; 4]) -> i32 {
+    i32::from_le_bytes(*bytes)
+}
+
+/// Verifies every hardcoded RVA that [`install_pad_route`] reads or writes and
+/// the bytes found there. Nothing is patched unless the whole plan matches, so
+/// another title build simply keeps the Xbox routing.
+fn plan_pad_route(
+    size: usize,
+    entry: &[u8; 4],
+    remap: &[u8; 4],
+    branch: &[u8; 6],
+) -> Option<PadRoutePlan> {
+    // `ROUTE_TABLE + 20` is the end of the route-6 entry; check the whole span
+    // the patcher relies on, not only the four bytes it writes.
+    checked_site(size, ROUTE_TABLE, 20)?;
+    let entry_at = checked_site(size, ROUTE_TABLE + (PAD_EFFECT_ROUTE - ROUTE_FIRST) * 4, 4)?;
+    let remap_at = checked_site(size, PAD_REMAP, 4)?;
+    let branch_at = checked_site(size, PAD_BRANCH, PAD_BRANCH_EXPECTED.len())?;
+    // The cave search is centred on the lookup; it must be inside the image.
+    let lookup_at = checked_site(size, ROUTE_LOOKUP, 1)?;
+    let expected = i32::try_from(ROUTE_FALLBACK as i64 - ROUTE_TABLE as i64).ok()?;
+    if read_i32(entry) != expected
+        || read_u32(remap) != PAD_REMAP_FROM
+        || branch != &PAD_BRANCH_EXPECTED
+    {
+        return None;
+    }
+    Some(PadRoutePlan {
+        entry: entry_at,
+        remap: remap_at,
+        branch: branch_at,
+        lookup: lookup_at,
+    })
+}
+
+/// Whether the title's mono mix-bus setup at `GROUP_CHAN_SETUP` is the code we
+/// know. `base` is the mapped image and `size` its `SizeOfImage`.
+fn group_chan_setup_ok(base: usize, size: usize) -> bool {
+    let Some(at) = checked_site(size, GROUP_CHAN_SETUP, GROUP_CHAN_SETUP_PROLOGUE.len()) else {
+        return false;
+    };
+    let Some(at) = base.checked_add(at) else {
+        return false;
+    };
+    // SAFETY: `at` was checked against the image's size and is mapped.
+    let found =
+        unsafe { std::slice::from_raw_parts(at as *const u8, GROUP_CHAN_SETUP_PROLOGUE.len()) };
+    found == GROUP_CHAN_SETUP_PROLOGUE
+}
+
+/// Writes executable bytes under `VirtualProtect`, restores the old
+/// protection and flushes the instruction cache. Used both at startup (nothing
+/// runs yet) and by the live route writer.
 #[cfg(windows)]
-pub(crate) fn jump(to: usize) -> [u8; 12] {
-    let mut j = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
-    j[2..10].copy_from_slice(&(to as u64).to_le_bytes());
-    j
+fn write_code(at: usize, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut old = 0;
+    // SAFETY: a site inside the mapped title image, made writable for the
+    // write and put back.
+    unsafe {
+        if VirtualProtect(
+            at as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        let restored = VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+        restored != 0
+    }
 }
 
 /// Finds a run of at least 16 `int3` padding bytes near `at`, inside
-/// `[base, base + size)`, and returns its address. A short function prologue
-/// (under 12 bytes) needs a relay there for the absolute jump.
+/// `[base, base + size)`, and returns its address. The route stub needs a
+/// six-byte home in executable memory.
 ///
 /// Only a run that directly follows a `ret` (0xC3) is accepted: padding after
 /// a function is real padding, while a lone `0xCC` after a branch opcode is
@@ -630,316 +830,273 @@ unsafe fn find_code_cave(at: usize, base: usize, size: usize) -> Option<usize> {
     best.map(|(_, cave)| cave)
 }
 
-/// Replaces `prologue` at `at` with a jump to `hook`, and returns a
-/// trampoline that runs the displaced prologue and jumps back. The displaced
-/// bytes must not contain a RIP-relative reference, because the trampoline
-/// runs them at another address.
-///
-/// # Safety
-/// `at` is inside the mapped image, its first bytes are `prologue`, and
-/// nothing of it runs yet.
-#[cfg(windows)]
-pub(crate) unsafe fn install_hook(
-    at: usize,
-    prologue: &[u8],
-    hook: usize,
-    base: usize,
-    size: usize,
-) -> Option<usize> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if prologue.len() < 5 {
-        return None;
-    }
-    // SAFETY: inside the mapped image (checked by the caller); nothing runs yet.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, prologue.len()) };
-    if found != prologue {
-        return None;
-    }
-    // SAFETY: a fresh writable page of our own for the trampoline, switched to
-    // RX after writing.
-    let trampoline = unsafe {
-        VirtualAlloc(
-            std::ptr::null(),
-            64,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE,
-        )
-    }
-    .cast::<u8>();
-    if trampoline.is_null() {
-        return None;
-    }
-    // SAFETY: our page: the displaced prologue, then a jump back after it,
-    // then mark RX and flush the instruction cache.
-    unsafe {
-        std::ptr::copy_nonoverlapping(prologue.as_ptr(), trampoline, prologue.len());
-        let back = jump(at + prologue.len());
-        std::ptr::copy_nonoverlapping(back.as_ptr(), trampoline.add(prologue.len()), back.len());
-        let mut old_tramp = 0;
-        if VirtualProtect(trampoline.cast(), 64, PAGE_EXECUTE_READ, &mut old_tramp) == 0 {
-            return None;
-        }
-        FlushInstructionCache(GetCurrentProcess(), trampoline.cast(), 64);
-    }
-    let mut patch = [0x90u8; 32];
-    let patch = &mut patch[..prologue.len()];
-    let mut old = 0;
-    if prologue.len() >= 12 {
-        patch[..12].copy_from_slice(&jump(hook));
-    } else {
-        // The prologue is too short for the 12-byte absolute jump. Put that
-        // jump in a nearby code cave and reach it with a 5-byte relative jump.
-        // SAFETY: the cave is `int3` padding inside the mapped image.
-        let cave = unsafe { find_code_cave(at, base, size) }?;
-        let offset = cave as i64 - (at as i64 + 5);
-        let offset = i32::try_from(offset).ok()?;
-        let mut cave_old = 0;
-        unsafe {
-            if VirtualProtect(cave as *const _, 12, PAGE_EXECUTE_READWRITE, &mut cave_old) == 0 {
-                return None;
-            }
-            std::ptr::copy_nonoverlapping(jump(hook).as_ptr(), cave as *mut u8, 12);
-            VirtualProtect(cave as *const _, 12, cave_old, &mut cave_old);
-            FlushInstructionCache(GetCurrentProcess(), cave as *const _, 12);
-        }
-        patch[0] = 0xe9;
-        patch[1..5].copy_from_slice(&offset.to_le_bytes());
-    }
-    // SAFETY: the title's function head (checked above), made writable for the write and put back.
-    unsafe {
-        if VirtualProtect(
-            at as *const _,
-            patch.len(),
-            PAGE_EXECUTE_READWRITE,
-            &mut old,
-        ) == 0
-        {
-            return None;
-        }
-        std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
-        VirtualProtect(at as *const _, patch.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
-    }
-    Some(trampoline as usize)
-}
-
 /// Points effect route 6 at a small stub that returns the `Pad` group's index.
-/// It is installed with the stub returning 0 (the Xbox build's fall-through),
-/// so the routing only changes when a stream plays ([`set_pad_route`]).
+/// It is laid out **once**, exactly `route_stub()` (6 bytes: `mov eax, imm32;
+/// ret`), and installed with the immediate 0 (the Xbox build's fall-through).
+/// [`apply_pad_route`] later rewrites only that 4-byte immediate, never the
+/// opcode or `ret`, so the bytes can never become `b8 b8 …`.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` is mapped and nothing of it runs yet.
 #[cfg(windows)]
 unsafe fn install_pad_route(base: usize, size: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    let table = base.checked_add(ROUTE_TABLE)?;
-    let entry = table + (PAD_EFFECT_ROUTE - ROUTE_FIRST) * 4;
-    let remap = base.checked_add(PAD_REMAP)?;
-    let branch = base.checked_add(PAD_BRANCH)?;
-    if PAD_BRANCH + PAD_BRANCH_EXPECTED.len() > size || PAD_REMAP + 4 > size {
-        return None;
-    }
-    // Check every site before writing any of them, so a different build
-    // leaves the mixer exactly as it was.
-    // SAFETY: all three sites are inside the mapped image.
-    let (original, from_remap, branch_bytes) = unsafe {
+    let entry_at = checked_site(size, ROUTE_TABLE + (PAD_EFFECT_ROUTE - ROUTE_FIRST) * 4, 4)?;
+    let remap_at = checked_site(size, PAD_REMAP, 4)?;
+    let branch_at = checked_site(size, PAD_BRANCH, PAD_BRANCH_EXPECTED.len())?;
+    let entry_address = base.checked_add(entry_at)?;
+    let remap_address = base.checked_add(remap_at)?;
+    let branch_address = base.checked_add(branch_at)?;
+    // SAFETY: every site was checked against the image's size.
+    let (entry, remap, branch) = unsafe {
         (
-            std::ptr::read_unaligned(entry as *const i32),
-            std::ptr::read_unaligned(remap as *const u32),
-            std::slice::from_raw_parts(branch as *const u8, PAD_BRANCH_EXPECTED.len()),
+            &*(entry_address as *const [u8; 4]),
+            &*(remap_address as *const [u8; 4]),
+            &*(branch_address as *const [u8; 6]),
         )
     };
-    let expected = i32::try_from(ROUTE_FALLBACK as i64 - ROUTE_TABLE as i64).ok()?;
-    if original != expected
-        || from_remap != PAD_REMAP_FROM
-        || branch_bytes != PAD_BRANCH_EXPECTED.as_slice()
+    let plan = plan_pad_route(size, entry, remap, branch)?;
+    let table = base.checked_add(ROUTE_TABLE)?;
+    let lookup = base.checked_add(plan.lookup)?;
+    // SAFETY: an `int3` cave near the route lookup, inside the mapped image.
+    let cave = unsafe { find_code_cave(lookup, base, size) }?;
+    let displacement = i32::try_from(cave as i64 - table as i64).ok()?;
+    // The stub's 6 bytes are written once, before the jump table points at
+    // it. The table write is last: if it fails, route 6 still uses the
+    // original fall-through and the half-written cave is never reached.
+    if !write_code(cave, &route_stub(0)) || !write_code(entry_address, &displacement.to_le_bytes())
     {
         return None;
     }
-    // SAFETY: an `int3` cave near the route lookup, inside the mapped image.
-    let cave = unsafe { find_code_cave(base + ROUTE_LOOKUP, base, size) }?;
-    let displacement = i32::try_from(cave as i64 - table as i64).ok()?;
-    let write = |at: usize, bytes: &[u8]| -> bool {
-        let mut old = 0;
-        // SAFETY: each site is inside the mapped image, made writable for the write and put back.
-        unsafe {
-            if VirtualProtect(
-                at as *const _,
-                bytes.len(),
-                PAGE_EXECUTE_READWRITE,
-                &mut old,
-            ) == 0
-            {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-        }
-        true
-    };
-    // The stub returns the old fall-through of 0 until the speaker plays; the
-    // title's own remap and route-6 branch stay in place until then.
-    if !write(cave, &route_stub(0)) || !write(entry, &displacement.to_le_bytes()) {
-        return None;
-    }
-    Some(cave + 1)
+    Some(cave)
 }
 
-/// The route-6 stub: `mov eax, index; ret`.
-fn route_stub(index: u32) -> [u8; 6] {
+/// The route-6 stub: `mov eax, index; ret`, exactly 6 bytes.
+const fn route_stub(index: u32) -> [u8; 6] {
     let i = index.to_le_bytes();
     [0xb8, i[0], i[1], i[2], i[3], 0xc3]
 }
 
+/// The only bytes of the stub that a live switch rewrites.
+fn route_stub_imm(index: u32) -> [u8; 4] {
+    index.to_le_bytes()
+}
+
+/// The stub as it looks after a live switch: useful in tests and as the one
+/// definition of the `b8 <imm32> c3` layout.
+#[cfg(test)]
+fn assembled_route_stub(index: u32) -> [u8; 6] {
+    let mut stub = route_stub(0);
+    stub[ROUTE_STUB_IMM..ROUTE_STUB_IMM + 4].copy_from_slice(&route_stub_imm(index));
+    stub
+}
+
+/// A request from the mixer/audio thread to the one thread that may patch
+/// executable bytes. The audio thread only posts this; it never writes code.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PadRouteRequest {
+    active: bool,
+    index: u32,
+    revision: u64,
+}
+
+#[cfg(windows)]
+static PAD_ROUTE_REQUEST: Mutex<PadRouteRequest> = Mutex::new(PadRouteRequest {
+    active: false,
+    index: u32::MAX,
+    revision: 0,
+});
+#[cfg(windows)]
+static PAD_ROUTE_WAKE: Condvar = Condvar::new();
+/// Serializes the three live route writes. Only the writer thread takes it, but
+/// a second writer can never appear unnoticed.
+#[cfg(windows)]
+static PAD_PATCH: Mutex<()> = Mutex::new(());
+
+/// Posts the desired route state to the writer thread. Safe to call from the
+/// title's mixer/audio thread: it takes a mutex that is never held while code
+/// is patched, and does not touch executable memory.
+#[cfg(windows)]
+fn request_pad_route(active: bool) {
+    let index = PAD_INDEX.load(Ordering::Acquire);
+    let mut request = PAD_ROUTE_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    request.active = active;
+    request.index = index;
+    request.revision = request.revision.wrapping_add(1);
+    drop(request);
+    PAD_ROUTE_WAKE.notify_one();
+}
+
+/// The single live patch writer. It waits for requests and applies them in
+/// order; no other thread writes these three sites.
+#[cfg(windows)]
+fn pad_writer_run() {
+    let mut applied = 0u64;
+    loop {
+        let (active, index) = {
+            let mut request = PAD_ROUTE_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+            while request.revision == applied {
+                request = PAD_ROUTE_WAKE
+                    .wait(request)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            applied = request.revision;
+            (request.active, request.index)
+        };
+        apply_pad_route(active, index);
+    }
+}
+
 /// Points effect route 6 at the `Pad` group while `active`, and puts the Xbox
 /// build's routing back while it is not: the `SFX Mix` remap, the route-6
-/// special branch and the lookup's fall-through. With the switch on but no
+/// special branch and the lookup's stub immediate. With the switch on but no
 /// controller (or no audio endpoint) the pad-speaker sounds therefore stay on
 /// the TV instead of moving to a group nothing plays.
+///
+/// # Cross-modifying code
+/// The title's mixer thread executes these bytes while we patch them. All
+/// three writes happen on this single writer thread (never on the audio
+/// thread), each under `VirtualProtect`, and each is followed by
+/// `FlushInstructionCache`. The order is chosen so a transient state still
+/// routes route-6 voices to the TV: turning on publishes the remap and branch
+/// before the index; turning off zeroes the index before restoring them.
 #[cfg(windows)]
-fn set_pad_route(active: bool) {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let stub = PAD_STUB.load(Ordering::Relaxed);
-    let base = IMAGE.load(Ordering::Relaxed);
-    let index = PAD_INDEX.load(Ordering::Relaxed);
+fn apply_pad_route(active: bool, index: u32) {
+    let _serial = PAD_PATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let stub = PAD_STUB.load(Ordering::Acquire);
+    let base = IMAGE.load(Ordering::Acquire);
     if stub == 0 || base == 0 {
         return;
     }
-    let active = active && SPEAKER_ON.load(Ordering::Relaxed) && index != u32::MAX;
-    let write = |at: usize, bytes: &[u8]| -> bool {
-        let mut old = 0;
-        // SAFETY: a site inside the mapped title image, made writable for the
-        // write and put back.
-        unsafe {
-            if VirtualProtect(
-                at as *const _,
-                bytes.len(),
-                PAGE_EXECUTE_READWRITE,
-                &mut old,
-            ) == 0
-            {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
-        }
-        true
-    };
-    // The remap and the branch first, then the index the stub returns.
+    let active = active && SPEAKER_ON.load(Ordering::Acquire) && index != u32::MAX;
     let remap = if active {
         PAD_EFFECT_ROUTE as u32
     } else {
         PAD_REMAP_FROM
     };
-    let branch: &[u8] = if active {
+    let branch: &[u8; 6] = if active {
         &[0x90; 6]
     } else {
         &PAD_BRANCH_EXPECTED
     };
-    let index = if active { index } else { 0 };
-    if !write(base + PAD_REMAP, &remap.to_le_bytes())
-        || !write(base + PAD_BRANCH, branch)
-        || !write(stub, &route_stub(index))
-    {
+    let imm = if active { index } else { 0 };
+    // Only the immediate is written; the `mov eax` and `ret` laid out by
+    // `install_pad_route` stay untouched.
+    let stub_imm = stub + ROUTE_STUB_IMM;
+    let moved = if active {
+        write_code(base + PAD_BRANCH, branch)
+            && write_code(base + PAD_REMAP, &remap.to_le_bytes())
+            && write_code(stub_imm, &route_stub_imm(imm))
+    } else {
+        write_code(stub_imm, &route_stub_imm(0))
+            && write_code(base + PAD_BRANCH, branch)
+            && write_code(base + PAD_REMAP, &remap.to_le_bytes())
+    };
+    if !moved {
         tracing::warn!("audio: could not move effect route 6; it keeps its last routing");
     }
 }
 
 /// Tells the mixer whether a stream of ours plays on the controller now; the
-/// pad-speaker effects only leave the TV while one does.
+/// pad-speaker effects only leave the TV while one does. Called from the
+/// player thread and the mixer thread, so it only posts a request.
 #[cfg(windows)]
 fn speaker_stream(playing: bool) {
-    PLAYING.store(playing, Ordering::Relaxed);
-    set_pad_route(playing);
+    PLAYING.store(playing, Ordering::Release);
+    request_pad_route(playing);
 }
 
-/// Puts the hooks in front of the mixer's output step and group creation, and
-/// starts the player, when `VICTORY_DUALSENSE` asks for it.
+/// Which hooks the two switches ask for. The group-creation hook exists only
+/// for the controller speaker, so `VICTORY_DUALSENSE=1` with the speaker off
+/// leaves the title's group creation untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedHooks {
+    output_step: bool,
+    group_create: bool,
+    pad_route: bool,
+}
+
+fn planned_hooks(dualsense: bool, speaker: bool) -> PlannedHooks {
+    let speaker = dualsense && speaker;
+    PlannedHooks {
+        output_step: dualsense,
+        group_create: speaker,
+        pad_route: speaker,
+    }
+}
+
+/// Puts the hooks in front of the mixer's output step and (only when the
+/// controller speaker is on) group creation, and starts the player, when
+/// `VICTORY_DUALSENSE` asks for it.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    if !on("VICTORY_DUALSENSE") {
+    let hooks = planned_hooks(on("VICTORY_DUALSENSE"), crate::dualsense::speaker_enabled());
+    if !hooks.output_step {
         return;
     }
     LOG.store(on("VICTORY_HAPTICS_LOG"), Ordering::Relaxed);
-    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size
-        || GROUP_CREATE + GROUP_CREATE_PROLOGUE.len() > size
-    {
+    let Some(output_at) = checked_site(size, OUTPUT_STEP, OUTPUT_PROLOGUE.len()) else {
+        tracing::warn!("audio: not hooked, the mixer's output step is outside the image");
         return;
-    }
-    let speaker_on = crate::dualsense::speaker_enabled();
+    };
     // The PS5 build sends effect route 6 to a mono `Pad` group, which feeds
     // only its pad's speaker port. `VICTORY_DUALSENSE_SPEAKER=1` asks for the
     // same routing; off by default, and the route only moves while our stream
-    // plays it (see `set_pad_route`).
-    let mut pad_route = speaker_on;
+    // plays it (see `apply_pad_route`).
+    let mut pad_route = hooks.pad_route;
     if pad_route {
-        match unsafe { install_pad_route(base, size) } {
-            Some(stub) => {
-                PAD_STUB.store(stub, Ordering::Relaxed);
-                tracing::info!(
-                    route = PAD_EFFECT_ROUTE,
-                    "audio: route-6 sounds are set up to reach the pad-speaker group"
-                );
-            }
-            None => {
-                pad_route = false;
-                tracing::warn!(
-                    "audio: effect route 6 not patched; the pad-speaker sounds stay on the TV"
-                );
+        if !group_chan_setup_ok(base, size) {
+            tracing::warn!(
+                "audio: the mono mix-bus setup is not the expected code; the pad-speaker route stays on the TV"
+            );
+            pad_route = false;
+        } else {
+            match unsafe { install_pad_route(base, size) } {
+                Some(stub) => {
+                    PAD_STUB.store(stub, Ordering::Release);
+                    tracing::info!(
+                        route = PAD_EFFECT_ROUTE,
+                        "audio: route-6 sounds are set up to reach the pad-speaker group"
+                    );
+                }
+                None => {
+                    pad_route = false;
+                    tracing::warn!(
+                        "audio: effect route 6 not patched; the pad-speaker sounds stay on the TV"
+                    );
+                }
             }
         }
     }
-    PAD_ROUTE_ON.store(pad_route, Ordering::Relaxed);
+    if pad_route {
+        // The mixer/audio thread only posts route changes; this thread is the
+        // one that writes the live code bytes.
+        match std::thread::Builder::new()
+            .name("victory-haptics-route".into())
+            .spawn(pad_writer_run)
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "audio: the route writer did not start; the pad-speaker stays on the TV");
+                pad_route = false;
+            }
+        }
+    }
+    PAD_ROUTE_ON.store(pad_route, Ordering::Release);
     SCANNER_ON.store(
         pad_route && on("VICTORY_DUALSENSE_SPEAKER_SCANNER"),
         Ordering::Relaxed,
     );
-    SPEAKER_ON.store(pad_route, Ordering::Relaxed);
-    // SAFETY: inside the mapped image (checked above); nothing runs yet.
-    let output_trampoline = unsafe {
-        install_hook(
-            base + OUTPUT_STEP,
-            &OUTPUT_PROLOGUE,
-            output_step as unsafe extern "system" fn(usize) as usize,
-            base,
-            size,
-        )
-    };
-    let Some(output_trampoline) = output_trampoline else {
-        tracing::warn!(
-            "audio: not hooked, the mixer's output step is not the expected code (another build?)"
-        );
-        return;
-    };
-    let create_trampoline = unsafe {
-        install_hook(
-            base + GROUP_CREATE,
-            &GROUP_CREATE_PROLOGUE,
-            group_create as unsafe extern "system" fn(usize, *const u8, u32, u8, u32, u32) -> usize
-                as usize,
-            base,
-            size,
-        )
-    };
-    if create_trampoline.is_none() {
-        tracing::warn!("audio: group creation not hooked; the pad-speaker group cannot be created");
-    }
-    *rings() = Some(Rings {
-        haptics: Ring::new(RING),
-        speaker: Vec::new(),
-    });
+    SPEAKER_ON.store(pad_route, Ordering::Release);
+    IMAGE_SIZE.store(size, Ordering::Release);
+    IMAGE.store(base, Ordering::Release);
+    // Preallocate every ring before the title runs; the mixer thread only
+    // pushes into them afterwards.
+    let _ = RINGS.set(Rings::new(RING));
     HAPTICS_GAIN.store(
         gain_from_env("VICTORY_HAPTICS_GAIN_DB", DEFAULT_HAPTICS_GAIN_DB).to_bits(),
         Ordering::Relaxed,
@@ -948,11 +1105,50 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         gain_from_env("VICTORY_DUALSENSE_SPEAKER_GAIN_DB", DEFAULT_SPEAKER_GAIN_DB).to_bits(),
         Ordering::Relaxed,
     );
-    TRAMPOLINE.store(output_trampoline, Ordering::Relaxed);
-    if let Some(t) = create_trampoline {
-        CREATE_TRAMPOLINE.store(t, Ordering::Relaxed);
+    // SAFETY: inside the mapped image (checked above); nothing runs yet. The
+    // tree's detour helper uses `jmp [rip+0]`, so it preserves every register
+    // (including RAX) and verifies the displaced prologue itself.
+    if let Err(e) = unsafe {
+        crate::detour::detour(
+            base + output_at,
+            &OUTPUT_PROLOGUE,
+            &[],
+            output_step as unsafe extern "system" fn(usize) as usize,
+            &TRAMPOLINE,
+        )
+    } {
+        tracing::warn!(error = %e, "audio: not hooked, the mixer's output step is not the expected code (another build?)");
+        PAD_ROUTE_ON.store(false, Ordering::Release);
+        SPEAKER_ON.store(false, Ordering::Release);
+        SCANNER_ON.store(false, Ordering::Release);
+        return;
     }
-    IMAGE.store(base, Ordering::Relaxed);
+    if pad_route {
+        let create_at = checked_site(size, GROUP_CREATE, GROUP_CREATE_PROLOGUE.len());
+        let hooked = create_at.is_some_and(|at| {
+            // SAFETY: inside the mapped image (checked above); nothing runs yet.
+            unsafe {
+                crate::detour::detour(
+                    base + at,
+                    &GROUP_CREATE_PROLOGUE,
+                    &[],
+                    group_create
+                        as unsafe extern "system" fn(usize, *const u8, u32, u8, u32, u32) -> usize
+                        as usize,
+                    &CREATE_TRAMPOLINE,
+                )
+            }
+            .is_ok()
+        });
+        if !hooked {
+            tracing::warn!(
+                "audio: group creation not hooked; the pad-speaker group cannot be created"
+            );
+            PAD_ROUTE_ON.store(false, Ordering::Release);
+            SPEAKER_ON.store(false, Ordering::Release);
+            SCANNER_ON.store(false, Ordering::Relaxed);
+        }
+    }
     if let Err(e) = std::thread::Builder::new()
         .name("victory-haptics".into())
         .spawn(player::run)
@@ -1010,6 +1206,40 @@ mod player {
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    /// The host mixer's per-session state. We only ever read it: the user's
+    /// volume and mute are not ours to change.
+    pub(super) trait SessionAudit {
+        fn volume(&self) -> Option<f32>;
+        fn mute(&self) -> Option<bool>;
+    }
+
+    struct WasapiSession(ISimpleAudioVolume);
+
+    impl SessionAudit for WasapiSession {
+        fn volume(&self) -> Option<f32> {
+            // SAFETY: a live COM interface on this thread.
+            unsafe { self.0.GetMasterVolume().ok() }
+        }
+
+        fn mute(&self) -> Option<bool> {
+            // SAFETY: as above.
+            unsafe { self.0.GetMute().ok().map(|m| m.as_bool()) }
+        }
+    }
+
+    /// Reports the session state without changing it.
+    pub(super) fn observe_session(session: &impl SessionAudit) {
+        // Read unconditionally: the log's level must not decide whether the
+        // COM state is observed.
+        let volume = session.volume();
+        let mute = session.mute();
+        tracing::info!(
+            ?volume,
+            ?mute,
+            "audio: stream session volume (left as the user set it)"
+        );
+    }
+
     pub fn run() {
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -1039,9 +1269,8 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "audio: could not list audio endpoints"),
             }
-            if let Some(state) = rings().as_mut() {
-                state.haptics.clear();
-                state.speaker.clear();
+            if let Some(state) = rings() {
+                state.clear();
             }
             std::thread::sleep(Duration::from_secs(3));
         }
@@ -1052,11 +1281,20 @@ mod player {
         name.contains("DualSense") || name.contains("Wireless Controller")
     }
 
+    /// The endpoint must carry both routes: the speaker on channels 1/2 and
+    /// the haptics on 3/4. A 1- or 2-channel endpoint would either drop the
+    /// haptics or play the wrong channel, so it is skipped rather than used.
+    const ROUTE_CHANNELS: u16 = 4;
+
+    pub(super) fn endpoint_channels_ok(channels: u16) -> bool {
+        channels == ROUTE_CHANNELS
+    }
+
     /// Logs the controller's endpoints once, so a missing one is visible.
     static LISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// The controller's endpoint: a render endpoint by its name, with 4
-    /// channels (or 2, the speaker alone, if that is all the host exposes).
+    /// The controller's endpoint: a render endpoint by its name, with the four
+    /// channels both routes need.
     unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
@@ -1065,7 +1303,6 @@ mod player {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             let listed = !LISTED.swap(true, Ordering::Relaxed);
-            let mut best = None;
             for i in 0..list.GetCount()? {
                 let device = list.Item(i)?;
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
@@ -1099,24 +1336,15 @@ mod player {
                         name = %name,
                         channels,
                         channel_mask = ?mask,
+                        usable = endpoint_channels_ok(channels),
                         "audio: DualSense render endpoint"
                     );
                 }
-                // Prefer exactly 4 channels (speaker + actuators); a stereo
-                // endpoint can still play the speaker.
-                let better = match &best {
-                    None => true,
-                    Some((c, _, _)) => {
-                        (channels == 4 && *c != 4)
-                            || (*c < 2 && channels >= 2)
-                            || (channels > *c && *c < 4)
-                    }
-                };
-                if better {
-                    best = Some((channels, device, name));
+                if endpoint_channels_ok(channels) {
+                    return Ok(Some((device, name)));
                 }
             }
-            Ok(best.map(|(_, device, name)| (device, name)))
+            Ok(None)
         }
     }
 
@@ -1149,14 +1377,10 @@ mod player {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
             CoTaskMemFree(Some(format as *const _));
             result?;
-            // A per-application mute or low volume in the host mixer would
-            // consume this stream silently. Report it, then make it audible.
+            // Report a per-application mute or low volume in the host mixer,
+            // but never change it: that slider belongs to the user.
             if let Ok(session) = client.GetService::<ISimpleAudioVolume>() {
-                let volume = session.GetMasterVolume().ok();
-                let mute = session.GetMute().ok().map(|m| m.as_bool());
-                tracing::info!(?volume, ?mute, "audio: stream session volume");
-                let _ = session.SetMasterVolume(1.0, std::ptr::null());
-                let _ = session.SetMute(false, std::ptr::null());
+                observe_session(&WasapiSession(session));
             }
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
@@ -1205,54 +1429,58 @@ mod player {
                 }
                 let want = (target - padding) as usize;
                 let (got_h, got_s, stats) = {
-                    let mut guard = rings();
-                    let Some(state) = guard.as_mut() else {
+                    let Some(state) = rings() else {
                         return Ok(());
                     };
                     state.haptics.trim(BACKLOG);
                     let got_h = state.haptics.pop_into(&mut haptics[..want]);
                     speaker[..want].fill([0.0; 2]);
                     let mut got_s = 0usize;
-                    let mut speaker_frames = 0u64;
-                    let mut speaker_dropped = 0u64;
-                    let mut speaker_peak = 0f32;
-                    for (_, ring) in state.speaker.iter_mut() {
+                    for ring in &state.speaker {
                         ring.trim(BACKLOG);
                         let n = ring.pop_into(&mut part[..want]);
                         got_s = got_s.max(n);
                         for (dst, src) in speaker[..n].iter_mut().zip(&part[..n]) {
                             dst[0] += src[0];
                             dst[1] += src[1];
-                            speaker_peak = speaker_peak.max(dst[0].abs()).max(dst[1].abs());
-                        }
-                        speaker_frames = speaker_frames.max(ring.frames);
-                        speaker_dropped += ring.dropped;
-                        // `ring.peak` accumulates every frame the mixer
-                        // produced since the last report, so the level line
-                        // describes the whole interval. The per-pop peak above
-                        // only sees the frames played at that instant, which is
-                        // often silence.
-                        speaker_peak = speaker_peak.max(ring.peak);
-                    }
-                    let stats = (
-                        state.haptics.frames,
-                        state.haptics.dropped,
-                        state.haptics.peak,
-                        speaker_frames,
-                        speaker_dropped,
-                        speaker_peak,
-                    );
-                    if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
-                        state.haptics.frames = 0;
-                        state.haptics.dropped = 0;
-                        state.haptics.peak = 0.0;
-                        for (_, ring) in state.speaker.iter_mut() {
-                            ring.frames = 0;
-                            ring.dropped = 0;
-                            ring.peak = 0.0;
                         }
                     }
-                    (got_h, got_s, stats)
+                    let logging =
+                        LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+                    let mut speaker_frames = 0u64;
+                    let mut speaker_dropped = 0u64;
+                    let mut speaker_peak = 0f32;
+                    let haptics_stats = if logging {
+                        state.haptics.reset_stats()
+                    } else {
+                        state.haptics.stats()
+                    };
+                    for ring in &state.speaker {
+                        // The peak accumulates every frame the mixer produced
+                        // since the last report, so the level line describes
+                        // the whole interval, not only the frames played at
+                        // this instant.
+                        let (frames, dropped, peak) = if logging {
+                            ring.reset_stats()
+                        } else {
+                            ring.stats()
+                        };
+                        speaker_frames += frames;
+                        speaker_dropped += dropped;
+                        speaker_peak = speaker_peak.max(peak);
+                    }
+                    (
+                        got_h,
+                        got_s,
+                        (
+                            haptics_stats.0,
+                            haptics_stats.1,
+                            haptics_stats.2,
+                            speaker_frames,
+                            speaker_dropped,
+                            speaker_peak,
+                        ),
+                    )
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next sound.
@@ -1310,18 +1538,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_keeps_order_and_drops_oldest() {
-        let mut r = Ring::new(4);
+    fn ring_keeps_order_and_drops_when_full() {
+        let r = Ring::new(4);
         r.push(&[1.0, 2.0, 3.0], &[-1.0, -2.0, -3.0]);
         r.push(&[4.0, 5.0], &[-4.0, -5.0]);
-        assert_eq!(r.dropped, 1);
-        assert_eq!(r.frames, 2);
-        assert_eq!(r.peak, 5.0);
+        let (frames, dropped, peak) = r.stats();
+        assert_eq!(dropped, 1);
+        assert_eq!(frames, 2);
+        assert_eq!(peak, 4.0);
         let mut out = [[0.0; 2]; 8];
         assert_eq!(r.pop_into(&mut out), 4);
         assert_eq!(
             out[..4],
-            [[2.0, -2.0], [3.0, -3.0], [4.0, -4.0], [5.0, -5.0]]
+            [[1.0, -1.0], [2.0, -2.0], [3.0, -3.0], [4.0, -4.0]]
         );
         assert_eq!(r.pop_into(&mut out), 0);
         r.push(&[1.0, 2.0, 3.0], &[0.0; 3]);
@@ -1363,92 +1592,169 @@ mod tests {
     }
 
     #[test]
-    fn the_route_stub_returns_its_index() {
-        // `mov eax, imm32; ret`.
+    fn the_route_stub_is_exactly_mov_imm32_ret() {
+        // The stub is laid out once, and a live switch rewrites only its
+        // immediate: `b8 <imm32> c3` must stay six bytes for every index.
         assert_eq!(route_stub(0), [0xb8, 0, 0, 0, 0, 0xc3]);
+        assert_eq!(assembled_route_stub(0), [0xb8, 0, 0, 0, 0, 0xc3]);
         assert_eq!(
-            route_stub(0x1234_5678),
+            assembled_route_stub(0x1234_5678),
             [0xb8, 0x78, 0x56, 0x34, 0x12, 0xc3]
         );
+        // A different index changes exactly the four immediate bytes.
+        let mut first = assembled_route_stub(1);
+        let second = assembled_route_stub(2);
+        assert_eq!(first[0], 0xb8);
+        assert_eq!(first[5], 0xc3);
+        assert_eq!(&first[1..5], &[1, 0, 0, 0]);
+        first[1..5].copy_from_slice(&route_stub_imm(2));
+        assert_eq!(first, second);
+        assert_eq!(second, [0xb8, 2, 0, 0, 0, 0xc3]);
+        assert_eq!(ROUTE_STUB_IMM, 1);
+    }
+
+    #[test]
+    fn the_pad_route_is_refused_on_wrong_bytes_or_bounds() {
+        let size = ROUTE_TABLE + 20;
+        let entry = i32::try_from(ROUTE_FALLBACK as i64 - ROUTE_TABLE as i64)
+            .unwrap()
+            .to_le_bytes();
+        let remap = PAD_REMAP_FROM.to_le_bytes();
+        let branch = PAD_BRANCH_EXPECTED;
+        let plan = plan_pad_route(size, &entry, &remap, &branch).unwrap();
+        assert_eq!(plan.entry, ROUTE_TABLE + 16);
+        assert_eq!(plan.remap, PAD_REMAP);
+        assert_eq!(plan.branch, PAD_BRANCH);
+        assert_eq!(plan.lookup, ROUTE_LOOKUP);
+        // One byte short of `ROUTE_TABLE + 20` is refused.
+        assert!(plan_pad_route(size - 1, &entry, &remap, &branch).is_none());
+        // Every site's bytes are checked before anything is patched.
+        let mut wrong = branch;
+        wrong[0] = 0x90;
+        assert!(plan_pad_route(size, &entry, &remap, &wrong).is_none());
+        let mut wrong = remap;
+        wrong[0] = 0;
+        assert!(plan_pad_route(size, &entry, &wrong, &branch).is_none());
+        let mut wrong = entry;
+        wrong[0] ^= 0xff;
+        assert!(plan_pad_route(size, &wrong, &remap, &branch).is_none());
+    }
+
+    #[test]
+    fn the_group_channel_setup_is_checked_before_it_is_called() {
+        let mut image = vec![0u8; GROUP_CHAN_SETUP + GROUP_CHAN_SETUP_PROLOGUE.len()];
+        image[GROUP_CHAN_SETUP..].copy_from_slice(&GROUP_CHAN_SETUP_PROLOGUE);
+        let base = image.as_ptr() as usize;
+        let size = image.len();
+        assert!(group_chan_setup_ok(base, size));
+        // Wrong bytes: never call the guessed RVA.
+        image[GROUP_CHAN_SETUP] ^= 0xff;
+        assert!(!group_chan_setup_ok(base, size));
+        // Bounds: one byte short of the prologue.
+        image[GROUP_CHAN_SETUP] ^= 0xff;
+        assert!(!group_chan_setup_ok(base, size - 1));
+    }
+
+    #[test]
+    fn hook_installation_follows_both_switches() {
+        // VICTORY_DUALSENSE off: nothing installed.
+        assert_eq!(
+            planned_hooks(false, false),
+            PlannedHooks {
+                output_step: false,
+                group_create: false,
+                pad_route: false,
+            }
+        );
+        assert_eq!(planned_hooks(false, true), planned_hooks(false, false));
+        // Haptics on, speaker off: only the output step is hooked.
+        assert_eq!(
+            planned_hooks(true, false),
+            PlannedHooks {
+                output_step: true,
+                group_create: false,
+                pad_route: false,
+            }
+        );
+        // Both on: the output step and group creation, and the route setup.
+        assert_eq!(
+            planned_hooks(true, true),
+            PlannedHooks {
+                output_step: true,
+                group_create: true,
+                pad_route: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rings_are_preallocated_and_never_grow() {
+        assert!(RING.is_power_of_two());
+        let rings = Rings::new(16);
+        for target in [
+            Target::Haptics,
+            Target::Speaker,
+            Target::ScannerPos,
+            Target::ScannerFe,
+        ] {
+            assert_eq!(rings.ring(target).capacity(), 16);
+        }
+        // The mixer never allocates: pushing past the fixed capacity drops
+        // the incoming frames and counts them.
+        for _ in 0..24 {
+            rings.ring(Target::Speaker).push(&[0.5], &[0.5]);
+        }
+        assert_eq!(rings.ring(Target::Speaker).capacity(), 16);
+        let (frames, dropped, peak) = rings.ring(Target::Speaker).stats();
+        assert_eq!(frames, 24);
+        assert_eq!(dropped, 8);
+        assert_eq!(peak, 0.5);
+        // `take`/pop is a read of those preallocated slots.
+        let mut out = [[0.0; 2]; 16];
+        assert_eq!(rings.ring(Target::Speaker).pop_into(&mut out), 16);
+        assert_eq!(out[0], [0.5, 0.5]);
     }
 
     #[cfg(windows)]
-    unsafe extern "system" fn a_hook() {}
-
-    #[cfg(windows)]
     #[test]
-    fn finds_int3_padding_after_a_ret_only() {
-        let mut image = [0x90u8; 64];
-        image[8] = 0xc3;
-        for b in &mut image[9..40] {
-            *b = 0xcc;
+    fn endpoint_channels_must_carry_both_routes() {
+        for channels in [0u16, 1, 2, 3, 6, 8] {
+            assert!(!player::endpoint_channels_ok(channels), "{channels}");
         }
-        let base = image.as_ptr() as usize;
-        // SAFETY: our own buffer; nothing of it runs.
-        let cave = unsafe { find_code_cave(base + 8, base, image.len()) };
-        assert_eq!(cave, Some(base + 9));
-        // A lone `int3` after a `ret` is not a cave.
-        let mut lone = [0x90u8; 32];
-        lone[8] = 0xc3;
-        lone[9] = 0xcc;
-        let lone_base = lone.as_ptr() as usize;
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { find_code_cave(lone_base, lone_base, lone.len()) },
-            None
-        );
-        // Sixteen `int3` bytes after a branch opcode are that branch's
-        // displacement bytes, not padding: only a run after a `ret` is taken.
-        let mut branch = [0x90u8; 64];
-        branch[8] = 0x0f;
-        branch[9] = 0x84; // `je`, the `int3` bytes are its displacement
-        branch[10..40].fill(0xcc);
-        let branch_base = branch.as_ptr() as usize;
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { find_code_cave(branch_base, branch_base, branch.len()) },
-            None
-        );
+        assert!(player::endpoint_channels_ok(4));
     }
 
     #[cfg(windows)]
     #[test]
-    fn installs_a_hook_through_a_code_cave() {
-        // A fake image: a 5-byte prologue at 0, a `ret` at 8, padding after it.
-        // The 12-byte absolute jump does not fit, so it goes into the cave.
-        let mut image = [0x90u8; 64];
-        image[8] = 0xc3;
-        for b in &mut image[9..40] {
-            *b = 0xcc;
+    fn the_stream_session_is_only_read() {
+        use std::cell::Cell;
+
+        struct RecordingSession {
+            volume: Cell<usize>,
+            mute: Cell<usize>,
         }
-        let base = image.as_ptr() as usize;
-        let prologue = [0x90u8; 5];
-        // SAFETY: our own buffer; nothing of it runs.
-        let trampoline = unsafe {
-            install_hook(
-                base,
-                &prologue,
-                a_hook as unsafe extern "system" fn() as usize,
-                base,
-                image.len(),
-            )
+
+        impl player::SessionAudit for RecordingSession {
+            fn volume(&self) -> Option<f32> {
+                self.volume.set(self.volume.get() + 1);
+                Some(0.25)
+            }
+
+            fn mute(&self) -> Option<bool> {
+                self.mute.set(self.mute.get() + 1);
+                Some(true)
+            }
         }
-        .unwrap();
-        // The prologue became a 5-byte relative jump to the cave.
-        assert_eq!(image[0], 0xe9);
-        // The cave holds the absolute jump to the hook.
-        let absolute = jump(a_hook as unsafe extern "system" fn() as usize);
-        assert_eq!(&image[9..21], &absolute);
-        // The trampoline runs the displaced prologue and jumps back.
-        // SAFETY: our own page, written by `install_hook`.
-        let t = unsafe { std::slice::from_raw_parts(trampoline as *const u8, 5 + 12) };
-        assert_eq!(&t[..5], &prologue);
-        assert_eq!(&t[5..], &jump(base + 5));
-        // SAFETY: the page `install_hook` allocated.
-        unsafe {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            VirtualFree(trampoline as *mut _, 0, MEM_RELEASE);
-        }
+
+        let session = RecordingSession {
+            volume: Cell::new(0),
+            mute: Cell::new(0),
+        };
+        player::observe_session(&session);
+        // Only reads: there is no setter in the trait, so play cannot change
+        // the user's volume or mute.
+        assert_eq!(session.volume.get(), 1);
+        assert_eq!(session.mute.get(), 1);
     }
 
     #[cfg(windows)]

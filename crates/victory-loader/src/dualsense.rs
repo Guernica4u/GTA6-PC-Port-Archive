@@ -727,10 +727,14 @@ pub fn start() {
             // Whether the open DualSense's light bar was released to us.
             let mut released = false;
             let mut announced = device.is_none();
+            // Only the speaker path needs the periodic wake-up. With it off,
+            // the thread waits for an output change like it always did.
+            let speaker = speaker_enabled();
             if announced {
                 tracing::warn!("{NONE}");
             }
             loop {
+                let mut repeat = false;
                 let out = {
                     let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
                     while wanted.1 {
@@ -742,7 +746,7 @@ pub fn start() {
                             if timeout.timed_out() {
                                 break;
                             }
-                        } else {
+                        } else if speaker {
                             let (next, timeout) = CHANGED
                                 .wait_timeout(wanted, SPEAKER_RETRY)
                                 .unwrap_or_else(|e| e.into_inner());
@@ -750,14 +754,21 @@ pub fn start() {
                             if timeout.timed_out() {
                                 // Idle: repeat the speaker routing, which the
                                 // audio stack or a later report may have reset.
-                                repeat_speaker(device.as_mut());
-                                continue;
+                                repeat = true;
+                                break;
                             }
+                        } else {
+                            wanted = CHANGED.wait(wanted).unwrap_or_else(|e| e.into_inner());
                         }
                     }
                     wanted.1 = true;
                     wanted.0
                 };
+                if repeat {
+                    // Outside the WANTED lock: the HID write can block.
+                    repeat_speaker(device.as_mut());
+                    continue;
+                }
                 if device.is_none() {
                     device = open();
                     if device.is_none() && !announced {
@@ -791,7 +802,7 @@ pub fn start() {
                         out.light_bar.get_or_insert(LIGHT_BAR_DEFAULT);
                     }
                     if written.is_ok() {
-                        written = handle.write(&report_for(d, &out, next_seq(), speaker_enabled()));
+                        written = handle.write(&report_for(d, &out, next_seq(), speaker));
                     }
                     if let Err(e) = written {
                         tracing::warn!(error = %e, "Sony pad: write failed; looking for it again");
