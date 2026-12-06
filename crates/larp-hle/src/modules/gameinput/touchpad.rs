@@ -122,6 +122,10 @@ struct Follow {
     look: LookFilter,
     /// The direction the left touchpad's press holds, while it is pressed.
     held: Option<u32>,
+    /// For the log: when `held` was taken, and the side the finger was last
+    /// toward while it is.
+    since: Option<Instant>,
+    toward: u32,
 }
 
 impl Follow {
@@ -130,6 +134,77 @@ impl Follow {
             right: None,
             look: LookFilter::new(),
             held: None,
+            since: None,
+            toward: 0,
+        }
+    }
+
+    /// The debug lines of host slot `slot`'s touchpads after a poll that
+    /// found `before` held on the left one and the right one `touched`, and
+    /// pushed the right stick by `push`: the right one touched (with that
+    /// poll's push, none from the touch itself); a press of the left one and
+    /// what it holds, the finger moving to another side while it is held,
+    /// the release (let go, or the touchpads no longer coming).
+    fn log(
+        &mut self,
+        slot: usize,
+        (before, touched): (Option<u32>, bool),
+        touch: Option<&Touchpads>,
+        push: (f32, f32),
+        now: Instant,
+    ) {
+        if let (false, Some((x, y))) = (touched, self.right) {
+            tracing::debug!(
+                "touchpads: host slot {slot} right touchpad touched at x {x:.2} y {y:.2}, \
+                 camera push on this poll x {:.3} y {:.3}",
+                push.0,
+                push.1,
+            );
+        }
+        let left = touch.map(|t| t[0]).unwrap_or_default();
+        match (before, self.held) {
+            (None, Some(held)) => {
+                self.since = Some(now);
+                self.toward = held;
+                let finger = if left.down {
+                    ""
+                } else {
+                    " with no finger on it"
+                };
+                tracing::debug!(
+                    "touchpads: host slot {slot} left touchpad pressed at x {:.2} y {:.2}{finger}, holds {}",
+                    left.x,
+                    left.y,
+                    held_name(held),
+                );
+            }
+            (Some(held), None) => {
+                let ms = self
+                    .since
+                    .take()
+                    .map_or(0, |at| now.duration_since(at).as_millis());
+                let how = if touch.is_some() {
+                    "left touchpad let go"
+                } else {
+                    "touchpads no longer coming"
+                };
+                tracing::debug!(
+                    "touchpads: host slot {slot} {how} after {ms} ms held, releasing {}",
+                    held_name(held),
+                );
+            }
+            (Some(_), Some(held)) if left.down => {
+                let toward = direction(left.x, left.y);
+                if toward != self.toward {
+                    self.toward = toward;
+                    tracing::debug!(
+                        "touchpads: host slot {slot} left touchpad still holds {}, its finger now toward {}",
+                        held_name(held),
+                        side_name(toward),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -177,6 +252,28 @@ fn direction(x: f32, y: f32) -> u32 {
     }
 }
 
+/// A d-pad bit [`direction`] gives, as the log says what it holds.
+fn held_name(dpad: u32) -> &'static str {
+    match dpad {
+        UP => "d-pad up",
+        DOWN => "d-pad down",
+        LEFT => "d-pad left",
+        RIGHT => "d-pad right",
+        _ => "nothing",
+    }
+}
+
+/// The same, as the side of the middle the finger is toward.
+fn side_name(dpad: u32) -> &'static str {
+    match dpad {
+        UP => "the top",
+        DOWN => "the bottom",
+        LEFT => "the left",
+        RIGHT => "the right",
+        _ => "the middle",
+    }
+}
+
 static FOLLOW: Mutex<[Follow; PADS]> = Mutex::new([const { Follow::new() }; PADS]);
 
 /// The pads with what their touchpads do on top (the poll's, once a poll).
@@ -186,10 +283,29 @@ pub(super) fn apply(pads: &mut [Option<PadState>; PADS], touch: &[Option<Touchpa
     }
     let now = Instant::now();
     let mut follow = lock(&FOLLOW);
-    for ((pad, touch), follow) in pads.iter_mut().zip(touch).zip(follow.iter_mut()) {
+    for (slot, ((pad, touch), follow)) in pads
+        .iter_mut()
+        .zip(touch)
+        .zip(follow.iter_mut())
+        .enumerate()
+    {
         match pad {
-            Some(pad) => *pad = follow.apply(*pad, touch.as_ref(), speed_for(pad), now),
-            None => *follow = Follow::new(),
+            Some(pad) => {
+                let before = (follow.held, follow.right.is_some());
+                let stick = (pad.right_x, pad.right_y);
+                *pad = follow.apply(*pad, touch.as_ref(), speed_for(pad), now);
+                let push = (pad.right_x - stick.0, pad.right_y - stick.1);
+                follow.log(slot, before, touch.as_ref(), push, now);
+            }
+            None => {
+                if let Some(held) = follow.held {
+                    tracing::debug!(
+                        "touchpads: host slot {slot} pad gone, releasing {}",
+                        held_name(held)
+                    );
+                }
+                *follow = Follow::new();
+            }
         }
     }
 }
@@ -374,5 +490,93 @@ mod tests {
                 .buttons,
             super::super::A | RIGHT
         );
+    }
+
+    #[test]
+    fn the_log_follows_a_press_the_finger_sliding_and_the_release() {
+        let mut follow = Follow::new();
+        let start = Instant::now();
+        let mut poll = |x, y, click, ms| {
+            let touch = pads(
+                Touch {
+                    down: true,
+                    x,
+                    y,
+                    click,
+                },
+                Touch::default(),
+            );
+            let at = start + Duration::from_millis(ms);
+            let before = (follow.held, follow.right.is_some());
+            follow.apply(PadState::default(), touch.as_ref(), 1.0, at);
+            follow.log(0, before, touch.as_ref(), (0.0, 0.0), at);
+            (follow.since, follow.toward)
+        };
+        // Pressed at the top: held since then, the finger toward the top.
+        assert_eq!(poll(0.5, 0.1, true, 0), (Some(start), UP));
+        // Slid to the right while pressed: still since then, now toward the right.
+        assert_eq!(poll(0.9, 0.5, true, 300), (Some(start), RIGHT));
+        // Let go: no longer held.
+        assert_eq!(poll(0.9, 0.5, false, 600).0, None);
+        assert_eq!(held_name(UP), "d-pad up");
+        assert_eq!(held_name(0), "nothing");
+        assert_eq!(side_name(0), "the middle");
+    }
+
+    fn pressed_at(x: f32, y: f32) -> Option<Touchpads> {
+        pads(
+            Touch {
+                down: true,
+                x,
+                y,
+                click: true,
+            },
+            Touch::default(),
+        )
+    }
+
+    #[test]
+    fn the_d_pad_is_let_go_when_the_touchpads_stop_coming() {
+        let mut follow = Follow::new();
+        let now = Instant::now();
+        let pad = PadState::default();
+        assert_eq!(
+            follow
+                .apply(pad, pressed_at(0.5, 0.1).as_ref(), 1.0, now)
+                .buttons,
+            UP
+        );
+        // No touchpads from the source or the helper (a helper gone stale):
+        // nothing held, and a press seen again takes its side anew.
+        assert_eq!(follow.apply(pad, None, 1.0, now).buttons, 0);
+        assert_eq!(follow.held, None);
+        assert_eq!(
+            follow
+                .apply(pad, pressed_at(0.9, 0.5).as_ref(), 1.0, now)
+                .buttons,
+            RIGHT
+        );
+    }
+
+    #[test]
+    fn a_pad_that_goes_away_starts_over() {
+        // The only test of the shared state, `apply` (slot 1, as no other
+        // test touches it).
+        let mut pads = [None; PADS];
+        let mut touch = [None; PADS];
+        pads[1] = Some(PadState::default());
+        touch[1] = pressed_at(0.5, 0.1);
+        apply(&mut pads, &touch);
+        assert_eq!(pads[1].map(|p| p.buttons), Some(UP));
+        // Disconnected: no pad in the slot, nothing held for it.
+        let mut gone = [None; PADS];
+        apply(&mut gone, &touch);
+        assert_eq!(lock(&FOLLOW)[1].held, None);
+        // Back with the left touchpad still pressed, now on the right: the
+        // press is taken anew, not the old up.
+        pads[1] = Some(PadState::default());
+        touch[1] = pressed_at(0.9, 0.5);
+        apply(&mut pads, &touch);
+        assert_eq!(pads[1].map(|p| p.buttons), Some(RIGHT));
     }
 }

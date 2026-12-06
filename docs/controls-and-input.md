@@ -135,7 +135,9 @@ The Steam Controller (2026) works as a gamepad like any other. Its two touchpads
 
 `LARP_TOUCHPADS=0` turns both off. Pads with one touchpad (DualShock 4, DualSense) are left as they are.
 
-**Windows:** with `SDL3.dll` in place (see [section 3](#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads)), larp reads the touchpads; close Steam first, or Steam Input takes the controller.
+**Windows:** with `SDL3.dll` in place (see [section 3](#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads)), larp reads the touchpads; close Steam first, or Steam Input takes the controller. The SDL calls it uses are in every SDL 3 release (3.2 on); the Steam Controller (2026) itself needs SDL 3.4 or newer.
+
+A diagnostics build logs the touchpads in `play.log` (`touchpads:` lines): each press of the left one, the d-pad direction it holds, where the finger moves while held and the release (or the pad or its touchpads going away), and each touch of the right one with the camera push on that poll.
 
 **Linux (Wine / Proton):** Proton hands the Steam Controller to Windows as an XInput pad and keeps its touchpads out, so `SDL3.dll` cannot see them there.
 
