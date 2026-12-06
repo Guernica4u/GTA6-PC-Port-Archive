@@ -117,7 +117,7 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 ### Audio
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_LOUDNESS_EQ` | `off`, `low`, `medium`, `high` | `off` | Loudness equalization of the title's Spatial Audio output: quiet sound such as speech is raised toward a steady level (by at most +2, +4 or +6 dB), loud sound is not raised and nothing is made softer. |
+| `LARP_LOUDNESS_EQ` | `off`, `low`, `medium`, `high` | `off` | Loudness equalization of the title's Spatial Audio output: quiet sound such as speech is raised toward a steady level (by at most +2, +4 or +6 dB), loud sound is not raised and nothing is made softer (also the `F10` **Audio → Loudness equalization** row). |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
