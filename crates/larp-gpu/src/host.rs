@@ -13076,6 +13076,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    log_frame_times: bool,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13092,6 +13093,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            log_frame_times: std::env::var("LARP_LOG_FRAME_TIMES").is_ok_and(|v| v.trim() == "1"),
             caption: None,
             plots: Plots::new(),
         }
@@ -13105,6 +13107,9 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        if self.log_frame_times && !times.is_empty() {
+            tracing::info!("title present intervals: frame_us={times:?}");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -13624,6 +13629,28 @@ mod meter_tests {
                 CARD_CLOCK_WATCHED[q].store(was, Ordering::Relaxed);
             }
         }
+    }
+
+    #[test]
+    fn raw_frame_intervals_are_opt_in_and_keep_present_order() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let mut meter = Meter::new();
+            meter.log_frame_times = false;
+            meter.intervals.extend([30, 10]);
+            meter.intervals_line();
+            meter.log_frame_times = true;
+            meter.intervals_line();
+            meter.intervals.extend([27, 11, 19]);
+            meter.intervals_line();
+        });
+        let lines = lines.lock().unwrap();
+        let raw: Vec<_> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("title present intervals:"))
+            .collect();
+        assert_eq!(raw, ["title present intervals: frame_us=[27, 11, 19]"]);
     }
 
     #[test]
