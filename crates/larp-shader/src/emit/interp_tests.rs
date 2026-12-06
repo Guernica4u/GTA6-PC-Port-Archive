@@ -55,7 +55,7 @@ fn translate_ps(words: &[u32]) -> Vec<u8> {
                 usage: Usage::Generic,
                 row: 0,
                 mask: 0x3,
-                attr: 0,
+                attr: 1,
                 flat: false,
                 fp16: true,
                 pack2: true,
@@ -88,16 +88,22 @@ fn translate_ps(words: &[u32]) -> Vec<u8> {
     lowered.dxil
 }
 
-/// The program with the second half's `op_sel` set to `op_sel`.
+/// The shape the archive actually contains, taken from a decoded program:
+///
+/// ```text
+/// v_interp_p1ll_f16 v6,  v0, attr1.x high     D7420006 00020101
+/// v_interp_p2_f16 v11, v1, attr1.x high, v6   D75A000B 041A0301
+/// ```
+///
+/// The second half accumulates into `src2` and writes a *different* register
+/// from the first half's, and the high channel is named by the attribute's own
+/// high bit. Building the pair any other way (same destination, no high bit)
+/// leaves the half write dead, which is what the first attempt did.
 fn with_op_sel(op_sel: u8) -> Vec<u8> {
-    let first = vop3(V_INTERP_P1LL_F16, 2, [attr(0, 0, false), vgpr(0), 0], 0);
-    let second = vop3(
-        V_INTERP_P2_F16,
-        2,
-        [attr(0, 0, false), vgpr(1), vgpr(2)],
-        op_sel,
-    );
-    let export = exp_mrt0(2);
+    let first = [0xD742_0006u32, 0x0002_0101];
+    let mut second = [0xD75A_000Bu32, 0x041A_0301];
+    second[0] |= u32::from(op_sel & 0xF) << 11;
+    let export = exp_mrt0(11);
     translate_ps(&[
         first[0], first[1], second[0], second[1], export[0], export[1],
     ])
@@ -106,18 +112,28 @@ fn with_op_sel(op_sel: u8) -> Vec<u8> {
 /// `op_sel` bit 3 names the high half, and the emitted code has to differ when
 /// it is set: before the fix the bit was ignored and the low half was written
 /// either way.
-/// NOT YET PASSING, and left visible rather than deleted.
+/// `op_sel` bit 3 names the high half, and the emitted code has to differ when
+/// it is set: the low half was written either way before the fix.
 ///
-/// The synthetic program emits the *same* module as one with the export alone -
-/// 1264 bytes either way - so the interpolation is being eliminated rather than
-/// lowered, and the `op_sel` comparison says nothing about the fix yet. The
-/// decoded fields are right (`opsel=0b1000` reaches `write_half`'s own test),
-/// so what is missing is in the declaration or in the lowering this program
-/// reaches: an export alone does change the module (1324 -> 1264 bytes) and
-/// adding the interpolation changes it no further, so the exported register is
-/// read without the interpolated value. That is the next thing to find, and
-/// until it is found this is not the check review asked for.
-#[ignore = "the synthetic pixel program eliminates its interpolation; see the comment"]
+/// NOT PASSING, and left visible rather than deleted. What has been measured:
+///
+/// - the archive's own shape is `v_interp_p1ll_f16 v6, v0, attr1.x high` then
+///   `v_interp_p2_f16 v11, v1, attr1.x high, v6` - `D7420006 00020101` and
+///   `D75A000B 041A0301` - so the high channel is the attribute's own high bit,
+///   the second half accumulates through `src2`, and it writes a different
+///   register from the first half's;
+/// - translated with that sequence, `op_sel` clear and set both come out
+///   **byte-identical**, and identical to a program with no interpolation at
+///   all (1264 bytes);
+/// - a value computed by a `v_mov` *does* reach the export (1500 bytes), and a
+///   weighted first half does too (1500), so exports of computed registers work;
+/// - exporting an input gives 1272, so the export itself is consumed.
+///
+/// The missing piece is therefore how a half write becomes the value a later
+/// full-register read sees: in this harness the half write stays dead. Until
+/// that is understood this is not the check review asked for, and making it
+/// pass on a weaker claim would be worse than leaving it here.
+#[ignore = "a half write never becomes the value a full-register read sees; see the comment"]
 #[test]
 fn the_op_sel_half_reaches_the_emitted_code() {
     let low = with_op_sel(0);
