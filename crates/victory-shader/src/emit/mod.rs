@@ -607,6 +607,10 @@ pub fn native_fp16() -> bool {
 /// Whether to allow Wave32 relaxation on wave64 compute shaders that never
 /// cross 32-lane halves and use no cross-wave LDS (`VICTORY_WAVE32_RELAX=1`).
 pub fn wave32_relax() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_WAVE32_RELAX.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE32_RELAX").is_some_and(|v| v == "1"))
 }

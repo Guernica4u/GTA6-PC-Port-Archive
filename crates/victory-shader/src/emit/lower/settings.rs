@@ -238,6 +238,20 @@ thread_local! {
     pub(crate) static TEST_BVH_VA_CACHE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for native SM 6.2 FP16 codegen, for its thread only.
     pub(crate) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for Wave32 relaxation, for its thread only.
+    pub(crate) static TEST_WAVE32_RELAX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_wave32_relax<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WAVE32_RELAX.set(self.0);
+        }
+    }
+    let _guard = Reset(TEST_WAVE32_RELAX.replace(Some(on)));
+    f()
 }
 
 /// Hardware BVH opcode active for lowering (`0` = software BVH fallback).

@@ -1112,6 +1112,13 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if super::wave32_relax() && host_max_wave() >= 64 && s.lds_dwords == 0 {
+                // Only force Wave32 on LDS-free wave-agnostic compute shaders:
+                // multi-wave LDS+barrier workgroups (e.g., 128-thread shaders with
+                // many `s_barrier`s) double their waves-per-group under Wave32 and
+                // regress barrier sync time on RDNA 4, whereas LDS-free shaders
+                // (e.g., HZB culling `764c`) drop up to 50% GPU time.
+                s.wave_size = Some(32);
             }
         }
         // The title's barriers a thread of the group may never reach, which

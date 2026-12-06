@@ -1443,3 +1443,91 @@ fn console_threads_of_multidimensional_groups_are_one_each() {
     }
     eprintln!("ran on the hardware device: {ran:#?}");
 }
+fn emit_wave_size(native: &NativeProgram, host_wave: u32, relax: bool) -> Result<Option<u32>, ShaderError> {
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("empty DXBC container");
+    let p = crate::spill::build(native).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let out = lower::with_wave32_relax(relax, || super::emit(&c, native, &p, &st, &io, &res));
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = out?;
+    let host_c = crate::dxbc::Container::parse(&shader.dxil).expect("host DXBC container");
+    let psv = host_c.part(super::FourCC::PSV0).expect("PSV0 part").data;
+    let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+    let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+    Ok((min != 0 && min == max).then_some(min))
+}
+
+#[test]
+fn wave32_relax_relaxes_safe_intra_half_cs_and_falls_back_to_wave64() {
+    // Non-crossing intra-32-lane op (ds_swizzle_b32, lds == 0) relaxes to Wave32 on a
+    // Wave64 host only when `wave32_relax` is enabled.
+    let swizzle_only = native(&[
+        0xD800_0000 | (0x35u32 << 18) | 0x001C,
+        0, // ds_swizzle_b32 v0, v0 offset:0x1c
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    assert_eq!(emit_wave_size(&swizzle_only, 64, false), Ok(Some(64)));
+    assert_eq!(emit_wave_size(&swizzle_only, 64, true), Ok(Some(32)));
+
+    // Crossing op inside a per-lane branch (`if (t < s0) { WAVE_OR }`): would fail Wave32
+    // lowering on a Wave64 host (`... where not every lane runs is not supported`), so
+    // `wave32_relax` must fall back cleanly to Wave64 instead of failing.
+    let crossing_in_branch = program(0xBF88_0000);
+    assert_eq!(emit_wave_size(&crossing_in_branch, 64, true), Ok(Some(64)));
+
+    // Shared LDS across waves (`group == 64`, `lds == 512`) keeps Wave64 when `wave32_relax`
+    // is enabled on a Wave64 host (does not emit `split_lds` barriers or fake Wave32).
+    assert_eq!(emit_wave_size(&flag_program(None), 64, true), Ok(Some(64)));
+}
+
+#[test]
+fn wave32_relax_sets_wave32_for_wave_agnostic_cs() {
+    // Wave-size-agnostic wave64 CS with no LDS (`threads = [64, 1, 1]`):
+    // stays `auto` (`None`) without relax, emits explicit `WaveSize(32)` with relax.
+    let agnostic_no_lds = native_of(
+        &[
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        ],
+        true,
+        64,
+    );
+    assert_eq!(emit_wave_size(&agnostic_no_lds, 64, false), Ok(None));
+    assert_eq!(emit_wave_size(&agnostic_no_lds, 64, true), Ok(Some(32)));
+
+    // Multi-wave wave64 CS (`threads = [128, 1, 1]`) with LDS (with or without
+    // barriers) must NOT be forced to Wave32: barrierless LDS could share within
+    // a 64-lane wave, and barriered LDS doubles waves-per-workgroup sync cost.
+    let mut agnostic_lds_nobarrier = native_of(
+        &[
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        ],
+        true,
+        128,
+    );
+    if let StageIo::Cs(cs) = &mut agnostic_lds_nobarrier.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    assert_eq!(emit_wave_size(&agnostic_lds_nobarrier, 64, true), Ok(None));
+
+    let mut agnostic_lds_barrier = native_of(
+        &[
+            0xBF8A_0000, // s_barrier
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        ],
+        true,
+        128,
+    );
+    if let StageIo::Cs(cs) = &mut agnostic_lds_barrier.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    assert_eq!(emit_wave_size(&agnostic_lds_barrier, 64, false), Ok(None));
+    assert_eq!(emit_wave_size(&agnostic_lds_barrier, 64, true), Ok(None));
+}

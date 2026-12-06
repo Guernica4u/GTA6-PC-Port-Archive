@@ -521,7 +521,7 @@ fn build() -> [u8; 32] {
             bytes.push(fm);
         }
         if victory_shader::emit::wave32_relax() {
-            bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
+            bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=4");
         }
         bytes
     });

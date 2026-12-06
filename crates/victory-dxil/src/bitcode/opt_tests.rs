@@ -1746,3 +1746,1629 @@ fn is_nan_f16_preserved_for_data_loads_and_nonfinite() {
     assert_eq!(cmps, 2, "both rawBufferLoad+Trunc and nonfinite-derived is_nan_f16 checks must remain");
     m.write();
 }
+
+#[test]
+fn loop_iv_ne_step2_folds_bounds_and_alignment() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k2, k14, k16) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(14), k.m.i32(16));
+    let (head, exit) = (k.m.new_block(), k.m.new_block());
+    k.m.terminate(k.b, Term::Br(head));
+
+    let iv = k.m.phi(head, i32t);
+    let lt16 = k.m.cmp(head, pred::IULT, iv, k16);
+    let le14 = k.m.cmp(head, pred::IULE, iv, k14);
+    let lt14 = k.m.cmp(head, pred::IULT, iv, k14);
+    let odd = k.m.bin(head, Bin::And, iv, k1);
+    let z_lt16 = k.m.cast(head, Cast::ZExt, lt16, i32t);
+    let z_le14 = k.m.cast(head, Cast::ZExt, le14, i32t);
+    let z_lt14 = k.m.cast(head, Cast::ZExt, lt14, i32t);
+    k.m.call(head, k.writes, vec![z_lt16, z_le14]);
+    k.m.call(head, k.writes, vec![z_lt14, odd]);
+    let next = k.m.bin(head, Bin::Add, iv, k2);
+    let more = k.m.cmp(head, pred::NE, next, k16);
+    k.m.terminate(head, Term::CondBr(more, head, exit));
+    k.m.set_phi(iv, vec![(k0, k.b), (next, head)]);
+    k.m.terminate(exit, Term::Ret);
+
+    k.m.optimise(ALL);
+    let s = stores(&k.m, head);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], vec![k1, k1], "iv < 16 and iv <= 14 must fold to 1");
+    assert_eq!(s[1][1], k0, "iv & 1 must fold to 0 via step=2 alignment");
+    assert_ne!(s[1][0], k1, "iv < 14 must NOT fold because iv reaches 14");
+    k.m.write();
+}
+
+#[test]
+fn loop_iv_or_exit_guard_folds_bounds() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k32) = (k.m.i32(0), k.m.i32(1), k.m.i32(32));
+    let (head, exit) = (k.m.new_block(), k.m.new_block());
+    k.m.terminate(k.b, Term::Br(head));
+
+    let iv = k.m.phi(head, i32t);
+    let in_bounds = k.m.cmp(head, pred::IULT, iv, k32);
+    let z_in = k.m.cast(head, Cast::ZExt, in_bounds, i32t);
+    let data = k.m.call(head, k.reads, vec![iv, k0]);
+    k.m.call(head, k.writes, vec![z_in, data]);
+    let next = k.m.bin(head, Bin::Add, iv, k1);
+    let early = k.m.cmp(head, pred::EQ, data, k0);
+    let done_cnt = k.m.cmp(head, pred::IUGE, next, k32);
+    let stop = k.m.bin(head, Bin::Or, early, done_cnt);
+    // Backedge taken when `stop == false`, so both `early == false` and `next < 32`.
+    k.m.terminate(head, Term::CondBr(stop, exit, head));
+    k.m.set_phi(iv, vec![(k0, k.b), (next, head)]);
+    k.m.terminate(exit, Term::Ret);
+
+    k.m.optimise(ALL);
+    let s = stores(&k.m, head);
+    assert_eq!(s.len(), 1);
+    assert_eq!(
+        s[0][0], k1,
+        "iv < 32 must fold to 1 under negated Or exit guard"
+    );
+    k.m.write();
+}
+
+#[test]
+fn loop_iv_unsafe_cases_do_not_fold() {
+    // 1. Non-divisible NE limit (`init=0, step=2, limit=15`) wraps past 15.
+    {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k2, k15, k16) = (k.m.i32(0), k.m.i32(2), k.m.i32(15), k.m.i32(16));
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let iv = k.m.phi(head, i32t);
+        let lt16 = k.m.cmp(head, pred::IULT, iv, k16);
+        let z = k.m.cast(head, Cast::ZExt, lt16, i32t);
+        k.m.call(head, k.writes, vec![z, iv]);
+        let next = k.m.bin(head, Bin::Add, iv, k2);
+        let more = k.m.cmp(head, pred::NE, next, k15);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (next, head)]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        let k1 = k.m.i32(1);
+        assert_ne!(
+            stores(&k.m, head)[0][0],
+            k1,
+            "non-divisible NE limit must not fold"
+        );
+        k.m.write();
+    }
+    // 2. Wrapping `cap + step > u32::MAX` (`step=2, next <= u32::MAX - 1`).
+    {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k2, kmax1, kmax) = (
+            k.m.i32(0),
+            k.m.i32(2),
+            k.m.i32(u32::MAX - 1),
+            k.m.i32(u32::MAX),
+        );
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let iv = k.m.phi(head, i32t);
+        let lt_max = k.m.cmp(head, pred::IULT, iv, kmax);
+        let z = k.m.cast(head, Cast::ZExt, lt_max, i32t);
+        k.m.call(head, k.writes, vec![z, iv]);
+        let next = k.m.bin(head, Bin::Add, iv, k2);
+        let more = k.m.cmp(head, pred::IULE, next, kmax1);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (next, head)]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        let k1 = k.m.i32(1);
+        assert_ne!(
+            stores(&k.m, head)[0][0],
+            k1,
+            "wrapping IULE cap + step must not fold"
+        );
+        k.m.write();
+    }
+    // 3. Multi-latch loop must not fold.
+    {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k8, k16) = (k.m.i32(0), k.m.i32(1), k.m.i32(8), k.m.i32(16));
+        let (head, l1, l2, exit) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        k.m.terminate(k.b, Term::Br(head));
+        let iv = k.m.phi(head, i32t);
+        let lt16 = k.m.cmp(head, pred::IULT, iv, k16);
+        let z = k.m.cast(head, Cast::ZExt, lt16, i32t);
+        let r = k.m.call(head, k.reads, vec![iv, k0]);
+        k.m.call(head, k.writes, vec![z, r]);
+        let c = k.m.cmp(head, pred::EQ, r, k0);
+        k.m.terminate(head, Term::CondBr(c, l1, l2));
+        let n1 = k.m.bin(l1, Bin::Add, iv, k1);
+        let m1 = k.m.cmp(l1, pred::IULT, n1, k16);
+        k.m.terminate(l1, Term::CondBr(m1, head, exit));
+        let n2 = k.m.bin(l2, Bin::Add, iv, k8);
+        let m2 = k.m.cmp(l2, pred::IULT, n2, k16);
+        k.m.terminate(l2, Term::CondBr(m2, head, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (n1, l1), (n2, l2)]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        assert_ne!(
+            stores(&k.m, head)[0][0],
+            k1,
+            "multi-latch loop must not fold"
+        );
+        k.m.write();
+    }
+}
+
+#[test]
+fn select_clamp_refines_int_range() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k31) = (k.m.i32(0), k.m.i32(1), k.m.i32(31));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+
+    // `select(raw < 31, raw, 31)` -> `<= 31`.
+    let c_lt = k.m.cmp(k.b, pred::IULT, raw, k31);
+    let cl1 = k.m.select(k.b, c_lt, raw, k31);
+    let ok1 = k.m.cmp(k.b, pred::IULE, cl1, k31);
+    let tight1 = k.m.cmp(k.b, pred::IULT, cl1, k31);
+
+    // `select(raw > 31, 31, raw)` -> `<= 31`.
+    let c_gt = k.m.cmp(k.b, pred::IUGT, raw, k31);
+    let cl2 = k.m.select(k.b, c_gt, k31, raw);
+    let ok2 = k.m.cmp(k.b, pred::IULE, cl2, k31);
+
+    // Negative: `select(raw < 31, 31, raw)` is `max(raw, 31)`, NOT `<= 31`.
+    let bad = k.m.select(k.b, c_lt, k31, raw);
+    let not_ok = k.m.cmp(k.b, pred::IULE, bad, k31);
+
+    let z1 = k.m.cast(k.b, Cast::ZExt, ok1, i32t);
+    let zt = k.m.cast(k.b, Cast::ZExt, tight1, i32t);
+    let z2 = k.m.cast(k.b, Cast::ZExt, ok2, i32t);
+    let zb = k.m.cast(k.b, Cast::ZExt, not_ok, i32t);
+    k.m.call(k.b, k.writes, vec![z1, z2]);
+    k.m.call(k.b, k.writes, vec![zt, zb]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let s = stores(&k.m, k.b);
+    assert_eq!(s.len(), 2);
+    assert_eq!(
+        s[0],
+        vec![k1, k1],
+        "both min-clamp selects must prove <= 31"
+    );
+    assert_ne!(s[1][0], k1, "cl1 < 31 must stay (can equal 31)");
+    assert_ne!(s[1][1], k1, "max-clamp select must NOT fold <= 31");
+    k.m.write();
+}
+
+#[test]
+fn float_interval_folds_guarded_fptoui_and_fptosi() {
+    // Runs with `finite_reads = false` and `fast_math = 0`: must still fold
+    // exact bounded float conversions completely.
+    let mut m = Module::default();
+    let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+    let read_ty = m.func_ty(f32t, vec![i32t]);
+    let read_f = m.function("dx.op.bufferLoad.f32", read_ty, Some(Attr::ReadOnly), false);
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+    let write_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function(
+        "dx.op.bufferStore.i32",
+        write_ty,
+        Some(Attr::NoUnwind),
+        false,
+    );
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k7, k31, k35, k36, kumax, kimax) = (
+        m.i32(0),
+        m.i32(7),
+        m.i32(31),
+        m.i32(35),
+        m.i32(36),
+        m.i32(u32::MAX),
+        m.i32(i32::MAX as u32),
+    );
+    let (kabs, kinf) = (m.i32(0x7FFF_FFFF), m.i32(0x7F80_0000));
+    let (f0, f5, f31, fu_hi, fs_lo, fs_hi) = (
+        m.f32(0.0f32.to_bits()),
+        m.f32(5.0f32.to_bits()),
+        m.f32(31.0f32.to_bits()),
+        m.f32(4_294_967_040.0f32.to_bits()),
+        m.f32((-2_147_483_648.0f32).to_bits()),
+        m.f32(2_147_483_520.0f32.to_bits()),
+    );
+
+    let raw = m.call(b, read_f, vec![k0]);
+    let sat = m.call(b, unary_f, vec![k7, raw]);
+    let scaled = m.bin(b, Bin::Mul, sat, f31);
+
+    // Full valu.rs guarded `v_cvt_u32_f32(31.0 * sat(raw))`.
+    let bits = m.cast(b, Cast::Bitcast, scaled, i32t);
+    let abs = m.bin(b, Bin::And, bits, kabs);
+    let nan = m.cmp(b, pred::IUGT, abs, kinf);
+    let t1 = m.call(b, bin_f, vec![k35, scaled, f0]);
+    let t2 = m.call(b, bin_f, vec![k36, t1, fu_hi]);
+    let over = m.cmp(b, pred::OGT, scaled, fu_hi);
+    let clamped = m.select(b, nan, f0, t2);
+    let r0 = m.cast(b, Cast::FpToUi, clamped, i32t);
+    let ures = m.select(b, over, kumax, r0);
+    // Followed by redundant min-clamp `select(ures < 31, ures, 31)`.
+    let c31 = m.cmp(b, pred::IULT, ures, k31);
+    let uclamped = m.select(b, c31, ures, k31);
+
+    // Full guarded `v_cvt_i32_f32(select(cond, 5.0, 0.0))` (cubeid pattern).
+    let cond = m.cmp(b, pred::OGT, raw, f0);
+    let face = m.select(b, cond, f5, f0);
+    let fbits = m.cast(b, Cast::Bitcast, face, i32t);
+    let fabs = m.bin(b, Bin::And, fbits, kabs);
+    let fnan = m.cmp(b, pred::IUGT, fabs, kinf);
+    let ft1 = m.call(b, bin_f, vec![k35, face, fs_lo]);
+    let ft2 = m.call(b, bin_f, vec![k36, ft1, fs_hi]);
+    let fover = m.cmp(b, pred::OGT, face, fs_hi);
+    let fclamped = m.select(b, fnan, f0, ft2);
+    let fr0 = m.cast(b, Cast::FpToSi, fclamped, i32t);
+    let sres = m.select(b, fover, kimax, fr0);
+
+    m.call(b, writes, vec![uclamped, sres]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let has_fminmax = m.blocks[b].body.iter().any(|&i| {
+        matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.first().and_then(|v| m.int_k(*v)).is_some_and(|(_, c)| c == 35 || c == 36))
+    });
+    assert!(!has_fminmax, "all FMax/FMin clamps must fold away");
+    let selects = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+        .count();
+    assert_eq!(
+        selects, 1,
+        "only the face Select(cond, 5.0, 0.0) should remain"
+    );
+    let casts: Vec<_> = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| {
+            matches!(
+                m.insts[i as usize].op,
+                Op::Cast(Cast::FpToUi | Cast::FpToSi, _)
+            )
+        })
+        .collect();
+    assert_eq!(
+        casts.len(),
+        2,
+        "both fptoui and fptosi remain directly on scaled/face"
+    );
+    m.write();
+}
+
+#[test]
+fn float_interval_preserves_unsafe_bounds_and_signed_zero() {
+    // 1. UiToFp(u32) can reach 2^32 > 4294967040.0; SiToFp(i32) can reach 2^31 > 2147483520.0.
+    // 2. Saturate(x) - 0.5 can be negative so FMax(a, 0.0) must stay.
+    // 3. Standalone FMax(sat(x), 0.0) must stay when fast_math == 0 (signed zero),
+    //    and fold when fast_math has nsz (0x08).
+    // 4. FMin(FMax(unbounded_div, -10.0), 20.0) is finite in [-10, 20] even on div-by-0.
+    for fast_math in [0u8, 0x18u8] {
+        let mut m = Module {
+            fast_math,
+            ..Module::default()
+        };
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let read_i_ty = m.func_ty(i32t, vec![i32t]);
+        let read_i = m.function(
+            "dx.op.bufferLoad.i32",
+            read_i_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let read_f_ty = m.func_ty(f32t, vec![i32t]);
+        let read_f = m.function(
+            "dx.op.bufferLoad.f32",
+            read_f_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let bin_f = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let write_ty = m.func_ty(void, vec![i32t, i32t]);
+        let writes = m.function(
+            "dx.op.bufferStore.i32",
+            write_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+
+        let (k0, k1, k7, k35, k36) = (m.i32(0), m.i32(1), m.i32(7), m.i32(35), m.i32(36));
+        let (f0, fhalf, fm10, f20, fu_hi, fs_hi) = (
+            m.f32(0.0f32.to_bits()),
+            m.f32(0.5f32.to_bits()),
+            m.f32((-10.0f32).to_bits()),
+            m.f32(20.0f32.to_bits()),
+            m.f32(4_294_967_040.0f32.to_bits()),
+            m.f32(2_147_483_520.0f32.to_bits()),
+        );
+        let raw_i = m.call(b, read_i, vec![k0]);
+        let uf = m.cast(b, Cast::UiToFp, raw_i, f32t);
+        let sf = m.cast(b, Cast::SiToFp, raw_i, f32t);
+        let u_over = m.cmp(b, pred::OGT, uf, fu_hi);
+        let s_over = m.cmp(b, pred::OGT, sf, fs_hi);
+
+        let raw_f = m.call(b, read_f, vec![k1]);
+        let sat = m.call(b, unary_f, vec![k7, raw_f]);
+        let shifted = m.bin(b, Bin::Sub, sat, fhalf);
+        let keep_neg = m.call(b, bin_f, vec![k35, shifted, f0]);
+        let standalone_zero = m.call(b, bin_f, vec![k35, sat, f0]);
+
+        // Clamp idiom on potentially nonfinite division: must prove <= 20.0.
+        let div = m.bin(b, Bin::SDiv, raw_f, shifted);
+        let cl_lo = m.call(b, bin_f, vec![k35, div, fm10]);
+        let cl_hi = m.call(b, bin_f, vec![k36, cl_lo, f20]);
+        let cl_over = m.cmp(b, pred::OGT, cl_hi, fs_hi);
+
+        let zu = m.cast(b, Cast::ZExt, u_over, i32t);
+        let zs = m.cast(b, Cast::ZExt, s_over, i32t);
+        let zc = m.cast(b, Cast::ZExt, cl_over, i32t);
+        let b1 = m.cast(b, Cast::Bitcast, keep_neg, i32t);
+        let b2 = m.cast(b, Cast::Bitcast, standalone_zero, i32t);
+        m.call(b, writes, vec![zu, zs]);
+        m.call(b, writes, vec![b1, b2]);
+        m.call(b, writes, vec![zc, k0]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+
+        let s = stores(&m, b);
+        assert_ne!(
+            s[0][0], k0,
+            "UiToFp(u32) > 4294967040 must NOT fold (can be 2^32)"
+        );
+        assert_ne!(
+            s[0][1], k0,
+            "SiToFp(i32) > 2147483520 must NOT fold (can be 2^31)"
+        );
+        assert_eq!(
+            s[2][0], k0,
+            "FMin(FMax(div, -10), 20) > 2147483520 must fold to false"
+        );
+        let fmax_count = m.blocks[b].body.iter().filter(|&&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.first().and_then(|v| m.int_k(*v)).is_some_and(|(_, c)| c == 35))
+        }).count();
+        // `cl_lo` became dead once `cl_over` folded to false, so only `keep_neg` (1)
+        // plus `standalone_zero` (1 when fast_math == 0, 0 when nsz is set) remain.
+        let expected_fmax = if fast_math == 0 { 2 } else { 1 };
+        assert_eq!(fmax_count, expected_fmax, "fast_math={fast_math:#x}");
+        m.write();
+    }
+}
+
+#[test]
+fn bit_intrinsics_constant_fold_respects_function_name() {
+    let mut m = Module::default();
+    let (i32t, void) = (m.int(32), m.void());
+    let u_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let unary = m.function("dx.op.unary.i32", u_ty, Some(Attr::ReadNone), false);
+    let ubits = m.function("dx.op.unaryBits.i32", u_ty, Some(Attr::ReadNone), false);
+    let load_in = m.function("dx.op.loadInput.i32", u_ty, Some(Attr::ReadNone), false);
+    let b_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let binary = m.function("dx.op.binary.i32", b_ty, Some(Attr::ReadNone), false);
+    let w_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", w_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k4, k7, k15, k30, k31, k37, k38, k39, ka5, km5) = (
+        m.i32(4),
+        m.i32(7),
+        m.i32(15),
+        m.i32(30),
+        m.i32(31),
+        m.i32(37),
+        m.i32(38),
+        m.i32(39),
+        m.i32(0xA5),
+        m.i32(-5i32 as u32),
+    );
+    let rev = m.call(b, unary, vec![k30, k4]);
+    let cnt = m.call(b, ubits, vec![k31, ka5]);
+    // Non-unary function with first arg 30 must NOT fold as Bfrev!
+    let not_rev = m.call(b, load_in, vec![k30, k4]);
+    let imax = m.call(b, binary, vec![k37, km5, k4]);
+    let imin = m.call(b, binary, vec![k38, km5, k4]);
+    let masked = m.bin(b, Bin::And, not_rev, k7);
+    let umax = m.call(b, binary, vec![k39, masked, k15]);
+
+    m.call(b, writes, vec![rev, cnt]);
+    m.call(b, writes, vec![imax, imin]);
+    m.call(b, writes, vec![umax, not_rev]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let s = stores(&m, b);
+    assert_eq!(s[0][0], m.i32(4u32.reverse_bits()), "Bfrev(4) must fold");
+    assert_eq!(s[0][1], m.i32(4), "Countbits(0xA5) must fold to 4");
+    assert_eq!(s[1], vec![k4, km5], "IMax/IMin on constants must fold");
+    assert_eq!(s[2][0], k15, "UMax(x & 7, 15) must fold to 15");
+    assert_eq!(
+        s[2][1], not_rev,
+        "dx.op.loadInput(30, 4) must NOT fold as Bfrev"
+    );
+    m.write();
+}
+
+#[test]
+fn hoist_heap_handles_merges_sibling_uniform_handles_and_skips_nonuniform() {
+    let mut m = Module::default();
+    let (i1t, i8t, i32t, f32t, void) = (m.int(1), m.int(8), m.int(32), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let load_in_ty = m.func_ty(i32t, vec![i32t]);
+    let load_in = m.function(
+        "dx.op.loadInput.i32",
+        load_in_ty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let bin_i = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+    let ch_ty = m.func_ty(hty, vec![i32t, i32t, i1t, i1t]);
+    let ch_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        ch_ty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let ann_ty = m.func_ty(hty, vec![i32t, hty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let raw_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let raw_fn = m.function(
+        "dx.op.rawBufferLoad.f32",
+        raw_ty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let w_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", w_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let (entry, then_b, else_b, join_b) =
+        (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+    let (k0, k4, k5, k40, k64, k139, k216, k218, klim, m1, iu) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(5),
+        m.i32(40),
+        m.i32(64),
+        m.i32(139),
+        m.i32(216),
+        m.i32(218),
+        m.i32(2_097_151),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let (bfalse, btrue) = (m.bool(false), m.bool(true));
+    let k11 = m.i32(11);
+    let props = m.aggregate(props_ty, &[k11, k0]);
+
+    let k1 = m.i32(1);
+    let base = m.call(entry, load_in, vec![k0]);
+    let flag = m.call(entry, load_in, vec![k1]);
+    let cond = m.cmp(entry, pred::NE, flag, k0);
+    m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+    let make_load = |m: &mut Module, blk: usize, nu: V| -> V {
+        let a = m.bin(blk, Bin::Add, base, k64);
+        let sh = m.bin(blk, Bin::LShr, a, k5);
+        let idx = m.call(blk, bin_i, vec![k40, sh, klim]);
+        let h = m.call(blk, ch_fn, vec![k218, idx, bfalse, nu]);
+        let ah = m.call(blk, ann_fn, vec![k216, h, props]);
+        let r = m.call(blk, raw_fn, vec![k139, ah, k0, iu, m1, k4]);
+        let f = m.extract(blk, r, 0);
+        m.cast(blk, Cast::Bitcast, f, i32t)
+    };
+    let v_t = make_load(&mut m, then_b, bfalse);
+    let nu_t = make_load(&mut m, then_b, btrue);
+    m.terminate(then_b, Term::Br(join_b));
+
+    let v_e = make_load(&mut m, else_b, bfalse);
+    let nu_e = make_load(&mut m, else_b, btrue);
+    m.terminate(else_b, Term::Br(join_b));
+
+    let p_u = m.phi(join_b, i32t);
+    m.set_phi(p_u, vec![(v_t, then_b), (v_e, else_b)]);
+    let p_nu = m.phi(join_b, i32t);
+    m.set_phi(p_nu, vec![(nu_t, then_b), (nu_e, else_b)]);
+    m.call(join_b, writes, vec![p_u, p_nu]);
+    m.terminate(join_b, Term::Ret);
+
+    m.optimise(ALL);
+    let count_ch = |blk: usize| {
+        m.blocks[blk]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap")
+            })
+            .count()
+    };
+    assert_eq!(
+        count_ch(entry),
+        1,
+        "uniform sibling handles must hoist into LCA entry block"
+    );
+    assert_eq!(
+        count_ch(then_b),
+        1,
+        "only nonUniform handle must stay in then_b"
+    );
+    assert_eq!(
+        count_ch(else_b),
+        1,
+        "only nonUniform handle must stay in else_b"
+    );
+    m.write();
+}
+
+#[test]
+fn simplify_cfg_preserves_critical_edge_trampoline_into_zero_phi_join() {
+    let mut k = kit();
+    let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let cond = k.m.cmp(k.b, pred::NE, raw, k0);
+    let (t_tramp, f_work, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+    k.m.terminate(k.b, Term::CondBr(cond, t_tramp, f_work));
+    k.m.terminate(t_tramp, Term::Br(join));
+    k.m.call(f_work, k.writes, vec![k1, raw]);
+    k.m.terminate(f_work, Term::Br(join));
+    k.m.call(join, k.writes, vec![k0, raw]);
+    k.m.terminate(join, Term::Ret);
+
+    k.m.optimise(FOLD | DEAD);
+    assert!(
+        matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, t, f)) if t == t_tramp && f == f_work),
+        "critical-edge trampoline into multi-predecessor join must be preserved even with zero PHIs"
+    );
+    assert!(
+        k.m.reached()[t_tramp],
+        "critical-edge trampoline must remain reachable"
+    );
+    k.m.write();
+}
+
+#[test]
+fn exp_of_non_nan_upper_bounded_value_is_proven_finite() {
+    // Runs with `finite_reads = false` and `fast_math = 0`:
+    // `exp2(-0.0 - FMax(0.0, Log(raw)))` is guaranteed in `[0.0, 1.0]` even if
+    // `Log(raw)` is NaN or `-Inf` or `+Inf`!
+    let mut m = Module::default();
+    let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+    let read_ty = m.func_ty(f32t, vec![i32t]);
+    let read_f = m.function("dx.op.bufferLoad.f32", read_ty, Some(Attr::ReadOnly), false);
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+    let write_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function(
+        "dx.op.bufferStore.i32",
+        write_ty,
+        Some(Attr::NoUnwind),
+        false,
+    );
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k21, k23, k35, kabs, kinf) = (
+        m.i32(0),
+        m.i32(21),
+        m.i32(23),
+        m.i32(35),
+        m.i32(0x7FFF_FFFF),
+        m.i32(0x7F80_0000),
+    );
+    let (f0, fn0, f1) = (
+        m.f32(0.0f32.to_bits()),
+        m.f32((-0.0f32).to_bits()),
+        m.f32(1.0f32.to_bits()),
+    );
+
+    let raw = m.call(b, read_f, vec![k0]);
+    let lg = m.call(b, unary_f, vec![k23, raw]);
+    let mip = m.call(b, bin_f, vec![k35, f0, lg]);
+    let neg_mip = m.bin(b, Bin::Sub, fn0, mip);
+    let scale = m.call(b, unary_f, vec![k21, neg_mip]);
+    let bits = m.cast(b, Cast::Bitcast, scale, i32t);
+    let abs = m.bin(b, Bin::And, bits, kabs);
+    let is_nan = m.cmp(b, pred::IUGT, abs, kinf);
+    let gt1 = m.cmp(b, pred::OGT, scale, f1);
+
+    // Negative: `exp2(FMax(0.0, raw))` can overflow to `+Inf`, must NOT fold `> 1.0`.
+    let pos = m.call(b, bin_f, vec![k35, f0, raw]);
+    let big_exp = m.call(b, unary_f, vec![k21, pos]);
+    let big_gt1 = m.cmp(b, pred::OGT, big_exp, f1);
+
+    let z1 = m.cast(b, Cast::ZExt, is_nan, i32t);
+    let z2 = m.cast(b, Cast::ZExt, gt1, i32t);
+    let z3 = m.cast(b, Cast::ZExt, big_gt1, i32t);
+    m.call(b, writes, vec![z1, z2]);
+    m.call(b, writes, vec![z3, k0]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let s = stores(&m, b);
+    assert_eq!(
+        s[0],
+        vec![k0, k0],
+        "exp2(-FMax(0, log(x))) must be proven finite and <= 1.0"
+    );
+    assert_ne!(s[1][0], k0, "exp2(FMax(0, x)) can exceed 1.0 and overflow");
+    m.write();
+}
+
+#[test]
+fn legacy_f16_conversions_preserve_bounds_and_overflow() {
+    let mut m = Module {
+        finite_reads: true,
+        ..Module::default()
+    };
+    let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let t_h = m.func_ty(hty, vec![i32t]);
+    let h_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_h,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_lf = m.func_ty(res_f32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f = m.function("dx.op.rawBufferLoad.f32", t_lf, Some(Attr::ReadOnly), false);
+    let t_bf = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", t_bf, Some(Attr::ReadNone), false);
+    let f16_to_f32_ty = m.func_ty(f32t, vec![i32t, i32t]);
+    let f16_to_f32_fn = m.function(
+        "dx.op.legacyF16ToF32",
+        f16_to_f32_ty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let f32_to_f16_ty = m.func_ty(i32t, vec![i32t, f32t]);
+    let f32_to_f16_fn = m.function(
+        "dx.op.legacyF32ToF16",
+        f32_to_f16_ty,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let w_ty = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", w_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k4, k35, k36, k130, k131, k139, k_f16_inf, m1, iu) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(4),
+        m.i32(35),
+        m.i32(36),
+        m.i32(130),
+        m.i32(131),
+        m.i32(139),
+        m.i32(0x7C00),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let (f0, f1, f2, f65504, f100k) = (
+        m.f32(0.0f32.to_bits()),
+        m.f32(1.0f32.to_bits()),
+        m.f32(2.0f32.to_bits()),
+        m.f32(65504.0f32.to_bits()),
+        m.f32(100_000.0f32.to_bits()),
+    );
+
+    // Case A: non-constant f in [1.0, 2.0] bitcast to i32 (e.g. 1.0 -> 0x3F80_0000 -> low16=0x0000 -> 0.0_f16!).
+    // floor_in/ceiling_in must NEVER strip Bitcast on legacyF16ToF32's i32 operand.
+    let h = m.call(b, h_fn, vec![k0]);
+    let rf = m.call(b, load_f, vec![k139, h, k0, iu, m1, k4]);
+    let x = m.extract(b, rf, 0);
+    let c1 = m.call(b, bin_f, vec![k35, x, f1]);
+    let c2 = m.call(b, bin_f, vec![k36, c1, f2]);
+    let bc_f = m.cast(b, Cast::Bitcast, c2, i32t);
+    let from_bc = m.call(b, f16_to_f32_fn, vec![k131, bc_f]);
+    let bc_ge_one = m.cmp(b, pred::OGE, from_bc, f1);
+    let bc_is_zero = m.cmp(b, pred::OEQ, from_bc, f0);
+
+    // Case B: legacyF16ToF32(0x7C00) is +Inf (> 65504.0)!
+    let from_inf = m.call(b, f16_to_f32_fn, vec![k131, k_f16_inf]);
+    let inf_gt_max = m.cmp(b, pred::OGT, from_inf, f65504);
+
+    // Case C: legacyF32ToF16(100_000.0) overflows binary16 to +Inf (> 65504.0)!
+    let packed_ovf = m.call(b, f32_to_f16_fn, vec![k130, f100k]);
+    let unpacked_ovf = m.call(b, f16_to_f32_fn, vec![k131, packed_ovf]);
+    let ovf_gt_max = m.cmp(b, pred::OGT, unpacked_ovf, f65504);
+
+    let z0 = m.cast(b, Cast::ZExt, bc_is_zero, i32t);
+    let z1 = m.cast(b, Cast::ZExt, bc_ge_one, i32t);
+    let z2 = m.cast(b, Cast::ZExt, inf_gt_max, i32t);
+    let z3 = m.cast(b, Cast::ZExt, ovf_gt_max, i32t);
+    m.call(b, writes, vec![z0, z1]);
+    m.call(b, writes, vec![z2, z3]);
+    m.terminate(b, Term::Ret);
+
+    let nf = m.nonfinite();
+    assert!(
+        m.floor(from_bc, &nf).is_none_or(|lo| lo <= 0.0),
+        "floor(legacyF16ToF32(bitcast([1,2]))) must allow 0.0"
+    );
+    assert!(
+        !m.finite_data(from_inf, &nf),
+        "legacyF16ToF32(0x7C00) must be nonfinite"
+    );
+    assert!(
+        !m.finite_data(unpacked_ovf, &nf),
+        "legacyF16ToF32(legacyF32ToF16(100000)) must be nonfinite"
+    );
+
+    m.optimise(ALL);
+
+    let s = stores(&m, b);
+    assert_ne!(
+        s[0][0], k0,
+        "legacyF16ToF32(Bitcast([1,2])) == 0.0 must NOT fold to false"
+    );
+    assert_ne!(
+        s[0][1], k1,
+        "legacyF16ToF32(Bitcast([1,2])) >= 1.0 must NOT fold to true"
+    );
+    assert_ne!(
+        s[1][0], k0,
+        "legacyF16ToF32(0x7C00) > 65504.0 must NOT fold to false"
+    );
+    assert_ne!(
+        s[1][1], k0,
+        "legacyF16ToF32(legacyF32ToF16(100000.0)) > 65504.0 must NOT fold to false"
+    );
+    m.write();
+}
+
+#[test]
+fn finite_reads_overflow_does_not_fold_fcmp_or_strip_fptosi_clamp() {
+    let mut m = Module {
+        finite_reads: true,
+        ..Module::default()
+    };
+    let (i32t, i8t, f32t, f16t, void) = (m.int(32), m.int(8), m.float(), m.half(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let res_f16 = m.named_struct("dx.types.ResRet.f16", vec![f16t, f16t, f16t, f16t, i32t]);
+    let t_h = m.func_ty(hty, vec![i32t]);
+    let h_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_h,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_lf32 = m.func_ty(res_f32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f32 = m.function(
+        "dx.op.rawBufferLoad.f32",
+        t_lf32,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let t_lf16 = m.func_ty(res_f16, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f16 = m.function(
+        "dx.op.rawBufferLoad.f16",
+        t_lf16,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let t_uf = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", t_uf, Some(Attr::ReadNone), false);
+    let t_bf = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", t_bf, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k4, k13, k35, k36, k139, m1, iu) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(4),
+        m.i32(13),
+        m.i32(35),
+        m.i32(36),
+        m.i32(139),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let (fs_lo, fs_hi, f65504) = (
+        m.f32((-2_147_483_648.0f32).to_bits()),
+        m.f32(2_147_483_520.0f32.to_bits()),
+        m.f32(65504.0f32.to_bits()),
+    );
+    let h = m.call(b, h_fn, vec![k0]);
+    let rf = m.call(b, load_f32, vec![k139, h, k0, iu, m1, k4]);
+    let x = m.extract(b, rf, 0);
+    // Finite x = 1e20 -> x * x overflows to +Inf -> sin(+Inf) = NaN!
+    let sq = m.bin(b, Bin::Mul, x, x);
+    let s = m.call(b, unary_f, vec![k13, sq]);
+    let s_eq_s = m.cmp(b, pred::OEQ, s, s);
+    let c1 = m.call(b, bin_f, vec![k35, s, fs_lo]);
+    let c2 = m.call(b, bin_f, vec![k36, c1, fs_hi]);
+    let si = m.cast(b, Cast::FpToSi, c2, i32t);
+
+    // Finite half loads 50000 + 50000 overflow to +Inf_f16 -> fpext is +Inf_f32 (> 65504.0)!
+    let rh = m.call(b, load_f16, vec![k139, h, k4, iu, m1, k4]);
+    let h0 = m.extract(b, rh, 0);
+    let h1 = m.extract(b, rh, 1);
+    let hsum = m.bin(b, Bin::Add, h0, h1);
+    let fext = m.cast(b, Cast::FpExt, hsum, f32t);
+    let h_gt_max = m.cmp(b, pred::OGT, fext, f65504);
+
+    let zs = m.cast(b, Cast::ZExt, s_eq_s, i32t);
+    let zh = m.cast(b, Cast::ZExt, h_gt_max, i32t);
+    m.call(b, writes, vec![zs, si]);
+    m.call(b, writes, vec![zh, k0]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let st = stores(&m, b);
+    assert_ne!(
+        st[0][0], k1,
+        "sin(x*x) == sin(x*x) must NOT fold to true when x*x can overflow to +Inf"
+    );
+    assert_ne!(
+        st[1][0], k0,
+        "fpext(h0 + h1) > 65504.0 must NOT fold to false when half add can overflow"
+    );
+    let has_clamp = m.blocks[b].body.iter().any(|&i| {
+        matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.first().and_then(|v| m.int_k(*v)).is_some_and(|(_, c)| c == 35 || c == 36))
+    });
+    assert!(
+        has_clamp,
+        "FMax/FMin clamp before FpToSi(sin(x*x)) must NOT be stripped"
+    );
+    m.write();
+}
+
+#[test]
+fn fmad_interval_accounts_for_unfused_rounding_and_overflow() {
+    let mut m = Module::default();
+    let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+    let t_tf = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let tert_f = m.function("dx.op.tertiary.f32", t_tf, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k46) = (m.i32(0), m.i32(1), m.i32(46));
+    let f0 = m.f32(0.0f32.to_bits());
+    // Unfused FMad((1+2^-23), (1+2^-23), -(1+2^-22)) == 0.0 (whereas fused fma == +2^-46).
+    let a = m.f32((1.0f32 + f32::EPSILON).to_bits());
+    let c = m.f32((-(1.0f32 + 2.0 * f32::EPSILON)).to_bits());
+    let mad_round = m.call(b, tert_f, vec![k46, a, a, c]);
+    let gt0 = m.cmp(b, pred::OGT, mad_round, f0);
+    let eq0 = m.cmp(b, pred::OEQ, mad_round, f0);
+
+    // Unfused FMad(2^64, 2^64, -2^127) overflows 2^64*2^64 to +Inf -> +Inf!
+    let p64 = m.f32((2.0f32.powi(64)).to_bits());
+    let neg_p127 = m.f32((-2.0f32.powi(127)).to_bits());
+    let pos_p127 = m.f32((2.0f32.powi(127)).to_bits());
+    let mad_ovf = m.call(b, tert_f, vec![k46, p64, p64, neg_p127]);
+    let le_p127 = m.cmp(b, pred::OLE, mad_ovf, pos_p127);
+
+    let z0 = m.cast(b, Cast::ZExt, gt0, i32t);
+    let z1 = m.cast(b, Cast::ZExt, eq0, i32t);
+    let z2 = m.cast(b, Cast::ZExt, le_p127, i32t);
+    m.call(b, writes, vec![z0, z1]);
+    m.call(b, writes, vec![z2, k0]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let st = stores(&m, b);
+    assert_ne!(
+        st[0][0], k1,
+        "FMad((1+eps),(1+eps),-(1+2eps)) > 0 must NOT fold to true (unfused == 0)"
+    );
+    assert_ne!(
+        st[0][1], k0,
+        "FMad((1+eps),(1+eps),-(1+2eps)) == 0 must NOT fold to false (unfused == 0)"
+    );
+    assert_ne!(
+        st[1][0], k1,
+        "FMad(2^64, 2^64, -2^127) <= 2^127 must NOT fold to true (unfused == +Inf)"
+    );
+    m.write();
+}
+
+#[test]
+fn transcendental_bounds_respect_hardware_ulp_and_type() {
+    let mut m = Module {
+        finite_reads: true,
+        ..Module::default()
+    };
+    let (i32t, i8t, f32t, f16t, void) = (m.int(32), m.int(8), m.float(), m.half(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let t_h = m.func_ty(hty, vec![i32t]);
+    let h_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_h,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_lf = m.func_ty(res_f32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f = m.function("dx.op.rawBufferLoad.f32", t_lf, Some(Attr::ReadOnly), false);
+    let t_uf = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", t_uf, Some(Attr::ReadNone), false);
+    let t_bf = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", t_bf, Some(Attr::ReadNone), false);
+    let t_uh = m.func_ty(f16t, vec![i32t, f16t]);
+    let unary_h = m.function("dx.op.unary.f16", t_uh, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k4, k21, k23, k25, k35, k36, k139, m1, iu) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(4),
+        m.i32(21),
+        m.i32(23),
+        m.i32(25),
+        m.i32(35),
+        m.i32(36),
+        m.i32(139),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let h = m.call(b, h_fn, vec![k0]);
+    let rf = m.call(b, load_f, vec![k139, h, k0, iu, m1, k4]);
+    let raw = m.extract(b, rf, 0);
+    let f05 = m.f32(0.5f32.to_bits());
+    let f01 = m.f32(0.1f32.to_bits());
+    let exact_ceil_sqrt2 = m.f32(f64_to_f32_ceil(2.0f64.powf(0.5)).unwrap().to_bits());
+    let x_le_half = m.call(b, bin_f, vec![k36, raw, f05]);
+    let exp_half = m.call(b, unary_f, vec![k21, x_le_half]);
+    let exp_le_exact = m.cmp(b, pred::OLE, exp_half, exact_ceil_sqrt2);
+
+    // Log2(3.0) exact is 1.584962500721... > 3.0f32.log2() (1.5849625).
+    // Rsqrt(3.0) exact is 0.577350269189... > 1.0f32 / 3.0f32.sqrt() (0.57735026).
+    // Exp2(0.1) exact is 1.071773462536... < 2.0f32.powf(0.1) (1.0717735).
+    let (f1, f3) = (m.f32(1.0f32.to_bits()), m.f32(3.0f32.to_bits()));
+    let c_lo = m.call(b, bin_f, vec![k35, raw, f1]);
+    let c_hi = m.call(b, bin_f, vec![k36, c_lo, f3]);
+    let lg = m.call(b, unary_f, vec![k23, c_hi]);
+    let ge3 = m.call(b, bin_f, vec![k35, raw, f3]);
+    let rsq_3 = m.call(b, unary_f, vec![k25, ge3]);
+    let ge01 = m.call(b, bin_f, vec![k35, raw, f01]);
+    let cl01_1 = m.call(b, bin_f, vec![k36, ge01, f1]);
+    let exp_lo = m.call(b, unary_f, vec![k21, cl01_1]);
+
+    // Half Exp(20.0_f16) overflows f16 to +Inf!
+    let h20 = m.f16(0x4D00); // 20.0 in IEEE binary16
+    let h_exp = m.call(b, unary_h, vec![k21, h20]);
+    let h_ext = m.cast(b, Cast::FpExt, h_exp, f32t);
+    let h_bits = m.cast(b, Cast::Bitcast, h_ext, i32t);
+
+    let z0 = m.cast(b, Cast::ZExt, exp_le_exact, i32t);
+    let lg_bits = m.cast(b, Cast::Bitcast, lg, i32t);
+    let rsq_bits = m.cast(b, Cast::Bitcast, rsq_3, i32t);
+    let elo_bits = m.cast(b, Cast::Bitcast, exp_lo, i32t);
+    m.call(b, writes, vec![z0, lg_bits]);
+    m.call(b, writes, vec![rsq_bits, elo_bits]);
+    m.call(b, writes, vec![h_bits, k0]);
+    m.terminate(b, Term::Ret);
+
+    let nf = m.nonfinite();
+    let lg_hi = m
+        .ceiling(lg, &nf)
+        .expect("bounded log2 should have ceiling");
+    assert!(
+        f64::from(lg_hi) > 3.0f64.log2(),
+        "ceiling(log2([1, 3]))={lg_hi} must exceed exact log2(3)"
+    );
+    let rsq_hi = m
+        .ceiling(rsq_3, &nf)
+        .expect("bounded rsqrt should have ceiling");
+    assert!(
+        f64::from(rsq_hi) > 1.0 / 3.0f64.sqrt(),
+        "ceiling(rsqrt(>=3))={rsq_hi} must exceed exact 1/sqrt(3)"
+    );
+    let elo = m
+        .floor(exp_lo, &nf)
+        .expect("bounded exp2 should have floor");
+    assert!(
+        f64::from(elo) < 2.0f64.powf(0.1),
+        "floor(exp2([0.1,1]))={elo} must be below exact 2^0.1"
+    );
+    assert!(
+        !m.finite_data(h_exp, &nf),
+        "Exp.f16(20.0) overflows half and must be nonfinite"
+    );
+
+    m.optimise(ALL);
+    let st = stores(&m, b);
+    assert_ne!(
+        st[0][0], k1,
+        "exp2(<= 0.5) <= f64_to_f32_ceil(2^0.5) must allow GPU 3-ULP error"
+    );
+    m.write();
+}
+
+#[test]
+fn fptosi_i64_boundary_rejects_2_pow_63_overflow() {
+    let mut m = Module::default();
+    let (i32t, i64t, f32t, void) = (m.int(32), m.int(64), m.float(), m.void());
+    let t_rf = m.func_ty(f32t, vec![i32t]);
+    let read_f = m.function("dx.op.bufferLoad.f32", t_rf, Some(Attr::ReadOnly), false);
+    let t_bf = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", t_bf, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k35, k36) = (m.i32(0), m.i32(1), m.i32(35), m.i32(36));
+    let f0 = m.f32(0.0f32.to_bits());
+    let f2p63 = m.f32((2.0f32.powi(63)).to_bits()); // i64::MAX + 1 -> UB for fptosi to i64!
+    let i64_sign = m.int_const(i64t, i64::MIN);
+
+    let raw = m.call(b, read_f, vec![k0]);
+    let c1 = m.call(b, bin_f, vec![k35, raw, f0]);
+    let c2 = m.call(b, bin_f, vec![k36, c1, f2p63]);
+    let s64 = m.cast(b, Cast::FpToSi, c2, i64t);
+    let lt_sign = m.cmp(b, pred::IULT, s64, i64_sign);
+    let z = m.cast(b, Cast::ZExt, lt_sign, i32t);
+    m.call(b, writes, vec![z, k0]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let st = stores(&m, b);
+    assert_ne!(
+        st[0][0], k1,
+        "fptosi([0, 2^63]) < 2^63 must NOT fold (2^63 overflows i64::MAX)"
+    );
+    m.write();
+}
+
+#[test]
+fn hoist_heap_handles_skips_clamped_wave_getdimensions_and_non_umin() {
+    let mut m = Module::default();
+    let (i1t, i8t, i32t, void) = (m.int(1), m.int(8), m.int(32), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let dims_ty = m.named_struct("dx.types.Dimensions", vec![i32t, i32t, i32t, i32t]);
+    let t_li = m.func_ty(i32t, vec![i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", t_li, Some(Attr::ReadNone), false);
+    let t_f40 = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let fake_40 = m.function(
+        "dx.op.loadInput.i32.extra",
+        t_f40,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_wv = m.func_ty(i32t, vec![i32t, i32t]);
+    let wave_fn = m.function(
+        "dx.op.waveReadLaneFirst.i32",
+        t_wv,
+        Some(Attr::NoUnwind),
+        false,
+    );
+    let t_bi = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let bin_i = m.function("dx.op.binary.i32", t_bi, Some(Attr::ReadNone), false);
+    let t_ch = m.func_ty(hty, vec![i32t, i32t, i1t, i1t]);
+    let ch_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_ch,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_ann = m.func_ty(hty, vec![i32t, hty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", t_ann, Some(Attr::ReadNone), false);
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+    let raw_ty = m.func_ty(res_i32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let raw_fn = m.function(
+        "dx.op.rawBufferLoad.i32",
+        raw_ty,
+        Some(Attr::ReadOnly),
+        false,
+    );
+    let t_gd = m.func_ty(dims_ty, vec![i32t, hty, i32t]);
+    let gdim_fn = m.function("dx.op.getDimensions", t_gd, Some(Attr::ReadOnly), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let (entry, then_b, else_b, join_b) =
+        (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+    let (k0, k1, k2, k4, k11, k40, k72, k118, k139, k216, k218, klim, m1, iu) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(2),
+        m.i32(4),
+        m.i32(11),
+        m.i32(40),
+        m.i32(72),
+        m.i32(118),
+        m.i32(139),
+        m.i32(216),
+        m.i32(218),
+        m.i32(2_097_151),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let bfalse = m.bool(false);
+    let props = m.aggregate(props_ty, &[k11, k0]);
+
+    let base = m.call(entry, load_in, vec![k0]);
+    let other = m.call(entry, load_in, vec![k1]);
+    let flag = m.call(entry, load_in, vec![k2]);
+    let w_idx = m.call(entry, wave_fn, vec![k118, base]);
+    let cond = m.cmp(entry, pred::NE, flag, k0);
+    m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+    // Case A: UMin(waveReadLaneFirst(base), klim) feeding rawBufferLoad -> MUST NOT hoist (wave leaf!).
+    let cl_t = m.call(then_b, bin_i, vec![k40, w_idx, klim]);
+    let h_t = m.call(then_b, ch_fn, vec![k218, cl_t, bfalse, bfalse]);
+    let ah_t = m.call(then_b, ann_fn, vec![k216, h_t, props]);
+    let r_t = m.call(then_b, raw_fn, vec![k139, ah_t, k0, iu, m1, k4]);
+    let w_t = m.extract(then_b, r_t, 0);
+    // Case B: Non-binary function with arg0 == 40 and swapped args (base, other) vs (other, base) -> MUST NOT merge!
+    let f_t = m.call(then_b, fake_40, vec![k40, base, other]);
+    let hf_t = m.call(then_b, ch_fn, vec![k218, f_t, bfalse, bfalse]);
+    let ahf_t = m.call(then_b, ann_fn, vec![k216, hf_t, props]);
+    let rf_t = m.call(then_b, raw_fn, vec![k139, ahf_t, k0, iu, m1, k4]);
+    let wf_t = m.extract(then_b, rf_t, 0);
+    // Case C: Plain uniform handle feeding getDimensions -> MUST NOT hoist (amdxc64 workaround!).
+    let hg_t = m.call(then_b, ch_fn, vec![k218, base, bfalse, bfalse]);
+    let ahg_t = m.call(then_b, ann_fn, vec![k216, hg_t, props]);
+    let dg_t = m.call(then_b, gdim_fn, vec![k72, ahg_t, k0]);
+    let wg_t = m.extract(then_b, dg_t, 0);
+    m.terminate(then_b, Term::Br(join_b));
+
+    let cl_e = m.call(else_b, bin_i, vec![k40, w_idx, klim]);
+    let h_e = m.call(else_b, ch_fn, vec![k218, cl_e, bfalse, bfalse]);
+    let ah_e = m.call(else_b, ann_fn, vec![k216, h_e, props]);
+    let r_e = m.call(else_b, raw_fn, vec![k139, ah_e, k0, iu, m1, k4]);
+    let w_e = m.extract(else_b, r_e, 0);
+    let f_e = m.call(else_b, fake_40, vec![k40, other, base]);
+    let hf_e = m.call(else_b, ch_fn, vec![k218, f_e, bfalse, bfalse]);
+    let ahf_e = m.call(else_b, ann_fn, vec![k216, hf_e, props]);
+    let rf_e = m.call(else_b, raw_fn, vec![k139, ahf_e, k0, iu, m1, k4]);
+    let wf_e = m.extract(else_b, rf_e, 0);
+    let hg_e = m.call(else_b, ch_fn, vec![k218, base, bfalse, bfalse]);
+    let ahg_e = m.call(else_b, ann_fn, vec![k216, hg_e, props]);
+    let dg_e = m.call(else_b, gdim_fn, vec![k72, ahg_e, k0]);
+    let wg_e = m.extract(else_b, dg_e, 0);
+    m.terminate(else_b, Term::Br(join_b));
+
+    let p1 = m.phi(join_b, i32t);
+    m.set_phi(p1, vec![(w_t, then_b), (w_e, else_b)]);
+    let p2 = m.phi(join_b, i32t);
+    m.set_phi(p2, vec![(wf_t, then_b), (wf_e, else_b)]);
+    let p3 = m.phi(join_b, i32t);
+    m.set_phi(p3, vec![(wg_t, then_b), (wg_e, else_b)]);
+    m.call(join_b, writes, vec![p1, p2]);
+    m.call(join_b, writes, vec![p3, k0]);
+    m.terminate(join_b, Term::Ret);
+    m.optimise(ALL);
+
+    let count_ch = |blk: usize| {
+        m.blocks[blk]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap")
+            })
+            .count()
+    };
+    assert_eq!(
+        count_ch(entry),
+        0,
+        "clamped waveReadLaneFirst, non-UMin, and getDimensions handles must NOT hoist into entry"
+    );
+    m.write();
+}
+
+#[test]
+fn non_nan_one_sided_bounds_compose_exact_interval() {
+    let mut m = Module::default();
+    let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+    let t_rf = m.func_ty(f32t, vec![i32t]);
+    let read_f = m.function("dx.op.bufferLoad.f32", t_rf, Some(Attr::ReadOnly), false);
+    let t_bf = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin_f = m.function("dx.op.binary.f32", t_bf, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k1, k35, k36) = (m.i32(0), m.i32(1), m.i32(35), m.i32(36));
+    let (f0, f1, f10) = (
+        m.f32(0.0f32.to_bits()),
+        m.f32(1.0f32.to_bits()),
+        m.f32(10.0f32.to_bits()),
+    );
+    // `FMin(FMax(raw, 0.0) + 1.0, 10.0)` is proven finite in `[1.0, 10.0]` for ALL IEEE inputs.
+    let raw = m.call(b, read_f, vec![k0]);
+    let ge0 = m.call(b, bin_f, vec![k35, raw, f0]);
+    let plus1 = m.bin(b, Bin::Add, ge0, f1);
+    let clamped = m.call(b, bin_f, vec![k36, plus1, f10]);
+    let ge1 = m.cmp(b, pred::OGE, clamped, f1);
+    let le10 = m.cmp(b, pred::OLE, clamped, f10);
+    let z1 = m.cast(b, Cast::ZExt, ge1, i32t);
+    let z2 = m.cast(b, Cast::ZExt, le10, i32t);
+    m.call(b, writes, vec![z1, z2]);
+    m.terminate(b, Term::Ret);
+    m.optimise(ALL);
+
+    let st = stores(&m, b);
+    assert_eq!(
+        st[0],
+        vec![k1, k1],
+        "composed non-NaN bounds must prove [1.0, 10.0]"
+    );
+    m.write();
+}
+
+#[test]
+fn log2_zero_and_subnormal_div_stay_nonfinite() {
+    let mut m = Module {
+        finite_reads: true,
+        ..Module::default()
+    };
+    let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let t_h = m.func_ty(hty, vec![i32t]);
+    let h_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_h,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_lf = m.func_ty(res_f32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f = m.function("dx.op.rawBufferLoad.f32", t_lf, Some(Attr::ReadOnly), false);
+    let t_uf = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", t_uf, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k4, k7, k23, k24, k25, k139, m1, iu) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(7),
+        m.i32(23),
+        m.i32(24),
+        m.i32(25),
+        m.i32(139),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let (kabs, kinf) = (m.i32(0x7FFF_FFFF), m.i32(0x7F80_0000));
+    let (f1, fsub) = (m.f32(1.0f32.to_bits()), m.f32(1));
+
+    let h = m.call(b, h_fn, vec![k0]);
+    let r0 = m.call(b, load_f, vec![k139, h, k0, iu, m1, k4]);
+    let raw1 = m.extract(b, r0, 0);
+    let raw2 = m.extract(b, r0, 1);
+    let s1 = m.call(b, unary_f, vec![k7, raw1]);
+    let s2 = m.call(b, unary_f, vec![k7, raw2]);
+    // Case A: log2(sat(raw1)) can be -Inf; (-Inf) * 0.0 = NaN -> 1 / (prod - 1) = NaN.
+    let lg = m.call(b, unary_f, vec![k23, s1]);
+    let prod = m.bin(b, Bin::Mul, lg, s2);
+    let den = m.bin(b, Bin::Sub, prod, f1);
+    let q_nan = m.bin(b, Bin::SDiv, f1, den);
+
+    // Case B: 1.0 - log2(sat(raw1)) can be +Inf; (+Inf) * 0.0 = NaN -> sqrt(NaN) = NaN,
+    // and rsqrt(+Inf) = 0.0 -> 1.0 / rsqrt(+Inf) = +Inf.
+    let pos_inf = m.bin(b, Bin::Sub, f1, lg);
+    let inf_zero = m.bin(b, Bin::Mul, pos_inf, s2);
+    let sq_nan = m.call(b, unary_f, vec![k24, inf_zero]);
+    let rsq_inf = m.call(b, unary_f, vec![k25, pos_inf]);
+    let inv_rsq = m.bin(b, Bin::SDiv, f1, rsq_inf);
+
+    // Case C: division by positive subnormal flushes divisor to 0 under FTZ.
+    let q_sub = m.bin(b, Bin::SDiv, s1, fsub);
+    let sq_sub = m.call(b, unary_f, vec![k24, q_sub]);
+
+    let make_is_nan = |m: &mut Module, val: V| {
+        let bits = m.cast(b, Cast::Bitcast, val, i32t);
+        let abs = m.bin(b, Bin::And, bits, kabs);
+        let cmp = m.cmp(b, pred::IUGT, abs, kinf);
+        m.cast(b, Cast::ZExt, cmp, i32t)
+    };
+    let n1 = make_is_nan(&mut m, q_nan);
+    let n2 = make_is_nan(&mut m, sq_nan);
+    let n3 = make_is_nan(&mut m, inv_rsq);
+    let n4 = make_is_nan(&mut m, sq_sub);
+    m.call(b, writes, vec![n1, n2]);
+    m.call(b, writes, vec![n3, n4]);
+    m.terminate(b, Term::Ret);
+
+    let nf = m.nonfinite();
+    assert!(
+        !m.finite_data(q_nan, &nf),
+        "1 / (log2(sat)*sat - 1) can be NaN"
+    );
+    assert!(
+        !m.finite_data(sq_nan, &nf),
+        "sqrt((1 - log2(sat))*sat) can be NaN"
+    );
+    assert!(
+        !m.finite_data(inv_rsq, &nf),
+        "1 / rsqrt(1 - log2(sat)) can be +Inf"
+    );
+    assert!(
+        m.floor(q_sub, &nf).is_none(),
+        "sat / subnormal can flush to /0 under FTZ"
+    );
+    assert!(
+        !m.finite_data(sq_sub, &nf),
+        "sqrt(sat / subnormal) can be nonfinite under FTZ"
+    );
+
+    m.optimise(ALL);
+    let cmps = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 4, "all four nonfinite is_nan_f32 checks must remain");
+    m.write();
+}
+
+#[test]
+fn is_nan_preserved_through_bitcast_select_lshr_and_f32_trunc() {
+    let mut m = Module {
+        finite_reads: true,
+        ..Module::default()
+    };
+    let (i32t, i16t, i8t, f32t, f16t, void) = (
+        m.int(32),
+        m.int(16),
+        m.int(8),
+        m.float(),
+        m.half(),
+        m.void(),
+    );
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let t_h = m.func_ty(hty, vec![i32t]);
+    let h_fn = m.function(
+        "dx.op.createHandleFromHeap",
+        t_h,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let t_lf = m.func_ty(res_f32, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let load_f = m.function("dx.op.rawBufferLoad.f32", t_lf, Some(Attr::ReadOnly), false);
+    let t_ri = m.func_ty(i32t, vec![i32t]);
+    let load_i = m.function("dx.op.loadInput.i32", t_ri, Some(Attr::ReadNone), false);
+    let t_cvt = m.func_ty(i32t, vec![i32t, f32t]);
+    let cvt_f16 = m.function("dx.op.legacyF32ToF16", t_cvt, Some(Attr::ReadNone), false);
+    let t_w = m.func_ty(void, vec![i32t, i32t]);
+    let writes = m.function("dx.op.bufferStore.i32", t_w, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+
+    let (k0, k4, k16, k130, k139, m1, iu) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(16),
+        m.i32(130),
+        m.i32(139),
+        m.i8(1),
+        m.undef(i32t),
+    );
+    let (kabs32, kinf32, knan32) = (m.i32(0x7FFF_FFFF), m.i32(0x7F80_0000), m.i32(0x7FC0_0000));
+    let (kabs16, kinf16) = (m.int_const(i16t, 0x7FFF), m.int_const(i16t, 0x7C00));
+    let t_f16_to_f32 = m.func_ty(f32t, vec![i32t, i32t]);
+    let f16_to_f32 = m.function(
+        "dx.op.legacyF16ToF32",
+        t_f16_to_f32,
+        Some(Attr::ReadNone),
+        false,
+    );
+    let k131 = m.i32(131);
+
+    let h = m.call(b, h_fn, vec![k0]);
+    let r0 = m.call(b, load_f, vec![k139, h, k0, iu, m1, k4]);
+    let f0 = m.extract(b, r0, 0);
+    let f1 = m.extract(b, r0, 1);
+    let raw_i = m.call(b, load_i, vec![k0]);
+    let cond = m.cmp(b, pred::NE, raw_i, k0);
+
+    // Case A: LShr(bitcast(f0 / f1, i32), 16) can be 0x7FC0 (f16 NaN).
+    let div = m.bin(b, Bin::SDiv, f0, f1);
+    let div_i = m.cast(b, Cast::Bitcast, div, i32t);
+    let div_hi = m.bin(b, Bin::LShr, div_i, k16);
+    let div_t16 = m.cast(b, Cast::Trunc, div_hi, i16t);
+    let div_h16 = m.cast(b, Cast::Bitcast, div_t16, f16t);
+    let div_b16 = m.cast(b, Cast::Bitcast, div_h16, i16t);
+    let a_abs = m.bin(b, Bin::And, div_b16, kabs16);
+    let a_nan = m.cmp(b, pred::IUGT, a_abs, kinf16);
+
+    // Case B: Select(cond, bitcast(raw_i + 0x7FC0_0000, f32), f0) can be qNaN.
+    let int_pat = m.bin(b, Bin::Add, raw_i, knan32);
+    let pat_f = m.cast(b, Cast::Bitcast, int_pat, f32t);
+    let sel_f = m.select(b, cond, pat_f, f0);
+    let sel_i = m.cast(b, Cast::Bitcast, sel_f, i32t);
+    let b_abs = m.bin(b, Bin::And, sel_i, kabs32);
+    let b_nan = m.cmp(b, pred::IUGT, b_abs, kinf32);
+
+    // Case C: Low 16 mantissa bits of a computed finite f32 (e.g. 0x3F80_7FC0) can be f16 NaN.
+    let sum = m.bin(b, Bin::Add, f0, f1);
+    let sum_i = m.cast(b, Cast::Bitcast, sum, i32t);
+    let sum_lo16 = m.cast(b, Cast::Trunc, sum_i, i16t);
+    let sum_h16 = m.cast(b, Cast::Bitcast, sum_lo16, f16t);
+    let sum_b16 = m.cast(b, Cast::Bitcast, sum_h16, i16t);
+    let c_abs = m.bin(b, Bin::And, sum_b16, kabs16);
+    let c_nan = m.cmp(b, pred::IUGT, c_abs, kinf16);
+
+    // Case D: Packed upper f16 from nonfinite legacyF32ToF16(div) shifted left by 16 then unpacked
+    // and widened via legacyF16ToF32 must stay nonfinite and keep its is_nan_f32 check.
+    let pk_good = m.call(b, cvt_f16, vec![k130, f0]);
+    let pk_bad = m.call(b, cvt_f16, vec![k130, div]);
+    let sh_bad = m.bin(b, Bin::Shl, pk_bad, k16);
+    let packed = m.bin(b, Bin::Or, pk_good, sh_bad);
+    let unpk_hi = m.bin(b, Bin::LShr, packed, k16);
+    let d_f32 = m.call(b, f16_to_f32, vec![k131, unpk_hi]);
+    let d_bits = m.cast(b, Cast::Bitcast, d_f32, i32t);
+    let d_abs = m.bin(b, Bin::And, d_bits, kabs32);
+    let d_nan = m.cmp(b, pred::IUGT, d_abs, kinf32);
+
+    let za = m.cast(b, Cast::ZExt, a_nan, i32t);
+    let zb = m.cast(b, Cast::ZExt, b_nan, i32t);
+    let zc = m.cast(b, Cast::ZExt, c_nan, i32t);
+    let zd = m.cast(b, Cast::ZExt, d_nan, i32t);
+    m.call(b, writes, vec![za, zb]);
+    m.call(b, writes, vec![zc, zd]);
+    m.terminate(b, Term::Ret);
+
+    let nf = m.nonfinite();
+    assert!(
+        !m.finite_data(unpk_hi, &nf) && !m.finite_data(d_f32, &nf),
+        "Shl/LShr pack/unpack of nonfinite legacyF32ToF16 must stay nonfinite"
+    );
+
+    m.optimise(ALL);
+    let cmps = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(
+        cmps, 4,
+        "all four unsafe is_nan_f32/is_nan_f16 checks must remain"
+    );
+    m.write();
+}
+
+#[test]
+fn f64_to_f32_rounding_helpers_handle_signed_zero_subnormals_and_bounds() {
+    let pos_sub = f32::from_bits(1);
+    let neg_sub = f32::from_bits(0x8000_0001);
+
+    // `-0.0` and `+0.0` canonicalize to `+0.0` in both helpers.
+    for z in [-0.0f64, 0.0f64] {
+        assert_eq!(f64_to_f32_floor(z).unwrap().to_bits(), 0);
+        assert_eq!(f64_to_f32_ceil(z).unwrap().to_bits(), 0);
+    }
+    // Positive subnormals flush down to `+0.0` in floor, stay > 0 in ceil.
+    assert_eq!(f64_to_f32_floor(f64::from(pos_sub)).unwrap().to_bits(), 0);
+    assert_eq!(f64_to_f32_ceil(f64::from(pos_sub)).unwrap(), pos_sub);
+    // Negative subnormals stay < 0 in floor, flush up to `+0.0` in ceil.
+    assert_eq!(f64_to_f32_floor(f64::from(neg_sub)).unwrap(), neg_sub);
+    assert_eq!(f64_to_f32_ceil(f64::from(neg_sub)).unwrap().to_bits(), 0);
+    // Smallest normal boundaries stay exact.
+    assert_eq!(
+        f64_to_f32_floor(f64::from(f32::MIN_POSITIVE)),
+        Some(f32::MIN_POSITIVE)
+    );
+    assert_eq!(
+        f64_to_f32_ceil(f64::from(-f32::MIN_POSITIVE)),
+        Some(-f32::MIN_POSITIVE)
+    );
+    // Extreme finite bounds and out-of-range / non-finite values.
+    assert_eq!(f64_to_f32_floor(f64::from(f32::MAX)), Some(f32::MAX));
+    assert_eq!(f64_to_f32_ceil(f64::from(f32::MAX)), Some(f32::MAX));
+    assert_eq!(f64_to_f32_floor(f64::from(f32::MIN)), Some(f32::MIN));
+    assert_eq!(f64_to_f32_ceil(f64::from(f32::MIN)), Some(f32::MIN));
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from(f32::MAX) * 1.0001,
+        f64::from(f32::MIN) * 1.0001,
+    ] {
+        assert_eq!(f64_to_f32_floor(bad), None);
+        assert_eq!(f64_to_f32_ceil(bad), None);
+    }
+    // `pad_ulp_down` / `pad_ulp_up` FTZ safety and overflow.
+    assert_eq!(pad_ulp_down(f32::MIN_POSITIVE, 1, true), Some(0.0));
+    assert_eq!(pad_ulp_up(-f32::MIN_POSITIVE, 1), Some(0.0));
+    assert_eq!(pad_ulp_up(f32::MAX, 1), None);
+    assert_eq!(pad_ulp_down(f32::MIN, 1, false), None);
+}
+
+#[test]
+fn simplify_cfg_collapses_already_pred_trampoline_into_unconditional_br() {
+    let mut k = kit();
+    let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+    let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let cond = k.m.cmp(k.b, pred::NE, raw, k0);
+    let (tramp, join) = (k.m.new_block(), k.m.new_block());
+    // `CondBr(cond, tramp, join)` where `tramp -> join`: `join` has 2 preds,
+    // yet collapsing `CondBr -> Br(join)` eliminates the branch entirely!
+    k.m.terminate(k.b, Term::CondBr(cond, tramp, join));
+    k.m.terminate(tramp, Term::Br(join));
+    k.m.call(join, k.writes, vec![k0, raw]);
+    k.m.terminate(join, Term::Ret);
+
+    k.m.optimise(FOLD | DEAD);
+    assert!(
+        matches!(k.m.blocks[k.b].term, Some(Term::Ret)),
+        "CondBr(c, tramp, join) -> Br(join) -> merged straight into entry Ret"
+    );
+    assert!(!k.m.reached()[tramp], "trampoline must be eliminated");
+    k.m.write();
+}
