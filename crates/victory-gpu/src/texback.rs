@@ -407,7 +407,7 @@ fn put(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    crate::host::copy_texture_readback(at as *mut u8, tiled.as_ptr(), size);
     if back.ticket.valid.load(Ordering::Acquire) {
         KEPT.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -432,6 +432,81 @@ mod tests {
     #[test]
     fn the_phone_photo_target_is_copied_back() {
         assert!(kinds().contains(&(960, 536, 28)));
+    }
+
+    #[test]
+    fn large_gpu_readback_preserves_the_title_payload_and_padding() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 256;
+        const PITCH: u32 = WIDTH * 4;
+        const BYTES: usize = (PITCH * HEIGHT) as usize;
+        const OFFSET: u64 = 512;
+        const START: usize = 37;
+        const END: usize = START + BYTES + 29;
+        const PAD: u8 = 0xa5;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (upload, mapped) = host.upload_buffer(BYTES as u64).expect("an upload buffer");
+        let pattern: Vec<_> = (0..BYTES)
+            .map(|i| (i * 13 + i / PITCH as usize) as u8)
+            .collect();
+        // SAFETY: the two buffers span the upload payload.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped, BYTES) };
+        let size = OFFSET + BYTES as u64;
+        let buffer = host.read_back_buffer(size).expect("a readback buffer");
+        let list = host.new_list().expect("an open command list");
+        // SAFETY: the list is open and both buffers cover their copy ranges.
+        unsafe { list.list.CopyBufferRegion(&buffer, OFFSET, &upload, 0, BYTES as u64) };
+        list.close();
+        host.execute(&[&list]);
+
+        let mut target = vec![PAD; END];
+        let base = target.as_mut_ptr() as usize;
+        let ticket = track(95, base + START, base + END);
+        let back = Back {
+            buffer,
+            size,
+            footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: OFFSET,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: WIDTH,
+                    Height: HEIGHT,
+                    Depth: 1,
+                    RowPitch: PITCH,
+                },
+            }],
+            rows: vec![HEIGHT],
+            mips: 1,
+            layout: Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: WIDTH,
+                height: HEIGHT,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("a tightly packed linear layout"),
+            ticket,
+        };
+        let count = &crate::host::TEXBACK_STREAMING_COPIES;
+        let before = count.load(Ordering::Relaxed);
+        put(&back);
+        let expected = crate::switch::on("VICTORY_TEXBACK_RAM_STREAM_WRITES")
+            && std::is_x86_feature_detected!("avx");
+        assert_eq!(count.load(Ordering::Relaxed) - before, u64::from(expected));
+        assert_eq!(&target[START..START + BYTES], pattern.as_slice());
+        assert_eq!(&target[..START], &[PAD; START]);
+        assert_eq!(&target[START + BYTES..], &[PAD; 29]);
+        released(back.ticket.owner);
     }
 
     #[test]

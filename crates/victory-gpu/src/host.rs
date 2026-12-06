@@ -7364,6 +7364,45 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_with(dst, src, len, title_dst, read);
+}
+
+#[cfg(test)]
+pub(crate) static TEXBACK_STREAMING_COPIES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Lands a completed texture readback in title memory.
+#[track_caller]
+pub(crate) fn copy_texture_readback(dst: *mut u8, src: *const u8, len: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let streaming = len >= 64 << 10
+        && *ON.get_or_init(|| {
+            crate::switch::on("VICTORY_TEXBACK_RAM_STREAM_WRITES")
+                && std::is_x86_feature_detected!("avx")
+        })
+        && !crate::um::touches_card(dst as usize, len)
+        && !crate::um::touches_card(src as usize, len);
+    if streaming && crate::safecopy::on() {
+        #[cfg(test)]
+        TEXBACK_STREAMING_COPIES.fetch_add(1, Ordering::Relaxed);
+        copy_mapped_with(dst, src, len, true, |src, dst, len| {
+            // SAFETY: the source belongs to the completed readback. The
+            // handler is active and the processor supports AVX.
+            unsafe { crate::safecopy::write_streaming(dst, src, len) }
+        });
+    } else {
+        copy_mapped(dst, src, len, true);
+    }
+}
+
+#[track_caller]
+fn copy_mapped_with(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    title_dst: bool,
+    move_bytes: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+) {
     if len == 0 {
         return;
     }
@@ -7379,7 +7418,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = crate::clock::Instant::now();
-    let whole = read(src, dst, len);
+    let whole = move_bytes(src, dst, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::MoveUs,

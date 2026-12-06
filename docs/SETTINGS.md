@@ -159,6 +159,7 @@ mentioned in its header. Diagnostics settings are listed under
 
 | Setting | Effect |
 |---|---|
+| `VICTORY_TEXBACK_RAM_STREAM_WRITES=1` | Uses AVX streaming stores for texture readbacks of 64 KiB or more when both ends are in system RAM. Off by default |
 | `VICTORY_MENU=0` | Disables the settings menu |
 | `VICTORY_MOUSE_SENS` | Scales mouse look |
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |

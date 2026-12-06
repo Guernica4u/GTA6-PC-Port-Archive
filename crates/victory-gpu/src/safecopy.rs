@@ -66,6 +66,31 @@ std::arch::global_asm!(
     "mfence",
     "xor eax, eax",
     "ret",
+    ".globl victory_stream_store_lines",
+    ".globl victory_stream_store_at",
+    ".globl victory_stream_store_after",
+    ".globl victory_stream_store_failed",
+    // The Rust wrapper only gives this loop full, aligned cache lines.
+    "victory_stream_store_lines:",
+    "victory_stream_store_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "victory_stream_store_after:",
+    "add rdx, 64",
+    "add rcx, 64",
+    "dec r8",
+    "jnz victory_stream_store_at",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_stream_store_failed:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
@@ -111,6 +136,10 @@ unsafe extern "system" {
     fn victory_wc_at();
     fn victory_wc_after();
     fn victory_wc_failed();
+    fn victory_stream_store_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
+    fn victory_stream_store_at();
+    fn victory_stream_store_after();
+    fn victory_stream_store_failed();
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -136,15 +165,36 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    if crate::um::lazy::touches(src as usize, len) || crate::um::lazy::touches(dst as usize, len) {
-        return unsafe { through(dst, src, len) };
-    }
-    // SAFETY: a fault on either side leaves through the failing exit
-    // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len) != 0 }
+    unsafe { copy_with::<false>(dst, src, len) }
 }
 
-unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
+/// Like copy, using non-temporal stores for full cache lines.
+///
+/// # Safety
+/// The same requirements as copy. The processor must support AVX.
+pub(crate) unsafe fn write_streaming(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    unsafe { copy_with::<true>(dst, src, len) }
+}
+
+unsafe fn copy_with<const STREAM: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if crate::um::lazy::touches(src as usize, len) || crate::um::lazy::touches(dst as usize, len) {
+        return unsafe { through::<STREAM>(dst, src, len) };
+    }
+    unsafe { copy_at::<STREAM>(dst, src, len) }
+}
+
+unsafe fn copy_at<const STREAM: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // SAFETY: both copy routines leave through a handled exit on a fault.
+    unsafe {
+        if STREAM {
+            write_streaming_at(dst, src, len)
+        } else {
+            victory_safe_copy(dst, src, len) != 0
+        }
+    }
+}
+
+unsafe fn through<const STREAM: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use crate::um::lazy::{Piece, read_through, refused, run, wrote_through};
     let mut done = 0;
     while done < len {
@@ -171,7 +221,7 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
                 return false;
             }
         };
-        if unsafe { victory_safe_copy(to as *mut u8, from as *const u8, n) } == 0 {
+        if !unsafe { copy_at::<STREAM>(to as *mut u8, from as *const u8, n) } {
             return false;
         }
         if told {
@@ -289,11 +339,28 @@ unsafe fn read_wc_at(dst: *mut u8, src: *const u8, len: usize) -> bool {
     }
 }
 
+unsafe fn write_streaming_at(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let head = ((dst as usize).wrapping_neg() & 63).min(len);
+    let lines = (len - head) / 64;
+    let tail = head + lines * 64;
+    // SAFETY: the aligned middle and both edges are within the input spans.
+    unsafe {
+        (head == 0 || victory_safe_copy(dst, src, head) != 0)
+            && (lines == 0 || victory_stream_store_lines(dst.add(head), src.add(head), lines) != 0)
+            && (tail == len || victory_safe_copy(dst.add(tail), src.add(tail), len - tail) != 0)
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (victory_wc_at as *const () as usize..victory_wc_after as *const () as usize).contains(&at) {
         return Some(victory_wc_failed as *const () as usize);
+    }
+    if (victory_stream_store_at as *const () as usize..victory_stream_store_after as *const () as usize)
+        .contains(&at)
+    {
+        return Some(victory_stream_store_failed as *const () as usize);
     }
     let (from, to) = (
         victory_safe_copy_at as *const () as usize,
@@ -370,6 +437,65 @@ mod tests {
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn streaming_writes_copy_aligned_and_unaligned_spans() {
+        if !std::is_x86_feature_detected!("avx") {
+            return;
+        }
+        assert!(on());
+        let (source, target) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        source.fill();
+        for len in [0, 1, 63, 64, 65, 4095, 4096, 4097, 60_000] {
+            for (dst, src) in [(0, 0), (1, 0), (0, 3), (5, 2)] {
+                // SAFETY: both ranges are within the two separate allocations.
+                unsafe {
+                    std::ptr::write_bytes(target.0, 0xee, target.1);
+                    assert!(write_streaming(target.0.add(dst), source.0.add(src), len));
+                    let to = std::slice::from_raw_parts(target.0, target.1);
+                    let from = std::slice::from_raw_parts(source.0, source.1);
+                    assert_eq!(to[dst..dst + len], from[src..src + len]);
+                    assert!(to[..dst].iter().chain(&to[dst + len..]).all(|&b| b == 0xee));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_streaming_write_stops_at_an_unwritable_page() {
+        if !std::is_x86_feature_detected!("avx") {
+            return;
+        }
+        const PAGE: usize = 4096;
+        assert!(on());
+        let (source, target) = (Pages::new(2 * PAGE), Pages::new(2 * PAGE));
+        source.fill();
+        // SAFETY: the test owns both allocations and restores page access.
+        unsafe {
+            std::ptr::write_bytes(target.0, 0xee, target.1);
+            let mut original = 0;
+            assert_ne!(
+                VirtualProtect(
+                    target.0.add(PAGE).cast(),
+                    PAGE,
+                    PAGE_NOACCESS,
+                    &mut original
+                ),
+                0
+            );
+            let copied = write_streaming(target.0, source.0, 2 * PAGE);
+            let mut previous = 0;
+            assert_ne!(
+                VirtualProtect(target.0.add(PAGE).cast(), PAGE, original, &mut previous),
+                0
+            );
+            assert!(!copied);
+            let to = std::slice::from_raw_parts(target.0, target.1);
+            let from = std::slice::from_raw_parts(source.0, source.1);
+            assert_eq!(to[..PAGE], from[..PAGE]);
+            assert!(to[PAGE..].iter().all(|&b| b == 0xee));
         }
     }
 
