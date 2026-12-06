@@ -1,141 +1,196 @@
-> **ReVictory on larp (branch `larp-base`).** This branch replaces ReVictory's engine with
-> [larp](https://github.com/gamingwithhomie/larp) (GPL-3.0-or-later, v1.1.6-amd) and brings ReVictory's
-> features over on top of it; what moves and in what order is in [docs/MIGRATION.md](docs/MIGRATION.md).
-> Play: run `ReVictory-RDNA3.exe` (the launcher) from a release, or `scripts\play.ps1 -Exe <game exe>` with a build
-> of this repository (`cargo build --release -p larp`). The text below is larp's own README.
-> ReVictory's releases until v2.1 are on `main`.
-> Replacement shaders (`shaders/replace/`) are translations of the game's programs and are not in this
-> repository ([docs/asset-policy.md](docs/asset-policy.md)); put them there to build them in.
+# ReVictory-RDNA3
 
-# larp (Community Enhanced Fork)
+[![GitHub stars](https://img.shields.io/github/stars/VGLALALA/ReVictory-RDNA3?style=social)](https://github.com/VGLALALA/ReVictory-RDNA3/stargazers)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/X35VPawd8y)
+[![QQ group](https://img.shields.io/badge/QQ%20group-711944749-12B7F5?logo=tencentqq&logoColor=white)](#community)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+Runs the Xbox Series version of the game on a Windows PC from **your own copy** of it, tuned
+for AMD Radeon RX 7000 cards (RDNA 3). This branch (`larp-base`) is built on
+[larp](https://github.com/gamingwithhomie/larp) v1.1.6: larp's engine (its graphics layer,
+shader translator, streaming memory, ray tracing and replacement shaders) with ReVictory's
+launcher, overlay, cheats and tools on top, in **one program, `ReVictory-RDNA3.exe`**.
+ReVictory's own engine, up to v2.1, is on `main`.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+> **This repository contains no game files, code or assets.** You need your own copy of the
+> game. The project is not affiliated with or endorsed by the game's developer or publisher.
 
-> **Community & Backup Channel (Fluxer):** Join **[https://fluxer.gg/AIsq2bg7](https://fluxer.gg/AIsq2bg7)** for release announcements, AMD/Linux testing, troubleshooting, and backup updates.
->
-> **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — same code, branches, tags, and release ZIPs (`larp-v1.0.11-windows-nvidia.zip`, `larp-v1.0.11-linux-proton.zip`, `larp-v1.0.11-windows-amd.zip`).
+- [What you get](#what-you-get)
+- [Requirements](#requirements)
+- [Playing](#playing)
+- [In the game](#in-the-game)
+- [The launcher](#the-launcher)
+- [Settings and switches](#settings-and-switches)
+- [Files and folders](#files-and-folders)
+- [Building](#building)
+- [Repository layout](#repository-layout)
+- [Status](#status)
+- [Community](#community) · [Credits](#credits) · [License](#license)
 
----
+## What you get
 
-## Documentation Hub
+- **One file.** `ReVictory-RDNA3.exe` holds everything: the launcher, larp's runtime and its
+  commands, and (in a release) the D3D12 Agility SDK runtime, AMD FidelityFX, NVIDIA DLSS and
+  larp's replacement shaders, which it writes beside itself on its first start. No Visual C++
+  runtime to install.
+- **The launcher**: ReVictory's window, with save profiles, GPU detection, the Agility SDK
+  check, a page-file helper and larp's options as plain choices.
+- **One overlay** in ReVictory's look:
+  - **F1**: the drawer, with a **Settings** tab (larp's options, changed while you play) and a
+    **Cheats** tab (vehicles, cash, god mode, never wanted, weather, time, wardrobe,
+    relationship and criminal profiles, and benchmark tools: teleport, speed, fly, damage
+    immunity).
+  - **F3** (or larp's F9): the performance panel.
+  - larp's F10 menu and panels are drawn in the same look.
+- Everything larp v1.1.6 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
+  ray tracing, streaming memory, mouse and keyboard, DualSense / DualShock, button prompts,
+  HDR10, the phone-call audio fix, reverb, 7 languages and more ([larp's README](docs/larp-README.md)).
 
-| Guide | What It Covers |
+## Requirements
+
+- Windows 10 or 11, x64
+- A Direct3D 12 GPU with shader model 6.6. Tuned on an RX 7900 XTX (24 GB); other cards work
+  as they do with larp.
+- 32 GB of RAM (larger page file recommended: the launcher's **Pagefile setup** helps)
+- Your own copy of the game (`game_scarlett_master.exe` and its files)
+
+## Playing
+
+1. Put `ReVictory-RDNA3.exe` in a folder of its own (not under Program Files).
+2. Start it. The first start writes `D3D12\`, `fsr\`, `dlss\` and `shader-replace\` beside it
+   (about a second).
+3. In the launcher, **Browse** to your `game_scarlett_master.exe` (found by itself if the
+   program sits in the game's folder).
+4. Choose your settings and press **Play**.
+
+The first run of a new build compiles shaders and pipelines as you play; later runs use the
+cache.
+
+From a command line the program is larp's: `ReVictory-RDNA3.exe run <game exe> --execute`
+(also `inspect`, `census`, `translate`, `zip-logs`, `nv-profile`, ...; see
+[larp's reference](docs/environment-variables.md)). `scripts\play.ps1 -Exe <game exe>` starts
+it the way the launcher does.
+
+## In the game
+
+| Key | What it does |
 |---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **F1** | ReVictory's drawer: Settings and Cheats tabs (Esc closes; the game gets no input while it is open) |
+| **F3** / **F9** | Performance panel |
+| **F10** | larp's settings menu |
+| **Alt+Enter** | Borderless full screen |
+| **Left click** in the window | Mouse look (mouse and keyboard); **F10** or **Alt+Tab** lets the mouse go |
 
----
+The drawer's **Quit game** and **Restart game** go through the game's own shutdown, so it saves
+first; restart starts it again from the launcher.
 
-## Original Stock Source vs. Enhanced Fork
+## The launcher
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
+| Tab | What is there |
+|---|---|
+| **Play** | Save profile, display and status at a glance, Play |
+| **Settings → Display** | Output resolution (the sizes larp supports, 4K to 720p, 3440×1440), frame cap (30 / 40 / 60), borderless, console (Series X or S), hide cursor |
+| **Settings → Upscaling** | Upscaler tier (Quality to Ultra Performance, Native), frame generation; on NVIDIA cards DLSS and its frame generation |
+| **Settings → Engine** | Defaults for your GPU, logs folder, page file setup |
+| **Settings → Game** | Game path, skip the intro, button prompts, clear caches |
+| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder |
 
-| Version | Branch / Release | Direct Source ZIP |
+The launcher turns your choices into larp's own switches for each run (`LARP_UPSCALER`,
+`LARP_FRAME_GENERATION`, `LARP_RESOLUTION`, ...); anything else can be typed in as
+lines such as `LARP_HDR=1`.
+
+## Settings and switches
+
+- larp's settings live in `settings.ini` beside your saves; the F1 Settings tab, the F10 menu
+  and the launcher change the same ones. Every `LARP_*` switch:
+  [environment-variables.md](docs/environment-variables.md).
+- ReVictory's own:
+
+| Switch | Default | What it does |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| `LARP_RV_OVERLAY=0` | on | Turns the F1 drawer (and F3) off |
+| `LARP_RV_OVERLAY_SCALE` | 1 | Scales the drawer |
+| `LARP_RV_STYLE=0` | on | Leaves larp's panels in larp's own look |
+| `LARP_RV_CHEATS=0` | on | Turns the cheats (and their hook in the game) off |
+| `LARP_HIDE_CURSOR=1` | off | No cursor over the picture (the launcher's switch) |
+| `LARP_SAVES_DIR` | | Another saves folder (the launcher's save profiles) |
+| `LARP_COMMIT_GROWTH=0` | on | Memory headroom without counting page-file growth |
+| `LARP_BENCH` | | A benchmark run: a file of steps or spots, or `builtin:smoke` / `builtin:cruise` |
+| `LARP_BENCH_COORDS=1` | off | Logs your position and bookmarks spots |
 
----
+## Files and folders
 
-## 5-Step Quick Start
-
-> **Easiest (v1.1.0+):** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (`larp-v1.1.0-windows-nvidia-FULL.zip`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe`).
-
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
-
----
-
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
+| Where | What |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| Beside `ReVictory-RDNA3.exe` | `D3D12\`, `fsr\`, `dlss\`, `shader-replace\` (written by it; deleting them is safe) |
+| `%LOCALAPPDATA%\revictory\data\<TitleId>\saves` | Your saves (save profiles under `save-profiles\`) |
+| `%LOCALAPPDATA%\revictory\data\<TitleId>\settings.ini` | larp's settings |
+| `%LOCALAPPDATA%\revictory\launcher.txt`, `overlay.txt` | The launcher's and the drawer's choices |
+| `%LOCALAPPDATA%\revictory\logs\launcher-output.txt` | The last run's output (earlier ones `.1` to `.5`) |
+| `%LOCALAPPDATA%\larp\cache` | Shader and pipeline caches (the launcher's **Clear caches**) |
 
----
+For a bug report: `ReVictory-RDNA3.exe zip-logs` packs the logs and crash records (your user
+name taken out).
 
-## Reporting Bugs (`larp zip-logs`)
+## Building
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
-```
-
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
-
----
-
-## What's Added in This Fork
-
-Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
-
-- **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
-- **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
-
-- **v1.1.2** — input batch (#146 pad/KB+M ownership + short taps, #134 opt-in keyboard driving, #136 key-cap prompts in auto, #144 output-size HUD compositing), FG pacing judder fix (#186); AMD/Linux branches add PR #183 wide-heap (2M) lighting/water/facial replacement shaders (``bin\shader-replace\heap-2097152``) — use the UPDATE zip so the new shaders land too.
-- **v1.1.1 Hotfix** — wave64 stall-guard retry fixes the 3 refused lighting pipelines (`CS_CalcRasterClassificationListCounts`) broken since v1.0.10 on 32-lane hosts (NVIDIA + Linux/Proton), faster pipeline prewarm (only previously-used variants), Wine/Proton fixes (worker stack, sparse, guard), Streamline FG backend (opt-in `LARP_FG_BACKEND=streamline`), DittoSR upscaler/frame generator, device-removal diagnostics (`LARP_D3D12_DRED=1`, `LARP_BYTE_VIEWS=0`, `LARP_SHADER_REPLACE=0`). **Note:** shader-translator changes mean one full shader recompile on first launch after updating — after that the cache is reused.
-- **9-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu)** — English, Deutsch, Français, Español, Polski, Português (Brasil), Türkçe, 简体中文, and 繁體中文 with automatic OS language detection and Unicode/CJK overlay rendering (PR #13, #53, #48).
-- **Standalone CPU DSP Reverb (`chad.dll`)** — real partitioned frequency-domain FFT convolution for room/tunnel/environment acoustic reverb instead of dry silence (PR #1).
-- **Opt-in Stutter-Free Pipeline Wait Budget (`LARP_PIPELINE_WAIT_MS=8`)** — caps per-frame graphics pipeline compilation wait so new shaders while driving don't hitch the render thread (PR #3).
-- **Full Mouse & Keyboard Support (`LARP_CONTROLS=auto|mnk|pad`)** — Raw Input (`WM_INPUT`) mouse look, LMB/RMB triggers, MMB/XButton1/XButton2, scroll-wheel cycling, sensitivity/invert options, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR=RRGGBB|off`), **adaptive triggers** (`LARP_DS_TRIGGERS=1`), and trigger rumble (`LARP_DS_TRIGGER_RUMBLE=1`).
-- **PlayStation & PC Keyboard Button Prompts** (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Auto NVIDIA Shader Heap Fix (`larp nv-profile`)** — sets `0x001ABC0F` (`1024` or `2048` MiB) via NVAPI without NVIDIA Profile Inspector.
-- **AMD `amdxc64` Crash Fixes** — includes both the DXIL `size_view_handle` non-uniform buffer query fix and automatic skip of `cad3ecfdcdcf2a7d` on AMD GPUs (`LARP_LEAVE_OUT` also supported).
-- **MFGUnlocker Support (`LARP_MFG_UNLOCKER=1`)** — unlocks DLSS Frame Gen / Multi-Frame Gen on RTX 30-series GPUs.
-- **Built-in `mods\` DLL/ASI Loader + Z-ROX Controller Hold (`LARP_TRAINER=1`)**.
-- **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
-- **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
-- **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-- **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
-
----
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (pinned in `rust-toolchain.toml`),
+Visual Studio 2022 C++ Build Tools and the Windows SDK.
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
 cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
----
+This makes `target\release\ReVictory-RDNA3.exe`. On its own it uses the `D3D12\`, `fsr\`,
+`dlss\` and `shader-replace\` folders beside it. To pack them into it (a release build), put
+them in a folder outside the repository and name it:
 
-## Credits & License
+```powershell
+$env:REVICTORY_BUNDLE_DIR = 'C:\path\to\bundle'
+cargo build --release -p larp
+```
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+Checks: `cargo clippy --workspace --all-targets` (CI fails on correctness lints),
+`cargo test`, and `cargo xtask policy` (nothing from the game in the repository; install the
+pre-commit hook with `cargo xtask install-hooks`).
 
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+## Repository layout
 
+| Path | What |
+|---|---|
+| `apps/larp` | The program: `main.rs`, the launcher (`launcher/`, `support/`), the packed folders (`bundle.rs`, `build.rs`), larp's commands and hooks |
+| `crates/larp-gpu/src/rv*` | ReVictory's overlay: drawing, input, the drawer, larp's panels in its look |
+| `crates/larp-hle/src/rv*` | The cheats and benchmark tools |
+| `crates/larp-*` | larp's engine (loader, HLE, GPU layer, shader translator, formats, game knowledge) |
+| `scripts/` | `play.ps1`, `shader-replace.ps1`, `rx7000-settings.ps1`, `pr-check.ps1` |
+| `docs/` | [MIGRATION.md](docs/MIGRATION.md) (what came over from ReVictory and what is left), [asset policy](docs/asset-policy.md), larp's guides |
+
+Changes to larp's own files are kept small, so larp's updates merge in.
+
+## Status
+
+The move onto larp (December 2026) is described item by item in
+[docs/MIGRATION.md](docs/MIGRATION.md). Open: re-measuring the RDNA 3 tuning on larp, the
+Chinese README and changelog, and `victory-recomp` / `victory-replay` on larp's crates.
+
+## Community
+
+- Discord: https://discord.gg/X35VPawd8y
+- QQ group (QQ 群): **711944749**
+
+[![Star History Chart](https://api.star-history.com/svg?repos=VGLALALA/ReVictory-RDNA3&type=Date)](https://star-history.com/#VGLALALA/ReVictory-RDNA3&Date)
+
+## Credits
+
+- **[larp](https://github.com/gamingwithhomie/larp)** by gamingwithhomie and contributors
+  (GPL-3.0-or-later): the engine this is built on.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors
+  (GPL-3.0-or-later), which larp and ReVictory come from.
+- **[Darner](https://github.com/tyr0nsur/Darner)** and **[XCL](https://github.com/ivall/xcl)**, as
+  larp credits them.
+- ReVictory contributors, and the testers who report what breaks.
+- Third-party components (AMD FidelityFX, NVIDIA DLSS, the D3D12 Agility SDK, egui, ...):
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## License
+
+GPL-3.0-or-later, as larp and VIctory. See [LICENSE](LICENSE).
