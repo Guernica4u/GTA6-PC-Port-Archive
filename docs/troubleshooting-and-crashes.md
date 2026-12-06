@@ -11,7 +11,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Larp\cache`**, and relaunch. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | Check section 2C: first verify a compatible D3D12 host device; then investigate GPU selection, VRAM and Windows commit/pagefile. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -48,15 +48,14 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
-- Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
-- **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
-- **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
-  - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
-  - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Larp\bin\larp.exe`, and set it to **High Performance**.
-- **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
-  - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
-  - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+- **First check host-device initialization.** The final `WaterTarget` message means the CPU readback path has no usable host copy; by itself it does **not** prove VRAM exhaustion. Check the earlier startup lines in `play.log`:
+  - `host device: no D3D12 device; command lists will not run`, or an associated error such as `no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported)`, `the host device is no ID3D12Device10`, or `the host device's command lists are no ID3D12GraphicsCommandList7`, means no selected adapter passed the layer's required D3D12 capability checks.
+  - A `host device: skipping adapter without enhanced barriers` line only means that one adapter candidate was rejected; check whether another adapter was selected afterward.
+  - **Fix:** Check the GPU model and driver, update the driver, and set `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings. If no available adapter supports the required features, changing `stream_budget` or the Windows pagefile will not add them.
+- **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
+  - A `no host texture` warning includes the creation error, resource description and layout; include that line in a bug report.
+  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), set `stream_budget = 2000` (or `2500`) in `Larp\options.ini`, and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Windows commit pressure:** this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of commit failures and multi-second freezes while Windows expands commit.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder (or compiled from source and ran `target\release\larp.exe` directly without `LARP_SHADER_REPLACE`).
