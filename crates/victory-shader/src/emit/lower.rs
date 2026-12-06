@@ -814,6 +814,17 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+    branch_regions(st, false)
+}
+
+/// Whether a widened branch can bypass one of the named blocks.
+pub(super) fn wide_branch_contains(st: &Structured, blocks: &[usize]) -> Option<bool> {
+    Some(branch_regions(st, true)?.iter().any(|(_, region)| {
+        blocks.iter().any(|&block| region.get(block) == Some(&true))
+    }))
+}
+
+fn branch_regions(st: &Structured, wave_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -868,14 +879,15 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         let LaneExit::Branch { when, .. } = *e else {
             continue;
         };
-        if st.wide.contains(&d)
-            || st
-                .bools
-                .support(when)
-                .iter()
-                .all(|a| matches!(a, Atom::Uniform(_)))
+        if st.wide.contains(&d) != wave_wide
+            || (!wave_wide
+                && st
+                    .bools
+                    .support(when)
+                    .iter()
+                    .all(|a| matches!(a, Atom::Uniform(_))))
         {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+            continue;
         }
         // blocks reachable from the lane branch that do not strictly post-dominate it
         // (`b != d` so divergent loops include their header and latch)

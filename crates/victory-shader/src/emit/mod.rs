@@ -122,6 +122,8 @@ mod waterfall_tests;
 mod wave;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(test)]
+mod widen_tests;
 pub mod write_pages;
 
 use crate::dxbc::{Container, FourCC};
@@ -815,9 +817,10 @@ pub(crate) fn emit(
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
-/// it translates or a branch cannot be widened. Only where a thread group is one console
-/// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// it translates or a branch cannot be widened. A console wave split into two host waves
+/// requires a group of one console wave. When the console and host waves agree, several
+/// waves may take their own paths, so each widened branch must let them all reach the
+/// group's barriers.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -830,7 +833,7 @@ fn widen(
         what: "wave-wide branches in a thread group of several console waves",
     };
     match native.io {
-        // (a program whose waves are the host's meets no one: no barrier, any group)
+        // Console waves that match the host need no emulated wave meeting.
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs) => {
@@ -841,9 +844,30 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    let several_waves = matches!(
+        native.io,
+        crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+    );
+    let barriers: Vec<_> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| several_waves && block.insts.iter().any(|i| i.name() == "s_barrier"))
+        .map(|(index, _)| index)
+        .collect();
     let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if !wide.is_empty()
+            && !barriers.is_empty()
+            && lower::wide_branch_contains(&st, &barriers) != Some(false)
+        {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "a group barrier in a widened branch of a multi-wave compute group",
+            });
+        }
         if !seed.is_empty() {
             let more: Vec<usize> = lower::lane_op_splits(p, &st)
                 .unwrap_or_default()
