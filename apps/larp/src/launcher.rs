@@ -606,6 +606,23 @@ pub(super) fn selected_gpu(adapter: &str) -> Option<crate::support::adapters::Ad
         .or_else(|| detected_gpus().first().cloned())
 }
 
+/// larp's `settings.ini` (the newest under the data folder's title folders),
+/// if it was written after the launcher's own file.
+fn newer_game_settings() -> Option<String> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let ours = modified(&home().ok()?.join("launcher.txt"));
+    let newest = std::fs::read_dir(data_dir().ok()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("settings.ini"))
+        .filter_map(|p| modified(&p).map(|t| (t, p)))
+        .max_by_key(|(t, _)| *t)?;
+    if ours.is_some_and(|o| o >= newest.0) {
+        return None;
+    }
+    std::fs::read_to_string(newest.1).ok()
+}
+
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let own = read("launcher.txt");
@@ -616,6 +633,11 @@ fn kept() -> Choices {
     let active_gpu = selected_gpu(&saved_adapter);
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
     let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    // What the game's menus (F1, F10) changed since the launcher last kept its
+    // choices: larp's settings.ini, when newer than launcher.txt.
+    if let Some(ini) = newer_game_settings() {
+        c.take_game_settings(&ini);
+    }
     // If the saved adapter is no longer installed (e.g. a second GPU was
     // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
     // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.

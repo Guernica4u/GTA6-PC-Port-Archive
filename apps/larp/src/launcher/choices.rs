@@ -8,7 +8,10 @@ use crate::support::adapters::GpuVendor;
 
 /// Set for every run, as larp's own `launch.ps1` sets them: the DualSense's
 /// adaptive triggers and the trainer (F1 menu).
-const BASE: &[(&str, &str)] = &[("LARP_DS_TRIGGERS", "1"), ("LARP_TRAINER", "1")];
+/// `LARP_ENV_START_ONLY`: the frame-rate cap, upscaler and frame generation
+/// chosen here start the run but stay changeable in the game (F1, F10).
+const BASE: &[(&str, &str)] =
+    &[("LARP_DS_TRIGGERS", "1"), ("LARP_TRAINER", "1"), ("LARP_ENV_START_ONLY", "1")];
 /// The output sizes larp's `LARP_RESOLUTION` takes (the title's own list).
 const LARP_SIZES: [(u32, u32); 6] = [
     (3840, 2160),
@@ -85,11 +88,13 @@ pub(super) const PROFILES: [(&str, &str); 6] = [
     ("ultra-performance", "Ultra Performance (720p to 4K)"),
     ("native", "Native (100% Native AA)"),
 ];
-pub(super) const CAPS: [(&str, &str); 4] = [
+/// The frame-rate caps larp's `LARP_FRAME_RATE` takes, as frame intervals.
+pub(super) const CAPS: [(&str, &str); 5] = [
     ("33.333", "30 fps"),
     ("25.000", "40 fps"),
     ("16.667", "60 fps"),
-    ("0.000", "Uncapped"),
+    ("8.333", "120 fps"),
+    ("4.167", "240 fps"),
 ];
 /// Output resolution presets offered in the Graphics tab (`key`, `label`).
 /// Empty key (`""`) leaves larp's own size (its `settings.ini`, else 4K);
@@ -348,7 +353,62 @@ impl Choices {
         {
             c.cap = cap.clone();
         }
+        // "Uncapped" of earlier launchers is the 240 cap now.
+        if c.cap.parse::<f64>().is_ok_and(|ms| ms <= 0.0) {
+            c.cap = CAPS[4].0.to_owned();
+        }
         c
+    }
+
+    /// Takes the picture options the game's menus (F1, F10) saved to larp's
+    /// `settings.ini` (`ini`): the frame-rate cap, the upscaler and its mode,
+    /// frame generation. A `default` value leaves the launcher's choice.
+    pub(super) fn take_game_settings(&mut self, ini: &str) {
+        let mut get = std::collections::HashMap::new();
+        for line in ini.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                get.insert(k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+            }
+        }
+        let set = |k: &str| get.get(k).filter(|v| !v.is_empty() && v.as_str() != "default").map(String::as_str);
+        if let Some(fps) = set("frame_rate").and_then(|v| v.parse::<f64>().ok()).filter(|f| *f > 0.0)
+            && let Some((ms, _)) = CAPS.iter().find(|(ms, _)| ms.parse::<f64>().is_ok_and(|m| (1000.0 / m - fps).abs() < 1.0))
+        {
+            self.cap = (*ms).to_owned();
+        }
+        match set("upscaler") {
+            Some("off") => self.fsr = 0,
+            Some(up @ ("fsr" | "dlss")) => {
+                if self.nvidia {
+                    self.dlss = up == "dlss";
+                }
+                if self.fsr == 0 {
+                    self.fsr = 1;
+                }
+            }
+            _ => {}
+        }
+        if self.fsr != 0 {
+            // PROFILES: 1 quality, 2 balanced, 3 performance, 4 ultra performance, 5 native.
+            match set("upscaler_mode") {
+                Some("quality" | "ultra quality") => self.fsr = 1,
+                Some("balanced") => self.fsr = 2,
+                Some("performance") => self.fsr = 3,
+                Some("ultra performance") => self.fsr = 4,
+                Some("native") => self.fsr = 5,
+                _ => {}
+            }
+        }
+        match set("frame_generation") {
+            Some("off") => self.framegen = false,
+            Some(times @ ("2x" | "3x" | "4x")) => {
+                self.framegen = true;
+                if self.nvidia && self.dlss_fg >= 2 {
+                    self.dlss_fg = times.as_bytes()[0] - b'0';
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The launcher's own file.
@@ -431,6 +491,11 @@ impl Choices {
                 "LARP_UPSCALER_SCALE",
                 PROFILE_SCALES[self.fsr.min(PROFILE_SCALES.len() - 1)],
             );
+            // The FSR version chosen (`fsr.rs` takes the newest the FidelityFX
+            // loader offers of that major version: 4.1.x or 3.1.x).
+            if !dlss {
+                set("LARP_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
+            }
         }
         // Frame generation needs an upscaler: DLSS's at 2x to 4x on NVIDIA
         // cards, FSR's (2x) elsewhere.
@@ -502,11 +567,12 @@ impl Choices {
 /// second, those larp takes); `None` (uncapped): larp's own.
 fn frame_rate(cap_ms: &str) -> Option<&'static str> {
     let ms: f64 = cap_ms.trim().parse().ok()?;
+    // "Uncapped" (0) of earlier launchers: larp's highest cap.
     if ms <= 0.0 {
-        return None;
+        return Some("240");
     }
     let fps = 1000.0 / ms;
-    [("30", 30.0), ("40", 40.0), ("60", 60.0)]
+    [("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0), ("240", 240.0)]
         .iter()
         .min_by(|a, b| (a.1 - fps).abs().total_cmp(&(b.1 - fps)))
         .map(|(text, _)| *text)
@@ -651,6 +717,20 @@ mod tests {
             ),
             ("2", "fsr")
         );
+        assert_eq!(s["LARP_FSR_VERSION"], "4");
+        assert_eq!(s["LARP_ENV_START_ONLY"], "1");
+        // What the game's menus saved comes back to the launcher.
+        let mut back = amd.clone();
+        back.take_game_settings(
+            "[picture]\nframe_rate = 120\nupscaler = fsr\nupscaler_mode = performance\nframe_generation = off\n",
+        );
+        assert_eq!((back.cap.as_str(), back.fsr, back.framegen), ("8.333", 3, false));
+        back.take_game_settings("frame_rate = default\nupscaler = off\n");
+        assert_eq!((back.cap.as_str(), back.fsr), ("8.333", 0));
+        assert_eq!(super::frame_rate("0.000"), Some("240"));
+        let s = Choices { fsr4: false, ..amd.clone() }.settings(false);
+        assert_eq!(s["LARP_FSR_VERSION"], "3");
+        let s = amd.settings(false);
         assert_eq!(s["LARP_FRAME_RATE"], "60");
 
         // NVIDIA: DLSS and its frame generation at the multiplier chosen.
@@ -713,14 +793,15 @@ mod tests {
         assert_eq!(ss.settings(false)["LARP_RESOLUTION"], "1920x1080");
         assert_eq!(ss.run_arguments(), ["--console", "series-s"]);
 
-        // Uncapped leaves larp's own; the intro is skipped through the title's arguments.
-        assert!(
-            !Choices {
+        // "Uncapped" of earlier launchers is larp's highest cap (it used to leave the
+        // title's own 30); the intro is skipped through the title's arguments.
+        assert_eq!(
+            Choices {
                 cap: "0.000".into(),
                 ..Choices::default()
             }
-            .settings(false)
-            .contains_key("LARP_FRAME_RATE")
+            .settings(false)["LARP_FRAME_RATE"],
+            "240"
         );
         assert_eq!(
             Choices {

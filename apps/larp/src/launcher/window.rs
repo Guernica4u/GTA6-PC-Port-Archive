@@ -540,14 +540,14 @@ const WIDGETS: [Widget; 57] = [
         Kind::Dropdown,
         "Upscaler engine",
         212,
-        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1).",
+        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 (sharper, heavier on RX 7000), or AMD FSR 3.1 (lighter).",
     ),
     upsc_row(
         What::Framegen,
         Kind::Switch,
         "Frame generation",
         158,
-        "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler.",
+        "Generated frames between real frames: NVIDIA DLSS FG + Reflex, or AMD FSR FG (2x; FSR 3.1 on RX 7000). Requires a PC upscaler.",
     ),
     upsc_row(
         What::FramegenVersion,
@@ -923,10 +923,10 @@ fn on_larp(what: What) -> bool {
 }
 
 fn widget_visible(w: &Widget, s: &State) -> bool {
-    // (DLSS or FSR, and whose frame generation: a choice on NVIDIA cards only;
-    // elsewhere larp runs FSR, 4 where the card has it.)
+    // (Whose frame generation: a choice on NVIDIA cards only; elsewhere it is
+    // FSR's, the version the card offers. The FSR version is a choice on every card.)
     if !on_larp(w.what)
-        || (matches!(w.what, What::FsrVersion | What::FramegenVersion) && !s.choices.nvidia)
+        || (w.what == What::FramegenVersion && !s.choices.nvidia)
     {
         return false;
     }
@@ -2219,8 +2219,8 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             let fg = if s.choices.framegen {
                 match s.choices.dlss_fg {
                     2..=4 if s.choices.nvidia => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
-                    _ if s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
-                    _ => " \u{00b7} Frame Gen".into(),
+                    _ if s.choices.nvidia && s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
+                    _ => " \u{00b7} FSR FG 2x".into(),
                 }
             } else {
                 String::new()
