@@ -11,6 +11,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Direct camera (`LARP_MOUSE_CAMERA=direct`, default with MnK):** look is 1:1 (no stick deadzone). Zoom/ADS uses the title's look-block scale with magnification inverted so scopes are not several× hotter than hipfire; optional `LARP_MOUSE_CAMERA_AIM_SENS` (default `1.0`) further scales only while zoomed. Set `LARP_MOUSE_CAMERA=stick` to restore emulated right-stick look.
 
 ### Default PC Keyboard & Mouse Bindings
 
