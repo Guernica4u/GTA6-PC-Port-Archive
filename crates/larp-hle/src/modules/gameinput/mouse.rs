@@ -2783,6 +2783,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
+    } else if super::look::on() {
+        // The camera turns as far as the mouse moved (`super::look`); the
+        // free-aim curve while RMB (the left trigger) aims on foot.
+        super::look::stick(dx, dy, sens, invert_y, left_trigger > 0.5)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };

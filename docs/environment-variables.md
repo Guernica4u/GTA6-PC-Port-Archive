@@ -26,6 +26,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit `controls.ini` to load. Unset, it is searched at the Larp root and in `data\7952987A\`, beside `larp.exe`, then in the working directory. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
+| `LARP_LOOK_MODEL` | `0`, `1` | `0` | `1`: the mouse turns the camera as far as it moved, through the game's own stick response curve (free-aim curve while aiming on foot). Assumes the in-game right-stick dead zone at 0 and the look sensitivity sliders at maximum. |
+| `LARP_MNK_SPEED` | counts per second | `16000` | With `LARP_LOOK_MODEL=1`: mouse counts a second that turn the camera at its fastest, divided by `LARP_MOUSE_SENS`. |
+| `LARP_MNK_LOOK_SCALE` | float, `0` = stock | `3` | With `LARP_LOOK_MODEL=1`: the look actions' scale after 10 s in the world, so fast sweeps are not held to full stick; look-speed slew and axis snap are also turned off then. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
 | `LARP_VEHICLE_AUTO_CENTER` | `1`/`on`, `auto`, `0`/`off` | `1` (on) | `0` keeps the vehicle camera where you left it (no auto-center); `auto` holds it free for 1.5 s after mouse motion, then auto-centers smoothly (build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
