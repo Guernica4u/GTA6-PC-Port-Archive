@@ -108,6 +108,14 @@ fn hud_initial_state(env_panel: Option<&std::ffi::OsStr>, saved_shown: Option<&s
 fn hud_at_start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        if let Some(lang) = std::env::var("VICTORY_LANG")
+            .ok()
+            .as_deref()
+            .or(saved("language").as_deref())
+            .and_then(victory_core::i18n::Lang::from_code)
+        {
+            victory_core::i18n::set(lang);
+        }
         let env = std::env::var_os("VICTORY_PANEL");
         let saved_val = saved("hud_shown");
         if hud_initial_state(env.as_deref(), saved_val.as_deref()) {

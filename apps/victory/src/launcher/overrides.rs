@@ -168,6 +168,20 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
     },
     // --- Performance & GPU ---
     OverrideSpec {
+        key: "VICTORY_THIN_SPLIT",
+        default: "1",
+        category: "Performance & GPU",
+        desc: "Split thin command-list translation across parallel worker threads (0 or 1).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_BCPACK_FAST_BC7",
+        default: "1",
+        category: "Performance & GPU",
+        desc: "Use fast BMI2/AVX2 BC7 texture decompression path for streaming (0 or 1).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
         key: "VICTORY_THIN_THREADS",
         default: "auto",
         category: "Performance & GPU",
@@ -253,6 +267,13 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["16", "32", "64"],
     },
     // --- Gameplay & UI ---
+    OverrideSpec {
+        key: "VICTORY_OWNED",
+        default: "9PN4LLBR8RCH",
+        category: "Gameplay & UI",
+        desc: "Comma-separated Store IDs of owned add-ons (9PN4LLBR8RCH = Ultimate Edition).",
+        hints: &["9PN4LLBR8RCH"],
+    },
     OverrideSpec {
         key: "VICTORY_SKIP_BINK",
         default: "intro",

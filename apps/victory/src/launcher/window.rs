@@ -192,6 +192,7 @@ enum SettingsSub {
     Game,
     Engine,
     Overrides,
+    Languages,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +229,9 @@ enum What {
     SubGame,
     SubEngine,
     SubOverrides,
+    SubLanguage,
+    // Settings -> Languages
+    Language,
     // Settings -> Display & Output
     Resolution,
     Ultrawide,
@@ -264,6 +268,8 @@ enum What {
     Threads,
     Inplace,
     ToolsPagefile,
+    CheatsTab,
+    UltimateEdition,
     Shaders,
     Warm,
     WarmAll,
@@ -317,7 +323,7 @@ const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
 }
 
 const fn game_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, 46] }
+    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, 40] }
 }
 
 const fn eng_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
@@ -332,7 +338,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 62] = [
+const WIDGETS: &[Widget] = &[
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -343,19 +349,20 @@ const WIDGETS: [Widget; 62] = [
     // --- Play tab (Full-width hairline telemetry strip + bottom command bar) ---
     Widget { what: What::HomeProfileManage, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCardLink, label: "Save profile", help: "Click to open the Save Profiles manager.", at: [0, 478, 336, 36] },
     Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "Save profile", help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).", at: [22, 518, 292, 34] },
-    Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
-    Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
+    Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 316, 94] },
+    Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [652, 478, 310, 94] },
     Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
     button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
     // --- Shared bottom command bar (Settings & Profiles) ---
     Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
     button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
     // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
-    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
-    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
-    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
-    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
-    Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
+    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 34] },
+    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 120, 226, 34] },
+    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 154, 226, 34] },
+    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 188, 226, 34] },
+    Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 222, 226, 34] },
+    Widget { what: What::SubLanguage, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Languages", help: "Choose interface language (English, Português, Español, Français, Italiano, Deutsch, Русский) for Launcher and F1/F3 overlays.", at: [0, 256, 226, 34] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
     disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 164, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
@@ -370,16 +377,18 @@ const WIDGETS: [Widget; 62] = [
     upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 320, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
     upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 374, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
     // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
-    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
-    game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
-    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
-    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 266, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 312, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
-    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date."),
-    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
-    game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
-    game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
-    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 110, 118, 28], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
+    game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 146, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
+    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 186, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
+    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 226, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
+    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 266, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
+    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 306, "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date."),
+    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 353, 114, 26], "Opens the folder where run logs and launcher output are kept."),
+    game_row(What::Log, Kind::Switch, "Write run logs", 346, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
+    game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 386, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
+    game_row(What::CheatsTab, Kind::Switch, "Cheats tab (F1)", 426, "Shows or hides the Cheats trainer tab inside the in-game F1 overlay (VICTORY_CHEATS=1/0)."),
+    game_row(What::UltimateEdition, Kind::Switch, "Ultimate Edition", 466, "Unlocks Ultimate Edition Upgrade content offline via xstore durable licence (VICTORY_OWNED=9PN4LLBR8RCH)."),
+    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 524, 156, 28], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
     button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [836, 117, 94, 28], "Turns newer optimizations off: the first preset to try if something goes wrong."),
@@ -399,6 +408,8 @@ const WIDGETS: [Widget; 62] = [
     // --- Settings -> Launch Overrides ---
     button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
     button(What::OverrideAdd, Scope::Settings(SettingsSub::Overrides), "+ ADD OVERRIDE", [976, 58, 140, 28], "Search known VICTORY_* flags or add a custom launch override."),
+    // --- Settings -> Languages ---
+    Widget { what: What::Language, scope: Scope::Settings(SettingsSub::Languages), kind: Kind::Dropdown, label: "Interface language", help: "Select your preferred language. Changes apply immediately to the Launcher and sync automatically with the in-game F1 and F3 overlays.", at: [260, 106, 856, 56] },
     // --- Profiles tab ---
     button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
     button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
@@ -736,6 +747,10 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             (names, at)
         }
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::Language => (
+            victory_core::i18n::Lang::ALL.iter().map(|l| l.native_name().to_owned()).collect(),
+            victory_core::i18n::Lang::ALL.iter().position(|&l| l == c.lang).unwrap_or(0),
+        ),
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Threads => {
             let cpus = logical_cpus();
@@ -845,6 +860,12 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
             }
         }
         What::Console => c.series_s = at == 1,
+        What::Language => {
+            if let Some(&lang) = victory_core::i18n::Lang::ALL.get(at) {
+                c.lang = lang;
+                victory_core::i18n::set(lang);
+            }
+        }
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
@@ -887,6 +908,8 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::SkipIntro => &mut c.skip_intro,
         What::Kbm => &mut c.kbm,
         What::PhoneYoutube => &mut c.phone_youtube,
+        What::CheatsTab => &mut c.cheats_tab,
+        What::UltimateEdition => &mut c.ultimate_edition,
         _ => return None,
     })
 }
@@ -1143,7 +1166,8 @@ impl Canvas {
     fn text(&self, text: &str, at: [i32; 4], size: i32, weight: i32, rgb: u32, format: DRAW_TEXT_FORMAT) {
         let [x, y, w, h] = at.map(px);
         let mut rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        let mut line = wide(text);
+        let translated = victory_core::i18n::tr(text);
+        let mut line = wide(&translated);
         line.pop();
         // SAFETY: a font of ours, restored and deleted; `line` has `line.len()` UTF-16 units.
         unsafe {
@@ -1175,6 +1199,7 @@ fn sub_of(what: What) -> Option<SettingsSub> {
         What::SubGame => Some(SettingsSub::Game),
         What::SubEngine => Some(SettingsSub::Engine),
         What::SubOverrides => Some(SettingsSub::Overrides),
+        What::SubLanguage => Some(SettingsSub::Languages),
         _ => None,
     }
 }
@@ -1530,8 +1555,8 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         if hot {
             c.fill_rect_argb([w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2], 0xff14171f);
         }
-        c.text("DISPLAY & UPSCALING", [w.at[0] + 22, w.at[1] + 14, 190, 16], 10, 700, DIM, LINE);
-        c.text("Configure \u{203a}", [w.at[0] + w.at[2] - 94, w.at[1] + 14, 72, 16], 11, 600, if hot { ACCENT } else { FAINT }, LINE | DT_RIGHT);
+        c.text("DISPLAY & UPSCALING", [w.at[0] + 22, w.at[1] + 14, 170, 16], 10, 700, DIM, LINE);
+        c.text("Configure \u{203a}", [w.at[0] + w.at[2] - 118, w.at[1] + 14, 100, 16], 11, 600, if hot { ACCENT_HOT } else { ACCENT }, LINE | DT_RIGHT);
 
         let (out_w, out_h) = s.choices.effective_output();
         let (caps, cap_i) = values(What::Cap, &s.choices);
@@ -1577,16 +1602,16 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         };
         c.text(&up_line, [w.at[0] + 22, w.at[1] + 61, w.at[2] - 44, 18], 11, 400, DIM, LINE);
     }
-    c.line_argb(682, strip_y, 682, DOCK_Y, 1.0, HAIRLINE_ARGB);
+    c.line_argb(652, strip_y, 652, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
-    // --- Column 3 (x = 682..962): SHADER & PIPELINE CACHE ---
+    // --- Column 3 (x = 652..962): SHADER & PIPELINE CACHE ---
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeHealthCard) {
         let hot = s.hot == Some(n);
         if hot {
             c.fill_rect_argb([w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2], 0xff14171f);
         }
         let exe_ok = Path::new(&s.choices.exe).is_file();
-        let has_warn = !exe_ok || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) || s.pagefile.needs_attention();
+        let _has_warn = !exe_ok || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) || s.pagefile.needs_attention();
         c.text("SHADER & CACHE", [w.at[0] + 22, w.at[1] + 14, 150, 16], 10, 700, DIM, LINE);
         let action_hint = if !exe_ok {
             "Browse \u{203a}"
@@ -1595,7 +1620,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         } else {
             "Inspect \u{203a}"
         };
-        c.text(action_hint, [w.at[0] + w.at[2] - 86, w.at[1] + 14, 64, 16], 11, 600, if has_warn { AMBER } else if hot { GOOD } else { FAINT }, LINE | DT_RIGHT);
+        c.text(action_hint, [w.at[0] + w.at[2] - 124, w.at[1] + 14, 106, 16], 11, 600, if hot { ACCENT_HOT } else { ACCENT }, LINE | DT_RIGHT);
 
         let (headline, hcol) = if !exe_ok {
             ("Game executable missing".to_owned(), AMBER)
@@ -1659,8 +1684,11 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Prepare => "Automatically translates stale shaders and warms used pipelines on launch.",
         What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
         What::LogStats => "Logs frame pacing (p99/1% low), >50ms stutter spikes, GPU timings, VRAM & memory breakdown.",
+        What::CheatsTab => "Shows the Cheats trainer tab in the F1 menu.",
+        What::UltimateEdition => "Unlocks Ultimate Edition Upgrade content offline (VICTORY_OWNED=9PN4LLBR8RCH).",
         What::Threads => "Parallel command-list translation thread budget scaled to your CPU.",
         What::Inplace => "Direct virtual memory window mapping for reduced CPU copy overhead.",
+        What::Language => "Applies live to Launcher + in-game F1 & F3 overlays",
         _ => return None,
     })
 }
@@ -1673,11 +1701,12 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
-    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= 40).then(|| short_row_desc(w.what)).flatten();
     let right_reserve = if w.what == What::Log { 236 } else { 120 };
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - right_reserve, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - right_reserve, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        let (ly, sy) = if h < 46 { (3, 21) } else { (6, 26) };
+        c.text(w.label, [x + 2, y + ly, wide - right_reserve, 18], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + sy, wide - right_reserve, 16], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
@@ -1725,10 +1754,11 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bo
     let box_w = if wide >= 600 { 248 } else { 224 };
     let box_h = 30;
     let fg = if !on { FAINT } else if hot || open { 0xffffff } else { INK };
-    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= 40).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - box_w - 20, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        let (ly, sy) = if h < 46 { (3, 21) } else { (6, 26) };
+        c.text(w.label, [x + 2, y + ly, wide - box_w - 20, 18], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + sy, wide - box_w - 20, 16], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
     }
@@ -2314,27 +2344,27 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.text(sync_note, [sync_box[0] + 16, sync_box[1] + 36, sync_box[2] - 32, 38], 12, 400, SUBTEXT, DT_WORDBREAK);
         }
         SettingsSub::Game => {
-            c.text("GAMEPLAY & STARTUP", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Game executable, boot behavior, controller prompts & run logging", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
-            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+            c.text("GAMEPLAY & STARTUP", [260, 54, 340, 22], 12, 700, ACCENT, LINE);
+            c.text("Game executable, boot behavior, controller prompts & run logging", [520, 54, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.line_argb(260, 82, 1116, 82, 1.0, HAIRLINE_ARGB);
 
             // Clean single-column Game Executable row (label + inline Verified badge + EDIT + Browse).
-            c.text("Game executable", [262, 106, 130, 18], 13, 600, INK, LINE);
+            c.text("Game executable", [262, 88, 150, 18], 13, 600, INK, LINE);
             let found = Path::new(&s.choices.exe).is_file();
             let (st_lbl, st_col) = if found { ("VERIFIED", GOOD) } else { ("NOT SELECTED", AMBER) };
-            let badge = [392, 106, if found { 68 } else { 92 }, 18];
+            let badge = [416, 88, if found { 80 } else { 102 }, 18];
             c.slate_panel(badge, 0x1e00_0000 | st_col, 0xff00_0000 | st_col);
             c.text(st_lbl, badge, 9, 700, st_col, LINE | DT_CENTER);
-            c.slate_panel([260, 130, 728, 32], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
-            c.line_argb(260, 172, 1116, 172, 1.0, HAIRLINE_SOFT_ARGB);
+            c.slate_panel([260, 110, 728, 28], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
+            c.line_argb(260, 144, 1116, 144, 1.0, HAIRLINE_SOFT_ARGB);
 
             // Slim bottom ReVIctory Updates strip.
-            let upd_box = [260, 504, 856, 54];
+            let upd_box = [260, 514, 856, 48];
             c.slate_panel(upd_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
-            c.fill_rect_argb([upd_box[0] + 16, upd_box[1] + 24, 6, 6], 0xff00_0000 | GOOD);
+            c.fill_rect_argb([upd_box[0] + 16, upd_box[1] + 21, 6, 6], 0xff00_0000 | GOOD);
             c.text(
                 concat!("ReVIctory Launcher  v", env!("CARGO_PKG_VERSION")),
-                [upd_box[0] + 32, upd_box[1] + 9, 320, 18],
+                [upd_box[0] + 32, upd_box[1] + 7, 320, 18],
                 12,
                 700,
                 INK,
@@ -2342,7 +2372,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             );
             c.text(
                 "Check GitHub Releases for newer runtime or launcher builds.",
-                [upd_box[0] + 32, upd_box[1] + 29, 600, 16],
+                [upd_box[0] + 32, upd_box[1] + 26, 600, 16],
                 11,
                 400,
                 DIM,
@@ -2382,8 +2412,8 @@ fn draw_settings(c: &Canvas, s: &State) {
                 PagefileHealth::PendingReboot => ("REBOOT NEEDED", AMBER),
                 PagefileHealth::Low => ("BELOW 32 GB", AMBER),
             };
-            c.text("Windows pagefile", [262, pf_y + 7, 134, 20], 13, 600, INK, LINE);
-            let pbadge = [398, pf_y + 8, 92, 18];
+            c.text("Windows pagefile", [262, pf_y + 7, 178, 20], 13, 600, INK, LINE);
+            let pbadge = [444, pf_y + 8, 96, 18];
             c.slate_panel(pbadge, 0x1e00_0000 | pf_col, 0xff00_0000 | pf_col);
             c.text(pf_tag, pbadge, 9, 700, pf_col, LINE | DT_CENTER);
             let pf_detail = format!(
@@ -2471,6 +2501,36 @@ fn draw_settings(c: &Canvas, s: &State) {
         }
         SettingsSub::Overrides => {
             draw_overrides_tab(c, s);
+        }
+        SettingsSub::Languages => {
+            c.text("LANGUAGES", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
+            c.text("Interface language for Launcher, F1 menu & F3 telemetry overlay", [560, 62, 556, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+
+            let box_l = [260, 198, 418, 128];
+            let box_r = [698, 198, 418, 128];
+            for (bx, title, val, sub, col) in [
+                (
+                    box_l,
+                    "ACTIVE LANGUAGE",
+                    s.choices.lang.native_name(),
+                    "Applies live to Launcher + in-game F1 & F3 overlays",
+                    ACCENT,
+                ),
+                (
+                    box_r,
+                    "SYNCED WITH OVERLAYS",
+                    s.choices.lang.short_badge(),
+                    "Saved automatically in launcher & overlay settings",
+                    GOOD,
+                ),
+            ] {
+                c.slate_panel(bx, PANEL_BG_ARGB, HAIRLINE_ARGB);
+                c.fill_rect_argb([bx[0], bx[1], 2, bx[3]], 0xff00_0000 | col);
+                c.text(title, [bx[0] + 18, bx[1] + 18, bx[2] - 32, 16], 10, 700, DIM, LINE);
+                c.text(val, [bx[0] + 18, bx[1] + 46, bx[2] - 32, 26], 16, 700, col, LINE);
+                c.text(sub, [bx[0] + 18, bx[1] + 84, bx[2] - 32, 20], 12, 400, SUBTEXT, LINE);
+            }
         }
     }
 
@@ -4663,7 +4723,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 /// The editable child controls (shown only on the settings sub-tab/cell/modal that owns them).
 fn edits(window: HWND) {
     for (id, [x, y, w, h], size, face, hint) in [
-        (EXE, [270, 137, 708, 18], 13, "Segoe UI", "game_scarlett_master.exe"),
+        (EXE, [270, 115, 708, 18], 13, "Segoe UI", "game_scarlett_master.exe"),
         (OVERRIDE_VAL_EDIT, [0, 0, 150, 18], 12, "Consolas", "value"),
         (
             OVERRIDE_SEARCH_EDIT,
@@ -4713,6 +4773,7 @@ pub(super) fn run() -> Result<()> {
         anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, "GDI+ could not be started");
     }
     let mut first = kept();
+    victory_core::i18n::set(first.lang);
     let (title_data_dir, profiles) = load_save_profiles(&first.exe);
     if !profiles::is_default_name(&first.save_profile)
         && !profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&first.save_profile))

@@ -66,7 +66,7 @@ const BORDER_GLASS: Color32 = Color32::from_rgb(38, 44, 56);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 32, 42);
 const BORDER_HOVER: Color32 = Color32::from_rgb(56, 64, 82);
 
-const INK_DARK: Color32 = Color32::from_rgb(11, 12, 15);
+const INK_DARK: Color32 = Color32::from_rgb(238, 241, 246);
 const TEXT: Color32 = Color32::from_rgb(238, 241, 246);
 const SUBTEXT: Color32 = Color32::from_rgb(196, 203, 216);
 const DIM: Color32 = Color32::from_rgb(138, 147, 166);
@@ -639,7 +639,8 @@ fn section_label(ui: &mut egui::Ui, title: &str) {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (bar_r, _) = ui.allocate_exact_size(vec2(2.0, 11.0), Sense::hover());
         ui.painter().rect_filled(bar_r, 0.0, ROSE);
-        ui.label(RichText::new(title.to_ascii_uppercase()).size(10.0).strong().color(DIM));
+        let tr_title = victory_core::i18n::tr(title);
+        ui.label(RichText::new(tr_title.to_uppercase()).size(10.0).strong().color(DIM));
     });
     ui.add_space(2.0);
 }
@@ -665,7 +666,7 @@ fn chip_button(ui: &mut egui::Ui, text: &str, active: bool, enabled: bool) -> eg
     };
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(text).size(11.0).strong().color(fg))
+        egui::Button::new(RichText::new(victory_core::i18n::tr(text).as_ref()).size(11.0).strong().color(fg))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(2.0)
@@ -681,7 +682,7 @@ fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
         .inner_margin(Margin { left: 11, right: 10, top: 6, bottom: 6 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).size(11.0).color(TEXT));
+            ui.label(RichText::new(victory_core::i18n::tr(text).as_ref()).size(11.0).color(TEXT));
         })
         .response;
     ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(2.0, resp.rect.height())), 0.0, color);
@@ -776,7 +777,7 @@ fn vice_stepper(ui: &mut egui::Ui, value_text: &str, accent_value: bool, enabled
         delta = 1;
     }
     ui.allocate_ui_with_layout(vec2(96.0, 22.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-        let resp = ui.add(egui::Label::new(RichText::new(value_text).size(11.5).strong().color(fg)).sense(if enabled {
+        let resp = ui.add(egui::Label::new(RichText::new(victory_core::i18n::tr(value_text).as_ref()).size(11.5).strong().color(fg)).sense(if enabled {
             Sense::click()
         } else {
             Sense::hover()
@@ -820,17 +821,17 @@ fn glass_row(
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new(label).size(12.0).strong().color(TEXT));
+                            ui.label(RichText::new(victory_core::i18n::tr(label).as_ref()).size(12.0).strong().color(TEXT));
                             if modified {
                                 let (dot, _) = ui.allocate_exact_size(vec2(4.0, 4.0), Sense::hover());
                                 ui.painter().rect_filled(dot, 0.0, ROSE);
                             }
                             if let Some((b_text, b_bg, b_fg)) = badge {
-                                pill_badge(ui, b_text, b_bg, b_fg);
+                                pill_badge(ui, victory_core::i18n::tr(b_text).as_ref(), b_bg, b_fg);
                             }
                         });
                         if let Some((sub, col)) = subtitle {
-                            ui.add(egui::Label::new(RichText::new(sub).size(10.5).color(col)).wrap());
+                            ui.add(egui::Label::new(RichText::new(victory_core::i18n::tr(sub).as_ref()).size(10.5).color(col)).wrap());
                         }
                     });
                 },
@@ -856,16 +857,17 @@ fn glass_row(
 /// never push `min.x` negative and shift subsequent sections offscreen.
 fn kv_sized(ui: &mut egui::Ui, key: &str, value: impl Into<String>, color: Color32, size: f32, key_mono: bool) {
     let value = value.into();
+    let key_tr = victory_core::i18n::tr(key);
     let key_font = if key_mono { FontId::monospace(size) } else { FontId::proportional(size) };
     let val_font = FontId::monospace(size);
-    let key_w = ui.painter().layout_no_wrap(key.to_owned(), key_font.clone(), DIM).size().x;
+    let key_w = ui.painter().layout_no_wrap(key_tr.to_string(), key_font.clone(), DIM).size().x;
     let val_w = ui.painter().layout_no_wrap(value.clone(), val_font.clone(), color).size().x;
     let gap = 10.0;
     let avail = ui.available_width();
     let key_rt = if key_mono {
-        RichText::new(key).size(size).monospace().color(DIM)
+        RichText::new(key_tr.as_ref()).size(size).monospace().color(DIM)
     } else {
-        RichText::new(key).size(size).color(DIM)
+        RichText::new(key_tr.as_ref()).size(size).color(DIM)
     };
     let val_rt = RichText::new(value).size(size).monospace().color(color);
 
@@ -1217,7 +1219,7 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
                     }
                     for message in memory_warnings(stats) {
                         sep(ui);
-                        ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
+                        ui.label(RichText::new(victory_core::i18n::tr(&message).as_ref()).size(9.5).monospace().color(ROSE));
                     }
                 }
                 if stats.pipelines_making > 0 {
@@ -1356,7 +1358,7 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
                     kv(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { SUBTEXT });
                 }
                 for message in memory_warnings(stats) {
-                    ui.label(RichText::new(message).size(9.5).monospace().color(ROSE));
+                    ui.label(RichText::new(victory_core::i18n::tr(&message).as_ref()).size(9.5).monospace().color(ROSE));
                 }
             }
             if stats.pipelines_making > 0 {
@@ -2602,12 +2604,12 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         cap_modified,
         |ui| {
             egui::ComboBox::from_id_salt("victory fps cap")
-                .selected_text(RichText::new(&cap_text).size(11.5).strong().color(TEXT))
+                .selected_text(RichText::new(victory_core::i18n::tr(&cap_text).as_ref()).size(11.5).strong().color(TEXT))
                 .width(154.0)
                 .show_ui(ui, |ui| {
                     for &(label, target_ms) in &FPS_CAP_PRESETS {
                         let is_selected = capped && ((target_ms <= 0.05 && cur_ms <= 0.05) || (target_ms > 0.05 && (cur_ms - target_ms).abs() < 0.2));
-                        if ui.selectable_label(is_selected, label).clicked() {
+                        if ui.selectable_label(is_selected, victory_core::i18n::tr(label).as_ref()).clicked() {
                             crate::live::FRAME_INTERVAL_SET.set(true);
                             crate::live::FRAME_INTERVAL_MS.set(target_ms);
                             crate::frame::interval_changed();
@@ -2666,11 +2668,11 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         picked.0 != "off",
         |ui| {
             egui::ComboBox::from_id_salt("victory upscaler quality")
-                .selected_text(RichText::new(FSR_PROFILES[prof_idx].1).size(11.5).color(TEXT))
+                .selected_text(RichText::new(victory_core::i18n::tr(FSR_PROFILES[prof_idx].1).as_ref()).size(11.5).color(TEXT))
                 .width(154.0)
                 .show_ui(ui, |ui| {
                     for &(k, label) in &FSR_PROFILES {
-                        if ui.selectable_label(picked.0 == k, label).clicked() {
+                        if ui.selectable_label(picked.0 == k, victory_core::i18n::tr(label).as_ref()).clicked() {
                             picked.0 = k.to_owned();
                         }
                     }
@@ -2943,7 +2945,7 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
         (n, Some(ago)) if ago < 2.0 => format!("{} knobs · sync active ({n})", settings.knobs.len()),
         (_, Some(ago)) => format!("{} knobs · last sync {ago:.0}s ago", settings.knobs.len()),
     };
-    ui.label(RichText::new(sync_status).size(10.0).color(FAINT));
+    ui.label(RichText::new(victory_core::i18n::tr(&sync_status).as_ref()).size(10.0).color(FAINT));
     egui::Frame::new()
         .fill(GLASS_PANEL)
         .stroke(Stroke::new(1.0f32, BORDER_SUBTLE))
@@ -2968,7 +2970,7 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
             continue;
         }
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new(cat.to_ascii_uppercase()).size(10.5).strong().color(ROSE_TEXT))
+        egui::CollapsingHeader::new(RichText::new(victory_core::i18n::tr(cat).to_uppercase()).size(10.5).strong().color(ROSE_TEXT))
             .id_salt(("gfx cat", *cat))
             .default_open(cat_idx < 3)
             .show(ui, |ui| {
@@ -3049,6 +3051,41 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
 // ============================================================================
 
 fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    section_label(ui, "Interface & Language");
+
+    let cur_lang = victory_core::i18n::current();
+    let lang_active = glass_row(
+        ui,
+        state,
+        "overlay.language",
+        "Interface language",
+        Some(("Applies live to Launcher + in-game F1 & F3 overlays", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_lang != victory_core::i18n::Lang::En,
+        |ui| {
+            egui::ComboBox::from_id_salt("victory overlay language")
+                .selected_text(RichText::new(cur_lang.native_name()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for l in victory_core::i18n::Lang::ALL {
+                        if ui.selectable_label(cur_lang == l, l.native_name()).clicked() {
+                            victory_core::i18n::set(l);
+                            super::save("language", l.code());
+                        }
+                    }
+                });
+        },
+    );
+    if lang_active {
+        *inspector = InspectorInfo {
+            title: victory_core::i18n::tr_s("Interface language"),
+            body: victory_core::i18n::tr_s(
+                "Select your preferred language. Changes apply immediately to the Launcher and sync automatically with the in-game F1 and F3 overlays.",
+            ),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, "F3 Performance HUD");
 
     let mut hud_on = super::hud_shown();
@@ -3085,11 +3122,11 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         false,
         |ui| {
             egui::ComboBox::from_id_salt("victory hud style")
-                .selected_text(RichText::new(cur_style.label()).size(11.5).strong().color(TEXT))
+                .selected_text(RichText::new(victory_core::i18n::tr(cur_style.label()).as_ref()).size(11.5).strong().color(TEXT))
                 .width(154.0)
                 .show_ui(ui, |ui| {
                     for s in HudStyle::ALL {
-                        if ui.selectable_label(cur_style == s, s.label()).clicked() {
+                        if ui.selectable_label(cur_style == s, victory_core::i18n::tr(s.label()).as_ref()).clicked() {
                             crate::live::set_hud_style(s);
                         }
                     }
@@ -3115,11 +3152,11 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         false,
         |ui| {
             egui::ComboBox::from_id_salt("victory hud corner")
-                .selected_text(RichText::new(cur_corner.label()).size(11.5).color(TEXT))
+                .selected_text(RichText::new(victory_core::i18n::tr(cur_corner.label()).as_ref()).size(11.5).color(TEXT))
                 .width(154.0)
                 .show_ui(ui, |ui| {
                     for c in HudCorner::ALL {
-                        if ui.selectable_label(cur_corner == c, c.label()).clicked() {
+                        if ui.selectable_label(cur_corner == c, victory_core::i18n::tr(c.label()).as_ref()).clicked() {
                             crate::live::set_hud_corner(c);
                         }
                     }
@@ -3292,6 +3329,7 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     }
 
     section_label(ui, "Interface & Extra Tabs");
+    entry_row_by_name(ui, state, "VICTORY_STARTUP_CARD", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 menu is open", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_HIDE_CURSOR", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_CHEATS", Some(("Adds Cheats tab to F1 menu", DIM)), inspector);
@@ -4698,7 +4736,6 @@ fn cheats_subtab_player(
     }
 
     let heal_ok = allowed_of(Cheat::Heal).is_ok();
-    let cash_ok = allowed_of(Cheat::AddCash).is_ok();
     let clear_ok = allowed_of(Cheat::ClearWanted).is_ok();
     let up_ok = allowed_of(Cheat::WantedUp).is_ok();
     let down_ok = allowed_of(Cheat::WantedDown).is_ok();
@@ -4712,9 +4749,6 @@ fn cheats_subtab_player(
         if chip_button(ui, "Clear ★", false, clear_ok).clicked() {
             super::feed::request_cheat(Cheat::ClearWanted);
         }
-        if chip_button(ui, "+$100K", false, cash_ok).clicked() {
-            super::feed::request_cheat(Cheat::AddCash);
-        }
         if chip_button(ui, "Heal", false, heal_ok).clicked() {
             super::feed::request_cheat(Cheat::Heal);
         }
@@ -4722,7 +4756,7 @@ fn cheats_subtab_player(
     if quick_active {
         *inspector = InspectorInfo {
             title: "Instant Player Actions".to_owned(),
-            body: "Instantly refill health, add $100,000, or adjust your wanted level.".to_owned(),
+            body: "Instantly refill health or adjust your wanted level.".to_owned(),
             reset_entry: None,
         };
     }
@@ -7277,7 +7311,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             if chip_button(ui, "TP Map", false, ok(super::feed::Cheat::TeleportWaypoint)).clicked() {
                                 super::feed::request_cheat(super::feed::Cheat::TeleportWaypoint);
                             }
-                            if chip_button(ui, "+$100K", false, ok(super::feed::Cheat::AddCash)).clicked() {
+                            if chip_button(ui, "+$", false, ok(super::feed::Cheat::AddCash)).clicked() {
                                 super::feed::request_cheat(super::feed::Cheat::AddCash);
                             }
                             if chip_button(ui, "Clear ★", false, ok(super::feed::Cheat::ClearWanted)).clicked() {
@@ -7532,6 +7566,150 @@ fn ui_key(ctx: &egui::Context, key: Key) -> bool {
     ctx.input(|i| i.key_pressed(key))
 }
 
+// ============================================================================
+// Startup Progress Card (matched to Vice Glass)
+// ============================================================================
+
+/// What the startup card says: from the first present until the title
+/// draws its world (`host/panel.rs` decides when).
+#[allow(dead_code)]
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Startup {
+    /// Seconds since the process began.
+    pub(crate) elapsed: f32,
+    /// Shaders found in the cache and translated, and how many a second
+    /// became ready lately.
+    pub(crate) shaders: (u64, u64),
+    pub(crate) shaders_per_s: f64,
+    /// Title pipelines started early, and how many the early list names.
+    pub(crate) early: (u64, u64),
+    /// Host pipelines made or loaded, those still being made, and those
+    /// compiled afresh (not from a cache).
+    pub(crate) pipelines_ready: u64,
+    pub(crate) making: u64,
+    pub(crate) compiled: u64,
+    /// Bytes the title's DirectStorage reads delivered, and lately a second.
+    pub(crate) data: u64,
+    pub(crate) data_per_s: f64,
+    /// Draws in the title's frames lately.
+    pub(crate) draws: u64,
+    /// 1 shown; down to 0 as it goes.
+    pub(crate) opacity: f32,
+}
+
+/// The step the start is at, and its progress (0..1) where a total is known.
+#[allow(dead_code)]
+pub(crate) fn startup_step(s: &Startup) -> (String, Option<f32>) {
+    let mb = |b: f64| b / 1e6;
+    let pipelines_total = s.pipelines_ready + s.making;
+    if s.making > 16 || (s.making > 0 && s.compiled > 0) {
+        let progress = (pipelines_total > 0).then(|| s.pipelines_ready as f32 / pipelines_total as f32);
+        return (format!("Compiling pipelines: {} left", s.making), progress);
+    }
+    if s.shaders_per_s > 20.0 {
+        let (hits, translated) = s.shaders;
+        let progress = (s.early.1 > 0).then(|| (s.pipelines_ready as f32 / s.early.1 as f32).min(1.0));
+        let text = if s.early.1 > 0 {
+            format!("Preparing shaders: {} ready ({translated} translated) · pipelines {} of {}", hits + translated, s.pipelines_ready.min(s.early.1), s.early.1)
+        } else {
+            format!("Preparing shaders: {} ready ({translated} translated)", hits + translated)
+        };
+        return (text, progress);
+    }
+    if s.data_per_s > 1e6 {
+        return (format!("The game is loading its data: {:.0} MB read, {:.0} MB/s", mb(s.data as f64), mb(s.data_per_s)), None);
+    }
+    if s.elapsed < 1.5 && s.draws == 0 && s.shaders == (0, 0) {
+        return ("Starting the GPU".to_owned(), None);
+    }
+    if s.shaders == (0, 0) && s.pipelines_ready == 0 {
+        return ("Loading the pipeline cache".to_owned(), None);
+    }
+    ("The game is starting".to_owned(), None)
+}
+
+/// A line on the caches: warm, or a first start that takes long.
+#[allow(dead_code)]
+pub(crate) fn startup_caches(s: &Startup) -> (&'static str, Color32) {
+    if s.shaders.1 > 64 || s.compiled > 32 {
+        ("First start or a new translator: shaders and pipelines are being made, this can take a few minutes.", AMBER)
+    } else if s.shaders.0 > 0 || s.pipelines_ready > 0 {
+        ("Caches warm: shaders and pipelines from earlier runs.", TEAL)
+    } else {
+        ("Reading the caches.", DIM)
+    }
+}
+
+/// The startup card, small, in the top right corner.
+#[allow(dead_code)]
+pub(crate) fn startup_card(ctx: &egui::Context, s: &Startup) {
+    let time = ctx.input(|i| i.time) as f32;
+    egui::Area::new(egui::Id::new("victory startup"))
+        .anchor(Align2::RIGHT_TOP, vec2(-20.0, 20.0))
+        .interactable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(s.opacity.clamp(0.0, 1.0));
+            let resp = egui::Frame::new()
+                .fill(HUD_SCRIM_DARK)
+                .stroke(Stroke::new(1.0f32, BORDER_GLASS))
+                .corner_radius(2.0)
+                .inner_margin(Margin { left: 13, right: 12, top: 9, bottom: 9 })
+                .show(ui, |ui| {
+                    ui.set_width(300.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(RichText::new("RE").size(11.5).strong().monospace().color(TEXT));
+                        ui.label(RichText::new("VI").size(11.5).strong().monospace().color(ROSE));
+                        ui.label(RichText::new("CTORY").size(11.5).strong().monospace().color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let t = s.elapsed.max(0.0) as u32;
+                            ui.label(RichText::new(format!("{}:{:02}", t / 60, t % 60)).size(11.0).monospace().color(DIM));
+                        });
+                    });
+                    let (text, progress) = startup_step(s);
+                    ui.label(RichText::new(victory_core::i18n::tr(&text).as_ref()).size(11.5).color(TEXT));
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 0.0, BORDER_SUBTLE);
+                    match progress {
+                        Some(done) => {
+                            let fill = Rect::from_min_size(rect.min, vec2(rect.width() * done.clamp(0.0, 1.0), rect.height()));
+                            if fill.width() >= 1.0 {
+                                p.rect_filled(fill, 0.0, ROSE);
+                            }
+                        }
+                        None => {
+                            let width = rect.width() * 0.3;
+                            let x = rect.left() - width + (time * 0.45).fract() * (rect.width() + width);
+                            let band = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + width).min(rect.right()), rect.bottom()));
+                            if band.width() >= 1.0 {
+                                p.rect_filled(band, 0.0, ROSE);
+                            }
+                        }
+                    }
+                    let (hits, translated) = s.shaders;
+                    let counts_str = format!(
+                        "shaders {} · pipelines {} ready · data {:.1} GB read",
+                        hits + translated,
+                        s.pipelines_ready,
+                        s.data as f64 / 1e9
+                    );
+                    ui.label(
+                        RichText::new(victory_core::i18n::tr(&counts_str).as_ref())
+                            .size(10.0)
+                            .monospace()
+                            .color(FAINT),
+                    );
+                    let (caches, color) = startup_caches(s);
+                    ui.label(RichText::new(victory_core::i18n::tr(caches).as_ref()).size(10.0).color(color));
+                })
+                .response;
+            ui.painter().rect_filled(Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height())), 0.0, ROSE);
+        });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -7707,9 +7885,12 @@ pub(crate) mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+        let expect_cheats = crate::live::CHEATS.get();
+        let expect_dev = crate::live::DEV_MODE.get();
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
-        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
-        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Cheats), expect_cheats);
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), expect_dev);
+        assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), expect_dev);
     }
 
     #[test]

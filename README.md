@@ -164,7 +164,7 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
   Profile** + quick manage, **Display & Upscaler** summary, **System Health** for pagefile
   & cache status, and an embedded progress bar with Cancel) above the **WARM FIRST / PLAY**
   action bar.
-- **Settings (4-page left rail + inline contextual help + shared bottom launch dock):**
+- **Settings (6-page left rail + inline contextual help + shared bottom launch dock):**
   - **Display & Output:** Output resolution presets (`720p` → `5K2K`, `16:10`, `21:9`,
     `32:9`, `Native`), Hor+ Ultrawide toggle, frame cap (`30`/`40`/`60`/Uncapped),
     borderless fullscreen, Series X / Series S profile, and a live 4-column **Active
@@ -173,14 +173,24 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
     NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), ray
     tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
-  - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
-    advanced toggles (fast renderer, streaming limits, software page table, extra GPU
-    optimizations, in-place memory `ID3D12Device13`, logging), live **Windows Pagefile**
-    health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
-    **Launch Overrides**.
-  - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
-    auto-prepare toggles, live **Translated Shaders** & **Used Pipelines** cards,
-    **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
+  - **Gameplay & Startup:** Executable picker with `VERIFIED` badge, full PC keyboard &
+    mouse controls toggle, controller button prompt style (`Xbox`, `PlayStation`,
+    `Keyboard`), Skip Intro, Phone web apps, Auto-warm before playing, run logging +
+    **Open Folder**, **Cheats tab (F1)** toggle (`VICTORY_CHEATS`), and **Ultimate
+    Edition** toggle (`VICTORY_OWNED=9PN4LLBR8RCH`).
+  - **Engine & Cache:** Fast / Safe / Defaults presets, expandable individual renderer
+    flags, worker thread scaling, in-place memory (`ID3D12Device13`), live **Windows
+    Pagefile** health row + UAC-assisted 32 GB+ configurator, **Translated Shaders** &
+    **Used Pipelines** cards, **Translate Shaders**, **Warm Used**, **Warm All**, and
+    **Clear Caches**.
+  - **Launch Overrides:** Interactive table and searchable `+ Add Override` catalog for
+    `VICTORY_*` environment variables (including `VICTORY_THIN_SPLIT`,
+    `VICTORY_BCPACK_FAST_BC7`, and `VICTORY_OWNED`), inline editing, and quick-value chips.
+  - **Languages:** Live interface localization across the Launcher, in-game `F1` menu,
+    `F3` telemetry HUD, and startup card in 7 languages (`English (US)`,
+    `Português (Brasil)`, `Español (Latino)`, `Français`, `Italiano`, `Deutsch`,
+    `Русский`), persisted in `launcher.txt` / `overlay.txt` and overridable via
+    `VICTORY_LANG`.
 - **Profiles:** Create, switch, rename, and delete isolated local save profiles (also
   switchable in-game via the Account Picker).
 - **Standalone & zero-setup helpers:** Embeds zlib-compressed AMD FidelityFX 2.4.0 and
@@ -259,6 +269,7 @@ Useful `-More` overrides:
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 | `VICTORY_EXIT_GAME = '0'` | Leave the pause menu's **Exit** item to the title (a console reloads the last save); unset, **Exit Game** quits to the desktop instead |
 | `VICTORY_OWNED = '9PN4LLBR8RCH'` | Add-ons you own on your console account (comma-separated store ids) get a valid licence: only the ids listed are granted, and every id the game asks about is logged once (`9PN4LLBR8RCH` is the Ultimate Edition Upgrade) |
+| `VICTORY_LANG = 'pt-BR'` | Override Launcher and `F1`/`F3` overlay interface language (`en`, `pt-BR`, `es-LA`, `fr`, `it`, `de`, `ru`) |
 | `VICTORY_HDR10 = '1'` | Opt-in **HDR10 output** on a Windows HDR display: a 10-bit `R10G10B10A2` swap chain with the PQ / BT.2020 color space, and the title told the display's HDR luminance so it renders HDR. Only when Windows HDR is on; on an SDR display (or with it unset, the default) presentation is SDR and unchanged. `'auto'` is accepted and means the same display check. `VICTORY_HDR_PAPER_WHITE` (80–500 nits, default 150) is where the SDR interface's white sits on the HDR output; `VICTORY_HDR_MAX_NITS` overrides the display's peak |
 | `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
 | `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |

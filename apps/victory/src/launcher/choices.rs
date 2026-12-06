@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use victory_core::i18n::Lang;
 use victory_shader::emit::host::GpuVendor;
 
 pub(super) type Set = &'static [(&'static str, &'static str)];
@@ -172,9 +173,15 @@ pub(super) struct Choices {
     pub kbm: bool,
     /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
     pub phone_youtube: bool,
+    /// Launcher switch for showing the Cheats tab in F1 (`VICTORY_CHEATS`, on by default).
+    pub cheats_tab: bool,
+    /// Launcher switch for Ultimate Edition content (`VICTORY_OWNED=9PN4LLBR8RCH`).
+    pub ultimate_edition: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
+    /// Active UI language for Launcher + in-game F1/F3 overlays.
+    pub lang: Lang,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -282,7 +289,10 @@ impl Default for Choices {
             prompts: 0,
             kbm: true,
             phone_youtube: false,
+            cheats_tab: true,
+            ultimate_edition: false,
             save_profile: String::new(),
+            lang: Lang::En,
             extra: String::new(),
         }
     }
@@ -442,6 +452,8 @@ impl Choices {
         }
         c.kbm = on("kbm", c.kbm);
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
+        c.cheats_tab = on("cheats_tab", c.cheats_tab);
+        c.ultimate_edition = on("ultimate_edition", c.ultimate_edition);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
@@ -450,6 +462,13 @@ impl Choices {
         c.framegen = menu.get("fsr_framegen").map_or(c.framegen, |v| v == "1");
         if let Some(cap) = menu.get("frame_interval_ms").filter(|v| v.parse::<f64>().is_ok()) {
             c.cap = cap.clone();
+        }
+        if let Some(lang) = own
+            .get("language")
+            .or_else(|| menu.get("language"))
+            .and_then(|v| Lang::from_code(v))
+        {
+            c.lang = lang;
         }
         c
     }
@@ -490,7 +509,10 @@ impl Choices {
             ("prompts", prompts),
             ("kbm", bit(self.kbm)),
             ("phone_youtube", bit(self.phone_youtube)),
+            ("cheats_tab", bit(self.cheats_tab)),
+            ("ultimate_edition", bit(self.ultimate_edition)),
             ("save_profile", self.save_profile.as_str()),
+            ("language", self.lang.code()),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -501,6 +523,7 @@ impl Choices {
         let mut text = with_line(old, "fsr_profile", PROFILES[self.fsr].0);
         text = with_line(&text, "fsr_version", if self.fsr4 { "4" } else { "3" });
         text = with_line(&text, "fsr_framegen", if self.framegen { "1" } else { "0" });
+        text = with_line(&text, "language", self.lang.code());
         with_line(&text, "frame_interval_ms", &self.cap)
     }
 
@@ -573,6 +596,9 @@ impl Choices {
         if diagnostics {
             set(DRED, if self.fast { "faults" } else { "light" });
         }
+        if self.lang != Lang::En {
+            set("VICTORY_LANG", self.lang.code());
+        }
         // (Named always, so what the menu saved for a next start does not
         // go before what is chosen here.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
@@ -610,6 +636,10 @@ impl Choices {
         if self.log_stats {
             set("VICTORY_STATS_LOG", "1");
             set("VICTORY_MEM_BREAKDOWN", "1");
+        }
+        set("VICTORY_CHEATS", if self.cheats_tab { "1" } else { "0" });
+        if self.ultimate_edition {
+            set("VICTORY_OWNED", "9PN4LLBR8RCH");
         }
         let out_res = self.output.trim();
         if !out_res.is_empty() && !out_res.eq_ignore_ascii_case("3840x2160") {
@@ -746,7 +776,10 @@ mod tests {
             prompts: 1,
             kbm: false,
             phone_youtube: true,
+            cheats_tab: false,
+            ultimate_edition: true,
             save_profile: "Testing".into(),
+            lang: Lang::PtBr,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
