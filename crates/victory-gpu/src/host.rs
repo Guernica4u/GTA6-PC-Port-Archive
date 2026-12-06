@@ -1288,6 +1288,63 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Parses `VICTORY_SKIP_EMPTY_LISTS`: enabled by default; `0`, `false`, `off`,
+/// or `no` (case-insensitive, trimmed) disables omitting empty host lists.
+pub(crate) fn parse_skip_empty_lists(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+    }
+}
+
+/// Whether empty host command lists are omitted from `ExecuteCommandLists`
+/// (`VICTORY_SKIP_EMPTY_LISTS`; on by default, `0`/`false`/`off`/`no` disables).
+pub(crate) fn skip_empty_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_EMPTY_LISTS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("VICTORY_SKIP_EMPTY_LISTS").ok();
+        parse_skip_empty_lists(val.as_deref())
+    })
+}
+
+/// Pure decision predicate for omitting a host command list from submission.
+#[inline]
+pub(crate) const fn should_skip_host_list(enabled: bool, timing_active: bool, has_gpu_work: bool) -> bool {
+    enabled && !timing_active && !has_gpu_work
+}
+
+/// Normalizes submission part cut indices against the final submitted list
+/// length: drops out-of-range cuts (`0` or `>= list_len`), sorts, and
+/// deduplicates cuts that collapsed onto the same position when empty host
+/// lists between them were omitted.
+pub(super) fn normalize_cuts(mut cuts: Vec<usize>, list_len: usize) -> Vec<usize> {
+    cuts.retain(|&c| c > 0 && c < list_len);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+/// Since the last frame-rate line: `[skipped, submitted]` host command lists
+/// evaluated by [`Host::submit`].
+pub(crate) static SKIP_EMPTY_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line: reports empty host command lists skipped per frame.
+pub(super) fn skip_empty_line(frames: f64) {
+    let skipped = SKIP_EMPTY_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let submitted = SKIP_EMPTY_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    if skipped > 0.0 {
+        tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
+            "empty host lists skipped per frame (VICTORY_SKIP_EMPTY_LISTS): {skipped:.1} skipped, {submitted:.1} submitted"
+        );
+    }
+}
+
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
@@ -7472,8 +7529,11 @@ impl Host {
     unsafe fn send_parts_as(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
+        if lists.is_empty() {
+            return;
+        }
         let target_queue = self.queue_of(queue);
-        let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
+        let cuts = normalize_cuts(cuts, lists.len());
         if join
             && !cuts.is_empty()
             && let Some(joints) = joints::take(self, queue, cuts.len(), value)
@@ -7902,15 +7962,20 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             SPLIT[17].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            marks.push((
-                lists.len(),
-                match &own {
-                    Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
-                    _ => crate::copystat::Timed::Title(_run),
-                },
-            ));
-            lists.push(list.list.cast().ok());
+            if list.skippable() {
+                SKIP_EMPTY_STATS[0].fetch_add(1, Ordering::Relaxed);
+            } else {
+                SKIP_EMPTY_STATS[1].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                marks.push((
+                    lists.len(),
+                    match &own {
+                        Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
+                        _ => crate::copystat::Timed::Title(_run),
+                    },
+                ));
+                lists.push(list.list.as_command_list().ok());
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -8259,7 +8324,9 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -8799,7 +8866,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -8988,7 +9055,7 @@ impl HostList {
         let reset = unsafe {
             self.allocator
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.reset(&self.allocator))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -9624,6 +9691,28 @@ impl HostList {
                 .push((what, range));
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
         }
+    }
+
+    /// Whether this closed host list recorded zero GPU work (no draws,
+    /// dispatches, indirect executions, copies, clears, barriers, queries,
+    /// RT/HWRT ops, external callbacks, or markers) and may be omitted from
+    /// `ExecuteCommandLists`.
+    ///
+    /// D3D12 command lists inherit no state across `ExecuteCommandLists`, so
+    /// pure pipeline/binding state set through `Rec::quiet` / `Rec::list1_quiet`
+    /// has no observable effect when the list executes nothing. Omitting the
+    /// list leaves its prelude, deferred CPU steps, fence signaling, and
+    /// allocator recycling intact.
+    ///
+    /// Disabled via `VICTORY_SKIP_EMPTY_LISTS=0|false|off|no`, or while
+    /// per-list GPU timing (`VICTORY_GPU_TIMINGS=1` / `VICTORY_GPU_TIMING=1`)
+    /// is active.
+    pub(crate) fn skippable(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let timing_active = timing() || gpu_timings::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let timing_active = gpu_timings::on();
+        should_skip_host_list(skip_empty_lists(), timing_active, self.list.has_gpu_work())
     }
 
     /// Whether nothing recorded since the list was opened does any work:

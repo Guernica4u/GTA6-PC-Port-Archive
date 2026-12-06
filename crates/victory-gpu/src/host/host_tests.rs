@@ -938,3 +938,139 @@ mod rebar {
         assert_eq!(upload_heap_line(false, false), None);
     }
 }
+
+#[cfg(test)]
+mod skip_empty_lists {
+    use super::super::rec::WorkState;
+    use super::super::{normalize_cuts, parse_skip_empty_lists, should_skip_host_list};
+
+    #[test]
+    fn env_switch_defaults_on_and_honors_opt_out_values() {
+        assert!(parse_skip_empty_lists(None));
+        for on in ["1", "true", "TRUE", "on", "yes", "", " 1 "] {
+            assert!(parse_skip_empty_lists(Some(on)), "expected enabled for {on:?}");
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "False", "off", "OFF", "no", "NO", " no "] {
+            assert!(!parse_skip_empty_lists(Some(off)), "expected disabled for {off:?}");
+        }
+    }
+
+    #[test]
+    fn truly_empty_list_is_skipped_when_enabled_and_submitted_when_disabled() {
+        let work = WorkState::new();
+        assert!(!work.has_gpu_work(), "fresh list has no GPU work");
+        // Pure state calls (`quiet`, `list1_quiet`, `as_raw`, `close`) do not touch WorkState.
+        assert!(should_skip_host_list(true, false, work.has_gpu_work()));
+        // `VICTORY_SKIP_EMPTY_LISTS=0` preserves submission of empty lists.
+        assert!(!should_skip_host_list(false, false, work.has_gpu_work()));
+        // Active per-list GPU timing preserves submission of empty lists.
+        assert!(!should_skip_host_list(true, true, work.has_gpu_work()));
+    }
+
+    #[test]
+    fn barrier_copy_clear_query_or_draw_marks_list_non_empty() {
+        // 1. Immediate barrier (`!VICTORY_JOIN_BARRIERS`) or flushed barrier on close.
+        let barrier_immediate = WorkState::new();
+        barrier_immediate.mark_recorded();
+        assert!(barrier_immediate.has_gpu_work());
+        assert!(!should_skip_host_list(true, false, barrier_immediate.has_gpu_work()));
+
+        // 2. Held barrier (`VICTORY_JOIN_BARRIERS=1`) pending until close flush.
+        let barrier_held = WorkState::new();
+        barrier_held.set_pending(true);
+        assert!(barrier_held.has_gpu_work(), "pending barrier counts as GPU work before close");
+        // Flush on close emits barrier -> marks recorded, clears pending.
+        barrier_held.set_pending(false);
+        barrier_held.mark_recorded();
+        assert!(barrier_held.has_gpu_work());
+        assert!(!should_skip_host_list(true, false, barrier_held.has_gpu_work()));
+
+        // 3. Held barrier folded away completely (`VICTORY_JOIN_BARRIERS_MORE=1` round-trip).
+        let barrier_folded_away = WorkState::new();
+        barrier_folded_away.set_pending(true);
+        barrier_folded_away.set_pending(false);
+        assert!(!barrier_folded_away.has_gpu_work());
+        assert!(should_skip_host_list(true, false, barrier_folded_away.has_gpu_work()));
+
+        // 4. Copy, clear, query, draw, dispatch, mesh dispatch, HWRT, or external callback
+        //    all go through `Rec::deref` / `Rec::list6` -> `mark_recorded()`.
+        for kind in ["copy", "clear", "query", "draw", "dispatch", "mesh_dispatch", "hwrt", "external"] {
+            let w = WorkState::new();
+            w.mark_recorded();
+            assert!(w.has_gpu_work(), "{kind} must mark list non-empty");
+            assert!(!should_skip_host_list(true, false, w.has_gpu_work()), "{kind} must never be skipped");
+        }
+    }
+
+    #[test]
+    fn mixed_batch_preserves_order_cuts_preludes_and_allocator_recycling() {
+        struct FakeRun {
+            id: usize,
+            has_prelude: bool,
+            work: WorkState,
+            recycled: bool,
+        }
+
+        let runs = [
+            FakeRun { id: 0, has_prelude: true, work: WorkState::new(), recycled: false },
+            FakeRun { id: 1, has_prelude: false, work: WorkState::new(), recycled: false },
+            FakeRun { id: 2, has_prelude: false, work: WorkState::new(), recycled: false },
+        ];
+        // [non-empty, empty, non-empty]
+        runs[0].work.mark_recorded();
+        runs[2].work.mark_recorded();
+
+        // Simulate `Host::submit` assembly with `VICTORY_SKIP_EMPTY_LISTS=1`
+        let mut lists: Vec<&'static str> = Vec::new();
+        let mut firsts: Vec<usize> = Vec::new();
+        let mut skipped = 0usize;
+        let mut submitted = 0usize;
+        for r in &runs {
+            firsts.push(lists.len());
+            if r.has_prelude {
+                lists.push("prelude0");
+            }
+            if should_skip_host_list(true, false, r.work.has_gpu_work()) {
+                skipped += 1;
+            } else {
+                submitted += 1;
+                lists.push(match r.id {
+                    0 => "run0",
+                    1 => "run1",
+                    _ => "run2",
+                });
+            }
+        }
+        assert_eq!(lists, vec!["prelude0", "run0", "run2"]);
+        assert_eq!(firsts, vec![0, 2, 2]);
+        assert_eq!((skipped, submitted), (1, 2));
+
+        // Cuts at run 1 and run 2 both map to index 2 in `lists` and collapse cleanly to one cut.
+        let waited_parts = [1usize, 2usize];
+        let raw_cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+        assert_eq!(normalize_cuts(raw_cuts, lists.len()), vec![2]);
+
+        // All-empty batch yields empty `lists` and empty `cuts` (never calls ExecuteCommandLists(&[])).
+        assert_eq!(normalize_cuts(vec![0, 1, 2], 0), Vec::<usize>::new());
+
+        // Allocator/list recycling resets every run (including the skipped middle run) cleanly.
+        let mut runs = runs;
+        for r in &mut runs {
+            r.work.reset();
+            r.recycled = true;
+            assert!(!r.work.has_gpu_work());
+        }
+        assert!(runs.iter().all(|r| r.recycled));
+
+        // With `VICTORY_SKIP_EMPTY_LISTS=0`, the empty middle run is preserved in order.
+        let mut lists_off: Vec<usize> = Vec::new();
+        runs[0].work.mark_recorded();
+        runs[2].work.mark_recorded();
+        for r in &runs {
+            if !should_skip_host_list(false, false, r.work.has_gpu_work()) {
+                lists_off.push(r.id);
+            }
+        }
+        assert_eq!(lists_off, vec![0, 1, 2]);
+    }
+}

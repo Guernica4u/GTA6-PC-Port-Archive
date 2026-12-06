@@ -248,12 +248,58 @@ fn to_d3d12_global(s: crate::list::groups::Scopes) -> D3D12_GLOBAL_BARRIER {
 /// made of them, and state changes folded into a held one ([`more`]).
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Pure-CPU tracker of whether a host command list has emitted or buffered
+/// any GPU-executing or state-mutating work since creation or the last reset.
+///
+/// Pure pipeline/binding state set through [`Rec::quiet`] and
+/// [`Rec::list1_quiet`] does not touch this state, because D3D12 command lists
+/// inherit no state across `ExecuteCommandLists`.
+pub(super) struct WorkState {
+    recorded: AtomicBool,
+    pending: AtomicBool,
+}
+
+impl WorkState {
+    pub(super) const fn new() -> Self {
+        Self {
+            recorded: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.load(Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_pending(&self, has_any: bool) {
+        self.pending.store(has_any, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_recorded(&self) {
+        self.recorded.store(true, Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn has_gpu_work(&self) -> bool {
+        self.recorded.load(Relaxed) || self.pending.load(Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn reset(&self) {
+        self.pending.store(false, Relaxed);
+        self.recorded.store(false, Relaxed);
+    }
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list1: Option<ID3D12GraphicsCommandList1>,
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
-    any: AtomicBool,
+    work: WorkState,
     held: Mutex<Held>,
 }
 
@@ -288,13 +334,64 @@ impl Rec {
         } else {
             None
         };
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
+        Self { list, list1, list6, list7, work: WorkState::new(), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
     }
 
     /// Whether this command list supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`).
     #[inline]
     pub(crate) fn has_enhanced(&self) -> bool {
         self.list7.is_some()
+    }
+
+    /// Raw COM interface pointer for list identity without flushing barriers
+    /// or marking the list as having recorded GPU work.
+    #[inline(always)]
+    pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
+        windows::core::Interface::as_raw(&self.list)
+    }
+
+    /// Casts a closed list to `ID3D12CommandList` for submission without
+    /// marking it as having recorded GPU work.
+    pub(crate) fn as_command_list(&self) -> windows::core::Result<ID3D12CommandList> {
+        windows::core::Interface::cast(&self.list)
+    }
+
+    /// Whether any GPU-executing or state-mutating command (draw, dispatch,
+    /// indirect execute, copy, clear, barrier, query, RT/HWRT op, external
+    /// callback, or marker) was recorded since creation or the last reset.
+    #[inline(always)]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.work.has_gpu_work()
+    }
+
+    /// Flushes any remaining held barriers and closes the underlying D3D12
+    /// command list without marking an otherwise empty list as non-empty.
+    ///
+    /// # Safety
+    /// As `ID3D12GraphicsCommandList::Close`: an open list.
+    pub(crate) unsafe fn close(&self) -> windows::core::Result<()> {
+        if self.work.has_pending() {
+            self.flush();
+        }
+        // SAFETY: the caller's.
+        unsafe { self.list.Close() }
+    }
+
+    /// Clears any buffered barrier state, resets GPU-work tracking, and resets
+    /// the underlying D3D12 command list on `allocator`.
+    ///
+    /// # Safety
+    /// As `ID3D12GraphicsCommandList::Reset`: a closed list not executing on the GPU.
+    pub(crate) unsafe fn reset(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+        {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.0.clear();
+            held.1 = None;
+            held.2.clear();
+        }
+        self.work.reset();
+        // SAFETY: the caller's.
+        unsafe { self.list.Reset(allocator, None) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -307,9 +404,10 @@ impl Rec {
         }
         if !on() {
             // (What was held while it was on goes first.)
-            if self.any.load(Relaxed) {
+            if self.work.has_pending() {
                 self.flush();
             }
+            self.work.mark_recorded();
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
             return;
@@ -343,6 +441,7 @@ impl Rec {
                             && named(b).is_some_and(|r| held.0.iter().filter_map(named).any(|h| h == r))
                     });
                 if conflict {
+                    self.work.mark_recorded();
                     // SAFETY: as in `flush`.
                     unsafe { self.list.ResourceBarrier(&held.0) };
                     STATS[1].fetch_add(1, Relaxed);
@@ -387,6 +486,7 @@ impl Rec {
             // that no call holds two changes of one resource.
             if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
                 if !held.0.is_empty() {
+                    self.work.mark_recorded();
                     // SAFETY: as in `flush`.
                     unsafe { self.list.ResourceBarrier(&held.0) };
                     STATS[1].fetch_add(1, Relaxed);
@@ -408,7 +508,7 @@ impl Rec {
             }
         }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty(), Relaxed);
+        self.work.set_pending(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty());
     }
 
     /// The list for state that no barrier has to go before: the root
@@ -418,16 +518,16 @@ impl Rec {
     /// writes a resource until a draw, clear or dispatch, which goes through
     /// `Deref`). With [`more`] what is held stays held; else as `Deref`.
     pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
-        if more() {
-            return &self.list;
+        if !more() && self.work.has_pending() {
+            self.flush();
         }
-        self
+        &self.list
     }
 
     /// Cached `ID3D12GraphicsCommandList1`, leaving held barriers held when
     /// [`more`] is on (for `OMSetDepthBounds`).
     pub(crate) fn list1_quiet(&self) -> Option<&ID3D12GraphicsCommandList1> {
-        if !more() && self.any.load(Relaxed) {
+        if !more() && self.work.has_pending() {
             self.flush();
         }
         self.list1.as_ref()
@@ -436,8 +536,11 @@ impl Rec {
     /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first
     /// (for `DispatchMesh`).
     pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
-        if self.any.load(Relaxed) {
+        if self.work.has_pending() {
             self.flush();
+        }
+        if self.list6.is_some() {
+            self.work.mark_recorded();
         }
         self.list6.as_ref()
     }
@@ -445,8 +548,11 @@ impl Rec {
     /// Cached `ID3D12GraphicsCommandList7`, with held barriers recorded first
     /// (for direct enhanced barriers in host passes such as HWRT).
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        if self.any.load(Relaxed) {
+        if self.work.has_pending() {
             self.flush();
+        }
+        if self.list7.is_some() {
+            self.work.mark_recorded();
         }
         self.list7.as_ref()
     }
@@ -476,6 +582,7 @@ impl Rec {
                         held.1 = Some(merged);
                     } else {
                         if !held.0.is_empty() {
+                            self.work.mark_recorded();
                             // SAFETY: as in `flush`.
                             unsafe { self.list.ResourceBarrier(&held.0) };
                             held.0.clear();
@@ -487,6 +594,7 @@ impl Rec {
                             NumBarriers: 1,
                             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &prev_b },
                         };
+                        self.work.mark_recorded();
                         // SAFETY: open list; `prev_b` outlives the call.
                         unsafe { list7.Barrier(&[group]) };
                         held.1 = Some(scopes);
@@ -498,10 +606,10 @@ impl Rec {
             if dropped > 0 {
                 STATS[2].fetch_add(dropped, Relaxed);
             }
-            self.any.store(true, Relaxed);
+            self.work.set_pending(true);
             return true;
         }
-        if self.any.load(Relaxed) {
+        if self.work.has_pending() {
             self.flush();
         }
         let group = D3D12_BARRIER_GROUP {
@@ -509,6 +617,7 @@ impl Rec {
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier },
         };
+        self.work.mark_recorded();
         // SAFETY: the caller's; the barrier outlives the call.
         unsafe { list7.Barrier(&[group]) };
         true
@@ -533,6 +642,7 @@ impl Rec {
                     h.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize) == target_raw
                 });
             if dup {
+                self.work.mark_recorded();
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_BUFFER,
                     NumBarriers: held.2.len() as u32,
@@ -543,10 +653,10 @@ impl Rec {
                 held.2.clear();
             }
             held.2.push(barrier);
-            self.any.store(true, Relaxed);
+            self.work.set_pending(true);
             return true;
         }
-        if self.any.load(Relaxed) {
+        if self.work.has_pending() {
             self.flush();
         }
         let group = D3D12_BARRIER_GROUP {
@@ -554,6 +664,7 @@ impl Rec {
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
         };
+        self.work.mark_recorded();
         // SAFETY: open list; `barrier` outlives the call.
         unsafe { list7.Barrier(&[group]) };
         true
@@ -562,8 +673,9 @@ impl Rec {
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        self.any.store(false, Relaxed);
+        self.work.set_pending(false);
         if !held.0.is_empty() {
+            self.work.mark_recorded();
             // SAFETY: the barriers were asked for on this open list, in order;
             // their resources are alive (`Held`).
             unsafe { self.list.ResourceBarrier(&held.0) };
@@ -575,6 +687,7 @@ impl Rec {
         if (g.is_some() || has_bufs)
             && let Some(list7) = self.list7.as_ref()
         {
+            self.work.mark_recorded();
             let global_b = g.map(to_d3d12_global);
             let mut groups: [D3D12_BARRIER_GROUP; 2] = [D3D12_BARRIER_GROUP::default(); 2];
             let mut n = 0usize;
@@ -719,9 +832,10 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        if self.any.load(Relaxed) {
+        if self.work.has_pending() {
             self.flush();
         }
+        self.work.mark_recorded();
         &self.list
     }
 }
