@@ -12694,6 +12694,10 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        // ReVictory: what threads waited for over the same stretch.
+        if let Some(waits) = crate::stall::waits_line() {
+            tracing::info!("waits over the same frames: {waits}");
+        }
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();

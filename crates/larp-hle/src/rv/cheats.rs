@@ -1190,13 +1190,17 @@ static CATALOGS_LOADED: AtomicBool = AtomicBool::new(false);
 static LAST_CATALOG_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PED_MODEL_HASH: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the periodic tick runs: a cheat that needs it is on, or the F1
+/// drawer is open (its tab shows the live state and loads the catalogs).
+/// Otherwise nothing runs on the game's threads: the task-queue hook
+/// returns after one load (ReVictory, on larp: it ran always before, on
+/// every call the game made to its task-queue function).
 fn any_ticking() -> bool {
     GOD.load(Relaxed)
         || NEVER_WANTED.load(Relaxed)
         || VEH_GOD.load(Relaxed)
         || INF_AMMO.load(Relaxed)
-        || !CATALOGS_LOADED.load(Relaxed)
-        || feed::cheats_enabled()
+        || larp_gpu::rv::captured()
 }
 
 fn sync_ticking() {
@@ -1260,6 +1264,8 @@ fn thread_point() {
 }
 
 pub fn update_point() {
+    // The drawer opens and closes between ticks: the flag follows it.
+    sync_ticking();
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("LARP_RV_CHEATS_ON_UPDATE").is_none_or(|v| v != "0"))
         && (feed::cheats_pending() || any_ticking() || !feed::cheats_enabled())

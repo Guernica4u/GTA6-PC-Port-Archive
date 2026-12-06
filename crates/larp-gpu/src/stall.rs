@@ -179,12 +179,51 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        // ReVictory: what this wait took, by kind ([`waits_line`]).
+        if self.before.is_some()
+            && let Some(s) = slot()
+        {
+            let what = s.what.load(Relaxed) as usize;
+            let took = coarse().saturating_sub(s.since.load(Relaxed));
+            if what > Doing::Idle as usize && what < WAITED.len() {
+                WAITED[what][0].fetch_add(took, Relaxed);
+                WAITED[what][1].fetch_add(1, Relaxed);
+                if took > WAITED[what][2].load(Relaxed) {
+                    WAITED[what][2].store(took, Relaxed);
+                }
+            }
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
             s.since.store(since, Relaxed);
         }
     }
+}
+
+/// ReVictory: per kind of [`Doing`], the milliseconds its waits took since
+/// the last [`waits_line`], how many there were, and the longest one (by
+/// the coarse clock: a wait under 0.1 s may count as 0).
+static WAITED: [[AtomicU64; 3]; 12] = [const { [const { AtomicU64::new(0) }; 3] }; 12];
+
+/// The waits since the last call, as a line for the log; `None` if none
+/// took 0.1 s or more in all. Hitches of the title's frames show here as
+/// what its threads (and ours) were waiting for meanwhile.
+pub(crate) fn waits_line() -> Option<String> {
+    let names = [
+        "", "", "guards' lock", "journal's lock", "reading in place", "mapping change", "guard fault",
+        "card fence", "line of flights", "refresh jobs", "pipeline made elsewhere", "pipeline made here",
+    ];
+    let mut parts = Vec::new();
+    let mut total = 0;
+    for (i, name) in names.iter().enumerate().skip(2) {
+        let [ms, n, most] = [0, 1, 2].map(|k| WAITED[i][k].swap(0, Relaxed));
+        if ms > 0 {
+            total += ms;
+            parts.push(format!("{name} {ms} ms ({n} waits, longest {most} ms)"));
+        }
+    }
+    (total >= 100).then(|| parts.join(", "))
 }
 
 /// Notes in this thread's slot that it is doing `what` (at `arg`) until
