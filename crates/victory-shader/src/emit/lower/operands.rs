@@ -1169,7 +1169,21 @@ impl<'a> Lower<'a> {
                 return Ok(some);
             }
             let zero = self.s.m.bool(false);
-            return Ok(self.s.m.cmp(c, pred::EQ, some, zero));
+            let all_clear = self.s.m.cmp(c, pred::EQ, some, zero);
+            // An empty host wave (a tail wave none of whose lanes the console
+            // launched) is done, not looping: with no lane to leave the loop,
+            // "no lane asks" would take the `any == false` back edge again and
+            // again until `LOOP_LIMIT`. Its only lane the console launched is
+            // none (`host_wide_taken`); `live` is that question asked of the
+            // wave (see `partial_active`).
+            return Ok(match self.partial_active {
+                Some(a) => {
+                    self.s.flags |= flags::WAVE_OPS;
+                    let live = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[a]);
+                    self.s.m.bin(c, Bin::And, all_clear, live)
+                }
+                None => all_clear,
+            });
         }
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
@@ -1949,5 +1963,55 @@ impl<'a> Lower<'a> {
         Ok(self.as_float(x))
     }
 
+}
+
+/// The decision of a branch each host wave takes on its own
+/// ([`Structured::host_wide`]): `any` is whether the console takes it when
+/// some lane's `when` holds (`true`: `execnz`, `vccnz`, ...) or when every
+/// lane's does (`false`: `execz`, `vccz`, ...); `some` is whether any lane of
+/// this host wave asks for it; `live` is whether the wave has a lane the
+/// console launched (`None`: every lane of the wave is one).
+///
+/// An empty host wave (no launched lane) is done and leaves the loop: with no
+/// lane to make progress, an `any == false` back edge ("no lane asks", true of
+/// every empty wave) would otherwise spin until `LOOP_LIMIT`. The IR
+/// [`Lower::wave_wide`] emits for a host-wide branch is this decision for the
+/// values it cannot know at translation time.
+#[cfg(test)]
+fn host_wide_taken(any: bool, some: bool, live: Option<bool>) -> bool {
+    if !any && live == Some(false) {
+        return false;
+    }
+    if any { some } else { !some }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_wide_taken;
+
+    /// A host wave's own decision on a loop branch, including the empty tail
+    /// wave: an empty wave leaves an `any == false` back edge instead of
+    /// spinning on it.
+    #[test]
+    fn an_empty_tail_wave_is_done_not_looping() {
+        // (`any == true`: taken when some lane asks)
+        assert!(host_wide_taken(true, true, Some(true)));
+        assert!(!host_wide_taken(true, false, Some(true)));
+        // (an `any == true` back edge is the console's: some lane asks or not)
+        assert!(host_wide_taken(true, true, Some(false)));
+        assert!(!host_wide_taken(true, false, Some(false)));
+        // (`any == false`: taken when every lane's bit is clear)
+        assert!(!host_wide_taken(false, true, Some(true)));
+        assert!(host_wide_taken(false, false, Some(true)));
+        // The hazard: an empty wave with no lane asking is not a loop exit by
+        // the console rule (`false` = do not take), so it leaves the loop.
+        assert!(!host_wide_taken(false, false, Some(false)));
+        assert!(!host_wide_taken(false, true, Some(false)));
+        // Without a partial thread group every lane is a launched one.
+        assert!(host_wide_taken(false, false, None));
+        assert!(!host_wide_taken(false, true, None));
+        assert!(host_wide_taken(true, true, None));
+        assert!(!host_wide_taken(true, false, None));
+    }
 }
 

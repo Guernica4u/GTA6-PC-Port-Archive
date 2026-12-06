@@ -94,11 +94,15 @@ pub(super) fn wide_for_the_wave(wide: &HashSet<usize>, host_wide: &HashSet<usize
 pub(super) fn any_wide_for_the_wave(wide: &HashSet<usize>, host_wide: &HashSet<usize>) -> bool {
     wide.iter().any(|&b| !host_wide.contains(&b))
 }
-/// The per-lane branches (by block) whose loop's exit each host wave should
-/// decide for itself ([`crate::structure::structure_wide_host`]): the
-/// branches that close or leave a loop, per-lane, whose wave-wide meaning is
-/// known ([`Structured::wave_any`]).
-pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+
+/// The loops of `p`, by their head: for each head, the union of the blocks
+/// that reach one of its latches without passing the head (the head itself
+/// included), and the latches themselves. A loop is closed by every one of its
+/// back edges, so a loop a `continue` leaves from more than one place has
+/// several latches; its body is the union of what reaches any of them. A body
+/// taken from one back edge alone leaves out the blocks only another one
+/// passes, and the branches that go to them look like exits.
+pub(crate) fn loop_bodies(p: &Program) -> Vec<(usize, Vec<bool>, Vec<usize>)> {
     let n = p.blocks.len();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut rpo = vec![usize::MAX; n];
@@ -117,45 +121,73 @@ pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
         index[b] = i;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let mut out = HashSet::new();
+    // Every latch, by the head it closes. A retreating edge is a loop's only
+    // when the head dominates the latch: an irreducible loop has another
+    // entry, and the blocks reached from it are not this loop's.
+    let mut latches: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for latch in (0..n).filter(|&b| rpo[b] != usize::MAX) {
         for head in succ[latch]
             .iter()
             .copied()
-            // (A retreating edge is a loop's only when the head dominates the
-            // latch: an irreducible loop has another entry, and the blocks
-            // reached from it are not this loop's)
             .filter(|&h| rpo[h] <= rpo[latch] && dominates(&idom, h, latch))
         {
-            // the loop's blocks: the head, and what reaches the latch without passing it
-            let mut body = vec![false; n];
-            body[head] = true;
-            let mut stack = vec![latch];
-            while let Some(b) = stack.pop() {
-                if body[b] {
-                    continue;
-                }
-                body[b] = true;
-                stack.extend(preds[b].iter().copied().filter(|&q| rpo[q] != usize::MAX));
+            let at = latches.entry(head).or_default();
+            if !at.contains(&latch) {
+                at.push(latch);
             }
-            for b in (0..n).filter(|&b| body[b]) {
-                let LaneExit::Branch { when, taken, not_taken } = st.exits[b] else {
-                    continue;
-                };
-                let leaves = !body[taken] || !body[not_taken] || b == latch;
-                // (A branch already taken by each host wave on its own is
-                // not added again: `host_wide`.)
-                let wave_wide = wide_for_the_wave(&st.wide, &st.host_wide, b);
-                let per_lane = !wave_wide
-                    && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
-                if leaves && per_lane && st.wave_any.get(b).copied().flatten().is_some() {
-                    out.insert(b);
-                }
+        }
+    }
+    let mut out = Vec::with_capacity(latches.len());
+    for (head, at) in latches {
+        // the loop's blocks: the head, and what reaches any latch without passing it
+        let mut body = vec![false; n];
+        body[head] = true;
+        let mut stack: Vec<usize> = at.iter().copied().filter(|&l| !body[l]).collect();
+        while let Some(b) = stack.pop() {
+            if body[b] {
+                continue;
+            }
+            body[b] = true;
+            stack.extend(preds[b].iter().copied().filter(|&q| rpo[q] != usize::MAX));
+        }
+        out.push((head, body, at));
+    }
+    out
+}
+
+/// The per-lane branches (by block) whose loop's exit each host wave should
+/// decide for itself ([`crate::structure::structure_wide_host`]): the
+/// branches that close or leave a loop, per-lane, whose wave-wide meaning is
+/// known ([`Structured::wave_any`]).
+pub(crate) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    for (head, body, latches) in loop_bodies(p) {
+        for b in (0..body.len()).filter(|&b| body[b]) {
+            let LaneExit::Branch { when, taken, not_taken } = st.exits[b] else {
+                continue;
+            };
+            // A branch that closes the loop (one of its latches) or leaves the
+            // body. A branch with both ways in the body is the loop's own and
+            // stays per-lane: it is no exit.
+            let leaves = !body[taken]
+                || !body[not_taken]
+                || latches.contains(&b)
+                || taken == head
+                || not_taken == head;
+            // (A branch already taken by each host wave on its own is not
+            // added again: `host_wide`.)
+            let wave_wide = wide_for_the_wave(&st.wide, &st.host_wide, b);
+            let per_lane = !wave_wide
+                && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)));
+            if leaves && per_lane && st.wave_any.get(b).copied().flatten().is_some() {
+                out.insert(b);
             }
         }
     }
     out
 }
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
@@ -183,7 +215,7 @@ pub(crate) fn take_needs() -> Vec<usize> {
     NEEDS.take()
 }
 
-pub(super) fn need(block: usize) {
+pub(crate) fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
             n.push(block);

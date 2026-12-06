@@ -2161,6 +2161,41 @@ mod barycentric_tests {
         // A plain translation that failed may be fixed by a fixed-wave retry.
         assert!(wave_no_wider(None, Some(32), 64));
     }
+
+    /// `VICTORY_LOOPS_WAVE` picks compute programs: `1` only console wave64
+    /// ones on a host of 32-lane waves, `2` every compute program; unset (or
+    /// anything else) none, and pixel programs never.
+    #[test]
+    fn the_loops_wave_switch_picks_compute_programs() {
+        let native = |wave64: bool, stage: HwStage| NativeProgram {
+            stage,
+            wave64,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: vec![],
+        };
+        let (cs64, cs32) = (native(true, HwStage::Cs), native(false, HwStage::Cs));
+        let ps = native(false, HwStage::Ps);
+        for unset in [None, Some(""), Some("0"), Some("off"), Some("3")] {
+            assert!(!super::loops_wave_for(unset, &cs64, 32), "{unset:?}");
+        }
+        assert!(super::loops_wave_for(Some("1"), &cs64, 32));
+        assert!(super::loops_wave_for(Some(" 1 "), &cs64, 32));
+        // only console wave64 compute programs, on a 32-lane host
+        assert!(!super::loops_wave_for(Some("1"), &cs64, 64));
+        assert!(!super::loops_wave_for(Some("1"), &cs32, 32));
+        // `2`: every compute program, whatever the host's waves
+        assert!(super::loops_wave_for(Some("2"), &cs32, 32));
+        assert!(super::loops_wave_for(Some("2"), &cs32, 64));
+        assert!(super::loops_wave_for(Some("2"), &cs64, 64));
+        // never a pixel program
+        assert!(!super::loops_wave_for(Some("2"), &ps, 32));
+    }
     /// The translation's `SFI0` features and `ISG1` rows.
     fn parts(shader: &HostShader) -> (u64, Vec<SigElement>) {
         let c = Container::parse(&shader.dxil).unwrap();

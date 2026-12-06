@@ -1443,3 +1443,145 @@ fn console_threads_of_multidimensional_groups_are_one_each() {
     }
     eprintln!("ran on the hardware device: {ran:#?}");
 }
+
+/// A console wave64 compute program of 64 threads whose loop has two latches:
+/// a `continue` (taken from the loop's body when some lane's counter is 1) and
+/// the loop's bottom. Every condition is a lane mask, so the loop's branches
+/// are per-lane; its only exit is its header's.
+fn continue_loop_program() -> NativeProgram {
+    native_of(
+        &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7D82_0101, // v_cmp_lt_u32 vcc, v1, v0 (i < lane)
+            0xBF86_0008, // s_cbranch_vccz end (header exit)
+            0x7D84_0281, // v_cmp_eq_u32 vcc, 1, v1
+            0xBF87_0003, // s_cbranch_vccnz continue (internal branch)
+            0x4A03_0301, // v_add_nc_u32 v1, v1, 1
+            0x7D82_0101, // v_cmp_lt_u32 vcc, v1, v0
+            0xBF87_FFF9, // s_cbranch_vccnz head (latch)
+            0x4A03_0301, // v_add_nc_u32 v1, v1, 1 (continue)
+            0x7D82_0101, // v_cmp_lt_u32 vcc, v1, v0
+            0xBF87_FFF6, // s_cbranch_vccnz head (latch)
+        ],
+        true,
+        64,
+    )
+}
+
+/// The loop of [`continue_loop_program`]: its single head, its body (all
+/// latches together), and the two blocks that close it.
+fn continue_loop(p: &ir::Program) -> (usize, Vec<bool>, Vec<usize>) {
+    let bodies = lower::loop_bodies(p);
+    assert_eq!(bodies.len(), 1, "one loop");
+    let (head, body, _) = bodies.into_iter().next().expect("the loop");
+    let latches: Vec<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|&(b, block)| b != head && body[b] && block.exit.successors().contains(&head))
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(latches.len(), 2, "a `continue` and the loop's bottom");
+    (head, body, latches)
+}
+
+/// A loop with two latches (a `continue` and the loop's bottom) has one head
+/// and one exit, at the header: a branch inside the body is the loop's own and
+/// must not be taken host-wide. (One back edge's body alone leaves the
+/// `continue` path out, and the branch to it looked like an exit.)
+#[test]
+fn a_continue_loop_has_one_head_and_no_host_wide_branch_inside() {
+    let native = continue_loop_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let (head, body, latches) = continue_loop(&p);
+    let loops = lower::loop_branches(&p, &st);
+    // the header's exit and both latches, nothing else
+    assert_eq!(loops.len(), 1 + latches.len(), "{loops:?}");
+    assert!(loops.contains(&head));
+    for &latch in &latches {
+        assert!(loops.contains(&latch), "latch {latch} is not host-wide");
+    }
+    for (b, _) in p.blocks.iter().enumerate() {
+        if b == head || latches.contains(&b) {
+            continue;
+        }
+        assert!(
+            !loops.contains(&b),
+            "branch {b} inside the loop became host-wide: {loops:?}"
+        );
+    }
+    // The only branch that leaves the body is at the head.
+    for &b in &loops {
+        let ir::Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            panic!("loop branch {b} is no branch");
+        };
+        let closes = taken == head || not_taken == head;
+        let leaves = !body[taken] || !body[not_taken];
+        assert!(closes || leaves, "branch {b} is internal: {loops:?}");
+        if leaves && !closes {
+            assert_eq!(b, head, "the loop leaves from the header only");
+        }
+    }
+}
+
+/// The same shader through `emit` with `VICTORY_LOOPS_WAVE=2` on a host of
+/// 32-lane waves: the loop's exits are host-wide, the emitted DXIL validates,
+/// and the retry leaves no `NEEDS` from the plain attempt.
+#[test]
+fn a_continue_loop_compute_shader_emits_and_validates_on_wave32() {
+    let native = continue_loop_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let plain = super::with_loops_wave(0, || super::emit(&c, &native, &p, &st, &io, &res));
+    let shader = super::with_loops_wave(2, || super::emit(&c, &native, &p, &st, &io, &res));
+    lower::TEST_HOST_WAVE.set(was);
+    let plain = plain.expect("the plain translation");
+    let shader = shader.expect("the loops-wave translation");
+    lower::take_needs();
+    assert_ne!(
+        plain.dxil, shader.dxil,
+        "VICTORY_LOOPS_WAVE changed nothing about the translation"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    } else {
+        eprintln!("no dxil.dll: the structural checks stand for validation");
+    }
+}
+
+/// A `loops_wave` retry starts from the same `NEEDS` state as the plain
+/// attempt (empty) and leaves none of its own: a need belongs to the form
+/// that named it, and a later retry must not count both attempts'.
+#[test]
+fn a_loops_wave_retry_does_not_count_the_plain_attempts_needs() {
+    let native = continue_loop_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let original = super::emit_program(&c, &native, &p, &st, &io, &res);
+    lower::take_needs();
+    assert!(original.is_ok(), "{original:?}");
+    // What a plain attempt can leave behind (it names the blocks it needs).
+    lower::need(0);
+    lower::need(2);
+    let retry = super::with_loops_wave(2, || {
+        super::loops_wave_retry(&c, &native, &p, &st, &io, &original)
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(retry.is_some(), "the loop translates with its exits host-wide");
+    assert!(
+        lower::take_needs().is_empty(),
+        "the retry left the plain attempt's needs behind"
+    );
+}

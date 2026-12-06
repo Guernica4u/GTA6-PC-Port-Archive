@@ -401,6 +401,47 @@ pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
 }
 
+/// The switches that pick the form of a wave64 program, hashed whether or not
+/// they are set: without them here a run with `VICTORY_WAVE_WIDE=0` was served
+/// the translations an earlier run of the same executable had cached with the
+/// switch unset.
+///
+/// A switch that is only ever set explicitly (an opt-in form) belongs in
+/// [`append_switch`] instead: adding it here would change the key of every
+/// translation cached before the switch existed.
+const WAVE_SWITCHES: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_FLAGS",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_F16_MODE",
+    "VICTORY_CS_DERIVATIVES",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_CUBE_ARRAYS",
+    "VICTORY_F32_DENORM",
+];
+
+/// Appends `name=value\0` to the key only when the switch is set. An unset
+/// switch contributes nothing, so adding an opt-in switch to the key does not
+/// make every translation cached before it existed stale.
+fn append_switch(key: &mut Vec<u8>, name: &str, value: Option<&std::ffi::OsStr>) {
+    let Some(value) = value else {
+        return;
+    };
+    key.extend_from_slice(name.as_bytes());
+    key.push(b'=');
+    key.extend_from_slice(value.as_encoded_bytes());
+    key.push(0);
+}
+
 /// What identifies a translation beside its container: the translator's
 /// version (or with `VICTORY_SHADER_KEY=source` its sources), the form of
 /// entries, the settings it runs with, and what it was told of the host.
@@ -428,30 +469,9 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_LOOPS_WAVE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_FLAGS",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_F16_MODE",
-            "VICTORY_CS_DERIVATIVES",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_CUBE_ARRAYS",
-            "VICTORY_F32_DENORM",
-        ] {
+        // So are the switches that pick the form of a wave64 program
+        // ([`WAVE_SWITCHES`]).
+        for name in WAVE_SWITCHES {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -459,6 +479,15 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // `VICTORY_LOOPS_WAVE` (the loop exits each host wave decides for
+        // itself) only when it is actually set: an unset switch is the
+        // default, and its key must stay the one translations cached before
+        // the switch existed had, so upgrading does not rebuild every shader.
+        append_switch(
+            &mut bytes,
+            "VICTORY_LOOPS_WAVE",
+            std::env::var_os("VICTORY_LOOPS_WAVE").as_deref(),
+        );
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
@@ -1373,6 +1402,34 @@ mod tests {
         for (i, k) in seen.iter().enumerate() {
             assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
         }
+    }
+
+    /// `VICTORY_LOOPS_WAVE` is an opt-in form: it enters the key only when it
+    /// is set. Unset, the key is the one translations cached before the switch
+    /// existed had (so upgrading does not retranslate every shader); set, it
+    /// is a key of its own.
+    #[test]
+    fn an_unset_loop_switch_does_not_change_the_key_input() {
+        let mut unset = b"version 1\0FORMAT".to_vec();
+        let was = unset.clone();
+        super::append_switch(&mut unset, "VICTORY_LOOPS_WAVE", None);
+        assert_eq!(unset, was, "an unset switch must add nothing to the key");
+        super::append_switch(
+            &mut unset,
+            "VICTORY_LOOPS_WAVE",
+            Some(std::ffi::OsStr::new("2")),
+        );
+        assert_eq!(
+            &unset[was.len()..],
+            b"VICTORY_LOOPS_WAVE=2\0",
+            "a set switch is in the key"
+        );
+        // The unconditional list is for switches hashed even when unset; adding
+        // this one there would invalidate every cache on upgrade.
+        assert!(
+            !super::WAVE_SWITCHES.contains(&"VICTORY_LOOPS_WAVE"),
+            "VICTORY_LOOPS_WAVE must not be hashed unconditionally"
+        );
     }
 
 }

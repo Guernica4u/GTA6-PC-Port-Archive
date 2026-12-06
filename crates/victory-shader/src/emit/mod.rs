@@ -804,26 +804,6 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
-    // `VICTORY_LOOPS_WAVE`: loop exits each host wave decides for itself. The
-    // branches that close or leave a loop are taken by each host wave
-    // together, so the two host waves of a console wave do not part before the
-    // loop's code is done with both. Without it the lanes that leave a loop
-    // early run on as a wave of their own, and a ballot or a first-lane read
-    // behind the loop sees only part of the wave (the water's tile list left
-    // the tiles with local lights dark). Used when it needs no wider waves
-    // than the plain translation, whatever made that translation hard.
-    if loops_wave(native) && st.host_wide.is_empty() {
-        let loops = lower::loop_branches(p, st);
-        if !loops.is_empty()
-            && let Ok((shader, wave)) = structure::structure_wide_host(p, &st.wide, &loops).and_then(|wide| {
-                let res = resource::track(p, &native.layout, native.stage, Some(&wide))?;
-                emit_program(c, native, p, &wide, io, &res)
-            })
-            && no_wider_than(&original, wave)
-        {
-            return Ok(shader);
-        }
-    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -998,6 +978,20 @@ pub fn emit(
                 }
             }
         }
+    }
+    // `VICTORY_LOOPS_WAVE`: loop exits each host wave decides for itself. The
+    // branches that close or leave a loop are taken by each host wave
+    // together, so the two host waves of a console wave do not part before the
+    // loop's code is done with both. Without it the lanes that leave a loop
+    // early run on as a wave of their own, and a ballot or a first-lane read
+    // behind the loop sees only part of the wave (the water's tile list left
+    // the tiles with local lights dark). Used when it needs no wider waves
+    // than the plain translation, whatever made that translation hard. Tried
+    // after the retries above, which keep their own order; the retry clears
+    // `NEEDS` before it runs, so it starts from the state the first attempt
+    // did rather than from what those retries left behind.
+    if let Some(shader) = loops_wave_retry(c, native, p, st, io, &original) {
+        return Ok(shader);
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1226,13 +1220,80 @@ fn safe_single_wave_widen(
 /// been verified in-game on a NVIDIA host of 32-lane waves, where it applies
 /// (on a host of 64-lane waves it changes nothing).
 fn loops_wave(native: &NativeProgram) -> bool {
+    loops_wave_for(loops_wave_setting().as_deref(), native, lower::host_max_wave())
+}
+
+/// [`loops_wave`] over the switch's value, the stage and the host's wave.
+fn loops_wave_for(value: Option<&str>, native: &NativeProgram, host_max: u32) -> bool {
     if native.stage != HwStage::Cs {
         return false;
     }
-    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
-        Some("1") => native.wave64 && lower::host_max_wave() == 32,
+    match value.map(str::trim) {
+        Some("1") => native.wave64 && host_max == 32,
         Some("2") => true,
         _ => false,
+    }
+}
+
+/// The switch's value: the environment, or a test's (`0`: unset).
+fn loops_wave_setting() -> Option<String> {
+    #[cfg(test)]
+    if let Some(value) = TEST_LOOPS_WAVE.get() {
+        return (value != 0).then_some(value.to_string());
+    }
+    std::env::var("VICTORY_LOOPS_WAVE").ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `VICTORY_LOOPS_WAVE` (`None`: read the environment).
+    static TEST_LOOPS_WAVE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `VICTORY_LOOPS_WAVE` read as `value` (`0`: unset) instead of
+/// the environment (tests).
+#[cfg(test)]
+pub(crate) fn with_loops_wave<R>(value: u8, f: impl FnOnce() -> R) -> R {
+    let was = TEST_LOOPS_WAVE.replace(Some(value));
+    let r = f();
+    TEST_LOOPS_WAVE.set(was);
+    r
+}
+
+/// The [`loops_wave`] translation of `native`: `p` with the branches that
+/// close or leave its loops taken by each host wave
+/// ([`structure::structure_wide_host`]), when it needs no wider waves than
+/// `original` ([`no_wider_than`]). `None` when the switch does not ask for one,
+/// or when the retry does not translate.
+///
+/// The retry runs with `NEEDS` cleared and leaves it cleared: what an earlier
+/// lowering named is a need of the form it tried, not of this one, and the
+/// retries after it must not count both attempts.
+fn loops_wave_retry(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    original: &Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<HostShader> {
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return None;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return None;
+    }
+    let wide = structure::structure_wide_host(p, &st.wide, &loops).ok()?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&wide)).ok()?;
+    // (the same `NEEDS` state the first attempt started from)
+    lower::take_needs();
+    let again = emit_program(c, native, p, &wide, io, &res);
+    // (and none of the retry's own left for the retries behind it)
+    lower::take_needs();
+    match again {
+        Ok((shader, wave)) if no_wider_than(original, wave) => Some(shader),
+        _ => None,
     }
 }
 
