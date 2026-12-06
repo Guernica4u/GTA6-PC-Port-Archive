@@ -161,6 +161,7 @@ mentioned in its header. Diagnostics settings are listed under
 |---|---|
 | `VICTORY_MENU=0` | Disables the settings menu |
 | `VICTORY_NATIVE_RAW_SRV=1` | Experimental compute resource ABI: prepare exact bounded native fixed raw/structured SRV, CBV and texture views; use the original pipeline when admission fails. Off by default |
+| `VICTORY_NATIVE_TEXTURE_PAIR=1` | Experimental paired fixed read-only texture descriptors loaded together; requires the native compute ABI, falls back on uncertain or mixed descriptors. Off by default |
 | `VICTORY_MOUSE_SENS` | Scales mouse look |
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |

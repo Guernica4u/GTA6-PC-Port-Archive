@@ -12234,41 +12234,61 @@ impl<'a> Lower<'a> {
     // First texture family: a fixed eight-dword SRV, read only by image
     // loads, with no numerical descriptor uses or waterfall selection.
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
-        if !NATIVE_FIXED.get() || super::shader::records() == 0
-            || self.x.res.waterfall.loads.contains(&load)
-        { return None; }
-        let producer = &self.x.p.blocks[load.0].insts[load.1];
-        if producer.name() != "s_load_dwordx8"
-            || !matches!(&producer.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. })
-        { return None; }
-        let a = self.scalar.get(&load)?;
-        let root = self.x.native.layout.get(a.param)?;
-        if root.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() || a.offset % 32 != 0
-        { return None; }
-        let word = a.offset / 4;
-        let mut entries = self.x.native.used.iter().filter(|u| u.root == RootType::Table
-            && u.user_data == root.user_data && u.table_offset_dwords == word);
-        let used = entries.next()?;
-        if entries.next().is_some() || used.kind != ResourceType::Srv || used.slot != root.slot || used.dwords != 8
-        { return None; }
-        let mut sites = HashSet::new();
-        for d in self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
-            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)))
-        {
-            if d.role != Role::Resource
-                || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
-                || self.x.p.blocks[d.site.0].insts[d.site.1].name() != "image_load"
-            { return None; }
-            sites.insert(d.site);
-        }
-        if sites.is_empty() || producer.writes.iter().any(|&(_, v)| {
-            self.idx.phi_uses.contains_key(&v)
-                || self.idx.inst_uses.get(&v).is_some_and(|uses| uses.iter().any(|u| !sites.contains(u)))
-                || !self.descriptor_only(v)
-        }) { return None; }
-        Some((root.slot, word))
+        self.native_texture_descriptor_part(load,0)
     }
 
+    fn native_texture_descriptor_part(&self,load:Site,first:u8)->Option<(u8,u32)>{
+        if !NATIVE_FIXED.get() || super::shader::records()==0
+            || self.x.res.waterfall.loads.contains(&load){return None;}
+        let producer=&self.x.p.blocks[load.0].insts[load.1];
+        static PAIR:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        let parts=match producer.name(){
+            "s_load_dwordx8"=>1,
+            "s_load_dwordx16" if *PAIR.get_or_init(||std::env::var("VICTORY_NATIVE_TEXTURE_PAIR").as_deref()==Ok("1"))=>2,
+            _=>return None,
+        };
+        if first%8!=0||usize::from(first/8)>=parts
+            || !matches!(&producer.fields,Fields::Smem{soffset:Operand::Scalar{code:NULL,..},..}){
+            return None;
+        }
+        let a=self.scalar.get(&load)?;
+        let root=self.x.native.layout.get(a.param)?;
+        if root.root!=RootType::Table||a.dynamic.is_some()||a.dynamic2.is_some()||a.offset%32!=0{
+            return None;
+        }
+        let word=a.offset/4;
+        // A wide load is removed only when every half has a unique,
+        // descriptor-only, read-only SRV declaration and consumer.
+        // Never specialize one half and silently discard the other.
+        for part in 0..parts{
+            let at=word.checked_add(part as u32*8)?;
+            let mut entries=self.x.native.used.iter().filter(|u|u.root==RootType::Table
+                &&u.user_data==root.user_data&&u.table_offset_dwords==at);
+            let used=entries.next()?;
+            if entries.next().is_some()||used.kind!=ResourceType::Srv||used.slot!=root.slot||used.dwords!=8{
+                return None;
+            }
+        }
+        let mut sites=HashSet::new();
+        let mut seen=0u32;
+        for d in self.x.res.descriptors.iter().filter(|d|d.source.leaves().iter().any(|leaf|
+            matches!(leaf,Source::Loaded{load:l,..} if *l==load))){
+            let Source::Loaded{load:l,first:part}=&d.source else{return None;};
+            if *l!=load||*part%8!=0||usize::from(*part/8)>=parts||d.role!=Role::Resource
+                ||self.x.p.blocks[d.site.0].insts[d.site.1].name()!="image_load"{
+                return None;
+            }
+            seen|=1u32<<(*part/8);
+            sites.insert(d.site);
+        }
+        if seen!=(1u32<<parts)-1||producer.writes.iter().any(|&(_,v)|
+            self.idx.phi_uses.contains_key(&v)
+                ||self.idx.inst_uses.get(&v).is_some_and(|uses|uses.iter().any(|u|!sites.contains(u)))
+                ||!self.descriptor_only(v)){
+            return None;
+        }
+        Some((root.slot,word.checked_add(u32::from(first))?))
+    }
     fn handle(
         &mut self,
         site: Site,
@@ -12288,9 +12308,9 @@ impl<'a> Lower<'a> {
                     self.handles.insert(key, h);
                     return Ok(h);
                 }
-                if !sampler && *first == 0 && (1..=9).contains(&(props.0 & 0xFF))
+                if !sampler && (1..=9).contains(&(props.0 & 0xFF))
                     && props.0 & 0xF000 == 0
-                    && let Some((slot, word)) = self.native_texture_descriptor(*load)
+                    && let Some((slot, word)) = self.native_texture_descriptor_part(*load,*first)
                 {
                     let key = (self.cur, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
@@ -21512,6 +21532,86 @@ mod tests {
             }
         }
         CARRY_PLACES_HERE.set(None); CARRY_RANGES_HERE.set(None); RECORDS_HERE.set(None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "two independently pinned texture SRVs in one guest x16 descriptor load"]
+    fn native_texture_pair_exact(){
+        use super::super::{HostShader,host::{Host,Dispatch,Root,View,Stride},
+            shader::{RECORDS_HERE,RECORDS_CHUNKS,RECORDS_SPACE,RECORD_TAG,
+                CARRY_RANGES_HERE,CARRY_PLACES_HERE,record_range_words}};
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let _one=super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+        let host=Host::new(true).expect("WARP");
+        let mut validator=super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref()).unwrap();
+        RECORDS_HERE.set(Some(1));CARRY_RANGES_HERE.set(Some(true));CARRY_PLACES_HERE.set(Some(1));
+        let words=[
+            0xBE820300,0xBE830380,
+            0xF4100201,0xFA000000, // x16 s[8:23]
+            0xF4080601,0xFA000040, // UAV s[24:27]
+            0xBF8CC07F,0x7E000280,0x7E020280,
+            0xF0000108,0x00020200, // first SRV -> v2
+            0xF0000108,0x00040300, // second SRV -> v3
+            0xBF8C3F70,0xE0700000,0x80060200,0xE0700004,0x80060300,S_ENDPGM
+        ];
+        let (layout,mut used)=texture_and_uav_tables();
+        let mut second=used[0];
+        second.table_offset_dwords=8;
+        used.push(second);
+        let base=lower_group_with_lds(&words,layout.clone(),used.clone(),false,[1,1,1],0).unwrap();
+        let native=super::with_native_fixed(||lower_group_with_lds(&words,layout,used,false,[1,1,1],0)).unwrap();
+        let mut bindings:Vec<_>=native.user_data.iter()
+            .filter(|u|u.root==RootType::Other(super::super::USER_NATIVE_TEXTURE_SRV))
+            .map(|u|u.dword).collect();
+        bindings.sort_unstable();
+        assert_eq!(bindings,[0,8]);
+        assert_eq!(native.record_places,(0,0));
+        for (mode,lowered) in [base,native].into_iter().enumerate(){
+            let mut shader=HostShader{
+                stage:HwStage::Cs,dxil:lowered.dxil,user_data:lowered.user_data,
+                samplers:lowered.samplers,static_samplers:vec![],root_cbvs:lowered.root_cbvs,
+                root_srvs:lowered.root_srvs,root_uavs:lowered.root_uavs,
+                root_indexed_views:vec![],half_views:lowered.half_views,
+            };
+            validator.validate(&mut shader.dxil).unwrap();
+            let root=host.root_signature_for(&[(&shader,D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+            let pso=host.compute_pipeline_with(&root,&shader.dxil).unwrap();
+            let mut constants=vec![0;shader.user_data_dwords().max(1) as usize];
+            let slot2=3+2*RECORDS_CHUNKS;
+            for u in &shader.user_data{
+                constants[u.index as usize]=match (u.root,u.slot,u.dword){
+                    (RootType::Table,0,_)=>0,
+                    (RootType::Other(k),0,0) if k==super::super::USER_NATIVE_TEXTURE_SRV=>3,
+                    (RootType::Other(k),0,8) if k==super::super::USER_NATIVE_TEXTURE_SRV=>slot2,
+                    _=>panic!("unexpected pair root {u:?}"),
+                };
+            }
+            for (a,b) in [(0.25f32,17.0f32),(-3.0f32,0.5f32)]{
+                let mut records=vec![0u32;24];
+                // Synthetic carried places with distinct keys/slots.
+                records[..4].copy_from_slice(&[RECORD_TAG,0,0,3]);
+                records[8..14].copy_from_slice(&[RECORD_TAG,1,0,slot2,16,16]);
+                let (tail,high)=record_range_words(7,11,u64::from(RECORDS_SPACE),8);
+                records[16..20].copy_from_slice(&[RECORD_TAG,7,11,(1<<31)|high]);
+                records[20..24].copy_from_slice(&tail);
+                let places=[0u32,0,3,0,1,0,slot2,0];
+                let p0=[[a,0.,0.,1.]];
+                let p1=[[b,0.,0.,1.]];
+                let mut views:Vec<_>=(0..=slot2).map(|_|View::NullTexture).collect();
+                views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                views[3]=View::Texture(1,1,&p0);
+                views[slot2 as usize]=View::Texture(1,1,&p1);
+                views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(2);
+                views[(2+2*RECORDS_CHUNKS) as usize]=View::Buffer{data:&places,stride:Stride::Raw};
+                let got=host.dispatch(&root,&pso,&Dispatch{
+                    roots:vec![(0,Root::Constants(constants.clone()))],views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
+                assert_eq!(got,vec![vec![a.to_bits(),b.to_bits()]]);
+            }
+            println!("DR14_TEXTURE_PAIR_EXACT mode={mode} bindings=2");
+        }
+        CARRY_PLACES_HERE.set(None);CARRY_RANGES_HERE.set(None);RECORDS_HERE.set(None);
     }
 
     #[test]
