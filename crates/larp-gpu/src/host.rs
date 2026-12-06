@@ -13648,14 +13648,18 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
             // With the swap chain on a queue of its own: the copy into its
             // buffer waits until that buffer is free (`crate::present_queue`).
-            if let Some(own) = crate::present_queue::get() {
+            // Only that queue may write the buffer: the picture is drawn
+            // into a texture of its own and copied there at the present.
+            let staged = crate::present_queue::get().and_then(|own| {
                 own.before_copy(&self.queues[crate::queues::GRAPHICS]);
-            }
+                own.staging(&self.device, &buffer)
+            });
+            let back = staged.clone().unwrap_or_else(|| buffer.clone());
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -13763,7 +13767,13 @@ impl Host {
                 }
                 let own = crate::present_queue::get();
                 if let Some(own) = own {
-                    own.behind(&self.queues[crate::queues::GRAPHICS]);
+                    let graphics = &self.queues[crate::queues::GRAPHICS];
+                    match &staged {
+                        Some(staging) => {
+                            own.copy_to_back(&self.device, graphics, &buffer, staging);
+                        }
+                        None => own.behind(graphics),
+                    }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if let Some(own) = own {

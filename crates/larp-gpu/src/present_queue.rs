@@ -16,11 +16,12 @@
 //! ([`PresentQueue::presented`], [`PresentQueue::before_copy`]).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 pub(crate) struct PresentQueue {
@@ -36,6 +37,24 @@ pub(crate) struct PresentQueue {
     idle_sent: AtomicU64,
     /// Auto-reset event for [`PresentQueue::idle`], as `usize`.
     event: usize,
+    /// The title's plain present on this queue ([`PresentQueue::staging`]).
+    plain: Mutex<Plain>,
+}
+
+/// On Windows a list that writes a swap chain's buffer may run only on the
+/// swap chain's own queue: one on the graphics queue has the device removed
+/// at the present (`DXGI_ERROR_ACCESS_DENIED`). So the title's plain present
+/// draws into `staging` on the graphics queue, and a list here copies that
+/// into the buffer ([`PresentQueue::copy_to_back`]).
+#[derive(Default)]
+struct Plain {
+    /// The picture of the next plain present, like the swap chain's buffers
+    /// (width, height, format).
+    staging: Option<(ID3D12Resource, (u64, u32, i32))>,
+    /// Stagings of an earlier size, until [`PresentQueue::idle`].
+    old: Vec<ID3D12Resource>,
+    /// Our lists here, each with the value of `after` behind its present.
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded; the event is a handle.
@@ -87,6 +106,7 @@ pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
                         idle,
                         idle_sent: AtomicU64::new(0),
                         event: event.0 as usize,
+                        plain: Mutex::new(Plain::default()),
                     })
                 })()
             };
@@ -148,6 +168,120 @@ impl PresentQueue {
         }
     }
 
+    /// The texture the title's plain present draws into in place of the
+    /// swap chain's `buffer` (like it, and a render target); `None` if it
+    /// cannot be made.
+    pub(crate) fn staging(&self, device: &ID3D12Device, buffer: &ID3D12Resource) -> Option<ID3D12Resource> {
+        // SAFETY: a live resource.
+        let desc = unsafe { buffer.GetDesc() };
+        let key = (desc.Width, desc.Height, desc.Format.0);
+        let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((staging, made_for)) = &plain.staging
+            && *made_for == key
+        {
+            return Some(staging.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Alignment: 0,
+            Flags: desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..desc
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        let created = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PRESENT, None, &mut made)
+        };
+        match (created, made) {
+            (Ok(()), Some(made)) => {
+                if let Some((earlier, _)) = plain.staging.replace((made.clone(), key)) {
+                    plain.old.push(earlier);
+                }
+                Some(made)
+            }
+            (created, _) => {
+                tracing::warn!(error = ?created.err(), "presents: no picture of their own for the title's present; it is drawn into the swap chain's buffer");
+                None
+            }
+        }
+    }
+
+    /// The title's plain present: this queue waits for the graphics queue's
+    /// work so far ([`Self::behind`]), then copies `staging` into the swap
+    /// chain's `buffer` (both in the present state before and after). Call
+    /// right before the present.
+    pub(crate) fn copy_to_back(
+        &self,
+        device: &ID3D12Device,
+        graphics: &ID3D12CommandQueue,
+        buffer: &ID3D12Resource,
+        staging: &ID3D12Resource,
+    ) -> bool {
+        self.behind(graphics);
+        // The value `presented` signals behind this present.
+        let value = self.after_sent.load(Relaxed) + 1;
+        // SAFETY: our fence.
+        let done = unsafe { self.after.GetCompletedValue() };
+        let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
+        let index = match plain.lists.iter().position(|(_, _, sent)| *sent <= done) {
+            Some(index) => index,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)> {
+                        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        list.Close()?;
+                        Ok((allocator, list, 0))
+                    })()
+                };
+                match made {
+                    Ok(made) => {
+                        plain.lists.push(made);
+                        plain.lists.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "presents: no list for the title's present");
+                        return false;
+                    }
+                }
+            }
+        };
+        let (allocator, list, sent) = &mut plain.lists[index];
+        // SAFETY: the list's last run has finished (`after` passed its
+        // value); both textures are in the present state, and this queue
+        // runs it behind the graphics queue's work that drew `staging`.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(&*allocator, None)?;
+                list.ResourceBarrier(&[
+                    crate::host::transition(staging, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    crate::host::transition(buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(buffer, staging);
+                list.ResourceBarrier(&[
+                    crate::host::transition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
+                    crate::host::transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                ]);
+                list.Close()?;
+                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                *sent = value;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "presents: the title's picture was not copied into the swap chain's buffer");
+                false
+            }
+        }
+    }
+
     /// Waits until everything sent to this queue so far has run (bounded:
     /// a removed device never signals).
     pub(crate) fn idle(&self) {
@@ -162,5 +296,6 @@ impl PresentQueue {
                 WaitForSingleObject(event, 2000);
             }
         }
+        self.plain.lock().unwrap_or_else(|e| e.into_inner()).old.clear();
     }
 }
