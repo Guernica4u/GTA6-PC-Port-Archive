@@ -855,17 +855,6 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether Streamline's dedicated UI recomposition (`enableUserInterfaceRecomposition`)
-/// is requested when both `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA`
-/// are tagged (`LARP_SL_UI_RECOMP=0` disables it while keeping UI alpha tagging).
-fn ui_recomposition_allowed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_SL_UI_RECOMP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags (including
 /// `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA` when present and
@@ -1098,9 +1087,7 @@ fn switch(
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    let use_recomp = |h_fmt: u32, u_fmt: u32, rejected: bool| -> bool {
-        h_fmt != 0 && u_fmt != 0 && !rejected && ui_recomposition_allowed()
-    };
+    let use_recomp = |h_fmt: u32, u_fmt: u32, rejected: bool| -> bool { h_fmt != 0 && u_fmt != 0 && !rejected };
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
