@@ -172,6 +172,27 @@ if [[ -n "${LARP_RESOLUTION:-}" ]]; then
   printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
 fi
 
+if [[ "$PRINT_ENV" -eq 0 ]]; then
+  POWER_PROFILE=""
+  if command -v powerprofilesctl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    POWER_PROFILE="$(timeout -k 1s 1s powerprofilesctl get 2>/dev/null)" || POWER_PROFILE=""
+  fi
+  if [[ "$POWER_PROFILE" == "power-saver" ]]; then
+    printf 'warning: system power profile is "power-saver"; CPU clocks may be heavily throttled and cause major FPS drops even when the GPU is underutilized.\n' >&2
+    printf '         Launch with: powerprofilesctl launch -p performance %q\n' "$SCRIPT_PATH" >&2
+    printf '         (or switch system-wide with: powerprofilesctl set performance)\n' >&2
+  elif [[ -z "$POWER_PROFILE" && -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+    CPU_GOV="$(< /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+    CPU_EPP=""
+    if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference ]]; then
+      CPU_EPP="$(< /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference)"
+    fi
+    if [[ "$CPU_EPP" == "power" || "$CPU_EPP" == "balance_power" ]] || { [[ -z "$CPU_EPP" && "$CPU_GOV" == "powersave" ]]; }; then
+      printf 'warning: CPU scaling is "%s" (EPP: "%s"); CPU clocks may be throttled and limit FPS. Consider switching to performance or launching with gamemoderun.\n' "$CPU_GOV" "${CPU_EPP:-n/a}" >&2
+    fi
+  fi
+fi
+
 GPU_VENDOR="$(larp_detect_gpu)"
 CPUS="$(nproc 2>/dev/null || echo 8)"
 PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
