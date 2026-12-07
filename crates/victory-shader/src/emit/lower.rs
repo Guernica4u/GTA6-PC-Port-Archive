@@ -30,6 +30,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_CBV_CANONICAL_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_CBV_CANONICAL_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -10415,7 +10421,7 @@ impl<'a> Lower<'a> {
                     None => {
                         let off = self.s.m.i32(4 * k as u32);
                         let a = self.s.m.bin(b, Bin::Add, addr, off);
-                        self.cbuffer_dword(h, a)
+                        self.cbuffer_dword(h, a, count == 1)
                     }
                 };
                 both.push((x, r));
@@ -10516,7 +10522,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    self.cbuffer_dword(h, a, count == 1)
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
@@ -11678,8 +11684,20 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    fn cbuffer_dword(&mut self, h: V, a: V, single: bool) -> V {
         let c = self.cur;
+        // Wide native loads have their own row-fusion ownership. This
+        // handles independent dword instructions, including across blocks.
+        let fast = single;
+        #[cfg(all(test, windows))]
+        let fast = fast && TEST_CBV_CANONICAL_ROWS.get();
+        if fast && let Some((ri, component)) = self.s.m.canonical_cbv_row(c,a) {
+            let r = self.s.op(c,"cbufferLoadLegacy.i32",Attr::ReadOnly,
+                self.s.t.cbuf_ret,59,&[h,ri]);
+            #[cfg(all(test, windows))]
+            TEST_CBV_CANONICAL_HITS.set(TEST_CBV_CANONICAL_HITS.get() + 1);
+            return self.s.m.extract(c,r,component);
+        }
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
         let r = self.s.op(
@@ -17793,7 +17811,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match raw {
                     Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
+                    None => self.cbuffer_dword(h, a, count == 1),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
