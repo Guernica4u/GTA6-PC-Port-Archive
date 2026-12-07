@@ -356,36 +356,39 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Read-only vehicle seat check for build 1.0.2.1 at `base` (safe even when
+/// keyboard driving and camera auto-center are both off).
+pub(crate) fn seat_at(base: usize) -> Seat {
+    if base == 0 || !in_play(base) {
+        return Seat::None;
+    }
+    // SAFETY: the 1.0.2.1 image's local player, then its entity state,
+    // each pointer checked before it is read through.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return Seat::None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        match vehicle_ped_is_in(base, player, handle) {
+            None => Seat::None,
+            Some(veh) if is_driver_of(base, veh, player) => {
+                if is_aircraft(veh) {
+                    Seat::AircraftPilot
+                } else {
+                    Seat::Driver
+                }
+            }
+            Some(_) => Seat::Passenger,
+        }
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
-    let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
-    } else {
-        // SAFETY: the 1.0.2.1 image's local player, then its entity state,
-        // each pointer checked before it is read through.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                Seat::None
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
-                    }
-                    Some(_) => Seat::Passenger,
-                }
-            }
-        }
-    };
+    let seat = seat_at(BASE.load(Ordering::Acquire));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, "vehicle controls: seat changed");

@@ -991,6 +991,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Lock-free `(finished, total)` pipeline compilation counts.
+pub fn preload_progress() -> (u64, u64) {
+    make::progress_counts()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
