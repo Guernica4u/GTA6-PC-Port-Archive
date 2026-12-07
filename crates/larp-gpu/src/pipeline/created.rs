@@ -529,21 +529,23 @@ impl<'a> ListedShaders<'a> {
 }
 
 /// Deduplicates identical raw graphics-state subobject slices across the
-/// pipeline catalog into shared `Arc<GraphicsState>` instances, so both
-/// `GraphicsState` decoding and `GraphicsState::describe()` run once per
-/// distinct render state (~1.6k states across ~81k graphics pipelines) and
-/// `Pending` objects share the immutable state in memory.
+/// pipeline catalog into shared `Arc<GraphicsState>` instances paired with
+/// their startup-scoped `GraphicsState::describe()` text. Both decoding and
+/// formatting run once per distinct render state (~1.6k states across ~81k
+/// graphics pipelines), `Pending` objects share the immutable state in memory,
+/// and the temporary description strings are freed as soon as catalog loading
+/// finishes (so cold-start unshared `GraphicsState`s never retain ~4 KiB each).
 #[derive(Default)]
-pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], Arc<GraphicsState>>);
+pub(crate) struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
 
 impl<'a> GraphicsStates<'a> {
-    pub(crate) fn get(&mut self, raw: &'a [u8]) -> Arc<GraphicsState> {
-        if let Some(cached) = self.0.get(raw) {
-            return Arc::clone(cached);
-        }
-        let built = Arc::new(decode_graphics_state(raw));
-        self.0.insert(raw, Arc::clone(&built));
-        built
+    pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &str) {
+        let (state, described) = self.0.entry(raw).or_insert_with(|| {
+            let built = decode_graphics_state(raw);
+            let desc = built.describe();
+            (Arc::new(built), desc)
+        });
+        (Arc::clone(state), described.as_str())
     }
 }
 
@@ -614,9 +616,19 @@ impl<'a> Listed<'a> {
     }
 
     /// The graphics state the title's call made of these subobjects,
-    /// deduplicated across identical raw subobject slices via `cache`.
-    pub(crate) fn graphics_cached(&self, cache: &mut GraphicsStates<'a>) -> Option<Arc<GraphicsState>> {
-        self.state.map(|raw| cache.get(raw))
+    /// deduplicated across identical raw subobject slices via `cache`, paired
+    /// with its preformatted `describe()` string (empty when there is no state).
+    pub(crate) fn graphics_cached<'c>(
+        &self,
+        cache: &'c mut GraphicsStates<'a>,
+    ) -> (Option<Arc<GraphicsState>>, &'c str) {
+        match self.state {
+            Some(raw) => {
+                let (state, described) = cache.get(raw);
+                (Some(state), described)
+            }
+            None => (None, ""),
+        }
     }
 
     /// The graphics state decoded directly without deduplication.
@@ -628,38 +640,35 @@ impl<'a> Listed<'a> {
     /// The key the title pipeline has across runs (`make::key_of`), reusing
     /// decoded graphics states and cached descriptions from `cache`.
     pub(crate) fn key_cached(&self, cache: &mut GraphicsStates<'a>) -> String {
-        let graphics = self.graphics_cached(cache);
-        self.key_with(graphics.as_deref())
+        let (_, described) = self.graphics_cached(cache);
+        self.key_with(described)
     }
 
     #[cfg(test)]
     fn key(&self) -> String {
-        let graphics = self.graphics();
-        self.key_with(graphics.as_deref())
+        let described = self.graphics().map(|g| g.describe());
+        self.key_with(described.as_deref().unwrap_or(""))
     }
 
-    fn key_with(&self, graphics: Option<&GraphicsState>) -> String {
+    fn key_with(&self, described: &str) -> String {
         let shaders = self.shaders();
-        if shaders.len() <= 4 {
-            let mut hexes = [[0u8; 16]; 4];
-            for (slot, &(_, h)) in hexes.iter_mut().zip(shaders) {
+        let mut stack = [[0u8; 16]; 4];
+        let mut heap = Vec::new();
+        let hexes: &[[u8; 16]] = if shaders.len() <= stack.len() {
+            for (slot, &(_, h)) in stack.iter_mut().zip(shaders) {
                 *slot = hex_u64(h);
             }
-            super::make::key_of(
-                shaders.iter().zip(&hexes).map(|(&(stage, _), buf)| {
-                    (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-                }),
-                graphics,
-            )
+            &stack[..shaders.len()]
         } else {
-            let hexes: Vec<[u8; 16]> = shaders.iter().map(|&(_, h)| hex_u64(h)).collect();
-            super::make::key_of(
-                shaders.iter().zip(&hexes).map(|(&(stage, _), buf)| {
-                    (stage, std::str::from_utf8(buf).expect("ASCII hex"))
-                }),
-                graphics,
-            )
-        }
+            heap.extend(shaders.iter().map(|&(_, h)| hex_u64(h)));
+            &heap
+        };
+        super::make::key_of_described(
+            shaders.iter().zip(hexes).map(|(&(stage, _), buf)| {
+                (stage, std::str::from_utf8(buf).expect("ASCII hex"))
+            }),
+            described,
+        )
     }
 }
 
@@ -691,8 +700,11 @@ fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
 fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<[u32; 6]>)> {
     let mut at = Reader(data);
     let count = at.u32()? as usize;
-    let mut names = Vec::with_capacity(count);
-    let mut fields = Vec::with_capacity(count);
+    // Each element takes at least 28 bytes (4-byte name length + six u32 fields);
+    // bound the preallocation so a corrupt untrusted count cannot abort on OOM.
+    let cap = count.min(at.0.len() / 28);
+    let mut names = Vec::with_capacity(cap);
+    let mut fields = Vec::with_capacity(cap);
     for _ in 0..count {
         let len = at.u32()? as usize;
         names.push(CString::new(at.bytes(len)?).ok()?);
@@ -863,6 +875,7 @@ mod tests {
         assert_eq!(count, 1);
         let live = super::super::shader("pixel", data);
         let mut stored = ListedShaders::new(&file);
+        assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
     }
@@ -935,15 +948,39 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_input_layout_element_count_does_not_abort() {
+        // Untrusted input-layout record with count = u32::MAX and only 4 bytes of payload
+        // must fail cleanly inside `input_layout` and yield a default graphics state.
+        let mut body = vec![0u8, 1u8]; // 0 shaders, has graphics state
+        body.extend_from_slice(&INPUT_LAYOUT.to_le_bytes());
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut file = TAG.to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+
+        let mut seen = 0;
+        let whole = visit_listed(&file, |record| {
+            seen += 1;
+            let state = record.graphics().expect("has graphics state");
+            assert_eq!(state.describe(), GraphicsState::default().describe());
+        });
+        assert_eq!(seen, 1);
+        assert_eq!(whole, file.len() as u64);
+    }
+
+    #[test]
     fn graphics_state_cache_shares_identical_states_and_matches_read_describe() {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::PCSTR;
 
         let sem = CString::new("POSITION").unwrap();
+        // Use console-only DXGI_FORMAT(118), which `pc_format` remaps to 45,
+        // so removing `pc_format` from `set_input_layout` would fail this test.
         let elem = D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(sem.as_ptr().cast()),
             SemanticIndex: 0,
-            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            Format: DXGI_FORMAT(118),
             InputSlot: 1,
             AlignedByteOffset: 12,
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
@@ -1000,15 +1037,106 @@ mod tests {
         assert_eq!(recipes.len(), 3);
 
         let mut cache = GraphicsStates::default();
-        let g_a = recipes[0].graphics_cached(&mut cache).unwrap();
-        let g_b = recipes[1].graphics_cached(&mut cache).unwrap();
-        let g_c = recipes[2].graphics_cached(&mut cache).unwrap();
+        let g_a = recipes[0].graphics_cached(&mut cache).0.unwrap();
+        let g_b = recipes[1].graphics_cached(&mut cache).0.unwrap();
+        let g_c = recipes[2].graphics_cached(&mut cache).0.unwrap();
         assert!(Arc::ptr_eq(&g_a, &g_b), "identical state slices should share one Arc<GraphicsState>");
         assert!(!Arc::ptr_eq(&g_a, &g_c));
         assert_eq!(g_a.describe(), expected.describe());
+        // Golden values captured on unmodified main (16a6aa1) for recipe `rec_a`
+        // (vertex "vs-a", pixel "ps-a", POSITION DXGI_FORMAT(118)->45, mask 0x55aa):
+        // any drift in key hashing or GraphicsState::describe() fails immediately.
+        const GOLDEN_KEY: &str = "4c62d289523e020bb8d6062ef4017d4b";
+        const GOLDEN_DESC: &str = concat!(
+            "D3D12_BLEND_DESC { AlphaToCoverageEnable: BOOL(0), IndependentBlendEnable: BOOL(0), RenderTarget: [",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }, ",
+            "D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: BOOL(0), LogicOpEnable: BOOL(0), SrcBlend: D3D12_BLEND(2), DestBlend: D3D12_BLEND(1), BlendOp: D3D12_BLEND_OP(1), SrcBlendAlpha: D3D12_BLEND(2), DestBlendAlpha: D3D12_BLEND(1), BlendOpAlpha: D3D12_BLEND_OP(1), LogicOp: D3D12_LOGIC_OP(4), RenderTargetWriteMask: 15 }] } ",
+            "21930 ",
+            "D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(3), FrontCounterClockwise: BOOL(0), DepthBias: 0, DepthBiasClamp: 0.0, SlopeScaledDepthBias: 0.0, DepthClipEnable: BOOL(1), MultisampleEnable: BOOL(0), AntialiasedLineEnable: BOOL(0), ForcedSampleCount: 0, ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE(0) } ",
+            "D3D12_DEPTH_STENCIL_DESC { DepthEnable: BOOL(1), DepthWriteMask: D3D12_DEPTH_WRITE_MASK(1), DepthFunc: D3D12_COMPARISON_FUNC(2), StencilEnable: BOOL(0), StencilReadMask: 255, StencilWriteMask: 255, FrontFace: D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP(1), StencilDepthFailOp: D3D12_STENCIL_OP(1), StencilPassOp: D3D12_STENCIL_OP(1), StencilFunc: D3D12_COMPARISON_FUNC(8) }, BackFace: D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: D3D12_STENCIL_OP(1), StencilDepthFailOp: D3D12_STENCIL_OP(1), StencilPassOp: D3D12_STENCIL_OP(1), StencilFunc: D3D12_COMPARISON_FUNC(8) } } ",
+            "[\"\\\"POSITION\\\" 0 45 1 12 0 0\"] 0 0 ",
+            "D3D12_RT_FORMAT_ARRAY { RTFormats: [DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)], NumRenderTargets: 0 } ",
+            "0 DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }"
+        );
+        assert_eq!(g_a.describe(), GOLDEN_DESC);
+        assert_eq!(recipes[0].key_cached(&mut cache), GOLDEN_KEY);
         for r in &recipes {
             assert_eq!(r.key_cached(&mut cache), r.key());
         }
+    }
+
+    #[test]
+    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; LARP_LIST_BENCH_MODE=parse_only|full"]
+    fn bench_listed_startup_separate_process() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        fn mem_mib() -> (f64, f64) {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = unsafe {
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&raw mut pmc).cast(),
+                    pmc.cb,
+                )
+            };
+            assert_ne!(ok, 0);
+            (pmc.PrivateUsage as f64 / (1024.0 * 1024.0), pmc.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
+        }
+
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let mode = std::env::var("LARP_LIST_BENCH_MODE").unwrap_or_else(|_| "full".to_owned());
+        let share_states = mode != "parse_only";
+        let io_start = Instant::now();
+        let shader_bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let list_bytes = std::fs::read(dir.join(FILE)).unwrap();
+        let io_ms = io_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (priv_before, ws_before) = mem_mib();
+        let began = Instant::now();
+        let mut stored = ListedShaders::new(&shader_bytes);
+        let mut states = GraphicsStates::default();
+        let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
+        let mut digest = blake3::Hasher::new();
+        let mut queued = 0usize;
+        visit_listed(&list_bytes, |listed| {
+            let shaders: Option<Vec<Arc<super::super::Shader>>> = listed
+                .shaders()
+                .iter()
+                .map(|&(stage, hash)| stored.resolve(stage, hash))
+                .collect();
+            let Some(shaders) = shaders else { return };
+            let p = if share_states {
+                let (graphics, described) = listed.graphics_cached(&mut states);
+                super::super::make::Pending::new_described(shaders, graphics, described)
+            } else {
+                super::super::make::Pending::new(shaders, listed.graphics())
+            };
+            let key = p.key().to_owned();
+            digest.update(key.as_bytes());
+            shared.entry(key).or_insert_with(|| Arc::new(p));
+            queued += 1;
+        });
+        let unique_states = states.0.len();
+        drop(states);
+        let cpu_ms = began.elapsed().as_secs_f64() * 1000.0;
+        let (priv_after, ws_after) = mem_mib();
+        println!(
+            "BENCH mode={mode} queued={queued} unique={} unique_states={unique_states} io_ms={io_ms:.1} cpu_ms={cpu_ms:.1} priv_before_mib={priv_before:.1} priv_after_mib={priv_after:.1} delta_priv_mib={:.1} peak_ws_before_mib={ws_before:.1} peak_ws_after_mib={ws_after:.1} digest={}",
+            shared.len(),
+            priv_after - priv_before,
+            &digest.finalize().to_hex()[..16]
+        );
+        std::hint::black_box(&shared);
     }
 
     #[test]

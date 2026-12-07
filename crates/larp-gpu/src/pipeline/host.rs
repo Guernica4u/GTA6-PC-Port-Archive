@@ -5,9 +5,8 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -34,12 +33,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    /// Cached [`Self::describe`] text, built on first use and invalidated on mutation.
-    described: OnceLock<String>,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
-// `names`; after construction the state is only read, and `described` is synchronized by `OnceLock`.
+// `names`; after construction the state is only read.
 unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
@@ -96,7 +93,6 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
-            described: OnceLock::new(),
         }
     }
 }
@@ -241,7 +237,6 @@ impl GraphicsState {
                 _ => return false,
             }
         }
-        self.described.take();
         true
     }
 
@@ -268,18 +263,11 @@ impl GraphicsState {
                 InstanceDataStepRate: f[5],
             })
             .collect();
-        self.described.take();
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    /// Computed once per `GraphicsState` and cached for reuse across
-    /// `key_of`, `HostPipeline::new`, and shared catalog states.
-    pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description()).as_str()
-    }
-
-    fn format_description(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -874,11 +862,7 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state: Cow<'_, str> = if quad {
-            Cow::Owned(format!("{} quad mask", g.describe()))
-        } else {
-            Cow::Borrowed(g.describe())
-        };
+        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
