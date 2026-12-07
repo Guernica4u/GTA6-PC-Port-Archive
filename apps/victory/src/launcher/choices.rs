@@ -30,7 +30,6 @@ const FAST: Set = &[
     ("VICTORY_PORT_CONSTANTS", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "1024"),
     ("VICTORY_UP_QUEUE", "1"),
-    ("VICTORY_JOIN_BARRIERS", "1"),
     ("VICTORY_WIDE_SPIN", "200"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
@@ -49,8 +48,6 @@ const FAST: Set = &[
     ("VICTORY_TITLE_SUBMIT_MERGE", "1"),
 ];
 const GPU_OPT: Set = &[
-    ("VICTORY_JOIN_BARRIERS_MORE", "1"),
-    ("VICTORY_JOIN_CLAMP_BARRIERS", "1"),
     ("VICTORY_TARGET_BARRIERS", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_LEGACY_MUL", "data"),
@@ -896,13 +893,15 @@ mod tests {
         assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
         assert!(!s.contains_key("VICTORY_LEGACY_MUL"));
         assert!(!s.contains_key("VICTORY_TARGET_BARRIERS"));
+        assert!(!s.contains_key("VICTORY_JOIN_BARRIERS"));
         assert!(!s.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
         assert!(!s.contains_key("VICTORY_JOIN_CLAMP_BARRIERS"));
         assert!(!s.contains_key(DRED));
         // Defaults have Extra GPU optimizations and In-place Windows (1) enabled.
         let opt = Choices::default().settings(false);
-        assert_eq!(opt["VICTORY_JOIN_BARRIERS_MORE"], "1");
-        assert_eq!(opt["VICTORY_JOIN_CLAMP_BARRIERS"], "1");
+        assert!(!opt.contains_key("VICTORY_JOIN_BARRIERS"));
+        assert!(!opt.contains_key("VICTORY_JOIN_BARRIERS_MORE"));
+        assert!(!opt.contains_key("VICTORY_JOIN_CLAMP_BARRIERS"));
         assert_eq!(opt["VICTORY_TARGET_BARRIERS"], "1");
         assert_eq!(opt["VICTORY_CARD_BUFFERS_MIN_KB"], "256");
         assert_eq!(opt["VICTORY_LEGACY_MUL"], "data");

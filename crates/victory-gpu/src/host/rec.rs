@@ -20,6 +20,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Whether `VICTORY_JOIN_BARRIERS` value `val` enables held barriers (`=1`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn on_for(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
 /// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
 /// of `VICTORY_AB`).
 pub(crate) fn on() -> bool {
@@ -28,7 +34,14 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| on_for(std::env::var_os("VICTORY_JOIN_BARRIERS").as_deref()))
+}
+
+/// Whether `VICTORY_JOIN_BARRIERS_MORE` value `val` enables extended barrier
+/// folding (`base_on && val == "1"`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn more_for(base_on: bool, val: Option<&std::ffi::OsStr>) -> bool {
+    base_on && val.is_some_and(|v| v == "1")
 }
 
 /// Whether, with [`on`], more barrier calls are joined
@@ -62,7 +75,8 @@ pub fn more() -> bool {
         return on && self::on();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").is_some_and(|v| v == "1"))
+    let base_on = on();
+    *ON.get_or_init(|| more_for(base_on, std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").as_deref()))
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
@@ -1312,5 +1326,20 @@ mod tests {
 
         hl.close();
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn join_barriers_and_more_default_off_and_honor_one_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!on_for(None));
+        assert!(!on_for(Some(OsStr::new("0"))));
+        assert!(!on_for(Some(OsStr::new(""))));
+        assert!(on_for(Some(OsStr::new("1"))));
+
+        assert!(!more_for(false, None));
+        assert!(!more_for(false, Some(OsStr::new("1"))));
+        assert!(!more_for(true, None));
+        assert!(!more_for(true, Some(OsStr::new("0"))));
+        assert!(more_for(true, Some(OsStr::new("1"))));
     }
 }
