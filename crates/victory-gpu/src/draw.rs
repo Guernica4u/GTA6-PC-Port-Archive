@@ -166,6 +166,99 @@ thread_local! {
 /// when its bytes are.
 const EARLY_BUDGETS: (u64, u64) = (12, 1500);
 
+/// Claim the first pass of a frame without a contended write for every draw.
+#[inline]
+fn claim_frame_pass(last: &AtomicU64, frame: u64) -> bool {
+    last.load(Ordering::Relaxed) != frame && last.swap(frame, Ordering::Relaxed) != frame
+}
+
+#[cfg(test)]
+fn frame_pass_claim_oracle(claim: impl Fn(&AtomicU64, u64) -> bool + Sync) {
+    let last = AtomicU64::new(u64::MAX);
+    for (frame, expected) in [(0, true), (0, false), (1, true), (1, false),
+        (0, true), (0, false), (u64::MAX, true), (0, true)] {
+        assert_eq!(claim(&last, frame), expected);
+    }
+    let last = AtomicU64::new(u64::MAX);
+    let barrier = std::sync::Barrier::new(8);
+    let counts = std::array::from_fn::<_, 32, _>(|_| AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let (last, barrier, counts, claim) = (&last, &barrier, &counts, &claim);
+            scope.spawn(move || {
+                for (frame, count) in counts.iter().enumerate() {
+                    barrier.wait();
+                    if claim(last, frame as u64) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+}
+
+#[test]
+fn frame_pass_claim_preserves_single_claim_and_order() {
+    frame_pass_claim_oracle(|last, frame| last.swap(frame, Ordering::Relaxed) != frame);
+    frame_pass_claim_oracle(claim_frame_pass);
+}
+
+#[test]
+#[ignore = "paired warmed recording cost benchmark"]
+fn frame_pass_claim_paired_benchmark() {
+    fn run(candidate: bool, threads: usize, period: u64, n: u64) -> (u128, u64) {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+        let last = AtomicU64::new(u64::MAX);
+        let start = Barrier::new(threads + 1);
+        let end = Barrier::new(threads + 1);
+        let elapsed = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..threads {
+                let (last, start, end) = (&last, &start, &end);
+                workers.push(scope.spawn(move || {
+                    let mut wins = 0;
+                    start.wait();
+                    for i in 0..n {
+                        // Only the single-thread mixed/cold arms change frame.
+                        let frame = black_box(if period == 0 { 0 } else { i / period });
+                        let first = if candidate {
+                            claim_frame_pass(last, frame)
+                        } else {
+                            last.swap(frame, Ordering::Relaxed) != frame
+                        };
+                        wins += u64::from(black_box(first));
+                    }
+                    end.wait();
+                    black_box((worker, wins)).1
+                }));
+            }
+            start.wait();
+            let began = Instant::now();
+            end.wait();
+            let elapsed = began.elapsed().as_nanos();
+            let wins = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            (elapsed, wins)
+        });
+        elapsed
+    }
+    for (threads, period) in [(1, 0), (1, 64), (1, 1), (2, 0), (4, 0), (8, 0)] {
+        let n = 250_000;
+        let expected = if period == 0 { 1 } else { (n - 1) / period + 1 };
+        for candidate in [false, true] {
+            assert_eq!(run(candidate, threads, period, n).1, expected);
+        }
+        for block in 0..6 {
+            for candidate in if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+                let (ns, claims) = run(candidate, threads, period, n);
+                assert_eq!(claims, expected);
+                println!("DR14_FRAME_CLAIM threads={threads} period={period} block={block} candidate={candidate} calls={} ns={ns} claims={claims}", n * threads as u64);
+            }
+        }
+    }
+}
+
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then: those of notices (1 and 2), and the first looks
 /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
@@ -2026,7 +2119,7 @@ impl State {
         {
             static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
             let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            if claim_frame_pass(&FRAME, frame) {
                 self.heap_textures(list, canon.heap(), canon.host);
             }
         }
@@ -3445,9 +3538,14 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let first = claim_frame_pass(&FRAME, frame);
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
+        }
+        // Ordinary draws perform no early bake work, but retain the first
+        // frame's original budget reset even when a bake comes later.
+        if !is_bake {
+            return;
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let bake = is_bake && left > 0;
