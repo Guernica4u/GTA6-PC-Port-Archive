@@ -53,7 +53,9 @@ impl Writer {
         let buffer = create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, capacity, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut ptr = std::ptr::null_mut();
         let gpu_va = unsafe {
-            buffer.Map(0, None, Some(&mut ptr))?;
+            // No CPU reads from this immutable upload block.
+            let read = D3D12_RANGE { Begin: 0, End: 0 };
+            buffer.Map(0, Some(&read), Some(&mut ptr))?;
             buffer.GetGPUVirtualAddress()
         };
         if ptr.is_null() {
@@ -82,8 +84,10 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        // SAFETY: exactly one Map, no later CPU writes through this cursor.
-        unsafe { self.block.buffer.Unmap(0, None); }
+        // SAFETY: exactly one Map, no later writes through this cursor.
+        // Include all published slots (including any alignment gaps).
+        let written = D3D12_RANGE { Begin: 0, End: self.used as usize };
+        unsafe { self.block.buffer.Unmap(0, Some(&written)); }
     }
 }
 
@@ -148,16 +152,18 @@ fn skip_zero_admitted(supported: bool, below_pressure: bool, width: u64, len: us
     supported && below_pressure && width >= BLOCK && width == len as u64
 }
 
-// The original small committed allocation needs no zeroing capability
-// dispatch, explicit range construction or cursor work.
+// The first small committed allocation needs no capability dispatch or
+// cursor work. Declare that the CPU will only write, never read.
 #[inline]
 fn dedicated_small(device:&ID3D12Device,bytes:&[u8],width:u64)->windows::core::Result<MeshletUpload> {
     let buffer=create_cpu_buffer(device,D3D12_HEAP_TYPE_UPLOAD,width,D3D12_RESOURCE_STATE_GENERIC_READ)?;
     let gpu_va=unsafe {
         let mut ptr=std::ptr::null_mut();
-        buffer.Map(0,None,Some(&mut ptr))?;
+        let read = D3D12_RANGE { Begin: 0, End: 0 };
+        let written = D3D12_RANGE { Begin: 0, End: bytes.len() };
+        buffer.Map(0,Some(&read),Some(&mut ptr))?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
-        buffer.Unmap(0,None);
+        buffer.Unmap(0,Some(&written));
         buffer.GetGPUVirtualAddress()
     };
     Ok(MeshletUpload {buffer:Some(buffer),gpu_va,block:None})
