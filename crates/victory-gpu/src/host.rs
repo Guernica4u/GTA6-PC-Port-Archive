@@ -1166,6 +1166,12 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The card's idle counter so far, for the low-latency frame decision
+/// (`crate::antilag`): the microseconds it had nothing of ours queued.
+pub(crate) fn card_idle_us() -> u64 {
+    CARD_CLOCK_US[0].load(Ordering::Relaxed)
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -1438,6 +1444,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // AMD Anti-Lag 2's interface comes from the driver behind this device
+        // (`VICTORY_ANTILAG`, off by default).
+        crate::antilag::initialize(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);

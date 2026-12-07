@@ -228,6 +228,7 @@ Useful `-More` overrides:
 
 | Setting | What it does |
 |---|---|
+| `VICTORY_ANTILAG = '1'` | AMD Radeon Anti-Lag 2 low-latency pacing on supported AMD drivers (`'on'` also works; default off; `VICTORY_ANTILAG_MARGIN_US` tunes the CPU-bound margin, default 500 µs) |
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |

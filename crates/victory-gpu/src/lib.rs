@@ -19,6 +19,8 @@ pub mod achieve;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+pub mod antilag;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;

@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -1257,6 +1257,8 @@ impl Host {
             crate::capture::complete(frame, capture);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // AMD Anti-Lag 2: the frame's end and its type, before `Present`.
+            crate::antilag::before_present(generated);
             let mut showing = crate::timeline::span("the host's Present");
             let present_began = std::time::Instant::now();
             let present_flags = if p.allow_tearing {

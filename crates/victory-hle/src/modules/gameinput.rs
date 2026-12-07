@@ -1040,6 +1040,9 @@ extern "system" fn current_reading(
     // taken here, on the title's thread (one load while none waits).
     #[cfg(windows)]
     victory_gpu::overlay::feed::title_thread_point();
+    // AMD Anti-Lag 2: the driver aligns its sleep with this input sample.
+    #[cfg(windows)]
+    victory_gpu::antilag::input_sample();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
