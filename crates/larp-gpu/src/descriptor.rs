@@ -76,9 +76,9 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
-    /// Whether this is a sampler heap (standard or Xbox unbounded sampler heap).
+    /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
-        matches!(self.desc.kind, SAMPLERS | SAMPLERS_UNBOUNDED)
+        self.desc.kind == SAMPLERS
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -88,8 +88,7 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0
-            || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED)
+        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
@@ -135,7 +134,6 @@ impl Heap {
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
-const SAMPLERS_UNBOUNDED: u32 = 4;
 const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
@@ -327,13 +325,19 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth, Xbox unbounded samplers).
+/// depth).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128, 16].get(kind as usize).copied()
+    [32, 16, 128, 128].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -1236,6 +1240,15 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
+///
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1246,7 +1259,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1816,8 +1829,7 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0
-        && matches!(desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED);
+    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1930,74 +1942,5 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
-    }
-
-    #[test]
-    fn unbounded_sampler_heap_uses_sampler_stride_and_is_tracked_as_samplers() {
-        assert_eq!(super::increment_size(std::ptr::null(), super::SAMPLERS_UNBOUNDED), 16);
-        assert_eq!(super::increment_size(std::ptr::null(), 5), 0);
-
-        let desc = super::HeapDesc {
-            kind: super::SAMPLERS_UNBOUNDED,
-            count: 8,
-            flags: super::SHADER_VISIBLE,
-            nodes: 0,
-        };
-        let mut out = std::ptr::null();
-        let hr = super::create_heap(std::ptr::null(), &desc, &super::HEAP_IIDS[0], &mut out);
-        assert_eq!(hr, crate::object::S_OK);
-        assert!(!out.is_null());
-        let h = super::heap(out);
-        assert!(h.samplers());
-        assert_eq!(h.handle(3), Some(h.start + 3 * 16));
-        assert_eq!(h.index(h.start + 3 * 16), Some(3));
-        assert_eq!(h.end(), h.start + 8 * 16);
-        assert!(super::shader_slot(h.start + 3 * 16).is_some_and(|(found, idx)| std::ptr::eq(found, h) && idx == 3));
-        assert_eq!(super::release(out), 0);
-        assert!(super::shader_slot(h.start).is_none());
-    }
-
-    #[test]
-    fn unbounded_sampler_heap_clamps_host_count_above_2048() {
-        assert_eq!(super::host::sampler_bounds(0), (0, 2048));
-        assert_eq!(super::host::sampler_bounds(128), (128, 2048));
-        assert_eq!(super::host::sampler_bounds(2048), (2048, 2048));
-        assert_eq!(super::host::sampler_bounds(2049), (2048, 2048));
-        assert_eq!(super::host::sampler_bounds(4096), (2048, 2048));
-        assert_eq!(super::host::sampler_bounds(u32::MAX), (2048, 2048));
-
-        let desc = super::HeapDesc {
-            kind: super::SAMPLERS_UNBOUNDED,
-            count: 4096,
-            flags: super::SHADER_VISIBLE,
-            nodes: 0,
-        };
-        let mut out = std::ptr::null();
-        let hr = super::create_heap(std::ptr::null(), &desc, &super::HEAP_IIDS[0], &mut out);
-        assert_eq!(hr, crate::object::S_OK);
-        assert!(!out.is_null());
-
-        let h = super::heap(out);
-        assert!(h.samplers());
-        assert_eq!(h.handle(4095), Some(h.start + 4095 * 16));
-        assert_eq!(h.index(h.start + 4095 * 16), Some(4095));
-        assert_eq!(h.end(), h.start + 4096 * 16);
-
-        // Queue both an in-bounds and an out-of-host-bounds pending slot before
-        // lazy host heap creation.
-        super::mirror(h.start + 3 * 16, super::host::By::Write);
-        super::mirror(h.start + 3000 * 16, super::host::By::Write);
-
-        if crate::host::host().is_some() {
-            let host_heap = h
-                .host()
-                .expect("unbounded sampler heap > 2048 must clamp on PC");
-            assert_eq!(host_heap.count(), 2048);
-            // SAFETY: live D3D12 descriptor heap owned by `host_heap`.
-            let d3d_desc = unsafe { host_heap.heap.GetDesc() };
-            assert_eq!(d3d_desc.NumDescriptors, 2048);
-        }
-
-        assert_eq!(super::release(out), 0);
     }
 }

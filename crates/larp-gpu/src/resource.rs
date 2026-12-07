@@ -508,6 +508,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -568,6 +569,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -837,10 +839,12 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth). In C++ (`D3D12_RESOURCE_DESC1`), the
-/// 12-byte region follows `Flags` directly in what `ResourceDesc` leaves as
-/// 4 bytes of tail padding, making the struct 64 bytes rather than 72.
+/// The newer description (`GXDK/gameKit/Include/Scarlett/d3d12_xs.h:15042`,
+/// `typedef struct D3D12_RESOURCE_DESC1`): the plain fields, then a 12-byte
+/// `D3D12_MIP_REGION` (`SamplerFeedbackMipRegion`: width, height, depth).
+/// Because `SamplerFeedbackMipRegion` follows `Flags` directly in what
+/// `ResourceDesc` leaves as 4 bytes of tail padding, the struct is 64 bytes
+/// rather than 72.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
@@ -857,14 +861,42 @@ pub(crate) struct ResourceDesc1 {
     flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(
-    size_of::<ResourceDesc1>()
-        == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1>()
-);
-const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
+
+    assert!(size_of::<ResourceDesc1>() == 64);
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
+    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(D3D12_RESOURCE_DESC1, Dimension));
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(D3D12_RESOURCE_DESC1, Alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(D3D12_RESOURCE_DESC1, Width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(D3D12_RESOURCE_DESC1, Height));
+    assert!(
+        offset_of!(ResourceDesc1, depth_or_array_size)
+            == offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
+    );
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(D3D12_RESOURCE_DESC1, MipLevels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(D3D12_RESOURCE_DESC1, Format));
+    assert!(
+        offset_of!(ResourceDesc1, sample_count)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
+    );
+    assert!(
+        offset_of!(ResourceDesc1, sample_quality)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
+    );
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(D3D12_RESOURCE_DESC1, Layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(D3D12_RESOURCE_DESC1, Flags));
+    assert!(
+        offset_of!(ResourceDesc1, mip_region)
+            == offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+    );
+    assert!(size_of::<[u32; 3]>() == size_of::<D3D12_MIP_REGION>());
+};
 
 impl ResourceDesc1 {
-    fn as_desc(&self) -> ResourceDesc {
+    fn as_desc(self) -> ResourceDesc {
         ResourceDesc {
             dimension: self.dimension,
             alignment: self.alignment,
@@ -930,8 +962,10 @@ pub(crate) struct AllocationInfo1 {
     size: u64,
 }
 
-/// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
-/// descriptions, also telling where each resource goes.
+/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`,
+/// `GXDK/gameKit/Include/Scarlett/d3d12_xs.h:25268`): [`allocation_info`] for
+/// 64-byte `D3D12_RESOURCE_DESC1` descriptions (`d3d12_xs.h:15042`), also
+/// telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
@@ -940,18 +974,19 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(ResourceDesc1::as_desc), |i, info| {
-        if !each.is_null() {
-            // SAFETY: the title passes room for `count` entries.
-            unsafe { each.add(i).write(info) };
-        }
-    });
+    let count = if descs.is_null() { 0 } else { count as usize };
+    let total = place(
+        (0..count).map(|i| {
+            // SAFETY: the title passes `count` contiguous 64-byte descriptions.
+            unsafe { descs.add(i).read_unaligned() }.as_desc()
+        }),
+        |i, info| {
+            if !each.is_null() {
+                // SAFETY: the title passes room for `count` entries.
+                unsafe { each.add(i).write(info) };
+            }
+        },
+    );
     // SAFETY: the caller passes room for the value.
     unsafe { out.write(total) };
     out
@@ -2430,6 +2465,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
@@ -2723,8 +2761,8 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let desc = unsafe { desc.as_ref() }.map(ResourceDesc1::as_desc);
+    // SAFETY: when non-null, the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+    let desc = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }.as_desc());
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2746,13 +2784,13 @@ pub(crate) extern "system" fn create_committed3(
     committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
 
-/// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
-/// additions. From the title's call: a resource at a virtual
-/// address the title mapped itself, `(address, desc1, initial barrier
-/// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
-/// enhanced barriers. GPU addresses are CPU addresses, so the resource is
-/// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
-/// description; its sampler feedback region is not needed.
+/// Device method 0x428 (`ID3D12Device11::CreatePlacedResourceX1`,
+/// `GXDK/gameKit/Include/Scarlett/d3d12_xs.h:26003`). From the title's call: a
+/// resource at a virtual address the title mapped itself, `(address, desc1,
+/// initial barrier layout, clear value, iid, out)`. GPU addresses are CPU
+/// addresses, so the resource is a view of that memory. `D3D12_RESOURCE_DESC1`
+/// (`d3d12_xs.h:15042`) starts like the plain description; its sampler feedback
+/// region is not needed.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
@@ -2767,8 +2805,8 @@ pub(crate) extern "system" fn create_at_address(
     }
     // Read raw words from the caller's `D3D12_RESOURCE_DESC1` pointer before
     // `as_desc()` constructs a Rust `ResourceDesc` with uninitialized padding.
-    // SAFETY: `desc` is non-null; the title passes a 64-byte `D3D12_RESOURCE_DESC1`.
-    let (words, desc) = unsafe { (desc1_words(desc), (*desc).as_desc()) };
+    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+    let (words, desc) = unsafe { (desc1_words(desc), desc.read_unaligned().as_desc()) };
     if address == 0 {
         return E_INVALIDARG;
     }
@@ -3665,20 +3703,85 @@ mod texture_at_cache_tests {
 
 #[cfg(test)]
 mod resource_desc1_tests {
-    use std::mem::{offset_of, size_of};
+    use core::mem::{align_of, offset_of, size_of};
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
-        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
     };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
     use super::*;
 
     #[test]
     fn resource_desc1_matches_d3d12_abi_layout_and_allocation_info2_stride() {
-        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        assert_eq!(size_of::<ResourceDesc>(), size_of::<D3D12_RESOURCE_DESC>());
+        assert_eq!(size_of::<D3D12_RESOURCE_DESC>(), 56);
+        assert_eq!(size_of::<D3D12_RESOURCE_DESC1>(), 64);
         assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
-        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
-        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
+        assert_eq!(align_of::<ResourceDesc1>(), align_of::<D3D12_RESOURCE_DESC1>());
+
+        assert_eq!(
+            offset_of!(ResourceDesc1, dimension),
+            offset_of!(D3D12_RESOURCE_DESC1, Dimension)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, alignment),
+            offset_of!(D3D12_RESOURCE_DESC1, Alignment)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, width),
+            offset_of!(D3D12_RESOURCE_DESC1, Width)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, height),
+            offset_of!(D3D12_RESOURCE_DESC1, Height)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, depth_or_array_size),
+            offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_levels),
+            offset_of!(D3D12_RESOURCE_DESC1, MipLevels)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, format),
+            offset_of!(D3D12_RESOURCE_DESC1, Format)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, sample_count),
+            offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, sample_quality),
+            offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, layout),
+            offset_of!(D3D12_RESOURCE_DESC1, Layout)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, flags),
+            offset_of!(D3D12_RESOURCE_DESC1, Flags)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_region),
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+        );
+        assert_eq!(
+            offset_of!(D3D12_RESOURCE_DESC1, Flags) + size_of::<u32>(),
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion),
+            "SamplerFeedbackMipRegion follows Flags in D3D12_RESOURCE_DESC's 4-byte tail padding"
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_region) + 4,
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion.Height)
+        );
+        assert_eq!(
+            offset_of!(ResourceDesc1, mip_region) + 8,
+            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion.Depth)
+        );
 
         let descs = [
             D3D12_RESOURCE_DESC1 {
@@ -3689,7 +3792,7 @@ mod resource_desc1_tests {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: Default::default(),
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
@@ -3702,27 +3805,118 @@ mod resource_desc1_tests {
                 },
             },
             D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 512,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 4,
+                    Height: 4,
+                    Depth: 1,
+                },
+            },
+            D3D12_RESOURCE_DESC1 {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Alignment: 0,
-                Width: 128 * 1024,
+                Width: 192 * 1024,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: Default::default(),
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 Flags: Default::default(),
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 8,
+                    Height: 8,
+                    Depth: 1,
+                },
             },
         ];
+        assert_eq!(size_of_val(&descs), 3 * 64);
 
-        let mut total = AllocationInfo { size: 0, alignment: 0 };
+        let plain_descs = [
+            D3D12_RESOURCE_DESC {
+                Dimension: descs[0].Dimension,
+                Alignment: descs[0].Alignment,
+                Width: descs[0].Width,
+                Height: descs[0].Height,
+                DepthOrArraySize: descs[0].DepthOrArraySize,
+                MipLevels: descs[0].MipLevels,
+                Format: descs[0].Format,
+                SampleDesc: descs[0].SampleDesc,
+                Layout: descs[0].Layout,
+                Flags: descs[0].Flags,
+            },
+            D3D12_RESOURCE_DESC {
+                Dimension: descs[1].Dimension,
+                Alignment: descs[1].Alignment,
+                Width: descs[1].Width,
+                Height: descs[1].Height,
+                DepthOrArraySize: descs[1].DepthOrArraySize,
+                MipLevels: descs[1].MipLevels,
+                Format: descs[1].Format,
+                SampleDesc: descs[1].SampleDesc,
+                Layout: descs[1].Layout,
+                Flags: descs[1].Flags,
+            },
+            D3D12_RESOURCE_DESC {
+                Dimension: descs[2].Dimension,
+                Alignment: descs[2].Alignment,
+                Width: descs[2].Width,
+                Height: descs[2].Height,
+                DepthOrArraySize: descs[2].DepthOrArraySize,
+                MipLevels: descs[2].MipLevels,
+                Format: descs[2].Format,
+                SampleDesc: descs[2].SampleDesc,
+                Layout: descs[2].Layout,
+                Flags: descs[2].Flags,
+            },
+        ];
+        let mut expected_total = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        allocation_info(
+            &mut expected_total,
+            std::ptr::null(),
+            0,
+            plain_descs.len() as u32,
+            plain_descs.as_ptr().cast::<ResourceDesc>(),
+        );
+
+        let mut total = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
         let mut each = [
-            AllocationInfo1 { offset: 0, alignment: 0, size: 0 },
-            AllocationInfo1 { offset: 0, alignment: 0, size: 0 },
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
         ];
         allocation_info2(
             &mut total,
@@ -3734,28 +3928,75 @@ mod resource_desc1_tests {
         );
         assert_eq!(each[0].offset, 0);
         assert_eq!(each[0].size, KIB_64);
-        assert_eq!(each[1].offset, KIB_64);
-        assert_eq!(each[1].size, 128 * 1024);
-        assert_eq!(total.size, 192 * 1024);
-        assert_eq!(total.alignment, KIB_64);
+        assert_eq!(each[0].alignment, KIB_64);
+        assert!(each[1].size >= 512 * 256 * 4);
+        assert_eq!(each[1].offset, KIB_64.next_multiple_of(each[1].alignment));
+        assert_eq!(
+            each[2].offset,
+            (each[1].offset + each[1].size).next_multiple_of(KIB_64)
+        );
+        assert_eq!(each[2].size, 192 * 1024);
+        assert_eq!(each[2].alignment, KIB_64);
+        assert_eq!(total.size, expected_total.size);
+        assert_eq!(total.alignment, expected_total.alignment);
+        assert_eq!(total.size, each[2].offset + each[2].size);
+
+        // Also verify `allocation_info2` handles a 4-byte-aligned (not 8-byte-aligned) pointer.
+        #[repr(align(8))]
+        struct MisalignedBuf([u8; 4 + 3 * 64]);
+        let mut unaligned = MisalignedBuf([0u8; 4 + 3 * 64]);
+        // SAFETY: `descs` is 192 initialized bytes copied into `unaligned.0[4..196]`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                descs.as_ptr().cast::<u8>(),
+                unaligned.0.as_mut_ptr().add(4),
+                size_of_val(&descs),
+            );
+        }
+        let unaligned_ptr = unsafe { unaligned.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
+        assert_eq!(unaligned_ptr as usize % 8, 4);
+
+        let mut unaligned_total = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        let mut unaligned_each = [
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
+            AllocationInfo1 {
+                offset: 0,
+                alignment: 0,
+                size: 0,
+            },
+        ];
+        allocation_info2(
+            &mut unaligned_total,
+            std::ptr::null(),
+            0,
+            descs.len() as u32,
+            unaligned_ptr,
+            unaligned_each.as_mut_ptr(),
+        );
+        assert_eq!(unaligned_total.size, total.size);
+        assert_eq!(unaligned_total.alignment, total.alignment);
+        for i in 0..3 {
+            assert_eq!(unaligned_each[i].offset, each[i].offset);
+            assert_eq!(unaligned_each[i].alignment, each[i].alignment);
+            assert_eq!(unaligned_each[i].size, each[i].size);
+        }
     }
 
     #[test]
-    fn create_committed3_and_create_at_address_accept_desc1_without_reading_padding() {
+    fn create_committed3_and_create_at_address_accept_desc1_without_reading_padding_or_requiring_align8() {
         use std::mem::MaybeUninit;
-
-        assert_eq!(offset_of!(ResourceDesc1, dimension), 0);
-        assert_eq!(offset_of!(ResourceDesc1, alignment), 8);
-        assert_eq!(offset_of!(ResourceDesc1, width), 16);
-        assert_eq!(offset_of!(ResourceDesc1, height), 24);
-        assert_eq!(offset_of!(ResourceDesc1, depth_or_array_size), 28);
-        assert_eq!(offset_of!(ResourceDesc1, mip_levels), 30);
-        assert_eq!(offset_of!(ResourceDesc1, format), 32);
-        assert_eq!(offset_of!(ResourceDesc1, sample_count), 36);
-        assert_eq!(offset_of!(ResourceDesc1, sample_quality), 40);
-        assert_eq!(offset_of!(ResourceDesc1, layout), 44);
-        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
-        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
 
         // Build a raw 16-word `D3D12_RESOURCE_DESC1` image where word 1 (alignment
         // padding) stays `MaybeUninit::uninit()` and words 13..16 hold non-zero
@@ -3806,7 +4047,7 @@ mod resource_desc1_tests {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: Default::default(),
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
@@ -3818,6 +4059,22 @@ mod resource_desc1_tests {
                 Depth: 1,
             },
         };
+        // Place `desc1` at a 4-byte-aligned (not 8-byte-aligned) address to exercise
+        // unaligned reads in both `create_committed3` and `create_at_address`.
+        #[repr(align(8))]
+        struct MisalignedDesc1([u8; 4 + 64]);
+        let mut unaligned_desc1 = MisalignedDesc1([0u8; 4 + 64]);
+        // SAFETY: `desc1` is 64 initialized bytes copied into `unaligned_desc1.0[4..68]`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const desc1).cast::<u8>(),
+                unaligned_desc1.0.as_mut_ptr().add(4),
+                size_of::<D3D12_RESOURCE_DESC1>(),
+            );
+        }
+        let desc1_ptr = unsafe { unaligned_desc1.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
+        assert_eq!(desc1_ptr as usize % 8, 4);
+
         let heap = HeapProperties {
             kind: 1,
             cpu_pages: 0,
@@ -3849,7 +4106,7 @@ mod resource_desc1_tests {
                 std::ptr::null(),
                 &heap,
                 0,
-                (&raw const desc1).cast::<ResourceDesc1>(),
+                desc1_ptr,
                 0,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -3885,7 +4142,7 @@ mod resource_desc1_tests {
             create_at_address(
                 std::ptr::null(),
                 0,
-                (&raw const desc1).cast::<ResourceDesc1>(),
+                desc1_ptr,
                 0,
                 std::ptr::null(),
                 &RESOURCE_IIDS[0],
@@ -3897,7 +4154,7 @@ mod resource_desc1_tests {
             create_at_address(
                 std::ptr::null(),
                 addr,
-                (&raw const desc1).cast::<ResourceDesc1>(),
+                desc1_ptr,
                 0,
                 std::ptr::null(),
                 &RESOURCE_IIDS[0],

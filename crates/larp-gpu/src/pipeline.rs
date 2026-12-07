@@ -725,7 +725,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -818,9 +818,7 @@ pub(crate) struct StreamDesc {
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25), and places five Xbox-specific tuning subobjects at
-/// 25..=29 (`d3d12_xs.h`, `d3dx12_xs.h`) that the host ignores while
-/// continuing to parse later subobjects in the stream.
+/// (PC: 24 and 25); its own types from 25 on are not sized yet.
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -842,25 +840,17 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
-        25 => Some((40, None)), // D3D12XBOX_PIXEL_SHADER_OPTIONS_DESC (32 B + 4 B type, aligned to 8)
-        26 => Some((32, None)), // D3D12XBOX_DEPTH_STENCIL_OPTIONS_DESC (24 B + 4 B type, aligned to 8)
-        27 => Some((64, None)), // D3D12XBOX_GRAPHICS_SHADER_LIMITS_DESC (60 B + 4 B type)
-        28 => Some((16, None)), // D3D12XBOX_TESSELLATION_PARAMETERS_DESC (12 B + 4 B type)
-        29 => Some((32, None)), // D3D12XBOX_COMPUTE_SHADER_LIMITS_DESC (24 B + 4 B type, aligned to 8)
         _ => None,
     }
 }
 
 /// Bytes of a subobject the reader uses, excluding its trailing alignment.
-/// Subobjects whose unaligned size ends on a 4-byte boundary are padded to
-/// 8 bytes for the next subobject, but the final subobject need not include
-/// that tail padding.
+/// Blend and sample-description subobjects are padded to 8 bytes for the next
+/// subobject, but the final subobject need not include that padding.
 fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
     let data_size = match kind {
         8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
         17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
-        25 => 32,
-        26 | 29 => 24,
         _ => return padded_size,
     };
     4 + data_size
@@ -877,13 +867,23 @@ fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) 
         (data_end == total).then_some(data_end)
     }
 }
-/// Parses a pipeline subobject stream into shaders, host graphics state, and
-/// a creation record.
-fn parse_stream(
-    desc: &StreamDesc,
-) -> Result<(Vec<Arc<Shader>>, Box<host::GraphicsState>, created::Record), HRESULT> {
+/// Device method: a pipeline from a stream; the shaders are kept, and the
+/// graphics state for the host pipeline.
+pub(crate) extern "system" fn create_stream(
+    _: This,
+    desc: *const StreamDesc,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    if desc.stream.is_null() {
+        return E_INVALIDARG;
+    }
     let mut shaders = Vec::new();
-    let mut graphics = Box::<host::GraphicsState>::default();
+    let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
     while desc
@@ -911,7 +911,7 @@ fn parse_stream(
                 total = desc.size,
                 "pipeline subobject: truncated, the description is rejected"
             );
-            return Err(E_INVALIDARG);
+            return E_INVALIDARG;
         };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -926,28 +926,7 @@ fn parse_stream(
         }
         at = end;
     }
-    Ok((shaders, graphics, record))
-}
-
-/// Device method: a pipeline from a stream; the shaders are kept, and the
-/// graphics state for the host pipeline.
-pub(crate) extern "system" fn create_stream(
-    _: This,
-    desc: *const StreamDesc,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(desc) = (unsafe { desc.as_ref() }) else {
-        return E_INVALIDARG;
-    };
-    if desc.stream.is_null() {
-        return E_INVALIDARG;
-    }
-    let Ok((shaders, graphics, record)) = parse_stream(desc) else {
-        return E_INVALIDARG;
-    };
-    hand_out(shaders, Some(graphics), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -972,6 +951,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1016,6 +996,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1102,8 +1088,7 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::{StreamDesc, parse_stream, subobject, subobject_data_size, subobject_end};
-    use crate::object::S_OK;
+    use super::{subobject_data_size, subobject_end};
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {
@@ -1114,21 +1099,6 @@ mod stream_tests {
         assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
         assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
         assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
-
-        // Xbox tuning subobjects 25..=29 match their CD3DX12_PIPELINE_STATE_STREAM_*
-        // sizes, with 25/26/29 allowing missing final 4-byte alignment padding.
-        assert_eq!(subobject(25), Some((40, None)));
-        assert_eq!(subobject(26), Some((32, None)));
-        assert_eq!(subobject(27), Some((64, None)));
-        assert_eq!(subobject(28), Some((16, None)));
-        assert_eq!(subobject(29), Some((32, None)));
-        assert_eq!(subobject_data_size(25, 40), 36);
-        assert_eq!(subobject_data_size(26, 32), 28);
-        assert_eq!(subobject_data_size(27, 64), 64);
-        assert_eq!(subobject_data_size(28, 16), 16);
-        assert_eq!(subobject_data_size(29, 32), 28);
-        assert_eq!(subobject_end(0, 40, 36, 36), Some(36));
-        assert_eq!(subobject_end(0, 32, 28, 28), Some(28));
 
         // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
         // trailing padding; other subobjects have no optional tail either.
@@ -1148,30 +1118,5 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
-    }
-
-    #[test]
-    fn stream_skips_xbox_subobjects_before_standard_state() {
-        let mut stream = Vec::<u8>::new();
-        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-
-        // 25 (PIXEL_SHADER_OPTIONS, 40B), 26 (DEPTH_STENCIL_OPTIONS, 32B),
-        // 27 (GRAPHICS_SHADER_LIMITS, 64B), 28 (TESSELLATION_PARAMETERS, 16B),
-        // 29 (COMPUTE_SHADER_LIMITS, 32B), then 14 (PRIMITIVE_TOPOLOGY = TRIANGLE (3), 8B).
-        for (kind, padded_bytes) in [(25u32, 40usize), (26, 32), (27, 64), (28, 16), (29, 32)] {
-            push_u32(&mut stream, kind);
-            stream.resize(stream.len() + padded_bytes - 4, 0);
-        }
-        push_u32(&mut stream, 14);
-        push_u32(&mut stream, 3); // D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-
-        let desc = StreamDesc {
-            size: stream.len(),
-            stream: stream.as_ptr(),
-        };
-        let parsed = parse_stream(&desc);
-        assert_ne!(parsed.as_ref().err().copied(), Some(crate::object::E_INVALIDARG));
-        let (_, graphics, _) = parsed.unwrap_or_else(|_| panic!("unexpected failure, expected {S_OK}"));
-        assert_eq!(graphics.topology.0, 3);
     }
 }
