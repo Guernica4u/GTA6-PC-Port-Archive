@@ -70,6 +70,20 @@ pub struct Shape {
     pub scan: bool,
 }
 
+/// Groups dispatched per batch clamp pass when budget accounting is off
+/// (`CHECK_BUDGET=0`): 64 threads per group across up to 4 WGPs/Shader Engines,
+/// looping only when a batch exceeds 256 active jobs.
+pub const fn unbudgeted_groups(jobs: u32) -> u32 {
+    let clamped = if jobs < 1 {
+        1
+    } else if jobs > 256 {
+        256
+    } else {
+        jobs
+    };
+    clamped.div_ceil(64)
+}
+
 impl Shape {
     /// The shape lists were recorded with before the switches.
     pub const OLD: Shape = Shape { jobs: JOBS, sources: SOURCES, scan: false };
@@ -104,24 +118,38 @@ impl Shape {
         table_bytes(self.jobs)
     }
 
-    /// The groups the pass is dispatched with.
-    pub fn groups(&self) -> u32 {
-        self.groups_for(super::budget_enabled())
+    /// The groups the pass is dispatched with (`check_budget`: whether
+    /// `CHECK_BUDGET=1` is compiled in).
+    pub fn dispatch_groups(&self, check_budget: bool) -> u32 {
+        if !check_budget {
+            unbudgeted_groups(self.jobs)
+        } else if self.scan {
+            1
+        } else {
+            self.jobs.div_ceil(64)
+        }
     }
 
-    /// The groups the pass is dispatched with for a given `check_budget` mode.
-    /// With `check_budget == false` (release builds), the compact 1-Wave64
-    /// loop handles all `count` jobs in a single `Dispatch(1, 1, 1)` group
-    /// without launching 16 waves or stalling for full-WGP occupancy.
+    /// The groups the pass is dispatched with.
+    pub fn groups(&self) -> u32 {
+        self.dispatch_groups(super::budget_enabled())
+    }
+
+    /// Backward-compatible alias for [`Shape::dispatch_groups`].
     pub fn groups_for(&self, check_budget: bool) -> u32 {
-        if !check_budget || self.scan { 1 } else { self.jobs.div_ceil(64) }
+        self.dispatch_groups(check_budget)
     }
 
     /// Its HLSL.
     pub fn source(&self) -> String {
         let n = self.sources;
         let srvs: Vec<String> = (0..=n).map(|i| format!("SRV(t{i})")).collect();
-        let mut s = format!("#define RS \"{}, UAV(u0), UAV(u1)\"\n#define JOBS {}u\n", srvs.join(", "), self.jobs);
+        let mut s = format!(
+            "#define RS \"{}, UAV(u0), UAV(u1)\"\n#define JOBS {}u\n#define UNBUDGETED_GROUPS {}u\n",
+            srvs.join(", "),
+            self.jobs,
+            unbudgeted_groups(self.jobs),
+        );
         for i in 0..n {
             s += &format!("ByteAddressBuffer src{i} : register(t{i});\n");
         }
@@ -139,7 +167,7 @@ impl Shape {
         s += OUT;
         s += BOUND;
         s += "#if !CHECK_BUDGET\n";
-        s += FAST_BODY;
+        s += UNBUDGETED_BODY;
         s += "#else\n";
         s += if self.scan { SCAN_BODY } else { BODY };
         s += "#endif\n";
@@ -201,24 +229,28 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 "#;
 
-/// Compact single-Wave64 kernel when `CHECK_BUDGET == 0` (release builds):
-/// `Dispatch(1, 1, 1)` launches 1 Wave64 instead of 16 waves (1,024 threads on
-/// one CU), reads `count` once, and loops over `count` jobs in strides of 64.
-const FAST_BODY: &str = r#"
+/// Unbudgeted batch clamp (`CHECK_BUDGET == 0`): 4 groups of 64 threads with an
+/// SGPR-uniform group early-out and strided loop for >256 active jobs, avoiding
+/// idle workgroup launches, LDS allocations, and budget barriers.
+const UNBUDGETED_BODY: &str = r#"
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint gi : SV_GroupIndex) {
-    uint count = jobs.Load(0);
-    for (uint idx = gi; idx < count; idx += 64u) {
-        uint4 job = jobs.Load4(16 + idx * 16);
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
+    uint count = min(jobs.Load(0), JOBS);
+    if (group.x * 64u >= count) {
+        return;
+    }
+    uint stride = UNBUDGETED_GROUPS * 64u;
+    for (uint i = id.x; i < count; i += stride) {
+        uint4 job = jobs.Load4(16 + i * 16);
         uint kind = (job.x >> 4) & 15;
         uint words = min((job.x >> 8) & 15, 5);
         uint record[5] = {0, 0, 0, 0, 0};
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 15, job.y + w * 4);
         }
-        uint cost = 0;
-        uint asked = 0;
+        uint cost;
+        uint asked;
         bound(kind, record, cost, asked);
         for (uint s = 0; s < words; s++) {
             dst_args.Store(job.z + s * 4, record[s]);
@@ -481,6 +513,8 @@ pub struct Table {
     sources: [u64; MOST_SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
+    /// Whether this table enforces per-job budget reuse counts (`CHECK_BUDGET=1`).
+    charge_budget: bool,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
 }
@@ -505,12 +539,21 @@ impl Table {
     /// and is not run before.
     pub unsafe fn with_jobs(at: *mut u8, base: u32, sources: &[u64], jobs: u32) -> Table {
         // SAFETY: the caller's.
+        unsafe { Table::with_jobs_budget(at, base, sources, jobs, super::budget_enabled()) }
+    }
+
+    /// [`Table::with_jobs`] with explicit `charge_budget` selection.
+    ///
+    /// # Safety
+    /// As [`Table::with_jobs`]'s.
+    pub unsafe fn with_jobs_budget(at: *mut u8, base: u32, sources: &[u64], jobs: u32, charge_budget: bool) -> Table {
+        // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         let mut named = [0; MOST_SOURCES];
         for (to, from) in named.iter_mut().zip(sources) {
             *to = *from;
         }
-        Table { at: at as usize, base, jobs, sources: named, ..Table::default() }
+        Table { at: at as usize, base, jobs, sources: named, charge_budget, ..Table::default() }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -524,13 +567,16 @@ impl Table {
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
-            // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+        if let Some(&i) = self.known.get(&key) {
+            if !self.charge_budget {
+                return Some(place(i));
+            }
+            if self.times[i as usize] < TIMES {
+                self.times[i as usize] += 1;
+                // SAFETY: the job's own word of the table ([`Table::new`]).
+                unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+                return Some(place(i));
+            }
         }
         let i = self.times.len() as u32;
         if i == self.jobs {
@@ -552,14 +598,13 @@ impl Table {
 }
 
 /// Whether the wait before a batch and its scratch buffer's move go with the
-/// barriers held for the list's next use (`VICTORY_JOIN_CLAMP_BARRIERS=1`,
-/// with `VICTORY_JOIN_BARRIERS=1`): one call with the title's barriers
-/// before it instead of a call of its own. In capture-2 (barriers not
-/// precise) 156 of the 218 passes came right after a barrier call of the
-/// title's.
+/// barriers held for the list's next use (`VICTORY_JOIN_CLAMP_BARRIERS=0` opts
+/// out; defaults on whenever `VICTORY_JOIN_BARRIERS=1` is enabled): one call
+/// with the title's barriers before it instead of a call of its own.
 pub fn join_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_CLAMP_BARRIERS").is_some_and(|v| v == "1"))
+    crate::host::rec::on()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_CLAMP_BARRIERS").is_none_or(|v| v != "0"))
 }
 
 /// Records the pass of `shape` over the table at `jobs` (a host address)
@@ -575,10 +620,27 @@ pub(super) fn record(
     shape: Shape,
     l: &ID3D12GraphicsCommandList,
     held: Option<&dyn Fn(&[D3D12_RESOURCE_BARRIER])>,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: &[u64],
+    jobs: u64,
+) {
+    record_with_budget(c, shape, l, held, dst, budget, sources, jobs, super::budget_enabled());
+}
+
+/// [`record`] with explicit `check_budget` selection for WARP/unit testing.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub(super) fn record_with_budget(
+    c: &Clamp,
+    shape: Shape,
+    l: &ID3D12GraphicsCommandList,
+    held: Option<&dyn Fn(&[D3D12_RESOURCE_BARRIER])>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: &[u64],
     jobs: u64,
+    check_budget: bool,
 ) {
     let after = transition(
         dst,
@@ -602,7 +664,7 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(n, jobs);
         l.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(n + 2, budget);
-        l.Dispatch(shape.groups(), 1, 1);
+        l.Dispatch(shape.dispatch_groups(check_budget), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);

@@ -743,15 +743,25 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::MOST_SOURCES];
     let mut sources = [gpu(source.1)?; batch::MOST_SOURCES];
     ids[0] = source.0;
+    // Sized to 16 (max 4-bit source field) with fallback keep so `keep_bufs`
+    // never indexes out of bounds.
+    let mut keep_bufs: [&ID3D12Resource; 16] = [source.1; 16];
+    let mut keep_len = 0usize;
     let others = recent.iter().filter(|r| r.0 != source.0).take(shape.sources - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
-            // Bound, and read only if a job names it: kept alive like the
-            // copies draws read (`Shadow::refresh`).
-            list.keep(buffer);
+            // Bound, and read only if a job names it: kept alive once per list
+            // like the copies draws read (`Shadow::refresh`).
+            if keep_len < keep_bufs.len() {
+                keep_bufs[keep_len] = buffer;
+                keep_len += 1;
+            } else {
+                list.keep(buffer);
+            }
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    list.keep_new_resources(&keep_bufs[..keep_len]);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     list.time_tag("indirect_clamp");
@@ -778,9 +788,11 @@ pub fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSign
 }
 
 /// [`batch_for`] of another shape.
+/// Always compiles with `CHECK_BUDGET=1` so the replayer's single-group
+/// `--clamp-scan` dispatch (`Dispatch(1, 1, 1)`) stays invariant.
 #[cfg(feature = "diagnostics")]
 pub fn batch_shaped_for(device: &ID3D12Device, shape: batch::Shape) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    make_from(device, &shape.source()).map(|c| (c.root, c.pso))
+    make_from_with(device, &shape.source(), true).map(|c| (c.root, c.pso))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -2553,6 +2565,111 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
         assert_eq!(hits, 2);
     }
+
+    #[test]
+    fn unbudgeted_table_reuses_past_times_without_rewrites() {
+        use batch::{SLOT, TABLE, TIMES, Table, job};
+        let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `table`.
+        let mut table = unsafe { Table::with_jobs_budget(memory.as_mut_ptr().cast(), 4096, &[7], batch::JOBS, false) };
+        let first = table.place(7, 64, 10);
+        assert_eq!(first, Some(4096));
+        assert_eq!(memory[4..8], [job(0, 10, 1), 64, 4096, 0]);
+        for _ in 0..(TIMES * 3) {
+            assert_eq!(table.place(7, 64, 10), first);
+        }
+        assert_eq!(memory[0], 1, "unbudgeted table must not duplicate jobs past TIMES");
+        assert_eq!(memory[4], job(0, 10, 1), "unbudgeted hits must not rewrite upload word");
+        let second = table.place(7, 128, 2);
+        assert_eq!(second, Some(4096 + u64::from(SLOT)));
+        assert_eq!(memory[0], 2);
+    }
+
+    #[test]
+    fn warp_unbudgeted_batch_matches_sanitization_and_loops_across_counts() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let shape = batch::Shape {
+            jobs: batch::WIDE_JOBS,
+            sources: batch::MOST_SOURCES,
+            scan: true,
+        };
+        assert_eq!(shape.dispatch_groups(false), 4);
+        assert_eq!(shape.dispatch_groups(true), 1);
+        let unbudgeted = make_from_with(&warp.device, &shape.source(), false)
+            .expect("unbudgeted batch shader must compile on WARP");
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        let inputs: &[(u32, [u32; 5], [u32; 5])] = &[
+            (0, [100, 3, 9, 0, 0], [100, 3, 9, 0, 0]),
+            (0, [1 << 23, 2, 5, 0, 0], [0, 0, 5, 0, 0]),
+            (1, [500, 1 << 26, 7, 8, 9], [500, (1 << 26) / 500, 7, 8, 9]),
+            (2, [2_000_000, 1, 1, 0, 0], [65_535, 1, 1, 0, 0]),
+            (10, [42, 3, 4, 5, 0], [42, 1, 1, 5, 0]),
+            (10, [65_536, 1, 1, 7, 0], [0, 0, 0, 7, 0]),
+        ];
+        for i in 0..shape.jobs as usize {
+            let rec = &inputs[i % inputs.len()].1;
+            for (w, &val) in rec.iter().enumerate() {
+                // SAFETY: `i * 32 + w * 4 < 64 KiB` within mapped `src_buf`.
+                unsafe { src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(val) };
+            }
+        }
+        let ids: Vec<u64> = (1..=shape.sources as u64).collect();
+        let gpus = vec![src_gpu; shape.sources];
+        for &count in &[0usize, 1, 64, 65, 256, 600, 1024] {
+            let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (back, back_ptr, _) = warp.shared_buffer(u64::from(shape.jobs) * u64::from(batch::SLOT));
+            let (_table, table_ptr, table_gpu) = warp.shared_buffer(shape.table());
+            let dst = warp.default_uav(u64::from(shape.jobs) * u64::from(batch::SLOT));
+            // SAFETY: mapped buffers, nothing running on WARP.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(back_ptr, 0xCC, usize::try_from(shape.jobs * batch::SLOT).unwrap());
+            }
+            batch::record_with_budget(
+                &unbudgeted,
+                shape,
+                &warp.list,
+                None,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                &gpus,
+                table_gpu,
+                false,
+            );
+            // SAFETY: mapped table outlives list recording.
+            let mut table = unsafe { batch::Table::with_jobs_budget(table_ptr, 0, &ids, shape.jobs, false) };
+            for i in 0..count {
+                let kind = inputs[i % inputs.len()].0;
+                assert_eq!(
+                    table.place(ids[i % shape.sources], (i as u64) * 32, kind),
+                    Some((i as u64) * u64::from(batch::SLOT))
+                );
+            }
+            if count > 0 {
+                let bytes = (count as u64) * u64::from(batch::SLOT);
+                // SAFETY: open list; `dst` left in `INDIRECT_ARGUMENT`.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, bytes);
+                }
+            }
+            warp.submit_and_wait();
+            for i in 0..count {
+                let (kind, _, expected) = &inputs[i % inputs.len()];
+                let words = batch::words(*kind).unwrap() as usize;
+                // SAFETY: list completed and readback mapped.
+                let actual: Vec<u32> = (0..words).map(|w| unsafe { back_ptr.cast::<u32>().add(i * 8 + w).read_volatile() }).collect();
+                assert_eq!(actual, expected[..words], "count={count} idx={i} kind={kind}");
+            }
+            // Check unbudgeted shader did not touch `budget`.
+            // SAFETY: list completed and mapped.
+            let budget_words: Vec<u32> = (0..5).map(|w| unsafe { budget_ptr.cast::<u32>().add(w).read_volatile() }).collect();
+            assert_eq!(budget_words, [0, 0, 0, 0, 0], "count={count} must not touch budget UAV");
+            let _ = &src_buf;
+        }
+    }
 }
 
 /// The clamp is compiled when the first list runs: a source that does not
@@ -2615,16 +2732,18 @@ mod source_tests {
     }
 
     #[test]
-    fn no_budget_batch_dispatches_single_wave_group() {
+    fn no_budget_batch_dispatches_bounded_groups() {
         let old = super::batch::Shape::OLD;
         let wide_scan = super::batch::Shape {
             jobs: super::batch::WIDE_JOBS,
             sources: super::batch::MOST_SOURCES,
             scan: true,
         };
+        assert_eq!(old.dispatch_groups(false), 1);
+        assert_eq!(wide_scan.dispatch_groups(false), 4);
         assert_eq!(old.groups_for(false), 1);
-        assert_eq!(wide_scan.groups_for(false), 1);
-        assert_eq!(old.groups_for(true), super::batch::JOBS / 64);
-        assert_eq!(wide_scan.groups_for(true), 1);
+        assert_eq!(wide_scan.groups_for(false), 4);
+        assert_eq!(old.dispatch_groups(true), super::batch::JOBS / 64);
+        assert_eq!(wide_scan.dispatch_groups(true), 1);
     }
 }

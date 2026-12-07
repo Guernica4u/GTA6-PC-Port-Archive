@@ -37,10 +37,21 @@ pub(super) static STATS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 struct Joint {
     _allocator: ID3D12CommandAllocator,
     list: ID3D12CommandList,
+    /// `D3D12_COMMAND_LIST_TYPE` raw value (must match target host queue type).
+    list_type: i32,
     /// The host queue index (`crate::queues::GRAPHICS` or `COMPUTE`) it was
     /// last sent on, and the fence value signalled behind it.
     queue: usize,
     sent: u64,
+}
+
+#[inline]
+fn queue_list_type(queue: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if queue == crate::queues::COMPUTE {
+        crate::queues::COMPUTE_TYPE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
 }
 
 // SAFETY: closed lists and their allocators, which nothing records into
@@ -57,10 +68,16 @@ const MOST: usize = 256;
 /// ones are made as needed. `None` if they cannot be made (the parts then go
 /// in calls of their own).
 pub(super) fn take(host: &Host, queue: usize, n: usize, value: u64) -> Option<Vec<ID3D12CommandList>> {
+    let want_type = queue_list_type(queue).0;
     // SAFETY: plain queries of our two fences.
     let done = [
         unsafe { host.fence_of(crate::queues::GRAPHICS).GetCompletedValue() },
-        unsafe { host.fence_of(crate::queues::COMPUTE).GetCompletedValue() },
+        if queue == crate::queues::COMPUTE || crate::queues::enabled() {
+            // SAFETY: live compute fence.
+            unsafe { host.fence_of(crate::queues::COMPUTE).GetCompletedValue() }
+        } else {
+            0
+        },
     ];
     let mut joints = JOINTS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(n);
@@ -68,7 +85,7 @@ pub(super) fn take(host: &Host, queue: usize, n: usize, value: u64) -> Option<Ve
         if out.len() == n {
             break;
         }
-        if joint.sent <= done[joint.queue] {
+        if joint.list_type == want_type && joint.sent <= done[joint.queue] {
             joint.queue = queue;
             joint.sent = value;
             out.push(joint.list.clone());
@@ -89,14 +106,21 @@ pub(super) fn take(host: &Host, queue: usize, n: usize, value: u64) -> Option<Ve
 }
 
 fn make(host: &Host, queue: usize, value: u64) -> Option<Joint> {
+    let list_type = queue_list_type(queue);
     // SAFETY: plain creation; the list is recorded and closed here.
     unsafe {
-        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(list_type).ok()?;
+        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, list_type, &allocator, None).ok()?;
         super::name(&list, || "victory: joint of parts (a full wait)".to_owned());
         super::place::wait_for_all(host, &list);
         list.Close().ok()?;
-        Some(Joint { _allocator: allocator, list: list.cast().ok()?, queue, sent: value })
+        Some(Joint {
+            _allocator: allocator,
+            list: list.cast().ok()?,
+            list_type: list_type.0,
+            queue,
+            sent: value,
+        })
     }
 }
 
@@ -119,8 +143,7 @@ mod tests {
     /// the whole of the one before: the second copies what the first
     /// copied, the third what the second did. The debug layer finds nothing
     /// to say of the joints.
-    #[test]
-    fn parts_in_one_call_run_in_order() {
+    fn run_joined_parts_on(queue: usize) {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -130,6 +153,7 @@ mod tests {
         else {
             return;
         };
+        let list_type = super::queue_list_type(queue);
         // SAFETY: mappings of 256 bytes; nothing runs.
         unsafe {
             src_ptr.cast::<u32>().write_volatile(0x5eed);
@@ -138,8 +162,8 @@ mod tests {
         let copy = |to: &ID3D12Resource, from: &ID3D12Resource, moves: &[&ID3D12Resource]| -> (ID3D12CommandAllocator, ID3D12CommandList) {
             // SAFETY: plain creation; an open list and live buffers.
             unsafe {
-                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(list_type).unwrap();
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, list_type, &allocator, None).unwrap();
                 let there: Vec<D3D12_RESOURCE_BARRIER> = moves
                     .iter()
                     .map(|r| {
@@ -168,21 +192,32 @@ mod tests {
         let parts = [copy(&a, &src, &[&a]), copy(&b, &a, &[&a, &b]), copy(&back, &b, &[&b])];
         let lists: Vec<Option<ID3D12CommandList>> = parts.iter().map(|p| Some(p.1.clone())).collect();
         let joined = super::STATS[0].load(std::sync::atomic::Ordering::Relaxed);
+        let q = host.queue_of(queue);
         // SAFETY: closed lists; a fence of the test's own, waited for.
         unsafe {
-            let done = host.fence.GetCompletedValue();
-            host.send_parts_as(crate::queues::GRAPHICS, &lists, vec![1, 2], done, true);
+            let done = host.fence_of(queue).GetCompletedValue();
+            host.send_parts_as(queue, &lists, vec![1, 1, 2, 2], done, true);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            host.queue.Signal(&fence, 1).unwrap();
+            q.Signal(&fence, 1).unwrap();
             while fence.GetCompletedValue() < 1 {
                 std::thread::yield_now();
             }
         }
-        assert!(super::STATS[0].load(std::sync::atomic::Ordering::Relaxed) >= joined + 2, "two joints");
+        assert!(super::STATS[0].load(std::sync::atomic::Ordering::Relaxed) >= joined + 2, "two deduplicated joints");
         // SAFETY: the lists have run; a mapping.
         assert_eq!(unsafe { back_ptr.cast::<u32>().read_volatile() }, 0x5eed);
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
         drop(src);
         drop(back);
+    }
+
+    #[test]
+    fn parts_in_one_call_run_in_order() {
+        run_joined_parts_on(crate::queues::GRAPHICS);
+    }
+
+    #[test]
+    fn compute_parts_in_one_call_run_in_order() {
+        run_joined_parts_on(crate::queues::COMPUTE);
     }
 }

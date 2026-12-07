@@ -81,6 +81,10 @@ pub(crate) struct Host {
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
     /// Cached Direct queue timestamp frequency (`ID3D12CommandQueue::GetTimestampFrequency`).
     timestamp_freq: OnceLock<u64>,
+    /// Shared dummy 256-byte UAV buffer bound to `budget` (`u1`) when
+    /// `CHECK_BUDGET=0` so individual `HostList`s avoid allocating private
+    /// dummy budget buffers.
+    dummy_budget: OnceLock<Option<ID3D12Resource>>,
     /// Keeps the AMD D3D12 shader-extension interface alive while hardware BVH
     /// pipelines are compiled (`VICTORY_HW_BVH`).
     _amd_ext: Option<victory_shader::emit::host::AmdExtGuard>,
@@ -1611,6 +1615,7 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             timestamp_freq: OnceLock::new(),
+            dummy_budget: OnceLock::new(),
             _amd_ext: amd_ext,
         };
         // Said at startup, not on the first window or submission that wants
@@ -1648,6 +1653,22 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
+    /// Shared dummy 256-byte UAV GPU virtual address bound to `u1` when
+    /// `CHECK_BUDGET=0` (shader never reads or writes it).
+    fn dummy_budget_gpu(&self) -> Option<u64> {
+        let res = self
+            .dummy_budget
+            .get_or_init(|| {
+                let buf = crate::card_pool::buffer(&self.device, 256)
+                    .or_else(|| self.later_uav_buffer(256))?;
+                name(&buf, || "indirect budget dummy".to_owned());
+                Some(buf)
+            })
+            .as_ref()?;
+        // SAFETY: a live buffer owned by `Host` for its lifetime.
+        Some(unsafe { res.GetGPUVirtualAddress() })
     }
 }
 
@@ -1809,6 +1830,40 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    #[test]
+    fn host_list_epilogue_dirty_skips_clean_and_clears_active() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        assert_eq!(list.epilogue_dirty.load(Ordering::Relaxed), 0);
+        list.close();
+        assert_eq!(list.epilogue_dirty.load(Ordering::Relaxed), 0);
+        list.reset();
+
+        let scratch = list.indirect_scratch(64 << 10).unwrap();
+        list.indirect_readable(&scratch);
+        assert_ne!(list.epilogue_dirty.load(Ordering::Relaxed) & EPILOGUE_INDIRECT_SCRATCH, 0);
+        let (_batch_buf, _, _) = list.batch_place(crate::indirect::batch::Shape::current().jobs).unwrap();
+        assert_ne!(list.epilogue_dirty.load(Ordering::Relaxed) & EPILOGUE_BATCHES, 0);
+        assert_eq!(host.log_messages(), None, "no debug layer errors before close");
+        // Verify keep_new_resources deduplicates across calls under one list lifetime.
+        list.keep_new_resources(&[&scratch]);
+        let kept_after_first = list.deferred().kept.len();
+        list.keep_new_resources(&[&scratch, &scratch]);
+        assert_eq!(list.deferred().kept.len(), kept_after_first);
+        // `close()` runs the indirect_common / batches_common barriers cleanly without
+        // leaving dirty bits or invalid states.
+        list.close();
+        assert_eq!(list.epilogue_dirty.load(Ordering::Relaxed), 0);
+        list.reset();
+        assert_eq!(list.epilogue_dirty.load(Ordering::Relaxed), 0);
+        assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_COMMON);
+    }
 }
 
 /// The batches of clamped records per scratch buffer in each ping-pong pair
@@ -1840,7 +1895,7 @@ pub(crate) fn batch_buffers_used(total: u32, per_buf: u32) -> usize {
 
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
-struct BatchBuf(ID3D12Resource);
+struct BatchBuf(ID3D12Resource, u64);
 // SAFETY: D3D12 resources are free-threaded; buffers enter the pool only after
 // their owning list's last GPU submission has completed and transitioned them
 // back to COMMON.
@@ -1852,11 +1907,14 @@ const SPARE_BATCH_MAX: usize = 64;
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     let taken = {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = spare.pop();
+        let taken = spare
+            .iter()
+            .rposition(|b| b.1 >= size)
+            .map(|idx| spare.remove(idx));
         BATCH_LEFT.lock().unwrap_or_else(|e| e.into_inner()).left(spare.len());
         taken
     };
-    if let Some(BatchBuf(buf)) = taken {
+    if let Some(BatchBuf(buf, _)) = taken {
         return Some(buf);
     }
     // 64 KiB: placed together (`crate::card_pool`), not a committed resource each.
@@ -1879,7 +1937,9 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
         for buf in buffers {
             if spare.len() < limit {
-                spare.push(BatchBuf(buf));
+                // SAFETY: a live buffer resource.
+                let width = unsafe { buf.GetDesc() }.Width;
+                spare.push(BatchBuf(buf, width));
             } else {
                 overflow.push(buf);
             }
@@ -1904,9 +1964,8 @@ fn trim_unneeded() {
         // (The longest given back first: the list takes the latest.)
         spare.drain(..n).collect()
     };
-    for BatchBuf(buffer) in gone {
-        // SAFETY: a live buffer.
-        crate::vram::TRIMMED[0].fetch_add(unsafe { buffer.GetDesc() }.Width, Ordering::Relaxed);
+    for BatchBuf(buffer, width) in gone {
+        crate::vram::TRIMMED[0].fetch_add(width, Ordering::Relaxed);
         retire_resource(buffer);
     }
     upq::trim();
@@ -1919,10 +1978,17 @@ fn trim_unneeded() {
 fn trim_batch_buffers() {
     let spare = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
     // (Retired as anything let go: dropped once what runs now has finished.)
-    for BatchBuf(buffer) in spare {
+    for BatchBuf(buffer, _) in spare {
         retire_resource(buffer);
     }
 }
+
+/// Epilogue sections that may require barrier/pass work on [`HostList::close`].
+const EPILOGUE_TWINS: u8 = 1 << 0;
+const EPILOGUE_TEXBACK: u8 = 1 << 1;
+const EPILOGUE_INDIRECT_SCRATCH: u8 = 1 << 2;
+const EPILOGUE_BATCHES: u8 = 1 << 3;
+const EPILOGUE_BUDGET: u8 = 1 << 4;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -2027,6 +2093,9 @@ pub(crate) struct HostList {
     /// With `VICTORY_GPU_TIMINGS=1`: release-safe coalesced GPU timestamp
     /// spans for this list (never allocated when off).
     timings: OnceLock<Option<gpu_timings::ListTimer>>,
+    /// Bitmask of `EPILOGUE_*` sections requiring work on [`HostList::close`],
+    /// skipping empty epilogue locks and `list_epilogue` timestamp queries.
+    epilogue_dirty: std::sync::atomic::AtomicU8,
 }
 
 impl Drop for HostList {
@@ -5727,6 +5796,7 @@ impl Host {
                 prepared: std::sync::atomic::AtomicU64::new(0),
                 prep: Mutex::new(None),
                 timings: OnceLock::new(),
+                epilogue_dirty: std::sync::atomic::AtomicU8::new(0),
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: std::sync::RwLock::default(),
@@ -8765,19 +8835,38 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
-        self.time_tag("list_epilogue");
-        self.twins_to_depth();
-        self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((scratch, _)) = scratch {
-            self.indirect_common(&scratch);
+        let dirty = self.epilogue_dirty.swap(0, Ordering::AcqRel);
+        let has_pre_flash = dirty & (EPILOGUE_TWINS | EPILOGUE_TEXBACK | EPILOGUE_INDIRECT_SCRATCH) != 0;
+        let has_post_flash = dirty & (EPILOGUE_BATCHES | EPILOGUE_BUDGET) != 0;
+        if dirty != 0 {
+            self.time_tag("list_epilogue");
+        }
+        if has_pre_flash {
+            if dirty & EPILOGUE_TWINS != 0 {
+                self.twins_to_depth();
+            }
+            if dirty & EPILOGUE_TEXBACK != 0 {
+                self.textures_back();
+            }
+            if dirty & EPILOGUE_INDIRECT_SCRATCH != 0 {
+                let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some((scratch, _)) = scratch {
+                    self.indirect_common(&scratch);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
             crate::flash::closing(self);
         }
-        self.batches_common();
-        self.card_budget_out();
+        if has_post_flash {
+            if dirty & EPILOGUE_BATCHES != 0 {
+                self.batches_common();
+            }
+            if dirty & EPILOGUE_BUDGET != 0 {
+                self.card_budget_out();
+            }
+        }
         // The heap pass's refreshes are taken when the list is submitted
         // (`VICTORY_COMING_AT_SUBMIT`, on; `0`: here, as before): waiting
         // here held the translating thread and the lists behind it 10-12 ms
@@ -8961,6 +9050,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_writing_twins.store(false, Ordering::Relaxed);
+        self.epilogue_dirty.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9185,11 +9275,15 @@ impl HostList {
         // the tiled lighting's class depth), and the pass ran when the list
         // closed (`twins_to_depth`). Counted.
         let plane_now = copy && !colour && twin.plane.is_some() && plane_now();
-        if copy && !colour && twin.plane.is_some() && !plane_now {
+        let need_twin_epilogue = copy && !colour && twin.plane.is_some() && !plane_now;
+        if need_twin_epilogue {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
+        if need_twin_epilogue {
+            self.mark_epilogue(EPILOGUE_TWINS);
+        }
         if copy {
             self.twin_copy(&depth, &twin, colour);
             if plane_now {
@@ -9296,11 +9390,17 @@ impl HostList {
         if !crate::texback::wanted(resource) {
             return;
         }
+        let mut pushed = false;
         let mut deferred = self.deferred();
         if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
             && let Some(target) = crate::texback::Target::new(resource)
         {
             deferred.back_wanted.push(target);
+            pushed = true;
+        }
+        drop(deferred);
+        if pushed {
+            self.mark_epilogue(EPILOGUE_TEXBACK);
         }
     }
 
@@ -9351,11 +9451,17 @@ impl HostList {
         if !self.has_writing_twins.swap(false, Ordering::AcqRel) {
             return;
         }
+        let mut dirtied = false;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
+            dirtied = true;
             self.changed_something();
+        }
+        drop(twins);
+        if dirtied {
+            self.mark_epilogue(EPILOGUE_TWINS);
         }
     }
 
@@ -9994,19 +10100,7 @@ impl HostList {
     /// `WriteBufferImmediate`, pushing a host blocker, or draining on close.
     pub(crate) fn budget(&self) -> Option<u64> {
         if !crate::indirect::budget_enabled() {
-            if let Some(card) = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref() {
-                // SAFETY: a live buffer (never read/written while CHECK_BUDGET=0).
-                return Some(unsafe { card.GetGPUVirtualAddress() });
-            }
-            let (buffer, _) = self
-                .budget
-                .get_or_init(|| {
-                    let (b, d) = host()?.later_shared_buffer(256)?;
-                    Some((b, d as usize))
-                })
-                .as_ref()?;
-            // SAFETY: a live buffer.
-            return Some(unsafe { buffer.GetGPUVirtualAddress() });
+            return host()?.dummy_budget_gpu();
         }
         let (buffer, data) = self
             .budget
@@ -10045,6 +10139,7 @@ impl HostList {
             deferred.blockers.push((idx, Blocker::Host));
             drop(deferred);
             if let Some(card) = card {
+                self.mark_epilogue(EPILOGUE_BUDGET);
                 self.zero_card_budget(card);
             }
         }
@@ -10187,11 +10282,14 @@ impl HostList {
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
+        let res = args.0[buffer].clone();
         args.1 += 1;
+        drop(args);
+        self.mark_epilogue(EPILOGUE_BATCHES);
         // (Each buffer's first batch finds it as the recording before left
         // it: `batches_common`.)
         let state = if first { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), slot * jobs * SLOT, state))
+        Some((res, slot * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -10200,14 +10298,25 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let total = std::mem::take(&mut args.1);
         let used = batch_buffers_used(total, BATCHES);
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
-            .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
-        if !barriers.is_empty() {
-            // SAFETY: an open list and live buffers this recording left in
-            // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.barriers(&barriers) };
+        let ia_common = |b: &ID3D12Resource| {
+            transition(
+                b,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            )
+        };
+        // SAFETY: an open list and live buffers this recording left in
+        // `INDIRECT_ARGUMENT`.
+        unsafe {
+            match &args.0[..used] {
+                [] => {}
+                [a] => self.list.barriers(&[ia_common(a)]),
+                [a, b] => self.list.barriers(&[ia_common(a), ia_common(b)]),
+                many => {
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> = many.iter().map(ia_common).collect();
+                    self.list.barriers(&barriers);
+                }
+            }
         }
     }
 
@@ -10248,17 +10357,39 @@ impl HostList {
         }
     }
 
+    #[inline]
+    fn mark_epilogue(&self, bits: u8) {
+        self.epilogue_dirty.fetch_or(bits, Ordering::Release);
+    }
+
     /// A clamp recorded in this list left `scratch` readable as indirect
     /// arguments. It stays so for every execution that reads it, until the
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+        self.mark_epilogue(EPILOGUE_INDIRECT_SCRATCH);
     }
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Keeps each resource in `objects` alive until the list is reset,
+    /// deduplicating within the list under a single lock acquisition.
+    pub(crate) fn keep_new_resources(&self, objects: &[&ID3D12Resource]) {
+        if objects.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        for &res in objects {
+            if deferred.bound.insert((res.as_raw() as usize) | 1)
+                && let Ok(unknown) = res.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(unknown);
+            }
         }
     }
 
