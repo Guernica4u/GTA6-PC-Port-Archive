@@ -1,5 +1,4 @@
 // Ported from the author's own panel (crates/darner-gpu/src/host/hud.rs, their Darner branch).
-#![allow(dead_code)]
 
 use super::sensors;
 
@@ -48,8 +47,6 @@ pub(super) struct Snapshot {
     pub(super) p9999_ms: f32,
     /// Frames over 100 ms in the last minute.
     pub(super) stalls: usize,
-    /// The scene's size and the DLSS mode ("" without DLSS).
-    pub(super) dlss: String,
     /// What upscales the picture, with its mode where known.
     pub(super) upscaler: String,
     /// The card's and the processor's sensors.
@@ -107,31 +104,6 @@ pub(super) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-/// The screen's rate from the title's, the frames DLSS Frame
-/// Generation says were presented in `seconds` (0 times: it is off), and
-/// whether AMD's adds one to each: the frames shown for each rendered one,
-/// whether it is AMD's, and frames a second.
-fn screen_rate(
-    title_frames: u64,
-    shown_frames: u64,
-    seconds: f64,
-    dlss_times: u32,
-    amd_on: bool,
-) -> ((u32, bool), f64) {
-    let title = title_frames as f64 / seconds.max(0.001);
-    if amd_on {
-        // (AMD's does not say what it presented: one added to each.)
-        return ((2, true), 2.0 * title);
-    }
-    if dlss_times > 1 && shown_frames > 0 {
-        return (
-            (dlss_times, false),
-            shown_frames as f64 / seconds.max(0.001),
-        );
-    }
-    ((0, false), title)
-}
-
 // The bars' palette.
 
 /// The reference picture's size: every place below is taken from it and scaled to the
@@ -139,8 +111,7 @@ fn screen_rate(
 const REF_W: f32 = 1672.0;
 /// The bars' rows in the reference: the top one, and the bottom one's first.
 const REF_TOP_H: f32 = 168.0;
-/// The new column (after the frame rate) and the rest, in the reference's pixels.
-const SIDE_AT: f32 = 238.0;
+/// The rest of the columns (after the frame rate), in the reference's pixels.
 const REST_AT: f32 = 498.0;
 /// The last column (the frame now and the session's percentiles), in the reference's pixels.
 const END_AT: f32 = 1640.0;
@@ -209,24 +180,6 @@ fn short_model(name: &str) -> String {
         n = n.replace(cut, with);
     }
     n.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn title_case(s: &str) -> String {
-    let lower = s.to_ascii_lowercase();
-    let mut c = lower.chars();
-    c.next()
-        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
-        .unwrap_or_default()
-}
-
-/// The upscaler as the panel names it: DLSS with its mode when DLSS serves (`dlss`, its mode),
-/// else the title's own FSR.
-pub(super) fn upscaler_label(dlss: Option<String>) -> String {
-    match dlss {
-        None => "FSR".to_owned(),
-        Some(mode) if mode.eq_ignore_ascii_case("dlaa") => "DLAA".to_owned(),
-        Some(mode) => format!("DLSS {}", title_case(&mode)).trim_end().to_owned(),
-    }
 }
 
 /// How dark the light black ground of the thread and memory bars is (0 to 1).

@@ -18,84 +18,17 @@ pub(super) struct Reading {
     pub temperature: Option<u32>,
     pub watts: Option<u32>,
     pub mhz: Option<u32>,
-    /// The power limit and the top shader clock, for the meters.
-    pub watts_max: Option<u32>,
-    pub mhz_max: Option<u32>,
-    /// NVML's reasons for the clock being what it is, a bit each.
-    pub reasons: Option<u64>,
     pub cpu_ghz: Option<f64>,
-    /// The highest clock seen so far.
-    pub cpu_ghz_max: Option<f64>,
-    /// Percent of its full speed the system lets the processor run at.
-    pub cpu_limit: Option<f64>,
-}
-
-/// Slowed for heat: the driver's (0x20) or the card's own (0x40).
-#[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
-pub(super) fn heat(reasons: u64) -> bool {
-    reasons & 0x60 != 0
-}
-
-/// What holds the card's clock back, the weightiest first.
-#[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
-pub(super) fn limit(reasons: u64) -> &'static str {
-    if heat(reasons) {
-        "THERMAL LIMIT"
-    } else if reasons & 0x88 != 0 {
-        "HW SLOWDOWN"
-    } else if reasons & 0x4 != 0 {
-        "POWER LIMIT"
-    } else {
-        "NO LIMIT"
-    }
-}
-
-impl Reading {
-    #[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
-    pub(super) fn card_line(&self) -> String {
-        let of =
-            |v: Option<u32>, unit: &str| v.map_or_else(|| "-".to_owned(), |v| format!("{v}{unit}"));
-        format!(
-            "{} | {} | {} | {}",
-            of(self.temperature, "C"),
-            of(self.watts, "W"),
-            of(self.mhz, "MHZ"),
-            self.reasons.map_or("-", limit)
-        )
-    }
-
-    #[allow(dead_code)] // (only the tests name the limits here: the panel draws its own)
-    pub(super) fn cpu_line(&self) -> String {
-        let speed = self
-            .cpu_ghz
-            .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}GHZ"));
-        let held = self.cpu_limit.map_or_else(
-            || "-".to_owned(),
-            |v| {
-                if v < 99.5 {
-                    format!("THROTTLED {v:.0}%")
-                } else {
-                    "NOT THROTTLED".to_owned()
-                }
-            },
-        );
-        format!("{speed} | {held}")
-    }
 }
 
 type Query = unsafe extern "C" fn(usize, *mut u32) -> i32;
 type Typed = unsafe extern "C" fn(usize, u32, *mut u32) -> i32;
-type Reasons = unsafe extern "C" fn(usize, *mut u64) -> i32;
 
 struct Nvml {
     device: usize,
     temperature: Typed,
     power: Query,
     clock: Typed,
-    /// (NVIDIA renamed the call, and a driver may lack one of the two names.)
-    reasons: Option<Reasons>,
-    power_limit: Option<Query>,
-    max_clock: Option<Typed>,
 }
 
 fn nvml() -> Option<&'static Nvml> {
@@ -118,18 +51,9 @@ fn nvml() -> Option<&'static Nvml> {
                 std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage"))?);
             let clock: Typed =
                 std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetClockInfo"))?);
-            let reasons: Option<Reasons> =
-                GetProcAddress(lib, s!("nvmlDeviceGetCurrentClocksEventReasons"))
-                    .or_else(|| GetProcAddress(lib, s!("nvmlDeviceGetCurrentClocksThrottleReasons")))
-                    .map(|f| std::mem::transmute(f));
             let count: Option<Count> = GetProcAddress(lib, s!("nvmlDeviceGetCount_v2"))
                 .map(|f| std::mem::transmute(f));
             let name: Option<Name> = GetProcAddress(lib, s!("nvmlDeviceGetName"))
-                .map(|f| std::mem::transmute(f));
-            let power_limit: Option<Query> =
-                GetProcAddress(lib, s!("nvmlDeviceGetEnforcedPowerLimit"))
-                    .map(|f| std::mem::transmute(f));
-            let max_clock: Option<Typed> = GetProcAddress(lib, s!("nvmlDeviceGetMaxClockInfo"))
                 .map(|f| std::mem::transmute(f));
             if init() != 0 {
                 return None;
@@ -181,9 +105,6 @@ fn nvml() -> Option<&'static Nvml> {
                 temperature,
                 power,
                 clock,
-                reasons,
-                power_limit,
-                max_clock,
             })
         }
     })
@@ -191,12 +112,10 @@ fn nvml() -> Option<&'static Nvml> {
 }
 
 /// The system's counters of the processor, opened at the first read: its
-/// nominal frequency, the percent of it that it runs at, and the limit.
+/// nominal frequency and the percent of it that it runs at.
 #[derive(Default)]
 pub(super) struct Sensors {
-    counters: Option<Option<[isize; 4]>>,
-    /// The highest processor clock seen this run, the top of its meter.
-    cpu_top: f64,
+    counters: Option<Option<[isize; 3]>>,
 }
 
 impl Drop for Sensors {
@@ -211,7 +130,7 @@ impl Drop for Sensors {
 }
 
 impl Sensors {
-    fn open() -> Option<[isize; 4]> {
+    fn open() -> Option<[isize; 3]> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         // SAFETY: a query of ours, closed with the sensors (or here, when a counter fails), and
         // counters added to it by their English names.
@@ -220,13 +139,11 @@ impl Sensors {
             if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
                 return None;
             }
-            let mut all = [query as isize, 0, 0, 0];
-            let names = [
-                "Processor Frequency",
-                "% Processor Performance",
-                "% Performance Limit",
-            ];
-            for (i, name) in names.iter().enumerate() {
+            let mut all = [query as isize, 0, 0];
+            for (i, name) in ["Processor Frequency", "% Processor Performance"]
+                .iter()
+                .enumerate()
+            {
                 let path = wide(&format!("\\Processor Information(_Total)\\{name}"));
                 let mut counter = std::mem::zeroed();
                 if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
@@ -243,7 +160,7 @@ impl Sensors {
     pub(super) fn read(&mut self) -> Reading {
         let mut r = Reading::default();
         if let Some(n) = nvml() {
-            let (mut degrees, mut milliwatts, mut mhz, mut reasons) = (0u32, 0u32, 0u32, 0u64);
+            let (mut degrees, mut milliwatts, mut mhz) = (0u32, 0u32, 0u32);
             // SAFETY: the device handle the library gave, and outputs of
             // ours; sensor 0 is the GPU's own, clock 1 the shaders'.
             unsafe {
@@ -251,14 +168,6 @@ impl Sensors {
                     ((n.temperature)(n.device, 0, &mut degrees) == 0).then_some(degrees);
                 r.watts = ((n.power)(n.device, &mut milliwatts) == 0).then_some(milliwatts / 1000);
                 r.mhz = ((n.clock)(n.device, 1, &mut mhz) == 0).then_some(mhz);
-                r.reasons = n.reasons.and_then(|f| (f(n.device, &mut reasons) == 0).then_some(reasons));
-                let (mut lim, mut top) = (0u32, 0u32);
-                r.watts_max = n
-                    .power_limit
-                    .and_then(|f| (f(n.device, &mut lim) == 0 && lim > 0).then_some(lim / 1000));
-                r.mhz_max = n
-                    .max_clock
-                    .and_then(|f| (f(n.device, 1, &mut top) == 0 && top > 0).then_some(top));
             }
         }
         if let Some(all) = *self.counters.get_or_insert_with(Self::open) {
@@ -280,11 +189,6 @@ impl Sensors {
                     r.cpu_ghz = value(all[1])
                         .zip(value(all[2]))
                         .map(|(mhz, percent)| mhz * percent / 1e5);
-                    if let Some(g) = r.cpu_ghz {
-                        self.cpu_top = self.cpu_top.max(g);
-                        r.cpu_ghz_max = Some(self.cpu_top);
-                    }
-                    r.cpu_limit = value(all[3]);
                 }
             }
         }
@@ -296,37 +200,15 @@ impl Sensors {
 mod tests {
     use super::*;
 
+    /// This PC's processor answers (it reads the machine's own counters, so it is run by hand:
+    /// `cargo test -- --ignored the_processor_is_read`).
     #[test]
-    fn the_weightiest_limit_is_named() {
-        assert_eq!(limit(0), "NO LIMIT");
-        assert_eq!(limit(0x400), "NO LIMIT");
-        assert_eq!(limit(0x4), "POWER LIMIT");
-        assert_eq!(limit(0x8 | 0x4), "HW SLOWDOWN");
-        assert_eq!(limit(0x20 | 0x4), "THERMAL LIMIT");
-    }
-
-    #[test]
-    fn the_lines_fit_and_say_what_is_missing() {
-        assert_eq!(Reading::default().card_line(), "- | - | - | -");
-        assert_eq!(Reading::default().cpu_line(), "- | -");
-        let r = Reading {
-            temperature: Some(104),
-            watts: Some(175),
-            mhz: Some(3105),
-            reasons: Some(0x88),
-            ..Default::default()
-        };
-        assert!(r.card_line().len() <= 35, "{}", r.card_line());
-    }
-
-    /// This PC's processor answers (the card's side needs NVIDIA's driver).
-    #[test]
+    #[ignore = "reads this machine's performance counters"]
     fn the_processor_is_read() {
         let mut s = Sensors::default();
         s.read();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let r = s.read();
-        println!("GPU {} | CPU {}", r.card_line(), r.cpu_line());
         assert!(r.cpu_ghz.is_some_and(|g| g > 0.2 && g < 10.0), "{r:?}");
     }
 }

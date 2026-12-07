@@ -543,7 +543,6 @@ impl Recorder {
             // (The graph's own rule, the frames it marks: more than twice the usual time and over
             // 25 ms, over the session, as the part's heading says.)
             stalls: self.stalls,
-            dlss: String::new(),
             upscaler,
             hw: sensors::Reading::default(),
             hist30: self.frames.iter().map(|f| f.1).collect(),
@@ -980,7 +979,6 @@ pub(crate) mod tests {
             temperature: Some(64),
             watts: Some(171),
             mhz: Some(2730),
-            reasons: Some(4),
             ..Default::default()
         };
         s
