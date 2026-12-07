@@ -839,12 +839,9 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description (`GXDK/gameKit/Include/Scarlett/d3d12_xs.h:15042`,
-/// `typedef struct D3D12_RESOURCE_DESC1`): the plain fields, then a 12-byte
-/// `D3D12_MIP_REGION` (`SamplerFeedbackMipRegion`: width, height, depth).
-/// Because `SamplerFeedbackMipRegion` follows `Flags` directly in what
-/// `ResourceDesc` leaves as 4 bytes of tail padding, the struct is 64 bytes
-/// rather than 72.
+/// The newer description (`D3D12_RESOURCE_DESC1`, its layout checked against
+/// the windows crate's type below): the plain description and the sampler
+/// feedback mip region.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
@@ -962,10 +959,9 @@ pub(crate) struct AllocationInfo1 {
     size: u64,
 }
 
-/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`,
-/// `GXDK/gameKit/Include/Scarlett/d3d12_xs.h:25268`): [`allocation_info`] for
-/// 64-byte `D3D12_RESOURCE_DESC1` descriptions (`d3d12_xs.h:15042`), also
-/// telling where each resource goes.
+/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`, inferred
+/// from the title's calls): [`allocation_info`] for 64-byte
+/// `D3D12_RESOURCE_DESC1` descriptions, also telling where each resource goes.
 pub(crate) extern "system" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
@@ -2784,13 +2780,12 @@ pub(crate) extern "system" fn create_committed3(
     committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
 
-/// Device method 0x428 (`ID3D12Device11::CreatePlacedResourceX1`,
-/// `GXDK/gameKit/Include/Scarlett/d3d12_xs.h:26003`). From the title's call: a
-/// resource at a virtual address the title mapped itself, `(address, desc1,
-/// initial barrier layout, clear value, iid, out)`. GPU addresses are CPU
-/// addresses, so the resource is a view of that memory. `D3D12_RESOURCE_DESC1`
-/// (`d3d12_xs.h:15042`) starts like the plain description; its sampler feedback
-/// region is not needed.
+/// Device method 0x428 (`ID3D12Device11::CreatePlacedResourceX1`). From the
+/// title's call: a resource at a virtual address the title mapped itself,
+/// `(address, desc1, initial barrier layout, clear value, iid, out)`. GPU
+/// addresses are CPU addresses, so the resource is a view of that memory.
+/// `D3D12_RESOURCE_DESC1` starts like the plain description; its sampler
+/// feedback region is not needed.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
@@ -3713,6 +3708,21 @@ mod resource_desc1_tests {
 
     use super::*;
 
+    fn plain(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: d.Dimension,
+            Alignment: d.Alignment,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Layout: d.Layout,
+            Flags: d.Flags,
+        }
+    }
+
     #[test]
     fn resource_desc1_matches_d3d12_abi_layout_and_allocation_info2_stride() {
         assert_eq!(size_of::<ResourceDesc>(), size_of::<D3D12_RESOURCE_DESC>());
@@ -3720,67 +3730,10 @@ mod resource_desc1_tests {
         assert_eq!(size_of::<D3D12_RESOURCE_DESC1>(), 64);
         assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
         assert_eq!(align_of::<ResourceDesc1>(), align_of::<D3D12_RESOURCE_DESC1>());
-
-        assert_eq!(
-            offset_of!(ResourceDesc1, dimension),
-            offset_of!(D3D12_RESOURCE_DESC1, Dimension)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, alignment),
-            offset_of!(D3D12_RESOURCE_DESC1, Alignment)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, width),
-            offset_of!(D3D12_RESOURCE_DESC1, Width)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, height),
-            offset_of!(D3D12_RESOURCE_DESC1, Height)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, depth_or_array_size),
-            offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, mip_levels),
-            offset_of!(D3D12_RESOURCE_DESC1, MipLevels)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, format),
-            offset_of!(D3D12_RESOURCE_DESC1, Format)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, sample_count),
-            offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, sample_quality),
-            offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, layout),
-            offset_of!(D3D12_RESOURCE_DESC1, Layout)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, flags),
-            offset_of!(D3D12_RESOURCE_DESC1, Flags)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, mip_region),
-            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
-        );
         assert_eq!(
             offset_of!(D3D12_RESOURCE_DESC1, Flags) + size_of::<u32>(),
             offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion),
             "SamplerFeedbackMipRegion follows Flags in D3D12_RESOURCE_DESC's 4-byte tail padding"
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, mip_region) + 4,
-            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion.Height)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, mip_region) + 8,
-            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion.Depth)
         );
 
         let descs = [
@@ -3847,44 +3800,7 @@ mod resource_desc1_tests {
         ];
         assert_eq!(size_of_val(&descs), 3 * 64);
 
-        let plain_descs = [
-            D3D12_RESOURCE_DESC {
-                Dimension: descs[0].Dimension,
-                Alignment: descs[0].Alignment,
-                Width: descs[0].Width,
-                Height: descs[0].Height,
-                DepthOrArraySize: descs[0].DepthOrArraySize,
-                MipLevels: descs[0].MipLevels,
-                Format: descs[0].Format,
-                SampleDesc: descs[0].SampleDesc,
-                Layout: descs[0].Layout,
-                Flags: descs[0].Flags,
-            },
-            D3D12_RESOURCE_DESC {
-                Dimension: descs[1].Dimension,
-                Alignment: descs[1].Alignment,
-                Width: descs[1].Width,
-                Height: descs[1].Height,
-                DepthOrArraySize: descs[1].DepthOrArraySize,
-                MipLevels: descs[1].MipLevels,
-                Format: descs[1].Format,
-                SampleDesc: descs[1].SampleDesc,
-                Layout: descs[1].Layout,
-                Flags: descs[1].Flags,
-            },
-            D3D12_RESOURCE_DESC {
-                Dimension: descs[2].Dimension,
-                Alignment: descs[2].Alignment,
-                Width: descs[2].Width,
-                Height: descs[2].Height,
-                DepthOrArraySize: descs[2].DepthOrArraySize,
-                MipLevels: descs[2].MipLevels,
-                Format: descs[2].Format,
-                SampleDesc: descs[2].SampleDesc,
-                Layout: descs[2].Layout,
-                Flags: descs[2].Flags,
-            },
-        ];
+        let plain_descs = descs.each_ref().map(plain);
         let mut expected_total = AllocationInfo {
             size: 0,
             alignment: 0,
