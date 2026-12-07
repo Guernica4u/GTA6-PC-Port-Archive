@@ -30,6 +30,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_VECTOR_CBV_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_VECTOR_CBV_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -17777,6 +17783,16 @@ impl<'a> Lower<'a> {
                 Some(h) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
+            let fast = true;
+            #[cfg(all(test, windows))]
+            let fast = TEST_VECTOR_CBV_FUSION.get();
+            let residue = if fast && index.is_some() && count > 1 && !*offen
+                && extra.is_none() && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+            {
+                Some(u32::from(*offset).wrapping_add(base) & 15)
+            } else {
+                None
+            };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -17788,12 +17804,44 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            // A proven single aligned row cannot wrap between its dwords.
+            // Exclude rebased views, which have additional per-access range semantics.
+            if raw.is_some() && !self.based.contains_key(&h)
+                && residue.is_some_and(|r| r % 4 == 0 && r + 4 * (count - 1) < 16)
+            {
+                #[cfg(all(test, windows))]
+                TEST_VECTOR_CBV_HITS.set(TEST_VECTOR_CBV_HITS.get() + count - 1);
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            let mut rows = HashMap::new();
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
+                let x = match (raw, residue) {
+                    (Some(_), _) => self.raw_dwords(h, a, 1)[0],
+                    (None, Some(r)) => {
+                        let component = r + 4 * k;
+                        let row = match rows.get(&(component >> 4)) {
+                            Some(&v) => {
+                                #[cfg(all(test, windows))]
+                                TEST_VECTOR_CBV_HITS.set(TEST_VECTOR_CBV_HITS.get() + 1);
+                                v
+                            }
+                            None => {
+                                let four = self.s.m.i32(4);
+                                let ri = self.s.m.bin(c, Bin::LShr, a, four);
+                                let v = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
+                                    self.s.t.cbuf_ret, 59, &[h, ri]);
+                                rows.insert(component >> 4, v);
+                                v
+                            }
+                        };
+                        self.s.m.extract(c, row, (component >> 2) & 3)
+                    }
+                    (None, None) => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
