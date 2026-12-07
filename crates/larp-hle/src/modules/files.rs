@@ -524,6 +524,90 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
 
+/// The byte offset in a Win32 `OVERLAPPED` structure (Offset + OffsetHigh at
+/// byte offsets 16..24), or 0 for a null pointer.
+fn overlapped_offset(overlapped: *mut c_void) -> u64 {
+    if overlapped.is_null() {
+        return 0;
+    }
+    // SAFETY: `OVERLAPPED` layout on x86_64: Internal (u64), InternalHigh (u64),
+    // Offset (u32), OffsetHigh (u32), hEvent (*mut c_void).
+    unsafe { (overlapped as *const u64).add(2).read_unaligned() }
+}
+
+/// `LARP_READ_BOUNCE=1`: a read of 64 KiB or more goes through an 8 MiB
+/// intermediate buffer and is copied into the title's memory from user mode.
+///
+/// Works around a Windows 10 kernel bug where large single `ReadFile` calls
+/// directly into `XMemMapPhysicalPagesScatter`-mapped views can leave 512 KiB
+/// to 1 MiB zero holes despite reporting full byte counts.
+fn bounced_read(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
+    const CHUNK: usize = 8 << 20;
+    let mut tmp = vec![0u8; CHUNK.min(len as usize)];
+    let mut offset = overlapped_offset(overlapped);
+    let mut total: u32 = 0;
+    while total < len {
+        let want = ((len - total) as usize).min(CHUNK) as u32;
+        let mut got: u32 = 0;
+        let mut ov: [u64; 4] = [0, 0, offset, 0];
+        let ov_ptr: *mut c_void = if overlapped.is_null() {
+            std::ptr::null_mut()
+        } else {
+            ov.as_mut_ptr().cast()
+        };
+        let mut ok = host_read(file, tmp.as_mut_ptr(), want, &mut got, ov_ptr);
+        // SAFETY: plain call.
+        if ok == 0 && !ov_ptr.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+            ok = get_result(file, ov_ptr, &mut got, 1);
+        }
+        if ok == 0 {
+            // SAFETY: plain call.
+            let error = unsafe { GetLastError() };
+            if total > 0 {
+                break;
+            }
+            // SAFETY: plain call.
+            unsafe { SetLastError(error) };
+            return 0;
+        }
+        if got == 0 {
+            break;
+        }
+        // SAFETY: `got` bytes read into `tmp`, copied into the caller's `len`-byte buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), buffer.add(total as usize), got as usize)
+        };
+        total += got;
+        offset += u64::from(got);
+        if got < want {
+            break;
+        }
+    }
+    if !read.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { *read = total };
+    }
+    if !overlapped.is_null() {
+        // SAFETY: updates caller's `OVERLAPPED` Internal (status = 0) and InternalHigh (bytes).
+        unsafe {
+            (overlapped as *mut u64).write_unaligned(0);
+            (overlapped as *mut u64)
+                .add(1)
+                .write_unaligned(u64::from(total));
+        }
+    }
+    1
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -532,6 +616,9 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    static BOUNCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bounce =
+        *BOUNCE.get_or_init(|| std::env::var_os("LARP_READ_BOUNCE").is_some_and(|v| v == "1"));
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -542,9 +629,13 @@ pub extern "system" fn ReadFile(
         // away whole and mapped again to change one page of it, `xmem.rs`).
         // A read that completes later (overlapped) is not held.
         let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
-        );
+        let done = if bounce && len >= 0x10000 {
+            bounced_read(file, buffer, len, read, overlapped)
+        } else {
+            host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+                file, buffer, len, read, overlapped,
+            )
+        };
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
@@ -815,5 +906,55 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod bounce_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::windows::io::AsRawHandle;
+
+    #[test]
+    fn bounced_read_copies_full_file_and_honors_overlapped_offset() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("larp_bounced_read_test_{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0u32..100_000).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp file");
+            f.write_all(&payload).expect("write payload");
+        }
+        let file = std::fs::File::open(&path).expect("open temp file");
+        let handle = file.as_raw_handle() as *mut c_void;
+
+        // Synchronous bounced read.
+        let mut out = vec![0u8; payload.len()];
+        let mut got = 0u32;
+        let ok = bounced_read(handle, out.as_mut_ptr(), out.len() as u32, &mut got, std::ptr::null_mut());
+        assert_ne!(ok, 0);
+        assert_eq!(got as usize, payload.len());
+        assert_eq!(out, payload);
+
+        // OVERLAPPED bounced read starting at offset 12345.
+        let start = 12_345u64;
+        let slice_len = 70_000usize;
+        let mut ov: [u64; 4] = [0, 0, start, 0];
+        let mut out2 = vec![0u8; slice_len];
+        let mut got2 = 0u32;
+        let ok2 = bounced_read(
+            handle,
+            out2.as_mut_ptr(),
+            slice_len as u32,
+            &mut got2,
+            ov.as_mut_ptr().cast(),
+        );
+        assert_ne!(ok2, 0);
+        assert_eq!(got2 as usize, slice_len);
+        assert_eq!(ov[0], 0);
+        assert_eq!(ov[1], slice_len as u64);
+        assert_eq!(out2, &payload[start as usize..start as usize + slice_len]);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }
