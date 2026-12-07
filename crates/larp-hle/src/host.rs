@@ -58,6 +58,15 @@ impl Default for HostPolicy {
     }
 }
 
+/// True if `name` is a bare DLL file name with no directory separators, drive
+/// letters, NUL bytes, or `..` traversal components.
+pub(crate) fn is_bare_dll_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains(['\\', '/', ':', '\0'])
+        && !name.contains("..")
+}
+
 impl HostPolicy {
     /// No pass-through at all: shows the full surface a title needs.
     pub fn none() -> Self {
@@ -65,6 +74,9 @@ impl HostPolicy {
     }
 
     pub fn allows(&self, dll: &str) -> bool {
+        if !is_bare_dll_name(dll) {
+            return false;
+        }
         let dll = dll.to_ascii_lowercase();
         self.allow
             .iter()
@@ -129,6 +141,9 @@ mod imp {
         file: *mut c_void,
         flags: u32,
     ) -> *mut c_void {
+        if !super::is_bare_dll_name(dll) {
+            return std::ptr::null_mut();
+        }
         let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
         let flags = (flags & !UNSAFE_SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32;
         // System32 only: never pick up a same-named DLL from the current folder or PATH.
@@ -152,7 +167,7 @@ mod imp {
 
     fn module(dll: &str) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
-        if key.contains('\0') {
+        if !super::is_bare_dll_name(&key) {
             return None;
         }
         let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,5 +176,41 @@ mod imp {
         }
         let handle = load_system_library(&key, std::ptr::null_mut(), 0) as usize;
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_pe::ImportSymbol;
+
+    #[test]
+    fn host_policy_and_system_loader_reject_traversal_import_names() {
+        let policy = HostPolicy::default();
+        let sym = ImportSymbol::Name {
+            hint: 0,
+            name: "GetCurrentProcessId".into(),
+        };
+        assert!(policy.allows("kernel32.dll"));
+        assert!(policy.allows("vcruntime140_1.dll"));
+
+        for bad in [
+            r"api-ms-win-core-..\..\evil.dll",
+            r"vcruntime140\..\evil.dll",
+            "vcruntime140/../evil.dll",
+            "api-ms-win-core-..dll",
+            r"C:\Windows\System32\kernel32.dll",
+            "kernel32.dll\0evil.dll",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(!policy.allows(bad), "policy must reject {bad:?}");
+            assert_eq!(policy.resolve(bad, &sym), None, "resolve must reject {bad:?}");
+            assert!(
+                load_system_library(bad, std::ptr::null_mut(), 0).is_null(),
+                "load_system_library must reject {bad:?}"
+            );
+        }
     }
 }

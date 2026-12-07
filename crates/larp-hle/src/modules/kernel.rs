@@ -64,10 +64,11 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     copy_truncated(path.as_bytes(), title_buffer(out, size))
 }
 
-/// The title's buffer of `size` elements; empty for a null pointer (a Rust
-/// slice may not start at null, even an empty one, so `(NULL, 0)` would be UB).
+/// The title's buffer of `size` elements; empty for a null pointer or zero
+/// length (a Rust slice may not start at null or an unaligned pointer, even
+/// when empty).
 fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
-    if out.is_null() {
+    if out.is_null() || size == 0 {
         return &mut [];
     }
     // SAFETY: the title passes a non-null buffer of `size` elements.
@@ -359,28 +360,19 @@ fn dll_file(path: &str) -> String {
     }
 }
 
-/// True if `name` is a bare DLL file name with no directory separators, drive
-/// letters, or path-traversal components.
-fn is_bare_dll_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['\\', '/', ':', '\0'])
-}
-
 /// True if `path` is either a bare DLL name or an explicit path directly inside
 /// Windows' `System32` directory (no subdirectories or traversal). Prevents an
-/// allow-listed DLL name from being planted in the current folder or an
-/// arbitrary path.
+/// already `HostPolicy`-allowed DLL (checked in [`find_module`]) from being
+/// planted in the current folder or an arbitrary path.
 fn is_allowed_host_path(path: &str) -> bool {
-    if is_bare_dll_name(path) {
+    if crate::host::is_bare_dll_name(path) {
         return true;
     }
     let normalized = path.replace('/', "\\");
     let Some((dir, file)) = normalized.rsplit_once('\\') else {
         return false;
     };
-    if !is_bare_dll_name(file) {
+    if !crate::host::is_bare_dll_name(file) {
         return false;
     }
     let system_root = std::env::var("SystemRoot")
@@ -683,10 +675,13 @@ mod tests {
     use windows_sys::Win32::Foundation::GetLastError;
 
     #[test]
-    fn title_buffer_handles_null_without_ub() {
+    fn title_buffer_handles_null_and_zero_size_unaligned_without_ub() {
         let slice = title_buffer::<u16>(std::ptr::null_mut(), 0);
         assert!(slice.is_empty());
         let slice = title_buffer::<u8>(std::ptr::null_mut(), 16);
+        assert!(slice.is_empty());
+        let unaligned = 1usize as *mut u16;
+        let slice = title_buffer::<u16>(unaligned, 0);
         assert!(slice.is_empty());
     }
 
