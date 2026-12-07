@@ -2008,7 +2008,19 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    fn heap_textures_once(&self,list:&HostList,canon:&'static crate::records::Canon){
+        static FRAME:AtomicU64=AtomicU64::new(u64::MAX);
+        let frame=crate::frame::current();
+        if FRAME.swap(frame,Ordering::Relaxed)!=frame{
+            self.heap_textures(list,canon.heap(),canon.host);
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner::<false>(list,p,compute)
+    }
+
+    fn bind_inner<const COMPACT:bool>(&mut self,list:&HostList,p:&HostPipeline,compute:bool)->bool {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2023,13 +2035,7 @@ impl State {
             self.walls_census(p, compute);
         }
         let canon = crate::records::canon();
-        {
-            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-            let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
-                self.heap_textures(list, canon.heap(), canon.host);
-            }
-        }
+        self.heap_textures_once(list,canon);
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
         if self.host_heaps != self.heaps {
@@ -2046,15 +2052,24 @@ impl State {
                 }
             }
             let view_heap = canon.host.heap.clone();
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            list.keep(&view_heap);
-            heaps.push(Some(view_heap));
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
+            if COMPACT {
+                // A view heap and at most one sampler heap; retain the
+                // same COM owners and submit the same ordered slice.
+                let heaps=[Some(view_heap),sampler_heap];
+                let count=1+usize::from(heaps[1].is_some());
+                for heap in heaps[..count].iter().flatten() {list.keep(heap);}
+                unsafe {l.SetDescriptorHeaps(&heaps[..count]);}
+            } else {
+                let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+                list.keep(&view_heap);
+                heaps.push(Some(view_heap));
+                if let Some(h) = sampler_heap {
+                    list.keep(&h);
+                    heaps.push(Some(h));
+                }
+                // SAFETY: an open list and shader-visible heaps.
+                unsafe { l.SetDescriptorHeaps(&heaps) };
             }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2091,7 +2106,9 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let made = self.record_tables(list, canon, &t.tables, compute);
+            let made = if COMPACT && t.tables.groups.is_empty() {
+                Few::default()
+            } else {self.record_tables(list, canon, &t.tables, compute)};
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
@@ -2285,7 +2302,7 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table::<COMPACT>(list, None, param, compute, false) {
                             return false;
                         }
                         continue;
@@ -2297,7 +2314,7 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table::<COMPACT>(list, Some(address), param, compute, biased) {
                             return false;
                         }
                         continue;
@@ -2354,7 +2371,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav::<COMPACT>(list, address, param, compute, writes) {
                     return false;
                 }
             }
@@ -2396,6 +2413,10 @@ impl State {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
+        #[cfg(test)]
+        if let Some(mapped)=crate::shadow::dr42_fixture_root(address){
+            return if low {mapped as u32}else{(mapped>>32) as u32};
+        }
         let cpu = crate::um::cpu_ask(address, 4, "root buffer");
         if cpu && writable {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
@@ -2962,7 +2983,7 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(
+    fn root_uav<const COMPACT:bool>(
         &mut self,
         list: &HostList,
         address: Option<u64>,
@@ -3003,14 +3024,19 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = (if COMPACT { host.dynamic_single() } else { host.dynamic(1) }) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = if COMPACT && s.in_place() {
+                        // The placed Shadow stores the immutable host-buffer bias.
+                        s.offset(*a)
+                    } else {
+                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        s.gpu(*a) - base
+                    };
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
@@ -3047,7 +3073,7 @@ impl State {
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
     /// others. False if no slot could be had or no view heap is bound.
-    fn root_srv_table(
+    fn root_srv_table<const COMPACT:bool>(
         &mut self,
         list: &HostList,
         address: Option<u64>,
@@ -3073,7 +3099,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = (if COMPACT { host.dynamic_single() } else { host.dynamic(1) }) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3082,8 +3108,13 @@ impl State {
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = if COMPACT && s.in_place() {
+                            // The placed Shadow stores the immutable host-buffer bias.
+                            s.offset(*a)
+                        } else {
+                            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                            s.gpu(*a) - base
+                        };
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
@@ -4462,9 +4493,61 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // The exact full-group copy has no shader-visible side effects
+        // besides its two proved placed buffer ranges. It needs no shader
+        // PSO, root signature, descriptor heap, or root payload recording.
+        // Leave the previous host binding caches untouched. Pending plane
+        // work and any diagnostic/other bindings keep the original route.
+        let eligible=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && (256..=32768).contains(&x) && p.stages.len()==1
+            && p.stages[0].translated().native_copy
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_copy_enabled();
+        let early=eligible && !crate::host::walls_trace() && self.heaps[0]!=0
+            && p.stages[0].page_param.is_none()
+            && p.stages[0].translated().tables.groups.is_empty()
+            && !p.stages[0].translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+            && !p.stages[0].translated().host.user_data.iter().any(|u|u.root==RootType::Other(victory_shader::emit::USER_MEMORY_CARD))
+            && !list.has_plane_late();
+        if early {
+            self.heap_textures_once(list,crate::records::canon());
+            if self.try_native_copy_with(list,x,||{
+                TESTED_DEPTH.set((0,false));
+                STORES.set(true);
+                WRITE_PAGES.set(false);
+                list.twins_written();
+            }){
+                #[cfg(test)]
+                {
+                    DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                    DR45_EARLY_COPY_ACTIVATIONS.set(DR45_EARLY_COPY_ACTIVATIONS.get()+1);
+                }
+                self.copied();
+                self.buffers_written();
+                DISPATCHED.fetch_add(1,Ordering::Relaxed);
+                self.after_dispatch(list,p);
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        // Small dispatches still run the original compute shader. Only
+        // the identified exact copy's empty-table and heap binding work
+        // is compacted; no native copy or root/state shortcuts.
+        let compact_fallback=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && x>0 && x<256 && p.stages.len()==1
+            && p.stages[0].translated().native_copy
+            && p.stages[0].translated().tables.groups.is_empty()
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_copy_enabled();
+        let bound = if compact_fallback {
+            #[cfg(test)]
+            DR55_COMPACT_COPY_FALLBACK.set(DR55_COMPACT_COPY_FALLBACK.get()+1);
+            self.bind_inner::<true>(list,p,true)
+                && (!self.planes_due(list)||self.bind_inner::<true>(list,p,true))
+        } else {
+            self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true))
+        };
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
@@ -4523,7 +4606,14 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        unsafe { list.list.Dispatch(x, y, z) };
+        let native_copy=eligible && !early && self.try_native_copy_with(list,x,||{});
+        #[cfg(test)]
+        if native_copy {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
+        if native_copy {
+            self.copied();
+        } else {
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4545,6 +4635,20 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn native_copy_enabled()->bool{
+        #[cfg(test)]
+        if DR43_FORCE_TRANSFER_FALLBACK.get(){return false;}
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ON.get_or_init(||std::env::var_os("VICTORY_NATIVE_SEMANTIC_COPY").is_some_and(|v|v=="1"))
+    }
+
+    fn try_native_copy_with(&self,list:&HostList,groups:u32,before:impl FnOnce())->bool{
+        let roots = self.roots_ref(true);
+        let (Some(Root::View(src)), Some(Root::View(dst))) = (roots.first(), roots.get(1)) else { return false; };
+        let len = u64::from(groups) * 64 * 4;
+        list.native_copy_in_place(*dst,*src,len,before)
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
@@ -6600,4 +6704,174 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR45_EARLY_COPY_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR55_COMPACT_COPY_FALLBACK:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[test]
+fn dr43_native_copy_guest_paired(){
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let mut failures=Vec::new();
+    for groups in [1u32,256,1024,32768]{
+        let n=groups as usize*64;
+        let words=n+64;
+        let dst=crate::shadow::dr36_placed_fixture((words*4) as u64);
+        let src=crate::shadow::dr36_placed_fixture((words*4) as u64);
+        unsafe{for (i,v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(),words).iter_mut().enumerate(){*v=(i as u32).wrapping_mul(2654435761);}}
+        let run=|native:bool|{
+            DR43_FORCE_TRANSFER_FALLBACK.set(!native);
+            unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            state.set_pipeline(p);
+            state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+            state.set_view(true,0,src.address+64);
+            state.set_view(true,1,dst.address+128);
+            let before=DR36_NATIVE_ACTIVATIONS.get();
+            let compact_before=DR55_COMPACT_COPY_FALLBACK.get();
+            let began=std::time::Instant::now();
+            state.dispatch_now(&list,groups,1,1,0);
+            let dispatch=began.elapsed().as_nanos();
+            assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(native&&groups>=256));
+            assert_eq!(DR55_COMPACT_COPY_FALLBACK.get()-compact_before,usize::from(native&&groups<256));
+            list.close();
+            let record=began.elapsed().as_nanos();
+            host.execute(&[&list]);
+            let total=began.elapsed().as_nanos();
+            unsafe{
+                let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+                assert_eq!(&out[32..32+n],&std::slice::from_raw_parts(src.data.cast::<u32>(),words)[16..16+n]);
+                assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            list.reset();
+            DR43_FORCE_TRANSFER_FALLBACK.set(false);
+            (dispatch,record,total)
+        };
+        for native in [false,true]{let _=run(native);}
+        let mut record=Vec::new();
+        let mut total=Vec::new();
+        for pair in 0..16{
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("DR43_TRANSFER_GUEST mode=copy groups={groups} pair={pair} dispatch_ns={}/{} record_ns={}/{} total_ns={}/{}",b.0,c.0,b.1,c.1,b.2,c.2);
+            record.push((c.1 as f64/b.1 as f64-1.0)*100.0);
+            total.push((c.2 as f64/b.2 as f64-1.0)*100.0);
+        }
+        record.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
+        let r=(record[7]+record[8])/2.0;
+        let t=(total[7]+total[8])/2.0;
+        println!("DR43_TRANSFER_GUEST_GATE mode=copy groups={groups} record_pct={r:+.6} total_pct={t:+.6}");
+        if r>0.0||t>0.0{failures.push((groups,r,t));}
+        // Independent same-route control; never changes the strict A/B gate.
+        if groups == 1 {
+            let mut aa_record = Vec::new();
+            let mut aa_total = Vec::new();
+            for _ in 0..16 {
+                let a = run(false);
+                let b = run(false);
+                aa_record.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                aa_total.push((b.2 as f64/a.2 as f64-1.0)*100.0);
+            }
+            aa_record.sort_by(f64::total_cmp);
+            aa_total.sort_by(f64::total_cmp);
+            println!("DR47_TRANSFER_AA mode=copy groups=1 record_pct={:+.6} total_pct={:+.6}",
+                (aa_record[7]+aa_record[8])/2.0,(aa_total[7]+aa_total[8])/2.0);
+        }
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    assert!(failures.is_empty(),"positive medians: {failures:?}");
+}
+
+#[test]
+fn dr36_native_copy_guest_activation() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let dst=crate::shadow::dr36_placed_fixture(65536+256);
+    let src=crate::shadow::dr36_placed_fixture(65536+256);
+    unsafe {
+        for (i,v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(),16448).iter_mut().enumerate(){
+            *v=(i as u32).wrapping_mul(2654435761);
+        }
+    }
+    for groups in [256u32,1]{
+        let n=groups as usize*64;
+        unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),16448).fill(0x5a5a5a5a);}
+        let list=host.new_list().unwrap();
+        let mut state=State::default();
+        state.set_pipeline(p);
+        state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+        state.set_view(true,0,src.address+64);
+        state.set_view(true,1,dst.address+128);
+        let before=DR36_NATIVE_ACTIVATIONS.get();
+        state.dispatch_now(&list,groups,1,1,0);
+        assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(groups==256));
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),16448);
+            assert_eq!(&out[32..32+n],&std::slice::from_raw_parts(src.data.cast::<u32>(),16448)[16..16+n]);
+            assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        list.reset();
+        println!("DR36_GUEST_COPY_EXACT groups={groups} native={}",groups==256);
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+}
+
+#[test]
+fn dr45_native_copy_same_list_fallback() {
+    let _turn = crate::indirect::tests::warp_turn();
+    let host = crate::host::host().expect("WARP host");
+    let p = crate::pipeline::dr36_native_copy_guest_pipeline();
+    let heap = crate::records::canon().heap();
+    let src = crate::shadow::dr36_placed_fixture(65536 + 256);
+    let dst = crate::shadow::dr36_placed_fixture(2 * 65536 + 512);
+    let words = (2 * 65536 + 512) / 4;
+    unsafe {
+        for (i, v) in std::slice::from_raw_parts_mut(src.data.cast::<u32>(), 16448).iter_mut().enumerate() {
+            *v = (i as u32).wrapping_mul(2654435761);
+        }
+        std::slice::from_raw_parts_mut(dst.data.cast::<u32>(), words).fill(0x5a5a5a5a);
+    }
+    let list = host.new_list().unwrap();
+    let mut state = State::default();
+    state.set_pipeline(p);
+    state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+    state.set_view(true, 0, src.address + 64);
+    let before = DR36_NATIVE_ACTIVATIONS.get();
+    let early = DR45_EARLY_COPY_ACTIVATIONS.get();
+    // Alternate native and translated work without resetting the host binding caches.
+    for (offset, groups) in [(128u64, 256u32), (65664, 1), (65920, 256)] {
+        state.set_view(true, 1, dst.address + offset);
+        state.dispatch_now(&list, groups, 1, 1, 0);
+    }
+    assert_eq!(DR36_NATIVE_ACTIVATIONS.get() - before, 2);
+    assert_eq!(DR45_EARLY_COPY_ACTIVATIONS.get() - early, 2);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let input = std::slice::from_raw_parts(src.data.cast::<u32>(), 16448);
+        let output = std::slice::from_raw_parts(dst.data.cast::<u32>(), words);
+        let mut expected = vec![0x5a5a5a5a; words];
+        for (offset, n) in [(32usize, 16384usize), (16416, 64), (16480, 16384)] {
+            expected[offset..offset+n].copy_from_slice(&input[16..16+n]);
+        }
+        assert_eq!(output, expected.as_slice());
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    println!("DR45_COPY_SAME_LIST_EXACT early=2 fallback=1");
 }

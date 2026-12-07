@@ -2142,6 +2142,29 @@ impl HostHeap {
         Some(first)
     }
 
+    // Single-slot admission with the same cursor, occupancy and stride
+    // initialization as dynamic(1). The ordinary search handles misses.
+    pub(crate) fn dynamic_single(&self) -> Option<u32> {
+        #[cfg(not(feature = "diagnostics"))]
+        if !self.sampler && self.dynamic != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let (next, taken) = &mut *guard;
+            let cursor = *next as usize;
+            if self.free.load(Relaxed) >= 1 && self.too_long.load(Relaxed) > 1
+                && taken.get(cursor) == Some(&false)
+            {
+                taken[cursor] = true;
+                self.free.fetch_sub(1, Relaxed);
+                *next = if cursor + 1 == self.dynamic as usize { 0 } else { (cursor + 1) as u32 };
+                let index = self.count + cursor as u32;
+                self.table_word(index, 0);
+                return Some(index);
+            }
+        }
+        self.dynamic(1)
+    }
+
     fn table_word(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index >= self.count

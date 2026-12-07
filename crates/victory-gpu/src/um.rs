@@ -1725,6 +1725,8 @@ pub(crate) fn phase_buffer(heap: &ID3D12Heap, steps: u64) -> Option<ID3D12Resour
 }
 
 pub(crate) fn placeable(start: u64, len: u64) -> bool {
+    #[cfg(test)]
+    if crate::shadow::dr36_fixture_placeable(start,len){return true;}
     !cpu_ask(start, len, "placed copy range")
         && !REFUSED.load(Ordering::Acquire)
         && covers(start, len)

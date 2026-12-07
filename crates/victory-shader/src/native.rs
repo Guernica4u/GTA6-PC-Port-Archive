@@ -3038,3 +3038,34 @@ mod graphics_tests {
         assert_eq!(heaps(None), []);
     }
 }
+
+/// Exact native copy template shared by translation and runtime admission.
+pub fn is_exact_native_copy(p: &NativeProgram) -> bool {
+    let StageIo::Cs(cs) = &p.io else { return false; };
+    if p.stage != HwStage::Cs || p.wave64 || p.vgprs < 3
+        || cs.rsrc2 != (4 << 1 | 1 << 7) || cs.threads != [64, 1, 1] { return false; }
+    let root = |slot, user_data| RootParam {
+        root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2,
+        base_register: 0, user_data, slot,
+    };
+    let used = |kind, slot, user_data| UsedResource {
+        kind, root: RootType::Descriptor, table_offset_dwords: 0,
+        lower_bound: 0, stride: 1, dwords: 4, user_data, slot,
+    };
+    if p.layout.as_slice() != [root(0, 0), root(1, 2)]
+        || p.used.as_slice() != [used(ResourceType::Srv, 0, 0), used(ResourceType::Uav, 1, 2)] {
+        return false;
+    }
+    const WORDS: [u32; 9] = [
+        0x8F05_8804, // s_lshl_b32 s5, s4, 8
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x4A04_0405, // v_add_nc_u32 v2, s5, v2
+        0xDC30_8000, 0x0100_0002, // global_load_dword v1, v2, s[0:1]
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xDC70_8000, 0x0002_0102, // global_store_dword v2, v1, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    p.code.len() == WORDS.len() * 4
+        && p.code.chunks_exact(4).zip(WORDS).all(|(bytes, word)| bytes == word.to_le_bytes())
+}
+

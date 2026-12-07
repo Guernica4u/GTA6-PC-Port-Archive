@@ -158,7 +158,7 @@ pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] =
 ///
 /// # Safety
 /// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+fn all_barrier_interface(host: &Host, list: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -172,9 +172,19 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
     });
+    enhanced.then(|| list.cast::<ID3D12GraphicsCommandList7>().ok()).flatten()
+}
+
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    let interface = all_barrier_interface(host,list);
     // SAFETY: the caller's.
+    unsafe { wait_for_all_with(list,interface.as_ref()); }
+}
+
+unsafe fn wait_for_all_with(list: &ID3D12GraphicsCommandList, enhanced: Option<&ID3D12GraphicsCommandList7>) {
+    // SAFETY: the caller's; the interface belongs to this same list.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if let Some(list) = enhanced {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -225,6 +235,39 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    // Shader-equivalent copies may not update the CPU mirror ahead of the
+    // dispatch. Admit only complete, already-owned in-place ranges.
+    pub(crate) fn native_copy_in_place(&self, dst: u64, src: u64, len: u64, before:impl FnOnce()) -> bool {
+        if len < 64 << 10 || len > 8 << 20 || (dst | src | len) & 3 != 0 { return false; }
+        let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else { return false; };
+        if dst < src_end && src < dst_end { return false; }
+        if !crate::um::placeable(dst, len) || !crate::um::placeable(src, len) { return false; }
+        let Some((to, from)) = crate::shadow::peek_placed_copy_pair(dst, src, len) else { return false; };
+        // Both shadows are placed; source() is the same COM identity
+        // checked here. Reject aliasing before resolving either extent.
+        if from.buffer.as_raw()==to.buffer.as_raw() {return false;}
+        let (Some(from_at),Some(to_at))=(from.native_buffer_offset(src,len,false),
+            to.native_buffer_offset(dst,len,false)) else {return false;};
+        if (from_at | to_at | len)&3!=0 {return false;}
+        let Some(host) = host() else { return false; };
+        // All refusals occur before recording or binder maintenance.
+        before();
+        // Refresh retains the actual placed owners through retirement.
+        {
+            // Both complete ranges were proved above. Preserve the refresh
+            // order and owners under a single deferred-state acquisition.
+            let mut deferred = self.deferred();
+            deferred.refresh(&from, src as usize, len as usize);
+            deferred.refresh(&to, dst as usize, len as usize);
+        }
+        // refresh() retains both placed Shadow owners (and their heap and
+        // buffer COM objects) until reset, so no duplicate COM pair is needed.
+        record_native_copy_commands(host,self,&to.buffer,to_at,&from.buffer,from_at,len);
+        to.gpu_writes(self, dst, len);
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -348,6 +391,165 @@ impl HostList {
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)
+    }
+}
+
+fn native_copy_bounds(src: &ID3D12Resource, src_at: u64, dst: &ID3D12Resource, dst_at: u64, len: u64) -> bool {
+    if len == 0 || (src_at | dst_at | len) & 3 != 0 || src.as_raw() == dst.as_raw() { return false; }
+    let (a,b) = unsafe { (src.GetDesc(),dst.GetDesc()) };
+    a.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && b.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        && src_at.checked_add(len).is_some_and(|end| end <= a.Width)
+        && dst_at.checked_add(len).is_some_and(|end| end <= b.Width)
+}
+
+fn record_native_copy(host: &Host, list: &HostList, dst: &ID3D12Resource, dst_at: u64,
+    src: &ID3D12Resource, src_at: u64, len: u64) {
+    list.deferred().native_copy_owners.push([src.clone(),dst.clone()]);
+    record_native_copy_commands(host,list,dst,dst_at,src,src_at,len);
+}
+
+fn record_native_copy_commands(host:&Host,list:&HostList,dst:&ID3D12Resource,dst_at:u64,
+    src:&ID3D12Resource,src_at:u64,len:u64){
+    let interface = all_barrier_interface(host,&list.list);
+    unsafe {
+        wait_for_all_with(&list.list,interface.as_ref());
+        list.list.CopyBufferRegion(dst,dst_at,src,src_at,len);
+        wait_for_all_with(&list.list,interface.as_ref());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr32_native_copy_recording_exact() {
+    let _turn = crate::indirect::tests::warp_turn();
+    let host = host().expect("WARP host");
+    for len in [65536u64, 262144, 1048576] {
+        let (src, a) = host.shared_buffer(len + 256).unwrap();
+        let (dst, b) = host.shared_buffer(len + 256).unwrap();
+        let words = (len / 4) as usize;
+        unsafe {
+            let from = std::slice::from_raw_parts_mut(a.cast::<u32>(), words + 64);
+            for (i,v) in from.iter_mut().enumerate() { *v = (i as u32).wrapping_mul(2654435761); }
+            std::slice::from_raw_parts_mut(b.cast::<u32>(), words + 64).fill(0x5a5a5a5a);
+        }
+        let list = host.new_list().unwrap();
+        assert!(!native_copy_bounds(&src,0,&src,128,len));
+        assert!(!native_copy_bounds(&src,1,&dst,128,len));
+        assert!(!native_copy_bounds(&src,256,&dst,260,len));
+        assert!(native_copy_bounds(&src,64,&dst,128,len));
+        record_native_copy(host,&list,&dst,128,&src,64,len);
+        list.close(); host.execute(&[&list]);
+        unsafe {
+            let from = std::slice::from_raw_parts(a.cast::<u32>(),words+64);
+            let out = std::slice::from_raw_parts(b.cast::<u32>(),words+64);
+            assert_eq!(&out[32..32+words],&from[16..16+words]);
+            assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        println!("DR32_COPY_RECORD_EXACT bytes={len}");
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn dr34_native_copy_owner_exact() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let (src,a)=host.shared_buffer(65536).unwrap();
+    let (dst,b)=host.shared_buffer(65536).unwrap();
+    unsafe {std::slice::from_raw_parts_mut(a.cast::<u32>(),16384).fill(0x721abcd0);}
+    let list=host.new_list().unwrap();
+    record_native_copy(host,&list,&dst,0,&src,0,65536);
+    assert_eq!(list.deferred().native_copy_owners.len(),1);
+    drop(src);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        assert!(std::slice::from_raw_parts(b.cast::<u32>(),16384).iter().all(|&x|x==0x721abcd0));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    assert!(list.deferred().native_copy_owners.is_empty());
+    println!("DR34_COPY_OWNER_EXACT released source before execution");
+}
+
+#[cfg(test)]
+#[test]
+fn dr32_native_copy_recording_timing() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=host().expect("WARP host");
+    let source=r#"
+#define RS "SRV(t0), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) { dst.Store(id.x*4, src.Load(id.x*4)); }
+"#;
+    let (root,pso)=unsafe {
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("dr32-copy"),None,None,s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    for len in [65536u64,65792,262144,262400,1048576,4194304,8388608] {
+        let words=(len/4) as usize;
+        let (dst,b)=host.shared_buffer(len+256).unwrap();
+        let (src,a)=host.shared_buffer(len+256).unwrap();
+        unsafe {
+            for (i,v) in std::slice::from_raw_parts_mut(a.cast::<u32>(),words+64).iter_mut().enumerate() {
+                *v=(i as u32).wrapping_mul(2654435761);
+            }
+        }
+        for value in [0u32] {
+            let run=|native:bool| {
+                unsafe {std::slice::from_raw_parts_mut(b.cast::<u32>(),words+64).fill(0x5a5a5a5a);}
+                let begin=std::time::Instant::now();
+                let list=host.new_list().expect("recording");
+                if native {
+                    record_native_copy(host,&list,&dst,128,&src,64,len);
+                } else {
+                    list.keep(&root);list.keep(&pso);list.keep(&dst);
+                    list.keep(&src);
+                    unsafe {
+                        wait_for_all(host,&list.list);
+                        list.list.SetComputeRootSignature(&root);
+                        list.list.SetPipelineState(&pso);
+                        list.list.SetComputeRootShaderResourceView(0,src.GetGPUVirtualAddress()+64);
+                        list.list.SetComputeRootUnorderedAccessView(1,dst.GetGPUVirtualAddress()+128);
+                        list.list.Dispatch((len/256) as u32,1,1);
+                        wait_for_all(host,&list.list);
+                    }
+                }
+                list.close();
+                let record_ns=begin.elapsed().as_nanos();
+                host.execute(&[&list]);
+                let total_ns=begin.elapsed().as_nanos();
+                unsafe {
+                    let out=std::slice::from_raw_parts(b.cast::<u32>(),words+64);
+                    let from=std::slice::from_raw_parts(a.cast::<u32>(),words+64);
+                    assert_eq!(&out[32..32+words],&from[16..16+words]);
+                    assert!(out[..32].iter().chain(&out[32+words..]).all(|&v|v==0x5a5a5a5a));
+                    assert!(host.device.GetDeviceRemovedReason().is_ok());
+                }
+                (record_ns,total_ns)
+            };
+            for _ in 0..3 {run(false);run(true);}
+            for pair in 0..16 {
+                let (base,candidate)=if pair%2==0{(run(false),run(true))}
+                    else{let c=run(true);(run(false),c)};
+                println!("DR32_TRANSFER_PAIR mode=copy bytes={len} value={value} pair={pair} baseline_record_ns={} candidate_record_ns={} baseline_total_ns={} candidate_total_ns={}",base.0,candidate.0,base.1,candidate.1);
+            }
+        }
     }
 }
 

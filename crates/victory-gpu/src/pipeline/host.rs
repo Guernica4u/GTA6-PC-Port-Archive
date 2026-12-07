@@ -745,6 +745,8 @@ impl HostPipeline {
             match root_signature(&host.device, &params, &samplers, compute.is_some()) {
                 Ok(root) => root,
                 Err(e) => {
+                    #[cfg(test)]
+                    eprintln!("DR39_GUEST_ROOT_REFUSED {e}");
                     tracing::warn!(error = %e, ?shaders, "host root signature refused");
                     return None;
                 }
@@ -782,8 +784,14 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    #[cfg(test)]
+                    eprintln!("DR39_GUEST_PSO_REFUSED {e}");
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    host.log_messages();
+                    let message=host.log_messages();
+                    #[cfg(test)]
+                    eprintln!("DR39_GUEST_PSO_MESSAGE {message:?}");
+                    #[cfg(not(test))]
+                    let _=message;
                     return None;
                 }
             };

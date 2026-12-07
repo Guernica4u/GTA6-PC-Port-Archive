@@ -157,6 +157,7 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    pub(crate) native_copy: bool,
 }
 
 #[cfg(windows)]
@@ -213,6 +214,97 @@ impl Shader {
 impl Shader {}
 
 #[cfg(windows)]
+// Only the fully verified straight-line, full-group native kernel is
+// eligible. No hash-only identity or inferred effects from opcode counts.
+fn native_copy_program(programs: &[victory_shader::NativeProgram]) -> bool {
+    let [p] = programs else { return false; };
+    victory_shader::native::is_exact_native_copy(p)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr36_native_copy_guest_pipeline()->This {
+    // The title initializes this before constructing a pending pipeline.
+    // Without DIR, prepared::pipeline refuses with Error::empty (HRESULT 0).
+    let cache=std::env::temp_dir().join(format!("victory-dr40-copy-{}",std::process::id()));
+    std::fs::create_dir_all(&cache).expect("fixture pipeline cache");
+    library::use_pipeline_cache(cache);
+    assert!(library::folder().is_some());
+    let words=[0x8F05_8804u32,0x3404_0082,0x4A04_0405,0xDC30_8000,0x0100_0002,0xBF8C_0070,0xDC70_8000,0x0002_0102,0xBF81_0000];
+    let code=words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let mut packet=[0u8;28];
+    for (i,n) in [64u16,1,1].into_iter().enumerate(){packet[12+i*2..14+i*2].copy_from_slice(&n.to_le_bytes());}
+    packet[18..20].copy_from_slice(&16u16.to_le_bytes());
+    packet[24..28].copy_from_slice(&(4u32<<1|1<<7).to_le_bytes());
+    let mut metadata=vec![0u8;24];
+    metadata[..4].copy_from_slice(&0x403u32.to_le_bytes());
+    metadata[8..12].copy_from_slice(&(words.len() as u32).to_le_bytes());
+    for (kind,root,dwords,user,slot) in [(0u8,1u8,4u8,0u8,0u8),(3,1,4,2,1)]{
+        let mut r=[0u8;32];
+        r[0]=0x41;r[4]=kind;r[5]=root;r[20]=dwords;r[21]=user;r[22]=slot;
+        if root==1{r[16..20].copy_from_slice(&1u32.to_le_bytes());}
+        metadata.extend_from_slice(&r);
+    }
+    let flags=0u32.to_le_bytes();
+    let parts:[(u32,&[u8]);4]=[(0,&packet),(6,&code),(7,&metadata),(victory_shader::native::FSPX_ROOT_FLAGS,&flags)];
+    let mut fspx=vec![0u8;16+16*parts.len()];
+    fspx[..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+    for (i,(kind,bytes)) in parts.into_iter().enumerate(){
+        let at=16+i*16;
+        let offset=fspx.len() as u32;
+        fspx[at..at+4].copy_from_slice(&kind.to_le_bytes());
+        fspx[at+4..at+8].copy_from_slice(&offset.to_le_bytes());
+        fspx[at+8..at+12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        fspx.extend_from_slice(bytes);
+    }
+    let size=fspx.len() as u32;
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    let programs=victory_shader::native_programs(&fspx).expect("FSPX guest metadata");
+    assert!(native_copy_program(&programs));
+    let container=victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC,&fspx)]);
+    assert!(translate(&container).expect("actual guest translation").native_copy);
+    let mut p=std::ptr::null();
+    assert_eq!(create_compute_from(&container,&PIPELINE_IIDS[0],&mut p),crate::object::S_OK);
+    assert!(make::now(&pipeline(p).host),"DR39_GUEST_PIPELINE_BUILD_REFUSED");
+    assert!(host_pipeline_for_dispatch(p).is_some());
+    p
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dr32_native_copy_identity() {
+    use victory_shader::{NativeProgram, HwStage, RootParam, RootType, ResourceType, UsedResource};
+    use victory_shader::native::{StageIo, ComputeIo};
+    let root = |slot, user_data| RootParam { root: RootType::Descriptor, table_offset_dwords: 0,
+        sgprs: 2, base_register: 0, user_data, slot };
+    let used = |kind, slot, user_data| UsedResource { kind, root: RootType::Descriptor,
+        table_offset_dwords: 0, lower_bound: 0, stride: 1, dwords: 4, user_data, slot };
+    let words: [u32; 9] = [0x8F05_8804,0x3404_0082,0x4A04_0405,0xDC30_8000,0x0100_0002,
+        0xBF8C_0070,0xDC70_8000,0x0002_0102,0xBF81_0000];
+    let native = NativeProgram { stage: HwStage::Cs, wave64: false, vgprs: 3,
+        layout: vec![root(0,0),root(1,2)],
+        used: vec![used(ResourceType::Srv,0,0),used(ResourceType::Uav,1,2)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1 | 1 << 7, threads: [64,1,1] }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+    assert!(native_copy_program(std::slice::from_ref(&native)));
+    let decoded = victory_shader::gfx10::decode(&native.code).unwrap();
+    let names = decoded.iter().map(|i|i.name().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["s_lshl_b32","v_lshlrev_b32","v_add_nc_u32","global_load_dword",
+        "s_waitcnt","global_store_dword","s_endpgm"]);
+    for i in 0..native.code.len() {
+        let mut changed = native.clone(); changed.code[i] ^= 1;
+        assert!(!native_copy_program(&[changed]));
+    }
+    let mut changed = native.clone(); changed.used[1].slot = 2;
+    assert!(!native_copy_program(&[changed]));
+    let mut changed = native.clone(); changed.wave64 = true;
+    assert!(!native_copy_program(&[changed]));
+    assert!(!native_copy_program(&[native.clone(), native]));
+    println!("DR32_COPY_IDENTITY_EXACT");
+}
+
+#[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
@@ -231,6 +323,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let native_copy = native_copy_program(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +342,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        native_copy,
     })
 }
 

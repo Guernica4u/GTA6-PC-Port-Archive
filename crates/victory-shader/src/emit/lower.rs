@@ -2850,6 +2850,44 @@ impl<'a> Lower<'a> {
         if self.scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) {
             return self.memory_flat(inst, b, i);
         }
+        // Previously unsupported root store: only the exact full-group
+        // semantic copy kernel may use this lowering. All other programs
+        // retain their original translation/unsupported behavior.
+        if name == "global_store_dword" && crate::native::is_exact_native_copy(self.x.native) {
+            let Fields::Flat {data:Some(data),lds:false, ..} = &inst.fields else {
+                return Err("unsupported exact root store");
+            };
+            let a = *self.scalar.get(&(b,i)).ok_or("untracked exact root store")?;
+            let rp = self.x.native.layout.get(a.param).ok_or("missing exact root store parameter")?;
+            if rp.root != RootType::Descriptor || rp.slot != 1 {
+                return Err("unexpected exact root store binding");
+            }
+            let guard = self.memory_guard(b,i)?;
+            let vals = self.vgprs(inst,data,1)?;
+            let c = self.cur;
+            let mut off = self.s.m.i32(a.offset);
+            for d in [a.dynamic,a.dynamic2].into_iter().flatten() {
+                let v = self.i32_of(d)?;
+                off = self.s.m.bin(c,Bin::Add,off,v);
+            }
+            let src = Source::Built {address:a,bits:0,words:[0,0]};
+            if let Some(bias) = self.root_bias(a.param) {
+                off = self.s.m.bin(c,Bin::Add,off,bias);
+            }
+            let h = match self.root_memory(&src,off,guard,true) {
+                Some((h,byte)) => {off=byte;h}
+                None => self.handle((b,i),&src,false,(0x100b,0))?,
+            };
+            let byte = self.at(h,off,4);
+            let u = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let at = self.begin_guarded(guard);
+            self.s.op(self.cur,"rawBufferStore.i32",Attr::NoUnwind,self.s.t.void,140,
+                &[h,byte,u,vals[0],u,u,u,mask,align]);
+            self.end_guarded(at,&[]);
+            return Ok(());
+        }
         let rest = name
             .strip_prefix("global_load_")
             .ok_or("a global memory write")?;
