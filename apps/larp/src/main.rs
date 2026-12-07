@@ -184,6 +184,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    larp_core::set_build(env!("LARP_BUILD"));
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
