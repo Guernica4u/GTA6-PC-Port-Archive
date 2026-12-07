@@ -402,6 +402,10 @@ fn fit_size(c: &super::canvas::Canvas, t: &str, weight: i32, room: f32, max: f32
     size
 }
 
+/// The size of a row's label and of its figure in the large panel's top bar (the same for both: their
+/// capitals are as tall and they stand on one line).
+const ROW: f32 = 17.0;
+
 pub(super) fn paint_overlay(
     s: &Snapshot,
     e: &super::medium::Extra,
@@ -588,13 +592,13 @@ pub(super) fn paint_overlay(
                         &mut c,
                         ax,
                         ty(61.0),
-                        17.0,
+                        ROW,
                         weight,
                         color,
                         Align::Left,
                         &part,
                     );
-                    ax += c.measure(17.0 * kt, weight, &part) / kx;
+                    ax += c.measure(ROW * kt, weight, &part) / kx;
                 }
                 let low001 = if s.p9999_ms > 0.0 {
                     1000.0 / f64::from(s.p9999_ms)
@@ -610,7 +614,7 @@ pub(super) fn paint_overlay(
                         &mut c,
                         l + 2.0,
                         ty(at),
-                        16.0,
+                        ROW,
                         400,
                         O_LABEL,
                         Align::Left,
@@ -620,7 +624,7 @@ pub(super) fn paint_overlay(
                         &mut c,
                         r,
                         ty(at),
-                        15.0,
+                        ROW,
                         600,
                         O_WHITE,
                         Align::Right,
@@ -633,7 +637,7 @@ pub(super) fn paint_overlay(
                     &mut c,
                     l + 2.0,
                     ty(140.5),
-                    16.0,
+                    ROW,
                     400,
                     O_LABEL,
                     Align::Left,
@@ -643,7 +647,7 @@ pub(super) fn paint_overlay(
                     &mut c,
                     r,
                     ty(140.5),
-                    15.0,
+                    ROW,
                     600,
                     O_WHITE,
                     Align::Right,
@@ -683,8 +687,8 @@ pub(super) fn paint_overlay(
                     (l, "\u{2265}30", s.on_target),
                     (r - half, "\u{2265}60", s.on_target60),
                 ] {
-                    tt(&mut c, cx, ty(61.0), 18.0, 400, O_SOFT, Align::Left, label);
-                    let after = cx + c.measure(18.0 * kt, 400, label) / kx + 9.0;
+                    tt(&mut c, cx, ty(61.0), ROW, 400, O_SOFT, Align::Left, label);
+                    let after = cx + c.measure(ROW * kt, 400, label) / kx + 9.0;
                     tt(
                         &mut c,
                         after,
@@ -715,8 +719,8 @@ pub(super) fn paint_overlay(
                         dash(duration_text(s.worst_session)),
                     ),
                 ] {
-                    tt(&mut c, l, ty(at), 15.0, 600, O_WHITE, Align::Left, label);
-                    tt(&mut c, r, ty(at), 20.0, 700, O_WHITE, Align::Right, &value);
+                    tt(&mut c, l, ty(at), ROW, 600, O_WHITE, Align::Left, label);
+                    tt(&mut c, r, ty(at), ROW, 700, O_WHITE, Align::Right, &value);
                 }
                 tt(
                     &mut c,
@@ -747,8 +751,8 @@ pub(super) fn paint_overlay(
                     (111.0, tr("panel.avg_draws"), average),
                     (138.0, tr("panel.dropped_calls"), format!("{}", s.skipped)),
                 ] {
-                    tt(&mut c, l, ty(at), 17.0, 400, O_SOFT, Align::Left, label);
-                    tt(&mut c, r, ty(at), 17.0, 600, O_SOFT, Align::Right, &value);
+                    tt(&mut c, l, ty(at), ROW, 400, O_SOFT, Align::Left, label);
+                    tt(&mut c, r, ty(at), ROW, 600, O_SOFT, Align::Right, &value);
                 }
             }
             Part::LargePicture => {
@@ -853,9 +857,9 @@ pub(super) fn paint_overlay(
                     let at = [57.0, 84.0, 111.0, 138.0][i / 2];
                     let cl = if i % 2 == 0 { l } else { l + half + 14.0 };
                     let cr = cl + half;
-                    let lw = c.measure(16.0 * kt, 400, label) / kx;
-                    tt(&mut c, cl, ty(at), 16.0, 400, O_LABEL, Align::Left, label);
-                    let size = fit(&c, value, 600, x(cr - cl - lw - 6.0), 17.0);
+                    let lw = c.measure(ROW * kt, 400, label) / kx;
+                    tt(&mut c, cl, ty(at), ROW, 400, O_LABEL, Align::Left, label);
+                    let size = fit(&c, value, 600, x(cr - cl - lw - 6.0), ROW);
                     tt(&mut c, cr, ty(at), size, 600, *tint, Align::Right, value);
                 }
             }
@@ -864,7 +868,7 @@ pub(super) fn paint_overlay(
                 let h = &s.hw;
                 let name = short_model(if gpu { &s.gpu_name } else { &s.cpu_name });
                 c.face = super::canvas::Face::Names;
-                let size = fit(&c, &name, 600, x(r - l), 23.0);
+                let size = fit(&c, &name, 600, x(r - l), 22.0);
                 tt(&mut c, l, ty(30.0), size, 600, O_WHITE, Align::Left, &name);
                 c.face = super::canvas::Face::Plain;
                 let rows = if gpu {
@@ -911,20 +915,16 @@ pub(super) fn paint_overlay(
                 };
                 for (at, (label, value, color)) in [52.0, 96.0, 118.0, 140.0].into_iter().zip(rows)
                 {
-                    let (size, weight) = if label == tr("panel.usage") {
-                        (21.0, 700)
-                    } else {
-                        (18.0, 600)
-                    };
-                    tt(&mut c, l, ty(at), 18.5, 400, O_LABEL, Align::Left, label);
+                    let (size, weight) = (ROW, 600);
+                    tt(&mut c, l, ty(at), ROW, 400, O_LABEL, Align::Left, label);
                     tt(&mut c, r, ty(at), size, weight, color, Align::Right, &value);
                 }
-                let bars = c.measure(18.5 * kt, 400, tr("panel.usage")).max(c.measure(
-                    18.5 * kt,
+                let bars = c.measure(ROW * kt, 400, tr("panel.usage")).max(c.measure(
+                    ROW * kt,
                     400,
                     "VRAM",
                 )) + 10.0 * kt;
-                let share_room = c.measure(21.0 * kt, 700, "100%") + 9.0 * kt;
+                let share_room = c.measure(ROW * kt, 600, "100%") + 9.0 * kt;
                 let bar_rows =
                     |at: f32| (ty(at - 6.0).round(), (ty(at + 10.0) - ty(at - 6.0)).round());
                 let cores = s.cores_pct.len().min(64);
@@ -969,7 +969,7 @@ pub(super) fn paint_overlay(
                     )
                 };
                 let at = 74.0;
-                tt(&mut c, l, ty(at), 18.5, 400, O_LABEL, Align::Left, label);
+                tt(&mut c, l, ty(at), ROW, 400, O_LABEL, Align::Left, label);
                 let bl = (x(l) + bars).round();
                 let br = (x(r) - share_room).round();
                 let (bt, bh) = bar_rows(at);
@@ -982,7 +982,7 @@ pub(super) fn paint_overlay(
                     level_color(pct),
                     1.0,
                 );
-                let size = fit(&c, &amount, 600, br - bl - 10.0 * kt, 17.0);
+                let size = fit(&c, &amount, 600, br - bl - 10.0 * kt, ROW);
                 tt(
                     &mut c,
                     (bl + br) / 2.0 / kx,
@@ -997,8 +997,8 @@ pub(super) fn paint_overlay(
                     &mut c,
                     r,
                     ty(at),
-                    21.0,
-                    700,
+                    ROW,
+                    600,
                     O_WHITE,
                     Align::Right,
                     &format!("{pct:.0}%"),
@@ -1030,8 +1030,8 @@ pub(super) fn paint_overlay(
                         if s.gpu_known { format!("{:.1} ms", s.gpu_busy_ms()) } else { "--".to_owned() },
                     ),
                 ] {
-                    tt(&mut c, l, ty(at), 18.0, 400, O_LABEL, Align::Left, label);
-                    tt(&mut c, r, ty(at), 18.0, 600, O_WHITE, Align::Right, &value);
+                    tt(&mut c, l, ty(at), ROW, 400, O_LABEL, Align::Left, label);
+                    tt(&mut c, r, ty(at), ROW, 600, O_WHITE, Align::Right, &value);
                 }
                 // What the figures show, not a guess from the card's use alone: the card when it
                 // is busy, the CPU when preparing a frame takes about all of it, and neither (a
@@ -1047,7 +1047,7 @@ pub(super) fn paint_overlay(
                     &mut c,
                     l,
                     ty(138.0),
-                    15.0,
+                    ROW,
                     700,
                     O_AMBER,
                     Align::Left,
@@ -1057,7 +1057,7 @@ pub(super) fn paint_overlay(
                     &mut c,
                     r,
                     ty(138.0),
-                    15.0,
+                    ROW,
                     700,
                     O_AMBER,
                     Align::Right,
