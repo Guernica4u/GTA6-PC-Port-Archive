@@ -1389,6 +1389,171 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn pr_root_graphics_mesh_paired() {
+        use victory_shader::emit::HostShader;
+        use victory_shader::HwStage;
+        use windows::core::Interface;
+        let _turn=crate::indirect::tests::warp_turn();
+        let host=host().expect("WARP host");
+        assert!(host.mesh_shaders(),"mesh qualification requires execution");
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let heap=crate::descriptor::canon_heap(1024).expect("canonical heap");
+        let mirrored=heap.host().expect("shader-visible heap");
+        let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+        let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+        let words=[0xff0000ffu32,0xff00ff00u32];
+        for i in 0..2 {
+            unsafe{(addresses[i] as *mut u32).write(words[i]);}
+        }
+        let ps_src=r#"
+ByteAddressBuffer input:register(t0,SPACE);
+RWByteAddressBuffer output:register(u1,SPACE);
+float4 main(float4 p:SV_Position):SV_Target {
+    uint c=input.Load(0);
+    uint at=(uint(p.y)*4u+uint(p.x))*4u;
+    output.Store(at,c);
+    return float4(c&255u,(c>>8)&255u,(c>>16)&255u,c>>24)/255.0;
+}
+"#.replace("SPACE",&format!("space{ROOT_CBV_SPACE}"));
+        let ms_src=r#"
+struct V {float4 p:SV_Position;};
+[outputtopology("triangle")] [numthreads(1,1,1)]
+void main(out vertices V v[3],out indices uint3 t[1]){
+    SetMeshOutputCounts(3,1);
+    v[0].p=float4(-1,-1,0,1);
+    v[1].p=float4(3,-1,0,1);
+    v[2].p=float4(-1,3,0,1);
+    t[0]=uint3(0,1,2);
+}
+"#;
+        let stage=|stage,hw_stage,dxil,pixel| Arc::new(Shader {
+            stage,hash:format!("pr-root-graphics-{stage}"),material_fields:None,
+            container:Vec::new(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated{
+                host:HostShader {
+                    stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:if pixel{vec![0]}else{Vec::new()},
+                    root_uavs:if pixel{vec![1]}else{Vec::new()},root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:pixel,stores_by_address:false,
+            })),
+        });
+        let vs=stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"),false);
+        let ps=stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),&ps_src,"ps_6_6"),true);
+        let ms=stage("mesh",HwStage::Ms,compile(&dxc,dir.path(),ms_src,"ms_6_6"),false);
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut color:Option<ID3D12Resource>=None;
+        unsafe{
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+        }
+        let color=color.unwrap();
+        let rtv=host.rtv(Some(&color),None);
+        const N:usize=64;
+        let rb=host.read_back_buffer((N*1024+64) as u64).unwrap();
+        for (kind,shaders) in [("graphics",vec![vs,ps.clone()]),("mesh",vec![ms,ps])] {
+            let p=HostPipeline::new(&shaders,Some(&g)).expect("actual root table graphics PSO");
+            assert_eq!(p.mesh,kind=="mesh");
+            let ps=p.stages.last().unwrap();
+            let srv=ps.root_srvs[0].1;
+            let uav=ps.root_uavs[0].1;
+            for case in ["warm","mixed","mutation","epoch","null"] {
+                let run=|candidate:bool|{
+                    let l=host.new_list().unwrap();
+                    let mut state=crate::draw::State::default();
+                    state.pr_root_graphics_init(std::ptr::from_ref(heap) as usize,candidate);
+                    unsafe{
+                        l.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                        l.list.SetGraphicsRootSignature(&p.root);
+                        l.list.SetPipelineState(&p.pso);
+                        l.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                        l.list.RSSetViewports(&[D3D12_VIEWPORT{Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0,..Default::default()}]);
+                        l.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                        if !p.mesh {
+                            l.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        }
+                    }
+                    let mut ns=0u128;
+                    let mut expected=Vec::new();
+                    for i in 0..N{
+                        let side=match case{"mixed"=>(i/8)%2,"mutation"=>i%2,_=>0};
+                        let src=(case!="null").then_some(addresses[side]);
+                        let dst=(case!="null").then_some(addresses[2]);
+                        let change=i==0 || case=="mutation" || case=="mixed"&&i%8==0;
+                        if case=="epoch"&&i%8==0{l.changed_something();}
+                        let began=std::time::Instant::now();
+                        assert!(state.pr_root_graphics_bind(&l,src,dst,srv,uav,change));
+                        ns+=began.elapsed().as_nanos();
+                        unsafe {
+                            l.list.ClearRenderTargetView(rtv,&[1.0,1.0,1.0,1.0],None);
+                            if p.mesh {l.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1);}
+                            else {l.list.DrawInstanced(3,1,0,0);}
+                            // Order repeated UAV stores before the next draw.
+                            l.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER{Type:D3D12_RESOURCE_BARRIER_TYPE_UAV,..Default::default()},
+                                crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                            let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&rb),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:(i*1024) as u64,
+                                    Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}}}};
+                            l.list.CopyTextureRegion(&to,0,0,0,&from,None);
+                            l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                        }
+                        expected.push(if case=="null"{0}else{words[side]});
+                    }
+                    let calls=crate::draw::State::pr_root_graphics_calls();
+                    let want=if candidate&&!cfg!(feature="diagnostics"){match case{"warm"|"null"=>2,"mixed"|"epoch"=>16,_=>N*2}}else{N*2};
+                    assert_eq!(calls,want,"{kind}/{case}");
+                    l.close();host.execute(&[&l]);
+                    if case!="null" {
+                        // Independent post-submission readback of the actual UAV.
+                        let shadow=crate::shadow::find(addresses[2],1).expect("root UAV shadow");
+                        let read=host.new_list().unwrap();
+                        let offset=shadow.gpu(addresses[2])-unsafe{shadow.buffer.GetGPUVirtualAddress()};
+                        read.keep(&shadow.buffer);
+                        read.keep(&rb);
+                        unsafe{read.list.CopyBufferRegion(&rb,(N*1024) as u64,&shadow.buffer,offset,64);}
+                        read.close();host.execute(&[&read]);
+                    }
+                    unsafe {
+                        let mut data=std::ptr::null_mut();
+                        rb.Map(0,None,Some(&mut data)).unwrap();
+                        for (i,&word) in expected.iter().enumerate(){
+                            for y in 0..4{for x in 0..4{
+                                assert_eq!(data.cast::<u32>().add(i*256+y*64+x).read(),word,"{kind}/{case} draw={i}");
+                            }}
+                        }
+                        if case!="null" {
+                            assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(N*256),16),&[*expected.last().unwrap();16],"{kind}/{case} independent UAV bytes");
+                        }
+                        rb.Unmap(0,None);
+                        host.device.GetDeviceRemovedReason().unwrap();
+                    }
+                    state.pr_root_graphics_finish();
+                    (ns,calls)
+                };
+                run(false);run(true);
+                for pair in 0..16 {
+                    let (b,c)=if pair%2==0{(run(false),run(true))}else{let c=run(true);(run(false),c)};
+                    println!("PR_ROOT_GRAPHICS kind={kind} case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+                }
+            }
+        }
+        for b in buffers {crate::object::slot::<extern "system" fn(crate::object::This)->u32>(b,0x10)(b);}
+    }
+
     /// A mesh pipeline made once is loaded from the library the next time,
     /// not compiled again (a stream without a topology never loads).
     #[test]
