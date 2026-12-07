@@ -18,6 +18,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod recommend;
 mod run;
 mod shader;
 mod startup_report;
@@ -165,6 +166,25 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Recommend the launcher, options and F10 settings for a card's VRAM.
+    /// Offline: reads no files and starts no title.
+    Recommend {
+        /// The card's VRAM in MB (for example 8192 for an 8 GB card).
+        #[arg(long = "vram", alias = "vram-mb", value_name = "MB", value_parser = parse_vram_mb)]
+        vram_mb: u64,
+        /// The PC's installed system RAM in GB.
+        #[arg(long = "ram", alias = "ram-gb", value_name = "GB")]
+        ram_gb: Option<u64>,
+        /// The graphics vendor: nvidia, amd or intel (default: unknown).
+        #[arg(long, value_name = "VENDOR", value_parser = parse_vendor_arg)]
+        vendor: Option<String>,
+        /// The GPU's name, shown in the report (not parsed).
+        #[arg(long, value_name = "NAME")]
+        gpu: Option<String>,
+        /// Print one JSON object instead of Markdown.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -219,12 +239,41 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+fn parse_vram_mb(value: &str) -> Result<u64, String> {
+    let mb = value.parse::<u64>().map_err(|_| {
+        format!(
+            "--vram must be a positive integer in megabytes (1..={}); got `{value}`",
+            recommend::MAX_VRAM_MB
+        )
+    })?;
+    if mb == 0 || mb > recommend::MAX_VRAM_MB {
+        return Err(format!(
+            "--vram must be a positive integer in megabytes (1..={}); got {mb}",
+            recommend::MAX_VRAM_MB
+        ));
+    }
+    Ok(mb)
+}
+
+/// Accepts the vendor names case-insensitively and stores the stable
+/// lower-case one; the report itself also accepts a missing vendor.
+fn parse_vendor_arg(value: &str) -> Result<String, String> {
+    recommend::Vendor::parse(Some(value)).map(|vendor| vendor.as_str().to_owned())
+}
+
 fn main() -> Result<()> {
-    agility::choose();
+    let cli = Cli::parse();
+    // `recommend` is offline: it needs no D3D12 runtime (choosing one reads
+    // System32's or a bundled D3D12Core.dll) and no profiler.
+    let offline = matches!(&cli.command, Command::Recommend { .. });
+    if !offline {
+        agility::choose();
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
-    larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    if !offline {
+        larp_tracy::wait_for_profiler();
+    }
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -312,6 +361,13 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Recommend {
+            vram_mb,
+            ram_gb,
+            vendor,
+            gpu,
+            json,
+        } => recommend::run(vram_mb, ram_gb, vendor.as_deref(), gpu.as_deref(), json),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
@@ -331,7 +387,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{Cli, Command, describe_game_dir, parse_budget_mb, parse_vendor_arg, parse_vram_mb, title_profile_paths};
     use clap::Parser;
 
     #[test]
@@ -402,6 +458,63 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn recommend_parses_a_gpu_and_canonicalises_the_vendor() {
+        let cli = Cli::try_parse_from([
+            "larp",
+            "recommend",
+            "--vram",
+            "8192",
+            "--ram-gb",
+            "32",
+            "--vendor",
+            "AMD",
+            "--gpu",
+            "RX 6700 XT",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Recommend {
+                vram_mb,
+                ram_gb,
+                vendor,
+                gpu,
+                json,
+            } => {
+                assert_eq!(vram_mb, 8192);
+                assert_eq!(ram_gb, Some(32));
+                assert_eq!(vendor.as_deref(), Some("amd"));
+                assert_eq!(gpu.as_deref(), Some("RX 6700 XT"));
+                assert!(json);
+            }
+            _ => panic!("expected recommend"),
+        }
+    }
+
+    #[test]
+    fn recommend_requires_a_positive_vram_and_a_known_vendor() {
+        assert!(Cli::try_parse_from(["larp", "recommend"]).is_err());
+        for value in ["0", "abc", "1048577"] {
+            assert!(
+                Cli::try_parse_from(["larp", "recommend", "--vram", value]).is_err(),
+                "--vram {value} should be rejected"
+            );
+        }
+        assert!(parse_vram_mb("8192").is_ok());
+        assert!(parse_vendor_arg("nvidia").is_ok());
+        assert_eq!(parse_vendor_arg("Intel").unwrap(), "intel");
+        assert!(Cli::try_parse_from([
+            "larp",
+            "recommend",
+            "--vram",
+            "8192",
+            "--vendor",
+            "matrox"
+        ])
+        .is_err());
     }
 }
 

@@ -76,6 +76,9 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, #3080) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+> [!TIP]
+> For a ready-made version of this table, run `larp.exe recommend --vram <MB>` (optionally with `--ram <GB>`, `--vendor nvidia|amd|intel` and `--gpu <name>`). It prints the launcher, `options.ini` lines, a direct `larp.exe run` command and the `F10` choices; `--json` gives the same fields as one object. See [settings recommendations](settings-recommendations.md).
+
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
