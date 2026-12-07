@@ -1019,6 +1019,10 @@ mod copy {
         now[4 * 3] = [0, 0, 2, 0];
         assert_eq!(changed_rows(&before, &now, 4), (1, 4));
         assert_eq!(changed_rows(&before, &now[..8], 4), (0, 2));
+        assert_eq!(changed_rows(&before, &now, 0), (0, 0));
+        let mut last = before.clone();
+        last[4 * 5 - 1] = [0, 0, 0, 3];
+        assert_eq!(changed_rows(&before, &last, 4), (4, 5));
     }
 
     /// Between the corner's panel and the output's edges, before scaling.

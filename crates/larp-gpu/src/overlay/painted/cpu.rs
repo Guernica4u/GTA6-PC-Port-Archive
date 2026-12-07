@@ -210,7 +210,9 @@ fn modules_of(t: &[u8]) -> Option<String> {
             let raw = word(0x0C);
             let mb = match raw {
                 0 | 0xFFFF => 0,
-                0x7FFF if len >= 0x20 => {
+                // (The size is in the extended field, which a shorter entry lacks.)
+                0x7FFF if len < 0x20 => 0,
+                0x7FFF => {
                     u64::from(u32::from_le_bytes([f[0x1C], f[0x1D], f[0x1E], f[0x1F]]))
                 }
                 v if v & 0x8000 != 0 => u64::from(v & 0x7FFF) / 1024,
@@ -256,7 +258,9 @@ fn modules_of(t: &[u8]) -> Option<String> {
     } else {
         gb(found.iter().map(|m| m.0).sum())
     };
-    let kind = if first.1.is_empty() {
+    // (Type and speed only where every module has the same.)
+    let alike = found.iter().all(|m| m.1 == first.1 && m.2 == first.2);
+    let kind = if first.1.is_empty() || !alike {
         String::new()
     } else if first.2 > 0 {
         format!(" {}-{}", first.1, first.2)
@@ -310,5 +314,48 @@ impl GameMeter {
         };
         self.last = Some((now, busy));
         pct
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A type 17 entry of `size` MB at `speed`, DDR4, with its two strings.
+    fn module(size: u16, speed: u16) -> Vec<u8> {
+        let mut f = vec![0u8; 0x22];
+        (f[0], f[1], f[0x12], f[0x17], f[0x1A]) = (17, 0x22, 0x1A, 1, 2);
+        f[0x0C..0x0E].copy_from_slice(&size.to_le_bytes());
+        f[0x20..0x22].copy_from_slice(&speed.to_le_bytes());
+        f.extend_from_slice(b"Maker\0Part\0\0");
+        f
+    }
+
+    #[test]
+    fn the_modules_are_told() {
+        let same = [module(16384, 3600), module(16384, 3600)].concat();
+        assert_eq!(modules_of(&same).unwrap(), "2 \u{00d7} 16 GB DDR4-3600 \u{00b7} Maker Part");
+        let mixed = [module(16384, 3600), module(8192, 3200)].concat();
+        assert_eq!(modules_of(&mixed).unwrap(), "24 GB");
+    }
+
+    #[test]
+    fn a_broken_table_is_read_within_its_bounds() {
+        let table = [module(16384, 3600), module(8192, 3200)].concat();
+        for end in 0..=table.len() {
+            let _ = modules_of(&table[..end]);
+        }
+        for at in 0..table.len() {
+            for value in [0u8, 1, 4, 0x1B, 0x7F, 0xFF] {
+                let mut broken = table.clone();
+                broken[at] = value;
+                let _ = modules_of(&broken);
+            }
+        }
+        // An entry too short for the extended size it points to.
+        let mut short = module(0x7FFF, 3600);
+        short[1] = 0x1B;
+        short.drain(0x1B..0x22);
+        assert_eq!(modules_of(&short), None);
     }
 }
