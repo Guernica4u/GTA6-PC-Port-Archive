@@ -6,5 +6,6 @@
 //! hardware decompression.
 
 pub mod bcpack;
+pub mod dstorage_fast;
 pub mod texture;
 pub mod xma;

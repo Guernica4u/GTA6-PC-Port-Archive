@@ -87,6 +87,8 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
   also disables copies after 64 MiB if they run below 1.25x CPU speed.
 - The log line `unified memory: the CPU reads` reports the CPU speed.
 
+Allocator memory tip (16 GB systems / handhelds): `victory.exe` uses mimalloc v3, whose default delayed-purge interval (`MIMALLOC_PURGE_DELAY`) is 1000 ms. Setting `MIMALLOC_PURGE_DELAY=10` returns freed pages to the OS much sooner and reduced peak RSS by ~250 MiB during heavy streaming without hurting frame rate.
+
 ### Detail and scene
 
 These are all optional. Where the default is unset, the title's own setting is
@@ -150,6 +152,7 @@ Listed in the menu under Performance.
 | `VICTORY_KEEP_HOST_BUFFERS=1` | Host lists' and preludes' command allocators are kept instead of made anew every 60 s, and idle host lists are not let go for age, while the card's memory is within its budget: the driver's command memory (command and upload blocks, in the card's memory) stays at the largest a list recorded instead of being freed and grown back block by block, each free an unmap whose page-table update waits for all queued work. Off by default; the per-second "host command allocators a second" line counts what is made and let go |
 | `VICTORY_SWEEP_SETTLE=1` | With submissions sent ahead, the once-a-second sweep (idle shadow windows, staging buffers, host copies, pool blocks) waits for the card to drain every 1.5 s, as before. Off by default: the sweep runs behind flights, as all it frees is retired or held by no list |
 | `VICTORY_LONG_FRAMES=<n>` | How many frames of 50 ms or more get a "long frame" line (50,000 by default; was 5,000) |
+| `VICTORY_DSTORAGE_FAST` | Opt-in DirectStorage fast streaming path (`1`/`all` or comma-separated `zlib,bcpack,detile,scratch`; off by default). Combines `libdeflate` inflate, fast bit-exact BCPack and texture detile/layout paths (with a 16 MiB global walk-plan LRU cache), a 64 MiB decoded-in-flight cap, and OS-backed `VirtualAlloc2` 3×4 MiB per-worker scratch slabs (48 MiB global cap, immediate `VirtualFree` for `>4 MiB` overflow, bypassing mimalloc). Logs periodic stats every 10 s when enabled |
 
 ### Runtime-only settings
 

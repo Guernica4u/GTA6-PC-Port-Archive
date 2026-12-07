@@ -7,5 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+libdeflate-sys.workspace = true
+
+[dev-dependencies]
+zlib-rs.workspace = true
+
 [lints]
 workspace = true

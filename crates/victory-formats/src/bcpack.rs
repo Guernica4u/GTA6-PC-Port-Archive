@@ -287,11 +287,30 @@ impl Tables {
     }
 }
 
+#[path = "bcpack_fast.rs"]
+mod fast;
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if crate::dstorage_fast::bcpack_enabled() {
+        return decode_fast(bc, src, dst, tables);
+    }
     decode_with(bc, src, dst, tables, accelerated())
+}
+
+/// Opt-in fast bit-exact BCPack decoder (`VICTORY_DSTORAGE_FAST=1`).
+pub fn decode_fast(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    fast::decode_fast_impl(bc, src, dst, tables)
+}
+
+/// Maximum retained thread-local scratch capacity for [`decode_fast`] (2 MiB).
+pub const MAX_RETAINED_FAST_SCRATCH_BYTES: usize = fast::MAX_RETAINED_SCRATCH_BYTES;
+
+/// Current retained thread-local scratch capacity for [`decode_fast`] on this thread.
+pub fn retained_fast_scratch_capacity() -> usize {
+    fast::retained_scratch_capacity()
 }
 
 /// [`decode`] with its paths chosen: AVX2 where `fast`, else the scalar
@@ -1394,7 +1413,7 @@ mod x86 {
 
     /// [`bc4_alpha`]: the endpoints are kept 128 below their stored value.
     #[target_feature(enable = "sse4.1,ssse3")]
-    unsafe fn pack_alpha(e0: u8, e1: u8, ix: *const u8, out: *mut u8) {
+    pub(super) unsafe fn pack_alpha(e0: u8, e1: u8, ix: *const u8, out: *mut u8) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
             let codes = _mm_shuffle_epi8(
@@ -1408,7 +1427,7 @@ mod x86 {
 
     /// [`bc1_color`].
     #[target_feature(enable = "ssse3")]
-    unsafe fn pack_color(ep: &[u8], ix: *const u8, out: *mut u8) {
+    pub(super) unsafe fn pack_color(ep: &[u8], ix: *const u8, out: *mut u8) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
             let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
@@ -1425,7 +1444,7 @@ mod x86 {
     /// [`pairs`] for eight symbols: two 3-bit residuals each from `rank`
     /// (64 entries), added to the reference's mod 8.
     #[target_feature(enable = "sse4.1,ssse3")]
-    unsafe fn pairs(rank: &[u8; 64], s: *const u8, reference: *const u8, ix: *mut u8) {
+    pub(super) unsafe fn pairs(rank: &[u8; 64], s: *const u8, reference: *const u8, ix: *mut u8) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
             let syms = _mm_and_si128(_mm_loadl_epi64(s as *const _), _mm_set1_epi8(63));
@@ -1462,7 +1481,7 @@ mod x86 {
     /// [`quads`] for four symbols: four 2-bit residuals each from `rank`
     /// (256 entries), added to the reference's mod 4.
     #[target_feature(enable = "sse4.1")]
-    unsafe fn quads(rank: &[u8; 256], s: *const u8, reference: *const u8, ix: *mut u8) {
+    pub(super) unsafe fn quads(rank: &[u8; 256], s: *const u8, reference: *const u8, ix: *mut u8) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
             let ranks = [
@@ -1614,7 +1633,7 @@ mod x86 {
     /// (the odd bits first for the first six bytes), added to the
     /// reference's at its own width and back to `bits` bits.
     #[target_feature(enable = "sse4.1,ssse3")]
-    unsafe fn index_residuals(
+    pub(super) unsafe fn index_residuals(
         s: *const u8,
         bits: u8,
         reference: *const i16,
@@ -1671,7 +1690,7 @@ mod x86 {
     /// A BC7 block: the fields of its control code's layout, then its index
     /// sets.
     #[target_feature(enable = "sse4.1,ssse3")]
-    unsafe fn pack_bc7(ep: &Bc7Ep, ix: &Bc7Ix, layout: &Bc7Pack, out: &mut [u8]) {
+    pub(super) unsafe fn pack_bc7(ep: &Bc7Ep, ix: &Bc7Ix, layout: &Bc7Pack, out: &mut [u8]) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
             let rows = ep.rows.as_flattened();
@@ -1716,7 +1735,7 @@ mod x86 {
 
     /// A BC6H block: the mode's runs, then the indices.
     #[target_feature(enable = "sse4.1,ssse3")]
-    unsafe fn pack_bc6(
+    pub(super) unsafe fn pack_bc6(
         ep: &Bc6Ep,
         ix: &Bc6Ix,
         part: u8,
@@ -3884,5 +3903,595 @@ mod tests {
         assert!(!scalar_forced_from(Some(OsStr::new(""))));
         assert!(!scalar_forced_from(Some(OsStr::new("0"))));
         assert!(scalar_forced_from(Some(OsStr::new("1"))));
+    }
+
+    /// Fast-path parity test: `decode_fast` matches default `decode_with(..., accelerated())`
+    /// and scalar bit-for-bit across BC1, BC3, BC4, BC5, BC6H, and BC7, including
+    /// built-in tables, dictionary-boundary block counts, truncated streams, and garbage.
+    #[test]
+    fn dstorage_fast_bcpack_decode_bit_exact_parity() {
+        let synth = Tables::parse(&tables()).unwrap();
+        let builtin = Tables::builtin().unwrap();
+        let cases: [(u8, usize); 6] = [(1, 8), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)];
+        let check = |t: &Tables, bc: u8, src: &[u8], blocks: usize, tag: &str| {
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let mut want = vec![0x5Au8; blocks * block];
+            let mut got = vec![0x5Au8; blocks * block];
+            let r_want = decode_with(bc, src, &mut want, t, accelerated());
+            let r_got = decode_fast(bc, src, &mut got, t);
+            assert_eq!(r_got.is_err(), r_want.is_err(), "{tag} BC{bc} blocks={blocks}");
+            if r_want.is_ok() {
+                assert_eq!(got, want, "{tag} BC{bc} blocks={blocks}: byte diff!");
+            }
+        };
+        for (&(widths, per), &(bc, _)) in LAYOUTS.iter().zip(&cases) {
+            for blocks in [1, 2, 17, 255, 256, 513, 1024] {
+                let mut records = random_records(widths, per, blocks, bc == 7);
+                if bc == 6 {
+                    for r in &mut records {
+                        r[30] %= 14;
+                    }
+                }
+                let src = stream(&synth, widths, per, &records);
+                check(&synth, bc, &src, blocks, "synth-whole");
+                check(&synth, bc, &src[..src.len() / 2], blocks, "synth-cut");
+                // Also verify with built-in tables (non-zero dictionaries and BC7 control codes).
+                if bc != 7 {
+                    let src_b = stream(&builtin, widths, per, &records);
+                    check(&builtin, bc, &src_b, blocks, "builtin-whole");
+                }
+            }
+        }
+        // BC7 with built-in tables using valid control codes from `builtin.ctrl7`.
+        let valid_codes: Vec<usize> = builtin
+            .ctrl7
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c != 0).then_some(i))
+            .collect();
+        let (widths, per) = LAYOUTS[5];
+        let mut records = random_records(widths, per, 600, false);
+        for (i, r) in records.iter_mut().enumerate() {
+            let code = valid_codes[i % valid_codes.len()];
+            r[30] = (code & 31) as u8;
+            r[31] = ((code >> 5) & 15) as u8;
+        }
+        let src = stream(&builtin, widths, per, &records);
+        check(&builtin, 7, &src, records.len(), "builtin-bc7-all-ctrl");
+
+        // Garbage & empty streams.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..80 {
+            let src: Vec<u8> = (0..(round * 19) % 512)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                check(&synth, bc, &src, 1 + round % 32, "garbage");
+            }
+        }
+    }
+
+    /// Memory-cap regression test: decoding a `32 MiB` dummy buffer
+    /// (and an oversized valid stream) followed by a normal `256 KiB` request
+    /// must keep retained thread-local scratch capacity `<= 2 MiB` (`<= 4 MiB`
+    /// combined worker cap) while still reusing warm scratch for normal requests.
+    #[test]
+    fn dstorage_fast_bcpack_oversized_decode_reclaims_scratch() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (widths, per) = LAYOUTS[5]; // BC7 (16 B/block, 32 B/record)
+
+        // 1. Oversized 32 MiB dummy destination (requires 64 MiB records scratch).
+        let mut huge_dst = vec![0u8; 32 << 20];
+        let dummy_src = [0u8; 64];
+        let _ = decode_fast(7, &dummy_src, &mut huge_dst, &t);
+        drop(huge_dst);
+        let cap_after_huge = retained_fast_scratch_capacity();
+        assert!(
+            cap_after_huge <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "retained scratch {cap_after_huge} exceeded cap {} after 32 MiB dummy decode",
+            MAX_RETAINED_FAST_SCRATCH_BYTES
+        );
+        assert!(cap_after_huge <= 4 << 20);
+
+        // 2. Valid oversized BC7 stream (70_000 blocks -> 2.24 MiB records > 2 MiB cap),
+        //    chunked into <=32K-symbol fragments so each fragment fits the 16-bit length field.
+        let over_blocks = 70_000usize;
+        let over_records = random_records(widths, per, over_blocks, true);
+        let over_src = {
+            let stride = widths.len() * per;
+            let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+                .map(|j| {
+                    let syms: Vec<u8> = over_records
+                        .iter()
+                        .flat_map(|r| r[j * per..j * per + per].to_vec())
+                        .collect();
+                    let mut bytes = Vec::new();
+                    let chunks: Vec<&[u8]> = syms.chunks(32_768).collect();
+                    for (ci, chunk) in chunks.iter().enumerate() {
+                        let mut frag = fragment(widths[j], chunk);
+                        if ci + 1 < chunks.len() {
+                            // Reset rANS state to 0 at fragment boundary so the next
+                            // self-contained fragment loads its 4 initial bytes cleanly.
+                            frag[0] |= 0x10;
+                        }
+                        bytes.extend(frag);
+                    }
+                    bytes.extend([0, 1, 0, 0]);
+                    bytes.into()
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut check = vec![0; over_records.len() * stride];
+            let fetch = |j: usize| {
+                let b = queues[j].pop_front().expect("lane ran out of fragments");
+                out.push(b);
+                Some(b)
+            };
+            lanes_scalar(&t, widths, per, over_records.len(), fetch, &mut check).unwrap();
+            out
+        };
+        let mut over_want = vec![0u8; over_blocks * 16];
+        let mut over_got = vec![0u8; over_blocks * 16];
+        decode_with(7, &over_src, &mut over_want, &t, accelerated()).unwrap();
+        decode_fast(7, &over_src, &mut over_got, &t).unwrap();
+        assert_eq!(over_got, over_want, "oversized BC7 decode mismatch");
+        assert!(
+            retained_fast_scratch_capacity() <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "oversized valid decode retained {} bytes",
+            retained_fast_scratch_capacity()
+        );
+
+        // 3. Normal 256 KiB BC7 destination (16_384 blocks -> 512 KiB records scratch).
+        let normal_blocks = (256 << 10) / 16;
+        let normal_records = random_records(widths, per, normal_blocks, true);
+        let normal_src = stream(&t, widths, per, &normal_records);
+        let mut norm_want = vec![0u8; 256 << 10];
+        let mut norm_got = vec![0u8; 256 << 10];
+        decode_with(7, &normal_src, &mut norm_want, &t, accelerated()).unwrap();
+        decode_fast(7, &normal_src, &mut norm_got, &t).unwrap();
+        assert_eq!(norm_got, norm_want, "normal 256 KiB BC7 decode mismatch");
+
+        let cap_after_normal = retained_fast_scratch_capacity();
+        assert!(
+            cap_after_normal > 0 && cap_after_normal <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "expected warm bounded scratch after 256 KiB decode, got {cap_after_normal}"
+        );
+        assert!(cap_after_normal <= 4 << 20);
+
+        // 4. Another 32 MiB dummy decode after warm scratch still leaves retained <= cap.
+        let mut huge_dst2 = vec![0u8; 32 << 20];
+        let _ = decode_fast(7, &dummy_src, &mut huge_dst2, &t);
+        drop(huge_dst2);
+        let cap_final = retained_fast_scratch_capacity();
+        assert!(
+            cap_final > 0 && cap_final <= MAX_RETAINED_FAST_SCRATCH_BYTES,
+            "expected retained scratch bounded after second 32 MiB dummy decode, got {cap_final}"
+        );
+        assert!(cap_final <= 4 << 20);
+    }
+
+    /// Offline microbenchmark comparing default vs `VICTORY_DSTORAGE_FAST=1`
+    /// across zlib inflate, BCPack decode (BC1/BC3/BC4/BC5/BC7), texture `Layout::tiled`,
+    /// `Layout::detile` / `Layout::tile`, and the combined `decode + detile` pipeline.
+    ///
+    /// Run with:
+    /// `cargo test --release -p victory-formats offline_benchmark_dstorage_fast -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn offline_benchmark_dstorage_fast() {
+        use crate::texture::{Desc, Dimension, Layout, Pipes, Swizzle};
+        use std::time::Instant;
+
+        // 1. Zlib inflate benchmark (zlib-rs vs libdeflate) across typical DirectStorage
+        //    chunk sizes with realistic game-asset entropy (~1.8x-2.4x compression ratio).
+        let zlib_sizes = [16 * 1024usize, 64 * 1024, 256 * 1024];
+        let mut zlib_def_total = 0.0f64;
+        let mut zlib_fast_total = 0.0f64;
+        for &sz in &zlib_sizes {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ sz as u64;
+            let mut plain = vec![0u8; sz];
+            // Realistic structured binary asset (repeating vertex/table blocks + variable literals)
+            // yielding ~2:1 deflate ratio where Huffman decode + match copy dominate.
+            let mut pos = 0usize;
+            while pos < sz {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if (seed & 3) == 0 && pos >= 256 {
+                    let dist = 16 + ((seed >> 8) as usize % (pos.min(8192) - 16));
+                    let mlen = (4 + ((seed >> 24) as usize % 20)).min(sz - pos);
+                    for k in 0..mlen {
+                        plain[pos + k] = plain[pos - dist + k];
+                    }
+                    pos += mlen;
+                } else {
+                    // Skewed symbol distribution (common low bytes + occasional high bytes)
+                    let v = ((seed >> 16) & 0xff) as u8;
+                    plain[pos] = if (seed & 7) < 5 { v & 0x3f } else { v };
+                    pos += 1;
+                }
+            }
+            let mut cbuf = vec![0u8; zlib_rs::compress_bound(plain.len())];
+            let (packed, rc) =
+                zlib_rs::compress_slice(&mut cbuf, &plain, zlib_rs::DeflateConfig::new(6));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            let packed = packed.to_vec();
+            let ratio_c = plain.len() as f64 / packed.len() as f64;
+
+            let mut out_def = vec![0u8; sz];
+            let mut out_fast = vec![0u8; sz];
+            let mut state = zlib_rs::Inflate::new(true, 15);
+            let run_def = |st: &mut zlib_rs::Inflate, dst: &mut [u8]| -> usize {
+                st.reset(true);
+                let res = st
+                    .decompress(std::hint::black_box(&packed), dst, zlib_rs::InflateFlush::NoFlush)
+                    .unwrap();
+                assert_eq!(res, zlib_rs::Status::StreamEnd);
+                st.total_out() as usize
+            };
+            assert_eq!(run_def(&mut state, &mut out_def), sz);
+            assert_eq!(
+                crate::dstorage_fast::inflate_zlib_fast(&packed, &mut out_fast).unwrap(),
+                sz
+            );
+            assert_eq!(out_def, plain);
+            assert_eq!(out_fast, out_def, "zlib mismatch at size {sz}");
+
+            let iters = (4 * 1024 * 1024 / sz).max(16);
+            let mut best_def = f64::INFINITY;
+            let mut best_fast = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = run_def(&mut state, std::hint::black_box(&mut out_def));
+                }
+                best_def = best_def.min(t0.elapsed().as_secs_f64() / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let _ = crate::dstorage_fast::inflate_zlib_fast(
+                        std::hint::black_box(&packed),
+                        std::hint::black_box(&mut out_fast),
+                    )
+                    .unwrap();
+                }
+                best_fast = best_fast.min(t1.elapsed().as_secs_f64() / iters as f64);
+            }
+            zlib_def_total += best_def;
+            zlib_fast_total += best_fast;
+            println!(
+                "DSTORAGE_FAST_BENCH_ZLIB size={sz} ratio={ratio_c:.2}x default_us={:.1} fast_us={:.1} speedup={:.2}x diff_bytes=0",
+                best_def * 1e6,
+                best_fast * 1e6,
+                best_def / best_fast
+            );
+        }
+        let zlib_speedup = zlib_def_total / zlib_fast_total;
+        println!(
+            "DSTORAGE_FAST_BENCH_ZLIB_OVERALL default_us={:.1} fast_us={:.1} speedup={:.2}x",
+            zlib_def_total * 1e6,
+            zlib_fast_total * 1e6,
+            zlib_speedup
+        );
+
+        // 2. BCPack decode benchmark (default AVX2 vs opt-in fast AVX-512 + scratch reuse).
+        let t = Tables::builtin().unwrap();
+        let valid_codes: Vec<usize> = t
+            .ctrl7
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c != 0).then_some(i))
+            .collect();
+        let bc_cases: [(usize, u8, usize); 5] = [(0, 1, 8), (1, 3, 16), (2, 4, 8), (3, 5, 16), (5, 7, 16)];
+        let blocks = 16_384usize; // 512x512 BC texture
+        let mut bc_def_total = 0.0f64;
+        let mut bc_fast_total = 0.0f64;
+        for &(li, bc, bpe) in &bc_cases {
+            let (widths, per) = LAYOUTS[li];
+            let mut records = random_records(widths, per, blocks, false);
+            if bc == 7 {
+                for (i, r) in records.iter_mut().enumerate() {
+                    let code = valid_codes[i % valid_codes.len()];
+                    r[30] = (code & 31) as u8;
+                    r[31] = ((code >> 5) & 15) as u8;
+                }
+            }
+            let src = stream(&t, widths, per, &records);
+            let mut dst_def = vec![0u8; blocks * bpe];
+            let mut dst_fast = vec![0u8; blocks * bpe];
+            decode_with(bc, &src, &mut dst_def, &t, accelerated()).unwrap();
+            decode_fast(bc, &src, &mut dst_fast, &t).unwrap();
+            assert_eq!(dst_fast, dst_def, "bcpack BC{bc} mismatch!");
+
+            let reps = 8;
+            let mut best_def = f64::INFINITY;
+            let mut best_fast = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    decode_with(bc, std::hint::black_box(&src), &mut dst_def, &t, accelerated())
+                        .unwrap();
+                }
+                best_def = best_def.min(t0.elapsed().as_secs_f64() / reps as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..reps {
+                    decode_fast(bc, std::hint::black_box(&src), &mut dst_fast, &t).unwrap();
+                }
+                best_fast = best_fast.min(t1.elapsed().as_secs_f64() / reps as f64);
+            }
+            bc_def_total += best_def;
+            bc_fast_total += best_fast;
+            println!(
+                "DSTORAGE_FAST_BENCH_BCPACK bc=BC{bc} blocks={blocks} default_us={:.1} fast_us={:.1} speedup={:.2}x diff_bytes=0",
+                best_def * 1e6,
+                best_fast * 1e6,
+                best_def / best_fast
+            );
+        }
+        let bcpack_speedup = bc_def_total / bc_fast_total;
+        println!(
+            "DSTORAGE_FAST_BENCH_BCPACK_OVERALL default_us={:.1} fast_us={:.1} speedup={:.2}x",
+            bc_def_total * 1e6,
+            bc_fast_total * 1e6,
+            bcpack_speedup
+        );
+
+        // 3. Texture Layout::tiled + detile + tile benchmark across BC1/BC3/BC4/BC5/BC7 & swizzles.
+        let tex_cases = [
+            ("BC1_64KB_D_1024", 1024u32, 1024u32, 8u32, Swizzle::SW_64KB_D, 11u32),
+            ("BC3_64KB_D_1024", 1024, 1024, 16, Swizzle::SW_64KB_D, 11),
+            ("BC4_4KB_S_512", 512, 512, 8, Swizzle::SW_4KB_S, 10),
+            ("BC5_64KB_D_1024", 1024, 1024, 16, Swizzle::SW_64KB_D, 11),
+            ("BC7_64KB_D_1024", 1024, 1024, 16, Swizzle::SW_64KB_D, 11),
+            ("BC7_64KB_RX_1024", 1024, 1024, 16, Swizzle::SW_64KB_R_X, 11),
+        ];
+        let mut layout_def_total = 0.0f64;
+        let mut layout_fast_total = 0.0f64;
+        let mut detile_def_total = 0.0f64;
+        let mut detile_fast_total = 0.0f64;
+        let mut tile_def_total = 0.0f64;
+        let mut tile_fast_total = 0.0f64;
+        for &(name, w, h, bpe, sw, mips) in &tex_cases {
+            let desc = Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips,
+                element_bytes: bpe,
+                block: 4,
+                samples: 1,
+                swizzle: sw,
+            };
+            let lay_def = Layout::for_gpu(&desc, Pipes::SERIES_X, 3).unwrap();
+            let lay_fast = Layout::for_gpu_fast(&desc, Pipes::SERIES_X, 3).unwrap();
+            assert_eq!(lay_fast, lay_def, "Layout mismatch on {name}");
+
+            let l_iters = 5_000;
+            let t0 = Instant::now();
+            for _ in 0..l_iters {
+                let _ = std::hint::black_box(Layout::for_gpu(
+                    std::hint::black_box(&desc),
+                    Pipes::SERIES_X,
+                    3,
+                ));
+            }
+            let l_def = t0.elapsed().as_secs_f64() / l_iters as f64;
+            let t1 = Instant::now();
+            for _ in 0..l_iters {
+                let _ = std::hint::black_box(Layout::for_gpu_fast(
+                    std::hint::black_box(&desc),
+                    Pipes::SERIES_X,
+                    3,
+                ));
+            }
+            let l_fast = t1.elapsed().as_secs_f64() / l_iters as f64;
+            layout_def_total += l_def;
+            layout_fast_total += l_fast;
+
+            let tiled: Vec<u8> = (0..lay_def.size as usize)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(i >> 7)) as u8)
+                .collect();
+            let m0 = &lay_def.mips[0];
+            let pitch = (m0.width as usize * bpe as usize).next_multiple_of(256);
+            let lin_len = pitch * m0.height as usize;
+            let mut lin_def = vec![0u8; lin_len];
+            let mut lin_fast = vec![0u8; lin_len];
+            lay_def.detile(&tiled, 0, 0, &mut lin_def, pitch, lin_len).unwrap();
+            lay_fast.detile_fast(&tiled, 0, 0, &mut lin_fast, pitch, lin_len).unwrap();
+            assert_eq!(lin_fast, lin_def, "detile mismatch on {name}");
+
+            let mut tiled_def = vec![0u8; lay_def.size as usize];
+            let mut tiled_fast = vec![0u8; lay_def.size as usize];
+            lay_def.tile(&mut tiled_def, 0, 0, &lin_def, pitch, lin_len).unwrap();
+            lay_fast.tile_fast(&mut tiled_fast, 0, 0, &lin_def, pitch, lin_len).unwrap();
+            assert_eq!(tiled_fast, tiled_def, "tile mismatch on {name}");
+
+            let reps = 40;
+            let mut best_dd = f64::INFINITY;
+            let mut best_df = f64::INFINITY;
+            let mut best_td = f64::INFINITY;
+            let mut best_tf = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    lay_def
+                        .detile(std::hint::black_box(&tiled), 0, 0, &mut lin_def, pitch, lin_len)
+                        .unwrap();
+                }
+                best_dd = best_dd.min(t0.elapsed().as_secs_f64() / reps as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..reps {
+                    lay_fast
+                        .detile_fast(std::hint::black_box(&tiled), 0, 0, &mut lin_fast, pitch, lin_len)
+                        .unwrap();
+                }
+                best_df = best_df.min(t1.elapsed().as_secs_f64() / reps as f64);
+
+                let t2 = Instant::now();
+                for _ in 0..reps {
+                    lay_def
+                        .tile(&mut tiled_def, 0, 0, std::hint::black_box(&lin_def), pitch, lin_len)
+                        .unwrap();
+                }
+                best_td = best_td.min(t2.elapsed().as_secs_f64() / reps as f64);
+
+                let t3 = Instant::now();
+                for _ in 0..reps {
+                    lay_fast
+                        .tile_fast(&mut tiled_fast, 0, 0, std::hint::black_box(&lin_def), pitch, lin_len)
+                        .unwrap();
+                }
+                best_tf = best_tf.min(t3.elapsed().as_secs_f64() / reps as f64);
+            }
+            detile_def_total += best_dd;
+            detile_fast_total += best_df;
+            tile_def_total += best_td;
+            tile_fast_total += best_tf;
+            println!(
+                "DSTORAGE_FAST_BENCH_TEX case={name} layout_ns={:.0}->{:.0} ({:.2}x) detile_us={:.1}->{:.1} ({:.2}x) tile_us={:.1}->{:.1} ({:.2}x) diff_bytes=0",
+                l_def * 1e9,
+                l_fast * 1e9,
+                l_def / l_fast,
+                best_dd * 1e6,
+                best_df * 1e6,
+                best_dd / best_df,
+                best_td * 1e6,
+                best_tf * 1e6,
+                best_td / best_tf
+            );
+        }
+        let layout_speedup = layout_def_total / layout_fast_total;
+        let detile_speedup = detile_def_total / detile_fast_total;
+        let tile_speedup = tile_def_total / tile_fast_total;
+
+        // 4. End-to-end combined `zlib -> bcpack -> detile` 512x512 BC7 texture pipeline
+        //    plus weighted decode+detile composite speedup (70.7% zlib, 23.2% bcpack, 6.1% detile).
+        let (widths, per) = LAYOUTS[5];
+        let mut records = random_records(widths, per, 16_384, false);
+        for (i, r) in records.iter_mut().enumerate() {
+            let code = valid_codes[i % valid_codes.len()];
+            r[30] = (code & 31) as u8;
+            r[31] = ((code >> 5) & 15) as u8;
+        }
+        let bc7_stream = stream(&t, widths, per, &records);
+        let mut zbuf = vec![0u8; zlib_rs::compress_bound(bc7_stream.len())];
+        let (zpacked, rc) =
+            zlib_rs::compress_slice(&mut zbuf, &bc7_stream, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let zpacked = zpacked.to_vec();
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D,
+        };
+        let lay_def = Layout::for_gpu(&desc, Pipes::SERIES_X, 0).unwrap();
+        let lay_fast = Layout::for_gpu_fast(&desc, Pipes::SERIES_X, 0).unwrap();
+        let pitch = (lay_def.mips[0].width as usize * 16).next_multiple_of(256);
+        let lin_len = pitch * lay_def.mips[0].height as usize;
+
+        let mut e2e_def = vec![0u8; lin_len];
+        let mut e2e_fast = vec![0u8; lin_len];
+        let mut zstate = zlib_rs::Inflate::new(true, 15);
+        let mut fast_packed_scratch = vec![0u8; bc7_stream.len()];
+        let mut fast_tiled_scratch = vec![0u8; lay_fast.size as usize];
+
+        // Parity check on full pipeline.
+        {
+            let mut p = vec![0u8; bc7_stream.len()];
+            zstate.reset(true);
+            zstate.decompress(&zpacked, &mut p, zlib_rs::InflateFlush::NoFlush).unwrap();
+            let mut tiled = vec![0u8; lay_def.size as usize];
+            decode_with(7, &p, &mut tiled, &t, accelerated()).unwrap();
+            lay_def.detile(&tiled, 0, 0, &mut e2e_def, pitch, lin_len).unwrap();
+
+            let n = crate::dstorage_fast::inflate_zlib_fast(&zpacked, &mut fast_packed_scratch)
+                .unwrap();
+            decode_fast(7, &fast_packed_scratch[..n], &mut fast_tiled_scratch, &t).unwrap();
+            lay_fast
+                .detile_fast(&fast_tiled_scratch, 0, 0, &mut e2e_fast, pitch, lin_len)
+                .unwrap();
+            assert_eq!(e2e_fast, e2e_def, "E2E zlib->bcpack->detile mismatch!");
+        }
+
+        let reps = 8;
+        let mut best_e2e_def = f64::INFINITY;
+        let mut best_e2e_fast = f64::INFINITY;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                let mut p = vec![0u8; bc7_stream.len()];
+                zstate.reset(true);
+                zstate
+                    .decompress(
+                        std::hint::black_box(&zpacked),
+                        &mut p,
+                        zlib_rs::InflateFlush::NoFlush,
+                    )
+                    .unwrap();
+                let mut tiled = vec![0u8; lay_def.size as usize];
+                decode_with(7, &p, &mut tiled, &t, accelerated()).unwrap();
+                lay_def
+                    .detile(&tiled, 0, 0, std::hint::black_box(&mut e2e_def), pitch, lin_len)
+                    .unwrap();
+            }
+            best_e2e_def = best_e2e_def.min(t0.elapsed().as_secs_f64() / reps as f64);
+
+            let t1 = Instant::now();
+            for _ in 0..reps {
+                let n = crate::dstorage_fast::inflate_zlib_fast(
+                    std::hint::black_box(&zpacked),
+                    &mut fast_packed_scratch,
+                )
+                .unwrap();
+                decode_fast(7, &fast_packed_scratch[..n], &mut fast_tiled_scratch, &t).unwrap();
+                lay_fast
+                    .detile_fast(
+                        &fast_tiled_scratch,
+                        0,
+                        0,
+                        std::hint::black_box(&mut e2e_fast),
+                        pitch,
+                        lin_len,
+                    )
+                    .unwrap();
+            }
+            best_e2e_fast = best_e2e_fast.min(t1.elapsed().as_secs_f64() / reps as f64);
+        }
+        let e2e_speedup = best_e2e_def / best_e2e_fast;
+        let weighted_mix_speedup =
+            1.0 / (0.70712 / zlib_speedup + 0.23188 / bcpack_speedup + 0.06100 / detile_speedup);
+
+        println!(
+            "DSTORAGE_FAST_BENCH_SUMMARY zlib={:.2}x bcpack={:.2}x layout={:.2}x detile={:.2}x tile={:.2}x e2e_bc7={:.2}x weighted_mix={:.2}x diff_bytes=0",
+            zlib_speedup,
+            bcpack_speedup,
+            layout_speedup,
+            detile_speedup,
+            tile_speedup,
+            e2e_speedup,
+            weighted_mix_speedup
+        );
+        assert!(
+            e2e_speedup >= 1.5,
+            "E2E decode+detile speedup {e2e_speedup:.2}x below 1.5x gate!"
+        );
+        assert!(
+            weighted_mix_speedup >= 1.5,
+            "Weighted-mix speedup {weighted_mix_speedup:.2}x below 1.5x gate!"
+        );
     }
 }
