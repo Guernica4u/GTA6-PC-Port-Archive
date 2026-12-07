@@ -132,6 +132,20 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
+### Running a source build in place
+
+`cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:
+
+| Runtime piece | Where `larp.exe` looks | For `target\release\larp.exe` |
+|---|---|---|
+| Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside `larp.exe` | `$env:LARP_SHADER_REPLACE = (Resolve-Path .\target\shader-replace).Path`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. Without a folder, `larp run` stops with `Error: no replacement shaders`. |
+| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `larp.exe` | Copy the package's `bin\D3D12\` folder to `target\release\D3D12\`. Without it, larp runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside larp.exe)`, and byte-offset buffer views are off. |
+| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside `larp.exe` | Copy the package's `bin\dlss\` to `target\release\dlss\`, or set `LARP_DLSS_PATH` to it. |
+| FSR | `LARP_FSR_PATH`, else `fsr\` beside `larp.exe` | Copy the package's `bin\fsr\` to `target\release\fsr\`, or set `LARP_FSR_PATH` to it. With neither, FSR is unavailable. |
+| SDL3 (DualSense / DualShock 4 pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside `larp.exe` | Copy the package's `bin\SDL3.dll` to `target\release\`, or set `LARP_SDL_PATH` to the package's `bin\`. Without it, pads come from XInput only. |
+
+With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give larp the `dlss\` folder (or `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`) before reporting a black picture from a source build.
+
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 
 ---
