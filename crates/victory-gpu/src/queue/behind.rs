@@ -349,24 +349,39 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Does one entry: the oldest that is the first of its queue and free to
-    /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
+    /// The oldest entry with no dependency is always eligible, including
+    /// a present at the very front. Take it under the original lock without
+    /// allocating snapshots or scanning later queues. Blocked heads retain
+    /// the original snapshot, eligibility, forced-present and limit rules.
+    fn take_ready(&self, limit: u64) -> Option<(Entry<W>, bool)> {
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
         let mut folded = false;
         {
-            let state = self.lock();
-            for e in state.items.iter().take_while(|e| e.number < limit) {
+            let mut state = self.lock();
+            let first = state.items.front()?;
+            if first.number >= limit { return None; }
+            let ask = first.what.ask();
+            #[cfg(test)]
+            let legacy = DR23_LANE_LEGACY.get();
+            #[cfg(not(test))]
+            let legacy = false;
+            if !legacy && ask.is_none() {
+                let entry = state.items.pop_front().unwrap();
+                state.running = Some(entry.queue);
+                return Some((entry, false));
+            }
+            heads.push((first.number, first.queue, ask, first.what.shows()));
+            folded |= first.what.folded();
+            for e in state.items.iter().skip(1).take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
                 }
             }
         }
+
         let Some(&(first, ..)) = heads.first() else {
-            return false;
+            return None;
         };
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
             Some(ask) => W::met(ask),
@@ -381,7 +396,7 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 if folded {
-                    return false;
+                    return None;
                 }
                 let state = self.lock();
                 if !state
@@ -389,22 +404,29 @@ impl<W: Work> Lane<W> {
                     .iter()
                     .any(|e| e.number < limit && e.what.shows())
                 {
-                    return false;
+                    return None;
                 }
                 (first, true)
             }
         };
-        let mut entry = {
+        let entry = {
             let mut state = self.lock();
             let Some(at) = state.items.iter().position(|e| e.number == number) else {
-                return false;
+                return None;
             };
             let Some(entry) = state.items.remove(at) else {
-                return false;
+                return None;
             };
             state.running = Some(entry.queue);
             entry
         };
+        Some((entry, forced))
+    }
+
+    /// Does one entry: the oldest that is the first of its queue and free to
+    /// run. Whether there was one. Only one thread calls this.
+    fn step(&self, limit: u64) -> bool {
+        let Some((mut entry, forced)) = self.take_ready(limit) else { return false; };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         let mut units = 0;
         // The highest mark of what it is made of (renderer port #7).
@@ -504,6 +526,11 @@ impl<W: Work> Lane<W> {
         }
         true
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR23_LANE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
@@ -1487,5 +1514,83 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(all(test,windows))]
+mod dr23_lane_direct_head {
+    use super::*;
+    use crate::object::{S_OK,slot};
+
+    #[test]
+    fn actual_lane_full_paths() {
+        let host=crate::host::host().expect("WARP host");
+        let mut f:This=std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut f),S_OK);
+        let mut failures=Vec::new();
+        for kind in ["single","ready","mixed","blocked","gpu"] {
+            let measure=|legacy| {
+                DR23_LANE_LEGACY.set(legacy);
+                let mut elapsed=0u128;
+                for _ in 0..if kind=="gpu" {8} else {32} {
+                    let lane=Lane::<Job>::new();
+                    crate::fence::set(f,0);
+                    let count=if kind=="single" {1} else if kind=="gpu" {8} else {64};
+                    let mut expected=0;
+                    if kind=="mixed" || kind=="blocked" {
+                        lane.push(1,[Job::Wait(f as usize,1)]);
+                    }
+                    for i in 0..count {
+                        if kind=="gpu" {
+                            let (lists,order)=crate::list::dr23_test_barrier_recording();
+                            assert_eq!(order.len(),1);
+                            QUEUED.fetch_add(1, Relaxed);
+                            lane.push(1+i%3,[Job::Run(1+i%3,lists,order)]);
+                        } else {
+                            let queue=if kind=="blocked" {1} else {2+i%4};
+                            lane.push(queue,[Job::Signal(f as usize,(i+1) as u64)]);
+                            expected=(i+1) as u64;
+                        }
+                    }
+                    let limit=lane.lock().next;
+                    let began=std::time::Instant::now();
+                    lane.look(limit);
+                    if kind=="blocked" {
+                        assert_eq!(crate::fence::completed(f),0);
+                        crate::fence::set(f,1);
+                        lane.look(limit);
+                    }
+                    if kind=="gpu" {
+                        crate::host::settle_for_fence();
+                        assert_eq!(QUEUED.load(Relaxed),0);
+                    }
+                    elapsed+=began.elapsed().as_nanos();
+                    // Run entries may join in queue order; independent
+                    // signals with no waits follow global insertion order.
+                    assert_eq!(crate::fence::completed(f),expected);
+                    let state=lane.lock();
+                    assert!(state.items.is_empty() && state.running.is_none());
+                    assert_eq!((state.runs,state.presents),(0,0));
+                }
+                DR23_LANE_LEGACY.set(false);
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                elapsed
+            };
+            measure(true); measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (b,c)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let c=measure(false);(measure(true),c)};
+                let delta=(c as f64/b as f64-1.0)*100.0;
+                deltas.push(delta);
+                println!("DR23_LANE_PAIR {kind} {pair} baseline_ns={b} candidate_ns={c}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR23_LANE_GATE {kind} {median:+.6}");
+            if median>0.0 {failures.push((kind,median));}
+        }
+        assert_eq!(slot::<extern "system" fn(This)->u32>(f,0x10)(f),0);
+        assert!(failures.is_empty(),"positive medians {failures:?}");
     }
 }
