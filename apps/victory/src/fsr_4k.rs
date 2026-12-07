@@ -89,7 +89,13 @@ impl FsrPreset {
     /// under it whose scene has both sides multiples of the alignment, so that
     /// the title binds its cloud pass's compute programs (MiniVI `4079343`).
     pub(super) fn scale_for(self, output: [u32; 2]) -> f32 {
-        victory_loader::resolution::aligned_scale(self.render_scale(), output, victory_loader::resolution::render_align())
+        self.scale_for_align(output, victory_loader::resolution::render_align())
+    }
+
+    /// [`FsrPreset::scale_for`] with the alignment given rather than read from
+    /// the variable: `1` is off, the preset's own scale.
+    pub(super) fn scale_for_align(self, output: [u32; 2], align: u32) -> f32 {
+        victory_loader::resolution::aligned_scale(self.render_scale(), output, align)
     }
 
     /// The size the scene is drawn at for an output of `output`: the title's
@@ -255,6 +261,26 @@ mod tests {
                 assert_eq!(preset.scale_for(output), preset.render_scale(), "{preset:?} {output:?}");
             }
         }
+    }
+
+    /// The switch is opt-in: off, the preset's own scale and the title's own
+    /// sizes (1706x960 at 2/3 of 2560x1440, 960x540 at 1/2 of 1920x1080); `8`
+    /// rounds the scene to 1664x936 and 952x536, the sizes the title binds its
+    /// cloud pass at. Both sides are pure, so this does not depend on the test
+    /// process's environment.
+    #[test]
+    fn render_align_off_keeps_the_titles_sizes_and_eight_rounds_them() {
+        let (qhd, fhd) = ([2560, 1440], [1920, 1080]);
+        let sizes = victory_loader::resolution::sizes;
+        let (quality, performance) = (FsrPreset::Quality, FsrPreset::Performance);
+        assert_eq!(quality.scale_for_align(qhd, 1), quality.render_scale(), "off: the preset's own scale");
+        assert_eq!(sizes(quality.scale_for_align(qhd, 1), qhd), [1706, 960]);
+        assert_eq!(sizes(performance.scale_for_align(fhd, 1), fhd), [960, 540]);
+        assert_eq!(sizes(quality.scale_for_align(qhd, 8), qhd), [1664, 936]);
+        assert_eq!(sizes(performance.scale_for_align(fhd, 8), fhd), [952, 536]);
+        // The variable's value is what `scale_for` uses.
+        let align = victory_loader::resolution::render_align();
+        assert_eq!(quality.scale_for(qhd), quality.scale_for_align(qhd, align));
     }
 
     #[test]

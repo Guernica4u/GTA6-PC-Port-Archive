@@ -100,6 +100,16 @@ fn use_fsr(
         .map(|(w, h)| format!("{w}x{h}"))
         .unwrap_or_else(|| "3840x2160".to_owned());
     let output = asked.unwrap_or((3840, 2160));
+    // One line when the opt-in alignment is on (`VICTORY_FFX_RENDER_ALIGN`),
+    // before the sizes the profile asks for are reported.
+    let align = victory_loader::resolution::render_align();
+    if align > 1 {
+        tracing::info!(
+            align,
+            scene = ?preset.render_size_for([output.0, output.1]),
+            "VICTORY_FFX_RENDER_ALIGN: the scene behind the PC upscaler is drawn at sizes that are multiples of {align}"
+        );
+    }
     fsr_4k::prepare_fsr_4k(prepared, preset, [output.0, output.1])?;
     tracing::info!(
         console = match console {
