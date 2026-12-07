@@ -11,14 +11,16 @@
 //     attachments into $WORK_DIR.
 //
 //   node .github/scripts/issue-diagnose.mjs analyze
-//     Runs `bin/larp.exe diagnose <file> --markdown` on each downloaded file
-//     and writes a comment body to $WORK_DIR/comment.md. The workflow posts
-//     that file with `gh issue comment`.
+//     Runs `bin/larp.exe diagnose <file> --markdown` on each downloaded file,
+//     asks `diagnose --json` for a crash fingerprint (falling back to the
+//     Markdown `fingerprint <hex>` line), searches existing issues for it, and
+//     writes a comment body to $WORK_DIR/comment.md. The workflow posts that
+//     file with `gh issue comment`.
 //
 // Both modes deliberately exit 0 for every expected "cannot diagnose"
 // condition: this workflow must stay green on main before the `diagnose`
-// command itself has merged. Only unexpected programmer errors would fail,
-// and those are logged as warnings instead.
+// command itself has merged (see #1870). Only unexpected programmer errors
+// would fail, and those are logged as warnings instead.
 //
 // No third-party npm packages: Node 20+ globals (`fetch`, `AbortController`)
 // and the standard library only.
@@ -363,8 +365,8 @@ function diagnoseAvailable(exe) {
   return !/unrecognized subcommand|unexpected argument|invalid subcommand/i.test(output);
 }
 
-function runDiagnose(exe, file) {
-  const result = spawnSync(exe, ['diagnose', file, '--markdown'], {
+function runDiagnose(exe, file, format = '--markdown') {
+  const result = spawnSync(exe, ['diagnose', file, format], {
     encoding: 'utf8',
     timeout: DIAGNOSE_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
@@ -378,6 +380,45 @@ function runDiagnose(exe, file) {
     stdout: result.stdout || '',
     stderr: result.stderr || '',
   };
+}
+
+// Crash fingerprints are hex strings emitted by `diagnose`; keep the accepted
+// shape strict so a malformed value can never become a search query.
+const FINGERPRINT_RE = /^[0-9a-fA-F]{8,128}$/;
+
+function normalizeFingerprint(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return FINGERPRINT_RE.test(trimmed) ? trimmed : null;
+}
+
+function fingerprintFromMarkdown(markdown) {
+  const match = String(markdown || '').match(
+    /(?:^|\n)\s*(?:[-*]\s*)?fingerprint\s*[:=]?\s*([0-9a-fA-F]{8,128})\b/i,
+  );
+  return match ? normalizeFingerprint(match[1]) : null;
+}
+
+function getFingerprint(exe, file, markdown) {
+  // Prefer the machine-readable output; it is stable and needs no Markdown
+  // parsing. Older builds without --json still work via the fallback.
+  const json = runDiagnose(exe, file, '--json');
+  if (json.status === 0) {
+    try {
+      const parsed = JSON.parse(json.stdout.replace(/^\uFEFF/, ''));
+      const fingerprint = normalizeFingerprint(parsed?.fingerprint);
+      if (fingerprint) return fingerprint;
+      info('diagnose --json did not contain a valid fingerprint; checking Markdown.');
+    } catch (error) {
+      info(`Could not parse diagnose --json output (${error.message}); checking Markdown.`);
+    }
+  } else {
+    info(
+      `diagnose --json exited ${json.status ?? 'without a status'}; ` +
+        'falling back to the Markdown fingerprint.',
+    );
+  }
+  return fingerprintFromMarkdown(markdown);
 }
 
 function codeFence(text) {
@@ -425,15 +466,58 @@ function displayName(name) {
   return name.replace(/[`<>]/g, '_');
 }
 
-function buildComment(sections) {
+async function searchRelatedIssues(owner, repo, fingerprints, currentIssue) {
+  const matches = [];
+  const seen = new Set([currentIssue]);
+
+  for (const fingerprint of fingerprints) {
+    const query = `"${fingerprint}" repo:${owner}/${repo} is:issue`;
+    const response = await api(
+      `/search/issues?q=${encodeURIComponent(query)}&per_page=20&sort=updated&order=desc`,
+    );
+    const data = await response.json();
+    for (const item of data.items || []) {
+      if (!item || item.pull_request || !Number.isInteger(item.number)) continue;
+      if (seen.has(item.number)) continue;
+      seen.add(item.number);
+      matches.push(item);
+      if (matches.length >= 5) return matches;
+    }
+  }
+
+  return matches;
+}
+
+function relatedLinkLabel(item) {
+  const title = String(item.title || '(untitled)')
+    .replace(/\s+/g, ' ')
+    .replace(/[\[\]]/g, '\\$&')
+    .trim()
+    .slice(0, 160);
+  return `#${item.number} ${title}`;
+}
+
+function formatRelatedSection(matches, owner, repo) {
+  if (!matches.length) return '';
+  const lines = matches.map((item) => {
+    const fallback = `https://github.com/${owner}/${repo}/issues/${item.number}`;
+    const url = /^https:\/\/github\.com\//.test(item.html_url || '') ? item.html_url : fallback;
+    return `- [${relatedLinkLabel(item)}](${url}) (${item.state || 'unknown'})`;
+  });
+  return `### Possibly related reports\n\n${lines.join('\n')}`;
+}
+
+function buildComment(sections, relatedMatches = [], owner = '', repo = '') {
   const header = `${MARKER}\n### Automated log diagnosis\n\n`;
   const footer =
     '\n\n---\n' +
     '_This diagnosis was generated automatically by the LARP issue triage workflow and may be ' +
     'incomplete or wrong. If the report is missing data, attach the archive from ' +
     '`bin\\larp.exe zip-logs` (`larp-logs-*.zip`)._\n';
+  const relatedText = formatRelatedSection(relatedMatches, owner, repo);
+  const relatedPart = relatedText ? `\n\n${relatedText}` : '';
 
-  let budget = MAX_COMMENT_CHARS - header.length - footer.length;
+  let budget = MAX_COMMENT_CHARS - header.length - footer.length - relatedPart.length;
   let body = '';
   for (const section of sections) {
     const block = `**\`${displayName(section.name)}\`**\n\n${section.report}\n\n`;
@@ -448,16 +532,17 @@ function buildComment(sections) {
     break;
   }
 
-  const comment = `${header}${body.trimEnd()}${footer}`;
+  const comment = `${header}${body.trimEnd()}${relatedPart}${footer}`;
   if (comment.length <= MAX_COMMENT_CHARS) return comment;
 
-  // Belt and braces: keep the header and footer, hard-trim whatever is left.
+  // Belt and braces: keep the header, related links, and footer; hard-trim the
+  // report body instead.
   const notice = '\n\n_… comment truncated …_';
   const room = Math.max(
     0,
-    MAX_COMMENT_CHARS - header.length - footer.length - notice.length,
+    MAX_COMMENT_CHARS - header.length - footer.length - relatedPart.length - notice.length,
   );
-  return `${header}${body.slice(0, room).trimEnd()}${notice}${footer}`;
+  return `${header}${body.slice(0, room).trimEnd()}${notice}${relatedPart}${footer}`;
 }
 
 async function analyze() {
@@ -489,21 +574,33 @@ async function analyze() {
     return;
   }
 
+  const { owner, repo } = repoParts();
   const sections = [];
+  const fingerprints = new Set();
   for (const attachment of plan.attachments || []) {
     if (!attachment.file || !fs.existsSync(attachment.file)) continue;
-    info(`Diagnosing ${attachment.name || path.basename(attachment.file)}…`);
+    const name = attachment.name || path.basename(attachment.file);
+    info(`Diagnosing ${name}…`);
     const result = runDiagnose(exe, attachment.file);
     if (result.status !== 0) {
-      info(`diagnose exited ${result.status ?? 'without a status'} for ${attachment.name}`);
+      info(`diagnose exited ${result.status ?? 'without a status'} for ${name}`);
     }
     const report = formatReport(result);
     if (!report) {
-      info(`No diagnosis output for ${attachment.name}; dropping it.`);
+      info(`No diagnosis output for ${name}; dropping it.`);
       continue;
     }
+    if (result.status === 0) {
+      const fingerprint = getFingerprint(exe, attachment.file, result.stdout);
+      if (fingerprint) {
+        fingerprints.add(fingerprint);
+        info(`Crash fingerprint: ${fingerprint}`);
+      } else {
+        info(`No crash fingerprint for ${name}; skipping fingerprint dedup.`);
+      }
+    }
     sections.push({
-      name: attachment.name || path.basename(attachment.file),
+      name,
       report: truncateReport(report),
     });
   }
@@ -514,9 +611,18 @@ async function analyze() {
     return;
   }
 
+  let related = [];
+  if (fingerprints.size) {
+    try {
+      related = await searchRelatedIssues(owner, repo, [...fingerprints], issueNumber);
+      info(`Fingerprint search matched ${related.length} related issue(s).`);
+    } catch (error) {
+      info(`Fingerprint search failed (${error.message}); continuing without related reports.`);
+    }
+  }
+
   // Re-check just before commenting: two events for the same issue could race
   // even with concurrency groups (e.g. a dispatch started in parallel).
-  const { owner, repo } = repoParts();
   const comments = await listComments(owner, repo, issueNumber);
   if (hasMarker(comments)) {
     info('A diagnosis comment appeared while running; not commenting again.');
@@ -525,10 +631,13 @@ async function analyze() {
   }
 
   const commentFile = path.join(dir, 'comment.md');
-  await fsp.writeFile(commentFile, buildComment(sections), 'utf8');
+  await fsp.writeFile(commentFile, buildComment(sections, related, owner, repo), 'utf8');
   setOutput('post', 'true');
   setOutput('comment_file', commentFile);
-  info(`Wrote diagnosis comment (${sections.length} attachment(s)) to ${commentFile}.`);
+  info(
+    `Wrote diagnosis comment (${sections.length} attachment(s), ` +
+      `${related.length} related issue(s)) to ${commentFile}.`,
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -2,8 +2,11 @@ name: Issue Log Diagnosis
 
 # Diagnose log attachments (`larp.exe diagnose <path> --markdown`) automatically.
 #
-# This workflow depends on the `diagnose` CLI command from a separate PR. Until
-# that command is on main, the analyze step detects that it is unavailable and
+# After a successful diagnosis, the script asks `diagnose --json` for a crash
+# fingerprint and links up to five existing issues that mention the same one.
+#
+# This workflow depends on the `diagnose` CLI command from #1870. Until that
+# command is on main, the analyze step detects that it is unavailable and
 # exits without commenting, so the workflow is inert rather than red.
 
 on:
