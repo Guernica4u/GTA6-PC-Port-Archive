@@ -26,11 +26,15 @@ python tools/agent-runner/run.py smoke --binary /outside/runtime/larp.exe
 python tools/agent-runner/run.py run --binary /outside/runtime/larp.exe --title /outside/input/title.exe --state /outside/state
 ```
 
-`smoke` checks CLI startup. An optional `--title` adds PE import inspection.
+`smoke` executes the supplied launcher and optional runner to check CLI
+startup. An optional `--title` adds PE import inspection. Use a launcher and
+runner you trust. The wrapper does not sandbox either executable.
 `run` explicitly executes the supplied title, with cache and save directories
 under `--state`. Use the same state path to reuse caches or separate state paths
 for independent runs. Add `--capture-dir` with a fresh path to enable capture.
-Keep title inputs, state, and captures outside the checkout.
+Both commands start the child in the resolved launcher directory. Use a
+launcher installed in a directory you trust, with a separate directory for
+`--state`. Keep title inputs, state, and captures outside the checkout.
 
 For Wine, add `--runner /path/to/wine` for an already configured runtime using
 the standard `Z:` host mapping. Repeat `--runner` for arguments, using

@@ -239,8 +239,22 @@ fn give(wanted: u8) {
     GIVEN.store(wanted, Relaxed);
 }
 
+fn nvapi_search_flags(wine: bool) -> u32 {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    // Native NVAPI is installed by the driver in System32. Wine runtimes
+    // can also supply their NVAPI DLL beside the launcher.
+    if wine {
+        LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+    } else {
+        LOAD_LIBRARY_SEARCH_SYSTEM32
+    }
+}
+
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
@@ -256,8 +270,10 @@ fn load() -> Result<Api, String> {
         return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-    // SAFETY: a terminated name.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    let flags = nvapi_search_flags(crate::host::on_wine());
+    // SAFETY: a terminated name and explicit search flags. The reserved
+    // file handle is null.
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
     if module.is_null() {
         return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
     }
@@ -566,7 +582,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{nvapi_search_flags, parse_sleep_enabled};
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
@@ -578,5 +594,18 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn nvapi_lookup_uses_only_platform_runtime_directories() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+
+        assert_eq!(nvapi_search_flags(false), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        assert_eq!(
+            nvapi_search_flags(true),
+            LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+        );
     }
 }

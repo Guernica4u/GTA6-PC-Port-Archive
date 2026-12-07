@@ -46,7 +46,7 @@ def check(args):
 
 def require_windows():
     if sys.platform != "win32":
-        raise ValueError("this workflow requires native Windows; see docs/agent-workflows.md")
+        raise ValueError("this workflow requires native Windows; see tools/agent-runner/README.md")
 
 
 def doctor(_args):
@@ -76,21 +76,30 @@ def windows_path(path, runner):
 
 def runtime(args):
     binary = args.binary.resolve(strict=True)
-    runner = args.runner or []
+    if not binary.is_file():
+        raise ValueError("launcher must be an executable file")
+    launch_dir = binary.parent
+    runner = list(args.runner or [])
+    if runner and os.path.dirname(runner[0]):
+        runner[0] = str(Path(runner[0]).absolute())
     if not runner:
         require_windows()
     launch = [*runner, str(binary)]
+    title = None
+    if args.title:
+        title = external_path(args.title).resolve(strict=True)
+        if not title.is_file():
+            raise ValueError("title must be an executable file")
+
     if args.action == "smoke":
-        command([*launch, "--help"])
-        if args.title:
-            title = windows_path(external_path(args.title).resolve(strict=True), runner)
-            command([*launch, "inspect", title, "--imports"])
+        command([*launch, "--help"], cwd=launch_dir)
+        if title:
+            command([*launch, "inspect", windows_path(title, runner), "--imports"], cwd=launch_dir)
         return
 
-    title = external_path(args.title).resolve(strict=True)
-    if not title.is_file():
-        raise ValueError("title must be an executable file")
     state = external_path(args.state)
+    if state == launch_dir:
+        raise ValueError("--state must be separate from the launcher directory")
     state.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     for key, name in (("LARP_CACHE_DIR", "cache"), ("LARP_DATA_DIR", "data")):
@@ -104,7 +113,7 @@ def runtime(args):
         env["LARP_CAPTURE"] = windows_path(capture, runner)
     command([
         *launch, "run", windows_path(title, runner), "--console", args.console, "--execute",
-    ], cwd=state, env=env)
+    ], cwd=launch_dir, env=env)
 
 
 def parser():
