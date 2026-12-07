@@ -221,6 +221,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// The frame-rate cap, from one of the title's own choices. The same field
+/// sets the least step of the title's game clock, so a faster cap makes game
+/// time run faster than wall time; 30, 40 and 60 are the console's rates.
+fn frame_rate(s: &Setting, text: &str) -> Option<f64> {
+    let rate = text.trim().parse::<u32>().ok()?;
+    s.choices
+        .iter()
+        .any(|c| c.value == f64::from(rate))
+        .then_some(f64::from(rate))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -241,6 +252,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .find(|c| c.text.eq_ignore_ascii_case(t))
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
+        Target::Field { .. } if s.key == "frame_rate" => {
+            let value = frame_rate(s, &text);
+            if value.is_none() {
+                tracing::warn!("settings: LARP_FRAME_RATE={text} is not 30, 40 or 60, not used");
+            }
+            value
         }
         Target::Field { .. } => text
             .trim()
@@ -312,6 +330,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
+        None if s.key == "frame_rate" => None,
         None => {
             tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
             None
@@ -472,7 +491,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+    use super::{LAYER_KEYS, SETTINGS, file, frame_rate, layer_value, layer_value_in, menu_value};
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -531,6 +550,18 @@ mod layer_tests {
         for key in LAYER_KEYS {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_frame_rate_switch_only_takes_the_title_s_clock_rates() {
+        let setting = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate setting");
+        for value in ["30", "40", "60", " 40 "] {
+            let expected = value.trim().parse::<f64>().unwrap();
+            assert_eq!(frame_rate(setting, value), Some(expected), "{value:?}");
+        }
+        for value in ["0", "1", "45", "120", "144", "1000", "-1", "high", ""] {
+            assert_eq!(frame_rate(setting, value), None, "{value:?} must be ignored");
         }
     }
 }
