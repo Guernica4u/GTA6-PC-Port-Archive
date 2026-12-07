@@ -842,6 +842,12 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// thread stood still that long). All of it moves under one lock
 /// ([`WAITS`]), so a report takes each wait whole: under way, or ended with
 /// its time, never its count in one line and its time in the next.
+///
+/// The counters beside these that are read without a lock stay as they
+/// are ([`IN_WAIT`], [`HERE_NOW`], [`BLOCKED_US`]): the watchdog's feeder
+/// reads `IN_WAIT` every half second ([`feeder`]), the first and last
+/// waiter begin and end an episode by it, and [`making_now`] and
+/// [`blocked_ms`] serve other lines; none of them should wait on this lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Waits {
     under_way: u64,
