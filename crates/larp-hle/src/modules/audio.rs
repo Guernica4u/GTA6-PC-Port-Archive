@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
@@ -522,6 +522,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
             lock(&CARRIES).kept.clear();
+            lock(&SEEN_FLOWGRAPHS).clear();
             let previous = std::mem::take(&mut *lock(&BUFFERS));
             drop(previous);
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
@@ -1388,6 +1389,15 @@ const FLOWGRAPH_COMPLETED: u32 = 0x02;
 const COMMAND_COMPLETED: u32 = 0x10;
 const DISCONNECTED: u32 = 0x80;
 
+/// Flowgraphs the title asked us to load. We acknowledge these requests but
+/// do not execute the SHAPE graph yet; report each ID once so silent voices
+/// can be tied to the missing host-side processing without flooding the log.
+static SEEN_FLOWGRAPHS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+fn should_report_flowgraph(seen: &mut BTreeSet<u32>, flowgraph: u32) -> bool {
+    seen.insert(flowgraph)
+}
+
 /// Audio frames of 128 samples at 48 kHz.
 const FRAMES_PER_SECOND: u64 = 375;
 
@@ -1545,6 +1555,12 @@ extern "system" fn submit(
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
+            if should_report_flowgraph(&mut lock(&SEEN_FLOWGRAPHS), flowgraph) {
+                tracing::warn!(
+                    flowgraph,
+                    "audio flowgraph acknowledged without processing (SHAPE graph execution is not emulated)"
+                );
+            }
             state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
         }
         _ if xma_command(command, word) => {}
@@ -2445,8 +2461,8 @@ mod tests {
         ApuFree(b);
     }
 
-    /// Releasing the contexts drops saved carries and reusable buffers:
-    /// a marker from before cannot resume in contexts allocated after.
+    /// Releasing contexts clears saved carries, reusable buffers and seen
+    /// flowgraph IDs; an old overlap marker cannot resume afterward.
     #[test]
     fn releasing_the_contexts_drops_carries_and_reusable_buffers() {
         let _serial = lock(&CONTEXT_TESTS);
@@ -2465,9 +2481,12 @@ mod tests {
         let context = overlap_context(apu);
         assert!(save_carry(context, &xma::Decoder::new(1, 48_000)));
         assert!(!lock(&CARRIES).kept.is_empty());
+        lock(&SEEN_FLOWGRAPHS).insert(0x1955);
+        assert!(!lock(&SEEN_FLOWGRAPHS).is_empty());
 
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
         assert!(lock(&CARRIES).kept.is_empty());
+        assert!(lock(&SEEN_FLOWGRAPHS).is_empty());
         {
             let pool = lock(&BUFFERS);
             assert!(pool.free.is_empty());
@@ -2539,6 +2558,14 @@ mod tests {
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
         ApuFree(input);
+    }
+
+    #[test]
+    fn each_unprocessed_audio_flowgraph_is_reported_once() {
+        let mut seen = BTreeSet::new();
+        assert!(should_report_flowgraph(&mut seen, 0x1234));
+        assert!(!should_report_flowgraph(&mut seen, 0x1234));
+        assert!(should_report_flowgraph(&mut seen, 0x5678));
     }
 
     #[test]
