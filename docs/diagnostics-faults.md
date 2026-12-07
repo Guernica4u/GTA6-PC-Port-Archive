@@ -37,10 +37,10 @@ larp-fault: fence-hang (code 73, target submit): waiting for a submission waited
 
 | Kind | Targets | Hook | Result and code |
 |---|---|---|---|
-| `device-removal` | `submit`, `land` | `host.rs`, at the host-device removal probe after a submission / relay landing | **Terminal**: one line, then the process ends with exit code **70**. Nothing after the probe runs. |
+| `device-removal` | `submit`, `land` | `host.rs`, before the host-device removal probe after a submission / relay landing | **Terminal**: one line, then the process ends with exit code **70**. The probe and the real `fail(...)` path are not run. |
 | `alloc-oom` | `heap`, `resource`, `host-heap` | `resource::create_heap` (title heap), `Memory::for_resource` (committed resource memory), `heaps::take` (the layer's placed-buffer heap) | **Recoverable**: one line. `heap` and `resource` return `E_OUTOFMEMORY` (`0x8007000E`); `host-heap` returns `None` and that heap kind's buffers fall back to committed buffers, exactly as a real failed creation. Code **71**. No allocation of the failed object happens. |
-| `corrupt-warm-blob` | `compute`, `graphics`, `mesh` | `pipeline::blobs::read` | **Recoverable**: one line. A queued blob is treated as absent; a blob on disk gets one byte flipped so the existing header/hash check calls it `Found::Damaged`. The host is never handed it; the pipeline is compiled without it and its entry replaced. Code **72**. |
-| `fence-hang` | `submit`, `relay` | `host.rs::wait_card`, before the wait | **Terminal**: one line, then the process ends with exit code **73** instead of blocking in the wait. No wait is entered. |
+| `corrupt-warm-blob` | `compute`, `graphics`, `mesh` | `pipeline::blobs::read` | **Recoverable**: one line. A queued blob is reported `Found::Damaged`, which counts it and replaces its entry; a blob on disk gets one byte flipped so the existing header/hash check calls it `Found::Damaged` too. Either way the host is never handed it; the pipeline is compiled without it and its entry replaced. Code **72**. |
+| `fence-hang` | `submit`, `relay`, `readback` | `host.rs::wait_card`, before the wait | **Terminal**: one line, then the process ends with exit code **73** instead of blocking in the wait. No wait is entered, and the real `fail(...)` path is not run. |
 | `descriptor-exhaustion` | `dynamic` | `descriptor::host::HostHeap::dynamic`, a view heap's dynamic run | **Recoverable**: one line. The run is refused with `None`, as when no free run exists; no slot is taken. Code **74**. |
 
 Every contract is enforced by the hook's placement before the operation or
@@ -51,9 +51,15 @@ wait it replaces, plus the module's one-shot state.
 `device-removal` and `fence-hang` report the line and call
 `host::fault_exit`, which writes the line once and ends the process with the
 documented code (`TerminateProcess`, so no destructors or further host work).
-They are deliberately not real hangs: a real hang would never give a
-deterministic result. Use them to check that the code around a removal or card
-wait has a defined end.
+The hooks fire before the host's device-removal probe (`GetDeviceRemovedReason`)
+and before `wait_card` enters the wait. They intentionally do not call the real
+`host::fail(...)` path: that path needs an actual device removal or a card that
+never signals, which an injected fault cannot produce deterministically (and a
+real hang would never give a result at all). Instead the one line names the
+injected fault and the process ends with the documented code, so a test can
+tell the injection from a real failure. The real `fail(...)` path is unchanged
+for actual failures. Use these faults to check that the code around a removal
+or card wait has a defined end.
 
 ### Recoverable faults
 
@@ -116,7 +122,8 @@ test process.
    docs table.
 2. Put `crate::faults::hit(...)` at the existing failure path, **before** the
    work it replaces. Terminal faults call `crate::host::fault_exit`; recoverable
-   ones call `crate::faults::report` and return the real error.
+   ones call `crate::faults::trip(...)` (which reports the one line) and return
+   the real error.
 3. Add the target to the module doc and this table.
 4. Add a test that proves the one-shot, the code, the line, and that no work
    follows.

@@ -1103,10 +1103,9 @@ impl Memory {
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
         #[cfg(feature = "diagnostics")]
-        if let Some(fired) = crate::faults::hit(crate::faults::Kind::AllocationOom, "resource", || {
+        if crate::faults::trip(crate::faults::Kind::AllocationOom, "resource", || {
             format!("{} bytes", info.size)
         }) {
-            crate::faults::report(&fired);
             return Err(E_OUTOFMEMORY);
         }
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
@@ -1199,10 +1198,9 @@ pub(crate) extern "system" fn create_heap(
         alignment: desc.alignment.max(KIB_64),
     };
     #[cfg(feature = "diagnostics")]
-    if let Some(fired) = crate::faults::hit(crate::faults::Kind::AllocationOom, "heap", || {
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "heap", || {
         format!("{} bytes", desc.size)
     }) {
-        crate::faults::report(&fired);
         return E_OUTOFMEMORY;
     }
     let memory = match Memory::new(info) {

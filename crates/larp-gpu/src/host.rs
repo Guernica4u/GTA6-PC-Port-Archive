@@ -9727,7 +9727,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, "a mip level read back", "readback");
                 Ok(())
             })()
         };
@@ -9884,7 +9884,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_card(event, "the relay's fetch", "relay");
                 drop(waiting);
                 Ok(after)
             })()

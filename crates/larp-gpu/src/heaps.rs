@@ -241,10 +241,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     #[cfg(feature = "diagnostics")]
-    if let Some(fired) = crate::faults::hit(crate::faults::Kind::AllocationOom, "host-heap", || {
+    if crate::faults::trip(crate::faults::Kind::AllocationOom, "host-heap", || {
         format!("{HEAP} bytes, kind {}", kind as usize)
     }) {
-        crate::faults::report(&fired);
         return no_heap(kind);
     }
     let desc = D3D12_HEAP_DESC {

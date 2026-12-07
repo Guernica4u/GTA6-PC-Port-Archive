@@ -553,10 +553,9 @@ fn read(store: &Store, name: &str, kind: &'static str) -> Found {
     let _ = kind;
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         #[cfg(feature = "diagnostics")]
-        if let Some(fired) = crate::faults::hit(crate::faults::Kind::CorruptWarmBlob, kind, || {
+        if crate::faults::trip(crate::faults::Kind::CorruptWarmBlob, kind, || {
             format!("queued blob {name}")
         }) {
-            crate::faults::report(&fired);
             return Found::Damaged;
         }
         return Found::Blob(blob.clone());
@@ -573,20 +572,18 @@ fn read(store: &Store, name: &str, kind: &'static str) -> Found {
             // the header check below finds it damaged exactly as for a torn
             // write; the host is never handed it.
             #[cfg(feature = "diagnostics")]
-            let bytes = match crate::faults::hit(crate::faults::Kind::CorruptWarmBlob, kind, || {
+            let bytes = if crate::faults::trip(crate::faults::Kind::CorruptWarmBlob, kind, || {
                 format!("blob {name}")
             }) {
-                Some(fired) => {
-                    crate::faults::report(&fired);
-                    let mut corrupted = bytes;
-                    if corrupted.len() > HEADER {
-                        corrupted[HEADER] ^= 1;
-                    } else {
-                        corrupted.clear();
-                    }
-                    corrupted
+                let mut corrupted = bytes;
+                if corrupted.len() > HEADER {
+                    corrupted[HEADER] ^= 1;
+                } else {
+                    corrupted.clear();
                 }
-                None => bytes,
+                corrupted
+            } else {
+                bytes
             };
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG

@@ -14,8 +14,8 @@
 //!
 //! A target matches case-insensitively and only when the spec names one;
 //! `@*` is the same as no target. Targets are stable hook names (`submit`,
-//! `land`, `relay`, `heap`, `resource`, `host-heap`, `dynamic`, and
-//! a blob's `compute`/`graphics`/`mesh`).
+//! `land`, `relay`, `readback`, `heap`, `resource`, `host-heap`, `dynamic`,
+//! and a blob's `compute`/`graphics`/`mesh`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,10 +111,12 @@ impl Spec {
         Some(Self { kind, target })
     }
 
+    #[cfg(test)]
     pub fn kind(&self) -> Kind {
         self.kind
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
     }
@@ -140,10 +142,12 @@ impl Fired {
         Self { kind, target: clean(target), detail: clean(&detail) }
     }
 
+    #[cfg(test)]
     pub fn kind(&self) -> Kind {
         self.kind
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -194,6 +198,19 @@ pub fn hit(kind: Kind, target: &str, detail: impl FnOnce() -> String) -> Option<
 /// its prefix on the line.
 pub fn report(fired: &Fired) {
     eprintln!("{}", fired.line());
+}
+
+/// Fires the armed fault for `kind` at `target` and writes its one report
+/// line, if it is this one and has not fired yet. Returns whether it fired.
+/// `detail` is built only when the fault fires.
+pub fn trip(kind: Kind, target: &str, detail: impl FnOnce() -> String) -> bool {
+    match hit(kind, target, detail) {
+        Some(fired) => {
+            report(&fired);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Decides and consumes the fault, without building the detail.

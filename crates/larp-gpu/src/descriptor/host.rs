@@ -1022,13 +1022,7 @@ fn dynamic_refusal_due(failures: u64) -> bool {
 /// reported once, exactly as a full heap does. No slot is taken.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn fault_refuses(n: u32) -> bool {
-    match crate::faults::hit(crate::faults::Kind::DescriptorExhaustion, "dynamic", || format!("{n} slots")) {
-        Some(fired) => {
-            crate::faults::report(&fired);
-            true
-        }
-        None => false,
-    }
+    crate::faults::trip(crate::faults::Kind::DescriptorExhaustion, "dynamic", || format!("{n} slots"))
 }
 
 impl HostHeap {
