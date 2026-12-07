@@ -3583,7 +3583,7 @@ fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<us
     // A single flight has neither a following write nor a blocked suffix.
     // Avoid a drain iterator and a second pass over its one element.
     if line.line.len() == 1
-        && let Some(Late::Run(flight)) = line.line.front()
+        && let Some(Late::Run(flight)) = line.line.first()
     {
         if flight.fence > completed {
             return Err(flight.fence);
@@ -3591,7 +3591,7 @@ fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<us
         line.settling = true;
         line.in_hand.clear();
         items.reserve_exact(1);
-        items.push(line.line.pop_front().expect("single flight"));
+        items.push(line.line.pop().expect("single flight"));
         return Ok(1);
     }
     // Scan the actual queue once, stopping at the first incomplete flight.
