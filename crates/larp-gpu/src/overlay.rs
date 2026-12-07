@@ -214,6 +214,10 @@ fn take_away(place: Place) {
         before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).take();
         SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
     }
+    // (Only when something was shown: some places are taken away again and again.)
+    if before.is_some() {
+        copy::release(place);
+    }
     drop(before);
 }
 
@@ -782,7 +786,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, resend};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -1027,6 +1031,39 @@ mod copy {
         let mut last = before.clone();
         last[4 * 5 - 1] = [0, 0, 0, 3];
         assert_eq!(changed_rows(&before, &last, 4), (4, 5));
+    }
+
+    /// Lets go of what was kept for `place`: the picture last sent and its buffers. (The lists
+    /// still to run hold their own references.)
+    pub(super) fn release(place: Place) {
+        let kept = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(kept);
+    }
+
+    /// A list with the panels' copies did not run: the card's buffers may lack rows taken as sent,
+    /// so each panel is drawn and sent whole again.
+    pub(crate) fn resend() {
+        for drawn in &DRAWN {
+            if let Some(d) = drawn.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                d.number = 0;
+                d.last = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_lost_list_resends_and_a_hidden_place_keeps_nothing() {
+        let pixels = std::sync::Arc::new(vec![[0u8; 4]; 4]);
+        let at = Place::Middle;
+        *DRAWN[at as usize].lock().unwrap() =
+            Some(Drawn { output: (2, 2, 0, (4096, 4096)), buffer: None, number: 7, inset: 0, blend: true, card: None, last: Some(pixels.clone()) });
+        resend();
+        assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
+        assert_eq!(DRAWN[at as usize].lock().unwrap().as_ref().map(|d| d.number), Some(0));
+        DRAWN[at as usize].lock().unwrap().as_mut().unwrap().last = Some(pixels.clone());
+        release(at);
+        assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
