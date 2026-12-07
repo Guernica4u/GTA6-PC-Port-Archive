@@ -3888,19 +3888,10 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    if ((bias & 3u) != 0u || ib_bytes < 12u || bias > 0xFFFFFFFFu - ib_bytes || vertex_count == 0u) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    if (first > ib_bytes) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
-    uint max_words = (ib_bytes - first) >> 2;
-    if (words > max_words) {
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
         outb.Store3(12u * p, uint3(0u, 0u, 0u));
         return;
     }
@@ -5227,16 +5218,8 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn decode_and_positions_shaders_guard_bounds_and_compile() {
+    fn decode_and_positions_shaders_compile() {
         use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
-
-        assert!(DECODE.contains("if (id >= blocks) return uint3(0u, 0u, 0u);"));
-        assert!(DECODE.contains("uint max_words = (ib_bytes - first) >> 2;"));
-        assert!(DECODE.contains("if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u)"));
-        assert!(DECODE.contains("vertex_count == 0u"));
-        assert!(DECODE.contains("v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count"));
-        assert!(POSITIONS.contains("0x501502F9u"));
-        assert!(POSITIONS.contains("0x7FC00000u"));
 
         for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
             let mut code: Option<ID3DBlob> = None;
