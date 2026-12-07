@@ -192,6 +192,18 @@ fn try_unzeroed_small(device:&ID3D12Device,width:u64)->Option<ID3D12Resource> {
     }
 }
 
+// A successful Map must still provide a writable CPU address.
+#[inline(always)]
+fn checked_upload_mapping(ptr: *mut u8, unmap_empty: impl FnOnce()) -> windows::core::Result<std::ptr::NonNull<u8>> {
+    match std::ptr::NonNull::new(ptr) {
+        Some(ptr) => Ok(ptr),
+        None => {
+            unmap_empty();
+            Err(windows::core::Error::empty())
+        }
+    }
+}
+
 // Use a single committed-resource call site for small and medium cold
 // uploads. Only a rejected initialization flag needs the original retry.
 #[inline]
@@ -216,7 +228,11 @@ fn dedicated(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows
         let read=D3D12_RANGE { Begin:0,End:0 };
         let written=D3D12_RANGE { Begin:0,End:bytes.len() };
         buffer.Map(0,Some(&read),Some(&mut ptr))?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
+        let ptr = checked_upload_mapping(ptr.cast::<u8>(), || {
+            let empty = D3D12_RANGE { Begin: 0, End: 0 };
+            buffer.Unmap(0, Some(&empty));
+        })?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.as_ptr(),bytes.len());
         buffer.Unmap(0,Some(&written));
         buffer.GetGPUVirtualAddress()
     };
@@ -418,6 +434,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn upload_mapping_rejects_null_and_unmaps_exactly_once() {
+        let calls = std::cell::Cell::new(0);
+        let null = checked_upload_mapping(std::ptr::null_mut(), || calls.set(calls.get() + 1));
+        assert!(null.is_err());
+        assert_eq!(calls.get(), 1);
+        let mut byte = 0u8;
+        let ptr = checked_upload_mapping(&mut byte, || calls.set(calls.get() + 1)).unwrap();
+        assert_eq!(ptr.as_ptr(), &mut byte as *mut u8);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
