@@ -14473,7 +14473,7 @@ mod meter_tests {
                 crate::cardmem::line(&crate::hostmem::now(), 0)
             });
             // The second was logged at debug level, with the card's times.
-            let lines = lines.lock().unwrap();
+            let lines = texts(&lines.lock().unwrap());
             line(&lines, "indirect mesh dispatches: ");
             line(&lines, "the card's time by what ran (LARP_CARD_TIMES), ");
             assert!(budget.starts_with("; the card's budget: "), "{budget}");
