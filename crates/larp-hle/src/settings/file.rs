@@ -273,7 +273,13 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Ray tracing. A card without inline ray tracing (DXR tier 1.1: GTX 10 and 16 series) is found by\n\
+         ; itself: the title's rays all miss there, and the layer turns its ray-traced shadows, global\n\
+         ; illumination and reflections down, where they are left at default above. `off` runs so on any card.\n\
+         ; Values: default (by the card), off. Takes effect at the next start. LARP_RT=0 is the same as off.\n\
+         ray_tracing = default\n",
     );
     out
 }

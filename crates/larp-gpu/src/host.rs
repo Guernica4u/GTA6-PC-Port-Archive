@@ -3261,6 +3261,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Inline ray queries (DXR tier 1.1), or every ray of the title's walks misses
+        // (`crate::rt::inline_rt`): known before any program is translated.
+        larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

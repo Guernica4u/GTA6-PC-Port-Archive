@@ -110,6 +110,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub use rt::{has_inline_rt, turn_off as turn_off_inline_rt};
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

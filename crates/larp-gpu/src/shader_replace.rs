@@ -173,6 +173,12 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// It needs ray-tracing tier 1.1 (its `SFI0` says so: it has ray queries); not used on a
+    /// host without inline ray queries ([`entry`]), which takes [`File::no_rt`] instead.
+    rays: bool,
+    /// Sidecar build without ray queries (`no-rt/`: every ray a miss, no structure views), for
+    /// a host without inline ray queries.
+    no_rt: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -274,8 +280,41 @@ struct Interface {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    let key = ReplacementHash::parse(hash)?;
+    let file = files().get(&(key, stage))?;
+    if file.rays && !larp_shader::emit::host_inline_rt() {
+        // Its build without ray queries, where it has one: every ray a miss, as the
+        // translations' on this host. The light shadow passes need it: they do not translate,
+        // and without a replacement their dispatches are dropped, leaving their tiles of the
+        // shadow mask unwritten.
+        if let Some(no_rt) = file.no_rt.as_deref().filter(|f| !f.rays) {
+            tracing::debug!(hash, stage, "shader replacement: its build without ray queries");
+            return Some(no_rt);
+        }
+        // Its ray queries would not compile on this host, nor have structures to trace: the
+        // translation, whose rays miss (`crate::rt::inline_rt`), stays.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "shader replacements with ray queries: not used, the host has no inline ray queries (the translations stay)"
+            );
+        });
+        tracing::debug!(hash, stage, "shader replacement with ray queries: not used without inline ray queries");
+        return None;
+    }
+    Some(file)
+}
+
+/// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` in a container's `SFI0` feature flags.
+const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+
+/// Whether a container's `SFI0` part (its first 8 bytes: the feature flags) says it needs
+/// ray-tracing tier 1.1.
+fn needs_rays(c: &Container) -> bool {
+    let flags = c.part(FourCC::SFI0).and_then(|p| p.data.get(..8)).map(|b| {
+        u64::from_le_bytes(b.try_into().expect("8 bytes"))
+    });
+    flags.is_some_and(|f| f & SFI0_RAYTRACING_TIER_1_1 != 0)
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -516,6 +555,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         // Diagnostics builds only: plain builds never read `rt-counts/`.
         with_counters = files.values().filter(|f| f.counted.is_some()).count(),
+        without_ray_queries = files.values().filter(|f| f.no_rt.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -587,6 +627,23 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
+        }
+        // Without ray queries: nothing traced, so no structure view is bound for it.
+        if let Some(mut no_rt) = load_variant(&dir.join("no-rt").join(&fname), file, "no-ray-query", refused) {
+            no_rt.views.clear();
+            no_rt.heap = false;
+            no_rt.wide = load_variant(
+                &dir.join("no-rt").join("heap-2097152").join(&fname),
+                file,
+                "no-ray-query wide",
+                refused,
+            )
+            .map(|mut w| {
+                w.views.clear();
+                w.heap = false;
+                Box::new(w)
+            });
+            file.no_rt = Some(Box::new(no_rt));
         }
     }
 }
@@ -787,6 +844,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
+    let rays = needs_rays(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -804,6 +862,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        rays,
+        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1519,6 +1579,38 @@ mod tests {
             nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
             NvidiaShadowPolicy::UseOd
         );
+    }
+
+    /// A container with one `SFI0` part of these feature flags (none without).
+    fn container_with_features(flags: Option<u64>) -> Vec<u8> {
+        let parts = u32::from(flags.is_some());
+        let header = 0x20 + 4 * parts;
+        let total = header + if flags.is_some() { 8 + 8 } else { 0 };
+        let mut c = b"DXBC".to_vec();
+        c.extend([0; 16]);
+        c.extend(1u16.to_le_bytes());
+        c.extend(0u16.to_le_bytes());
+        c.extend(total.to_le_bytes());
+        c.extend(parts.to_le_bytes());
+        if let Some(flags) = flags {
+            c.extend(header.to_le_bytes());
+            c.extend(b"SFI0");
+            c.extend(8u32.to_le_bytes());
+            c.extend(flags.to_le_bytes());
+        }
+        c
+    }
+
+    /// A replacement with ray queries (DXR tier 1.1 in its `SFI0`) is told from one without,
+    /// so a host without inline ray queries keeps the translation for it (`entry`).
+    #[test]
+    fn replacements_with_ray_queries_are_known_by_their_feature_flags() {
+        let needs = |flags| super::needs_rays(&super::Container::parse(&container_with_features(flags)).unwrap());
+        assert!(needs(Some(super::SFI0_RAYTRACING_TIER_1_1)));
+        assert!(needs(Some(super::SFI0_RAYTRACING_TIER_1_1 | 0x1)));
+        assert!(!needs(Some(0x1)));
+        assert!(!needs(Some(0)));
+        assert!(!needs(None));
     }
 }
 
