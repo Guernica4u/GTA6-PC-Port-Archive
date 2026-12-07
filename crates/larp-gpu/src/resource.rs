@@ -3659,4 +3659,122 @@ mod texture_at_cache_tests {
         assert_eq!((fp.width, fp.height, rows, row_size), (6, 3, 3, 12));
         assert_eq!(fp.row_pitch, 256);
     }
+
+    #[test]
+    fn copyable_footprints_matches_live_d3d12_runtime() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let cases = [
+            // (dxgi_format, width, height, mips, array_size, planes, allow_ds)
+            (19u32, 16u64, 8u32, 2u16, 2u16, 2u32, true),
+            (20, 16, 8, 2, 2, 2, true),
+            (21, 16, 8, 2, 2, 2, false),
+            (22, 16, 8, 2, 2, 2, false),
+            (44, 16, 8, 2, 2, 2, true),
+            (45, 16, 8, 2, 2, 2, true),
+            (46, 16, 8, 2, 2, 2, false),
+            (47, 16, 8, 2, 2, 2, false),
+            (40, 16, 8, 2, 2, 1, true),
+            (55, 16, 8, 2, 2, 1, true),
+            (68, 12, 6, 2, 2, 1, false),
+            (69, 12, 6, 2, 2, 1, false),
+        ];
+
+        for (fmt, width, height, mips, array_size, planes, allow_ds) in cases {
+            let count = u32::from(mips) * u32::from(array_size) * planes;
+            let base = 128u64;
+
+            let host_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: width,
+                Height: height,
+                DepthOrArraySize: array_size,
+                MipLevels: mips,
+                Format: DXGI_FORMAT(fmt as i32),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: if allow_ds {
+                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+            };
+            let mut d3d_layouts =
+                vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+            let mut d3d_rows = vec![0u32; count as usize];
+            let mut d3d_row_sizes = vec![0u64; count as usize];
+            let mut d3d_total = 0u64;
+            // SAFETY: live device and sized output buffers.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &host_desc,
+                    0,
+                    count,
+                    base,
+                    Some(d3d_layouts.as_mut_ptr()),
+                    Some(d3d_rows.as_mut_ptr()),
+                    Some(d3d_row_sizes.as_mut_ptr()),
+                    Some(&mut d3d_total),
+                );
+            }
+
+            let guest_desc = ResourceDesc {
+                dimension: 3, // TEXTURE2D
+                alignment: 0,
+                width,
+                height,
+                depth_or_array_size: array_size,
+                mip_levels: mips,
+                format: fmt,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags: 0,
+            };
+            let mut our_layouts = vec![NO_FOOTPRINT; count as usize];
+            let mut our_rows = vec![0u32; count as usize];
+            let mut our_row_sizes = vec![0u64; count as usize];
+            let mut our_total = 0u64;
+            copyable_footprints(
+                std::ptr::null_mut(),
+                &guest_desc,
+                0,
+                count,
+                base,
+                our_layouts.as_mut_ptr(),
+                our_rows.as_mut_ptr(),
+                our_row_sizes.as_mut_ptr(),
+                &mut our_total,
+            );
+
+            assert_eq!(our_total, d3d_total, "total bytes mismatch for fmt={fmt}");
+            for i in 0..count as usize {
+                let d3d = d3d_layouts[i];
+                let ours = our_layouts[i];
+                assert_eq!(ours.offset, d3d.Offset, "fmt={fmt} sub={i} offset");
+                assert_eq!(
+                    ours.format, d3d.Footprint.Format.0 as u32,
+                    "fmt={fmt} sub={i} format"
+                );
+                assert_eq!(ours.width, d3d.Footprint.Width, "fmt={fmt} sub={i} width");
+                assert_eq!(ours.height, d3d.Footprint.Height, "fmt={fmt} sub={i} height");
+                assert_eq!(ours.depth, d3d.Footprint.Depth, "fmt={fmt} sub={i} depth");
+                assert_eq!(
+                    ours.row_pitch, d3d.Footprint.RowPitch,
+                    "fmt={fmt} sub={i} row_pitch"
+                );
+                assert_eq!(our_rows[i], d3d_rows[i], "fmt={fmt} sub={i} rows");
+                assert_eq!(
+                    our_row_sizes[i], d3d_row_sizes[i],
+                    "fmt={fmt} sub={i} row_size"
+                );
+            }
+        }
+    }
 }
