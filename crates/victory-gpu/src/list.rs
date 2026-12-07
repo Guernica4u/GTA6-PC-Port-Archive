@@ -2557,8 +2557,16 @@ const fn newer_slot(slot: usize) -> usize {
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
+/// Console OMSetSampleMaskX (64 bits, 16 samples per quad pixel).
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = (this, mask);
+}
+
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2671,4 +2679,71 @@ mod tests {
             assert_eq!(release(object), 0);
         }
     }
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_record_mask_probe(
+    pipeline:This, mask:u64,
+    setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
+    finish:impl FnOnce(&crate::host::HostList)
+) {
+    dr19_record_mask_probe_count(pipeline,mask,1,false,setup,finish);
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_record_mask_probe_count(
+    pipeline:This, mask:u64,count:u32,legacy:bool,
+    setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
+    finish:impl FnOnce(&crate::host::HostList)
+) {
+    // Exercise the actual newer regular-list ABI, not a test-only setter.
+    let list=boxed(0,pipeline,false);
+    let this:This=std::ptr::from_ref(&*list).cast();
+    with_state(this,setup);
+    let mask_x:extern "system" fn(This,u64)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[142])};
+    let draw:extern "system" fn(This,u32,u32,u32,u32)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[12])};
+    crate::draw::DR19_LEGACY_DRAW.set(legacy);
+    if !legacy {mask_x(this,mask);}
+    let before=crate::draw::drawn();
+    for _ in 0..count {draw(this,3,1,0,0);}
+    crate::draw::DR19_LEGACY_DRAW.set(false);
+    assert_eq!(crate::draw::drawn()-before,u64::from(count));
+    finish(host_list(this).expect("actual recording"));
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_record_native_mask_replay(
+    pipeline:This, mask:u64, handle:u64,
+    setup:impl FnOnce(&crate::host::HostList,&mut crate::draw::State),
+    finish:impl FnOnce(&crate::host::HostList)
+) {
+    let mut list=boxed(0,pipeline,false);
+    let this:This=std::ptr::from_mut(&mut *list).cast();
+    with_state(this,|host,state| {
+        state.set_targets(host,&[handle],0);
+        setup(host,state);
+        let bound=state.dr19_test_native_bound();
+        assert_eq!(bound.samples,4);
+        assert_eq!(bound.topology,4);
+        assert_eq!(bound.targets,[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT]);
+    });
+    let mask_x:extern "system" fn(This,u64)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[142])};
+    let draw:extern "system" fn(This,u32,u32,u32,u32)=unsafe{std::mem::transmute(NEWER_LIST_FUNCTIONS.0[12])};
+    clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
+    mask_x(this,mask);
+    let first=crate::draw::drawn();
+    draw(this,3,1,0,0);
+    assert_eq!(crate::draw::drawn(),first+1,"native first draw did not execute");
+    // Exercise the real cut/replay path after a recorded draw. The
+    // artificial wait is always satisfied, so submit the old part first.
+    cut(this,ValueWait {address:0,comparison:8,reference:0,wide:false});
+    assert_eq!(list.earlier.len(),1,"actual host-list cut required");
+    assert!(list.gate.iter().all(ValueWait::met));
+    crate::host::host().unwrap().execute(&[&list.earlier[0].host]);
+    clear_rtv(this,handle,&[0.0;4],0,std::ptr::null());
+    // Do not set mask, topology, viewport, or target again.
+    let first=crate::draw::drawn();
+    draw(this,3,1,0,0);
+    assert_eq!(crate::draw::drawn(),first+1,"native replay draw did not execute");
+    finish(host_list(this).expect("actual replay recording"));
 }
