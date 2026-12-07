@@ -1988,6 +1988,15 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 pub(crate) mod testing {
     use super::*;
 
+    /// Held by a test for as long as it runs a wait that [`since_report`]
+    /// counts or reads those counts: under the parallel runner a wait in
+    /// one test would land in another's report. The host's meter tests
+    /// take it beside their own lock.
+    pub(crate) fn counted_waits() -> std::sync::MutexGuard<'static, ()> {
+        static COUNTED: Mutex<()> = Mutex::new(());
+        COUNTED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A title thread's wait in [`wait_for`] beginning, as `wait_for` counts
     /// it, with no pipeline behind it.
     pub(crate) fn wait_begins() {
@@ -2293,6 +2302,8 @@ mod tests {
         // the counter keeps the compile past the budget, which the clamped
         // value used for the give-back would drop.
         static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        // The wait is counted for the stats line too.
+        let _waits = super::testing::counted_waits();
         let before = BLOCKED_US.load(Ordering::Relaxed);
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));

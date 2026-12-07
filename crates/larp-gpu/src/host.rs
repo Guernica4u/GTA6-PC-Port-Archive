@@ -13754,7 +13754,9 @@ mod meter_tests {
     /// Held by a test for as long as it drives a Meter or changes what one
     /// reads: a Meter takes process-wide counters, so two driven at once
     /// under the parallel runner take each other's counts. No test outside
-    /// this module may drive one or bump the counters these tests read.
+    /// this module may drive one or bump the counters these tests read; the
+    /// pipeline waits' counters are bumped by tests in `pipeline::make` too,
+    /// so the tests that read those take `make_testing::counted_waits` as well.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: Mutex<()> = Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -13944,6 +13946,7 @@ mod meter_tests {
     fn a_report_between_any_two_steps_of_two_waits_takes_each_wait_whole() {
         use crate::pipeline::make_testing::{wait_begins, wait_ends};
         let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
         // Two title threads' waits: both begin, then one ends after 6 s and
         // the other after 5.5 s. Each step is one under the waits' lock, so
         // a report falls between two steps; at each place it can fall, the
@@ -13980,6 +13983,7 @@ mod meter_tests {
         use crate::pipeline::make_testing::threads_wait_for_one_pipeline;
         use crate::pipeline::since_report;
         let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
         since_report();
         let meanwhile = threads_wait_for_one_pipeline(2, since_report);
         assert_eq!((meanwhile.waiting_now, meanwhile.waits, meanwhile.waited_us), (2, 0, 0));
@@ -13996,6 +14000,7 @@ mod meter_tests {
         use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
         use crate::pipeline::since_report;
         let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
         since_report();
         budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
         let r = since_report();
@@ -14011,6 +14016,7 @@ mod meter_tests {
         const EACH: u64 = 20_000;
         const US: u64 = 1_000;
         let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
         crate::pipeline::since_report();
         let finished = AtomicU64::new(0);
         let (mut reports, mut ended) = (0u64, 0u64);
