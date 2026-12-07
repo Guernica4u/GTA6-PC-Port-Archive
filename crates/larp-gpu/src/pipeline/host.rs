@@ -739,11 +739,21 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
+            }
+        };
+        let create_root = || -> Option<ID3D12RootSignature> {
+            // SAFETY: the blob was produced by D3D12 root signature serialization above.
+            match unsafe { host.device.CreateRootSignature(0, &root_blob) } {
+                Ok(root) => Some(root),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    None
+                }
             }
         };
         let code = |i: usize| {
@@ -756,6 +766,7 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let root = create_root()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -836,6 +847,7 @@ impl HostPipeline {
             if super::blobs::pass_over_if_on_disk(&name) {
                 return None;
             }
+            let root = create_root()?;
             super::blobs::label(format!("{shaders:?}"));
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -905,6 +917,7 @@ impl HostPipeline {
         if super::blobs::pass_over_if_on_disk(&initial_name) {
             return None;
         }
+        let root = create_root()?;
         super::blobs::label(format!("{shaders:?}"));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -1250,12 +1263,11 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-fn root_signature(
-    device: &ID3D12Device,
+fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1293,6 +1305,6 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
 }
