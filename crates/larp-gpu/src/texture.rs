@@ -32,60 +32,21 @@ type AliasPart = (
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 );
 
-/// Resource-description fields that determine copyable footprints and copy
-/// compatibility for one side of a cached [`Through`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AliasShape {
-    dimension: D3D12_RESOURCE_DIMENSION,
-    width: u64,
-    height: u32,
-    depth_or_array_size: u16,
-    mip_levels: u16,
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    sample_count: u32,
-    sample_quality: u32,
-    layout: D3D12_TEXTURE_LAYOUT,
-}
-
-impl AliasShape {
-    fn from_desc(d: &D3D12_RESOURCE_DESC) -> Self {
-        Self {
-            dimension: d.Dimension,
-            width: d.Width,
-            height: d.Height,
-            depth_or_array_size: d.DepthOrArraySize,
-            mip_levels: d.MipLevels,
-            format: d.Format,
-            sample_count: d.SampleDesc.Count,
-            sample_quality: d.SampleDesc.Quality,
-            layout: d.Layout,
-        }
-    }
-}
-
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
 /// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first. `buffer` is `None` when [`direct`] copies
-/// straight across without an intermediate buffer.
+/// texture's layout first.
 struct Through {
-    buffer: Option<ID3D12Resource>,
-    written: AliasShape,
-    read: AliasShape,
+    buffer: ID3D12Resource,
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
     parts: Vec<AliasPart>,
 }
 
 impl Through {
     fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        through_fits(
-            self.written,
-            self.read,
-            self.parts.len(),
-            self.buffer.is_some(),
-            written,
-            read,
-        )
+        through_fits(&self.written, &self.read, written, read)
     }
 }
 
@@ -99,49 +60,15 @@ fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
     u32::from(d.MipLevels) * layers
 }
 
-/// Whether the cached [`Through`] shapes (`cached_written`, `cached_read`),
-/// subresource count (`part_count`), and buffer mode (`buffered`) still hold
-/// for copies from a written texture of `written` into the view's texture of
-/// `read`.
+/// Whether the cached [`Through`] descriptions still match the current
+/// source (`written`) and view (`read`) textures.
 fn through_fits(
-    cached_written: AliasShape,
-    cached_read: AliasShape,
-    part_count: usize,
-    buffered: bool,
+    cached_written: &D3D12_RESOURCE_DESC,
+    cached_read: &D3D12_RESOURCE_DESC,
     written: &D3D12_RESOURCE_DESC,
     read: &D3D12_RESOURCE_DESC,
 ) -> bool {
-    let expected = alias_parts(written) as usize;
-    expected != 0
-        && part_count == expected
-        && part_count == alias_parts(read) as usize
-        && cached_written == AliasShape::from_desc(written)
-        && cached_read == AliasShape::from_desc(read)
-        && buffered != direct(written.Format, read.Format)
-}
-
-/// Whether [`alias`] copies texture to texture without an intermediate buffer
-/// for formats D3D12 allows copying directly (`LARP_ALIAS_DIRECT=1`; off by
-/// default).
-fn direct(
-    written: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("LARP_ALIAS_DIRECT").is_some_and(|v| v == "1"));
-    on && direct_pair(written, read)
-}
-
-/// Format pairs whose bits D3D12 copies straight across via
-/// `CopyTextureRegion` without a staging buffer.
-fn direct_pair(
-    written: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    read: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-) -> bool {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    let word = |f| f == DXGI_FORMAT_R32_UINT || f == DXGI_FORMAT_R32_SINT;
-    let shared = |f| f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-    word(written) && shared(read) || shared(written) && word(read)
+    cached_written == written && cached_read == read
 }
 
 /// Since the start: alias layouts rebuilt because the textures they were made
@@ -163,11 +90,10 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way) or straight across when
-/// [`direct`] applies. Recorded the first time the list reads the view and
-/// again whenever the list used `source` in another way since (wrote it).
-/// False if the copy cannot be made: the view shows what `placed`'s own
-/// host copy holds.
+/// two formats of one texel width in no other way). Recorded the first time
+/// the list reads the view and again whenever the list used `source` in
+/// another way since (wrote it). False if the copy cannot be made: the view
+/// shows what `placed`'s own host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
@@ -196,7 +122,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     view = ?placed,
                     texture = ?source,
                     parts = stale.parts.len(),
-                    made_for = ?(stale.written.format.0, stale.read.format.0),
+                    made_for = ?(stale.written.Format.0, stale.read.Format.0),
                     formats_now = ?(of_from.Format.0, of_to.Format.0),
                     parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
                     "alias copies: cached layouts no longer match source/view textures; rebuilding"
@@ -246,20 +172,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let buffer = if direct(of_from.Format, of_to.Format) {
-                    None
-                } else {
-                    let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                        return false;
-                    };
-                    crate::host::name(&buffer, || {
-                        format!(
-                            "alias copy {}x{} f{} to f{}",
-                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                        )
-                    });
-                    Some(buffer)
+                let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                    return false;
                 };
+                crate::host::name(&buffer, || {
+                    format!(
+                        "alias copy {}x{} f{} to f{}",
+                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                    )
+                });
                 tracing::debug!(
                     view = ?placed,
                     texture = ?source,
@@ -268,14 +189,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
-                    direct = buffer.is_none(),
                     "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
-                    written: AliasShape::from_desc(&of_from),
-                    read: AliasShape::from_desc(&of_to),
+                    written: of_from,
+                    read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -306,17 +226,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    let Some(buffer) = &through.buffer else {
-        for index in 0..through.parts.len() {
-            // SAFETY: an open list and live textures whose formats D3D12
-            // copies straight across ([`direct`]), part for part alike.
-            unsafe {
-                list.list
-                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
-            }
-        }
-        return true;
-    };
+    let buffer = &through.buffer;
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
         pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -387,7 +297,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 
 #[cfg(test)]
 mod alias_layout_tests {
-    use super::{AliasShape, alias_parts, direct_pair, through_fits};
+    use super::{alias_parts, through_fits};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -415,39 +325,32 @@ mod alias_layout_tests {
     fn alias_layouts_rebuild_when_source_or_view_changes() {
         let written = texture(DXGI_FORMAT_R32_UINT, 3, 1, 256, 256);
         let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3, 1, 256, 256);
-        let cw = AliasShape::from_desc(&written);
-        let cr = AliasShape::from_desc(&read);
-        let parts = alias_parts(&written) as usize;
-        assert!(through_fits(cw, cr, parts, true, &written, &read));
+        assert!(through_fits(&written, &read, &written, &read));
 
         // Different format of the same texel width at the same address.
         let other_fmt = texture(DXGI_FORMAT_R16G16_FLOAT, 3, 1, 256, 256);
-        assert!(!through_fits(cw, cr, parts, true, &other_fmt, &read));
+        assert!(!through_fits(&written, &read, &other_fmt, &read));
 
         // Different mip count on either side.
         let fewer_written = texture(DXGI_FORMAT_R32_UINT, 2, 1, 256, 256);
-        assert!(!through_fits(cw, cr, parts, true, &fewer_written, &read));
+        assert!(!through_fits(&written, &read, &fewer_written, &read));
         let fewer_read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 1, 256, 256);
-        assert!(!through_fits(cw, cr, parts, true, &written, &fewer_read));
+        assert!(!through_fits(&written, &read, &written, &fewer_read));
 
         // Different dimensions with the same format and mip count.
         let resized = texture(DXGI_FORMAT_R32_UINT, 3, 1, 128, 256);
-        assert!(!through_fits(cw, cr, parts, true, &resized, &read));
+        assert!(!through_fits(&written, &read, &resized, &read));
 
         // Different resource dimension, sample desc, or texture layout.
         let mut as_3d = written;
         as_3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        assert!(!through_fits(cw, cr, parts, true, &as_3d, &read));
+        assert!(!through_fits(&written, &read, &as_3d, &read));
         let mut msaa = written;
         msaa.SampleDesc.Count = 4;
-        assert!(!through_fits(cw, cr, parts, true, &msaa, &read));
+        assert!(!through_fits(&written, &read, &msaa, &read));
         let mut row_major = read;
         row_major.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        assert!(!through_fits(cw, cr, parts, true, &written, &row_major));
-
-        // Buffer presence mismatch or zero parts.
-        assert!(!through_fits(cw, cr, parts, false, &written, &read));
-        assert!(!through_fits(cw, cr, 0, true, &written, &read));
+        assert!(!through_fits(&written, &read, &written, &row_major));
     }
 
     #[test]
@@ -465,22 +368,10 @@ mod alias_layout_tests {
         assert_eq!(alias_parts(&read_2x2), 4);
         assert_eq!(alias_parts(&read_4x1), 4);
 
-        let cw = AliasShape::from_desc(&written_2x2);
-        let cr = AliasShape::from_desc(&read_2x2);
-        assert!(through_fits(cw, cr, 4, true, &written_2x2, &read_2x2));
-        assert!(!through_fits(cw, cr, 4, true, &written_4x1, &read_4x1));
-        assert!(!through_fits(cw, cr, 4, true, &written_4x1, &read_2x2));
-        assert!(!through_fits(cw, cr, 4, true, &written_2x2, &read_4x1));
-    }
-
-    #[test]
-    fn direct_pair_matches_r32_and_r9g9b9e5_only() {
-        assert!(direct_pair(DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
-        assert!(direct_pair(DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
-        assert!(direct_pair(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_UINT));
-        assert!(direct_pair(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_SINT));
-        assert!(!direct_pair(DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
-        assert!(!direct_pair(DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_UINT));
+        assert!(through_fits(&written_2x2, &read_2x2, &written_2x2, &read_2x2));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_4x1, &read_4x1));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_4x1, &read_2x2));
+        assert!(!through_fits(&written_2x2, &read_2x2, &written_2x2, &read_4x1));
     }
 }
 
