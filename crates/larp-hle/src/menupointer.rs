@@ -5382,23 +5382,6 @@ fn take_latency() -> (u32, u32, usize) {
     (at(0.5), at(0.95), v.len())
 }
 
-/// What the menu presses on the pad: nothing any more (no input is
-/// simulated; kept for `gameinput::mouse`, which merges it).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MenuPad {
-    pub a: bool,
-    pub b: bool,
-    pub up: bool,
-    pub down: bool,
-    pub left: bool,
-    pub right: bool,
-}
-
-/// Always empty: the menus are driven through the title's functions.
-pub(crate) fn pad() -> MenuPad {
-    MenuPad::default()
-}
-
 /// A left click on the let-go mouse is the menu's (not "capture the mouse").
 pub(crate) fn wants_clicks() -> bool {
     menu_on()

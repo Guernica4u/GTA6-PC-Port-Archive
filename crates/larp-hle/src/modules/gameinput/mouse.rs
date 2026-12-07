@@ -2894,20 +2894,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             buttons |= bit;
         }
     }
-    // The menus' clicks (`crate::menupointer`): short presses of A, B and the D-pad.
-    let menu = crate::menupointer::pad();
-    for (pressed, bit) in [
-        (menu.a, A),
-        (menu.b, B),
-        (menu.up, UP),
-        (menu.down, DOWN),
-        (menu.left, LEFT),
-        (menu.right, RIGHT),
-    ] {
-        if pressed {
-            buttons |= bit;
-        }
-    }
     if map.left_trigger {
         left_trigger = 1.0;
     }
