@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -877,7 +877,12 @@ impl Host {
             veto = Some(start_hold::Reason::NoPainter);
         } else if !crate::overlay::pipeline_banner_enabled() {
             veto = Some(start_hold::Reason::NoBanner);
-        } else if p.framegen.is_some() || p.dlss_fg.is_some() {
+        } else if (p.framegen.is_some() && crate::framegen::asked())
+            || (p.dlss_fg.is_some() && crate::dlss::fg_requested())
+        {
+            // Only generation itself vetoes the hold: the frame-generation swap
+            // chain exists from the start of any run with the PC upscaler, even
+            // with generation off, and holding those presents is safe.
             veto = Some(start_hold::Reason::FrameGeneration);
         }
         #[cfg(feature = "diagnostics")]
