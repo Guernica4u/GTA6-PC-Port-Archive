@@ -118,16 +118,7 @@ pub extern "system" fn LoadLibraryExA(
     if name.is_null() {
         return host::load_null_library(file, flags);
     }
-    let path = narrow(name);
-    if let Some(handle) = find_module(&path, runs_code(flags)) {
-        return handle;
-    }
-    if !is_allowed_host_path(&path) {
-        refuse(&path);
-        host::set_last_error(ERROR_MOD_NOT_FOUND);
-        return std::ptr::null_mut();
-    }
-    host::load_system_library(&dll_file(&path), file, flags)
+    load_host(&narrow(name), file, flags)
 }
 
 /// See [`LoadLibraryExA`].
@@ -139,16 +130,19 @@ pub extern "system" fn LoadLibraryExW(
     if name.is_null() {
         return host::load_null_library(file, flags);
     }
-    let path = wide(name);
-    if let Some(handle) = find_module(&path, runs_code(flags)) {
+    load_host(&wide(name), file, flags)
+}
+
+fn load_host(path: &str, file: *mut c_void, flags: u32) -> *mut c_void {
+    if let Some(handle) = find_module(path, runs_code(flags)) {
         return handle;
     }
-    if !is_allowed_host_path(&path) {
-        refuse(&path);
+    if !is_allowed_host_path(path) {
+        refuse(path);
         host::set_last_error(ERROR_MOD_NOT_FOUND);
         return std::ptr::null_mut();
     }
-    host::load_system_library(&dll_file(&path), file, flags)
+    crate::host::load_system_library(&dll_file(path), file, flags)
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
@@ -565,17 +559,8 @@ mod host {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
-        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-        LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS,
-        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
-
-    const UNSAFE_SEARCH_FLAGS: u32 = LOAD_WITH_ALTERED_SEARCH_PATH
-        | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
-        | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
-        | LOAD_LIBRARY_SEARCH_USER_DIRS
-        | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     unsafe extern "C" {
@@ -616,17 +601,6 @@ mod host {
     pub(super) fn load_null_library(file: *mut c_void, flags: u32) -> *mut c_void {
         // SAFETY: forwarding a null library name preserves the host's error code.
         unsafe { LoadLibraryExW(std::ptr::null(), file, flags) }
-    }
-
-    pub(super) fn load_system_library(dll: &str, file: *mut c_void, flags: u32) -> *mut c_void {
-        if !super::is_bare_dll_name(dll) {
-            set_last_error(super::ERROR_MOD_NOT_FOUND);
-            return std::ptr::null_mut();
-        }
-        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
-        let flags = (flags & !UNSAFE_SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        // SAFETY: NUL-terminated bare DLL name; System32 only, never the current folder or PATH.
-        unsafe { LoadLibraryExW(wide.as_ptr(), file, flags) }
     }
 
     pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {

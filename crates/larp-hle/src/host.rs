@@ -92,18 +92,49 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
+/// Loads an allow-listed host DLL by bare name from System32 only (stripping
+/// any search-order override flags so the current folder, app directory, and
+/// PATH are never searched). Shared by import resolution and `LoadLibraryEx*`.
+pub(crate) fn load_system_library(
+    dll: &str,
+    file: *mut std::ffi::c_void,
+    flags: u32,
+) -> *mut std::ffi::c_void {
+    imp::load_system_library(dll, file, flags)
+}
+
 mod imp {
     use std::collections::HashMap;
-    use std::ffi::CString;
+    use std::ffi::{CString, c_void};
     use std::sync::{LazyLock, Mutex};
 
     use larp_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LOAD_LIBRARY_SEARCH_USER_DIRS, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
+
+    const UNSAFE_SEARCH_FLAGS: u32 = LOAD_WITH_ALTERED_SEARCH_PATH
+        | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+        | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+        | LOAD_LIBRARY_SEARCH_USER_DIRS
+        | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
     static MODULES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn load_system_library(
+        dll: &str,
+        file: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void {
+        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        let flags = (flags & !UNSAFE_SEARCH_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        // System32 only: never pick up a same-named DLL from the current folder or PATH.
+        // SAFETY: NUL-terminated bare DLL name; only allow-listed host DLLs reach here.
+        unsafe { LoadLibraryExW(wide.as_ptr(), file, flags) }
+    }
 
     pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         let module = module(dll)?;
@@ -121,20 +152,14 @@ mod imp {
 
     fn module(dll: &str) -> Option<usize> {
         let key = dll.to_ascii_lowercase();
+        if key.contains('\0') {
+            return None;
+        }
         let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&m) = cache.get(&key) {
             return Some(m);
         }
-        let name = CString::new(key.as_str()).ok()?;
-        // System32 only: never pick up a same-named DLL from the current folder or PATH.
-        // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
-        let handle = unsafe {
-            LoadLibraryExA(
-                name.as_ptr().cast(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        } as usize;
+        let handle = load_system_library(&key, std::ptr::null_mut(), 0) as usize;
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
     }
 }
