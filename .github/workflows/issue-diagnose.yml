@@ -1,0 +1,90 @@
+name: Issue Log Diagnosis
+
+# Diagnose log attachments (`larp.exe diagnose <path> --markdown`) automatically.
+#
+# This workflow depends on the `diagnose` CLI command from a separate PR. Until
+# that command is on main, the analyze step detects that it is unavailable and
+# exits without commenting, so the workflow is inert rather than red.
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number whose log attachments should be diagnosed
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-diagnose-${{ github.event.issue.number || github.event.inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: Diagnose Attached Logs
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find and download attachments
+        id: plan
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+          WORK_DIR: ${{ runner.temp }}\issue-diagnose
+        run: node .github/scripts/issue-diagnose.mjs prepare
+
+      - name: Install stable Rust toolchain
+        if: steps.plan.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.plan.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build larp.exe
+        id: build
+        if: steps.plan.outputs.run == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: always
+        run: |
+          cargo build --release -p larp
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning title=Diagnose unavailable::cargo build failed; skipping automated diagnosis."
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          Copy-Item target/release/larp.exe bin/larp.exe -Force
+
+      - name: Run diagnose and write comment
+        id: analyze
+        if: steps.plan.outputs.run == 'true'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LARP_EXE: ${{ github.workspace }}\bin\larp.exe
+          WORK_DIR: ${{ runner.temp }}\issue-diagnose
+        run: node .github/scripts/issue-diagnose.mjs analyze
+
+      - name: Post diagnosis comment
+        if: steps.analyze.outputs.post == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.plan.outputs.issue }}
+          COMMENT_FILE: ${{ steps.analyze.outputs.comment_file }}
+        run: gh issue comment $env:ISSUE_NUMBER --repo $env:GITHUB_REPOSITORY --body-file $env:COMMENT_FILE
