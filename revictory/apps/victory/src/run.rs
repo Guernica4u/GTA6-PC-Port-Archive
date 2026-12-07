@@ -416,6 +416,9 @@ pub fn run(
                     sprite_dtor: PointerOffset(0x663_7080),
                     sprite_advance_frame: PointerOffset(0x663_72c8),
                     sprite_execute_frame0: PointerOffset(0x663_7410),
+                    sprite_def_vtable: PointerOffset(0x663_74b0),
+                    movie_data_def_vtable: PointerOffset(0x663_65e0),
+                    load_task_data_vtable: PointerOffset(0x663_6690),
                     sprite_goto_frame: CodeOffset(0xb5_7320),
                     sprite_set_play_state: CodeOffset(0xb5_7270),
                 };

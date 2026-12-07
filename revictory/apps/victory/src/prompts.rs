@@ -82,6 +82,12 @@ pub struct HookOffsets {
     pub sprite_advance_frame: PointerOffset,
     /// `GFx::Sprite::ExecuteFrame0Events` vtable slot (`+0x390`).
     pub sprite_execute_frame0: PointerOffset,
+    /// `GFx::SpriteDef::vtable` offset (`0x663_74b0`).
+    pub sprite_def_vtable: PointerOffset,
+    /// `GFx::MovieDataDef::vtable` offset (`0x663_65e0`).
+    pub movie_data_def_vtable: PointerOffset,
+    /// `GFx::LoadTaskData::vtable` offset (`0x663_6690`).
+    pub load_task_data_vtable: PointerOffset,
     /// `GFx::Sprite::GotoFrame` code address (for live mid-game Auto swapping).
     pub sprite_goto_frame: CodeOffset,
     /// `GFx::Sprite::SetPlayState` code address (keeps icon sprites in the play list).
