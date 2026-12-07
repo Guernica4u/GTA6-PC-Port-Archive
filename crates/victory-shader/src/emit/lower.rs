@@ -173,6 +173,7 @@ struct LowerIndex {
     def_site: HashMap<Value, (usize, usize)>,
     /// Precomputed first resource use `(use_site, first)` per scalar load `Site`.
     load_use: HashMap<Site, (Site, u8)>,
+    reuse_load_use: bool,
     /// Scalar load sites feeding any `Role::Sampler` descriptor.
     sampler_loads: HashSet<Site>,
     /// Whole-wave sections by block and start index.
@@ -242,6 +243,10 @@ impl LowerIndex {
         for (load, u) in smem_load_use {
             load_use.entry(load).or_insert(u);
         }
+        static REUSE_LOAD_USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse_load_use = *REUSE_LOAD_USE.get_or_init(|| {
+            crate::envs::var_os("VICTORY_REUSE_DESCRIPTOR_READ_INDEX").is_some_and(|v| v == "1")
+        });
         let mut sections: HashMap<usize, HashMap<usize, super::wave::Section>> = HashMap::new();
         let mut section_out: HashSet<Value> = HashSet::new();
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
@@ -280,6 +285,7 @@ impl LowerIndex {
             inst_uses,
             def_site,
             load_use,
+            reuse_load_use,
             sampler_loads,
             sections,
             section_out,
@@ -10542,6 +10548,10 @@ impl<'a> Lower<'a> {
     /// its output image's size from the second), for the second one too where its dwords
     /// are read as numbers: its own dwords from its own view (#30).
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        // Only a sixteen-dword load can need the two-descriptor split.
+        if self.idx.reuse_load_use && inst.name() != "s_load_dwordx16" {
+            return self.descriptor_data_part(inst, site, None, &|_| true);
+        }
         let x = self.x;
         let mut firsts: Vec<u8> = x
             .res
@@ -10622,6 +10632,12 @@ impl<'a> Lower<'a> {
             |u: &(Site, u8)| matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. });
         let mine = move |u: &(Site, u8)| part.is_none_or(|f| u.1 == f);
         let use_of = |of: Site| {
+            // The index keeps the first non-scalar use ahead of the first
+            // scalar one, in declaration order. A split still checks the
+            // requested dword before choosing that first use.
+            if self.idx.reuse_load_use && part.is_none() {
+                return self.idx.load_use.get(&of).copied();
+            }
             uses(of)
                 .filter(mine)
                 .find(|u| !by_scalar_load(u))
