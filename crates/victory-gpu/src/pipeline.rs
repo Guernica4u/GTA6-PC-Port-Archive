@@ -526,7 +526,7 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::HostPipeline> {
     use victory_shader::{RootType, ResourceType};
-    use victory_shader::emit::{USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+    use victory_shader::emit::{USER_NATIVE_TEXTURE_SRV, native_raw_root, native_resource_root};
     static ON: OnceLock<bool> = OnceLock::new();
     if this.is_null() || !*ON.get_or_init(|| std::env::var("VICTORY_NATIVE_RAW_SRV").as_deref() == Ok("1")) {
         return None;
@@ -541,8 +541,13 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
         let baseline = shader.translated()?;
         let native = victory_shader::emit::translate_native_resource(&shader.container).ok()??;
         let words: Vec<_> = native.user_data.iter()
-            .filter(|u| u.root == RootType::Other(USER_NATIVE_RAW_SRV))
+            .filter(|u| native_raw_root(u.root))
             .map(|u| (u.slot, u.dword)).collect();
+        // Different root kinds for one table location cannot share one lease.
+        if native.user_data.iter().any(|a| native_resource_root(a.root)
+            && native.user_data.iter().any(|b| native_resource_root(b.root)
+                && a.slot == b.slot && a.dword == b.dword && a.root != b.root))
+        { return None; }
         let textures = native.user_data.iter().filter(|u|
             u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV)).count();
         if words.len() + textures == 0 || words.len() + textures > 8
@@ -564,7 +569,7 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
         };
         let mut key = blake3::Hasher::new();
-        key.update(b"native-resource-v2");
+        key.update(b"native-resource-v4");
         key.update(&shader.container);
         let alternate = Arc::new(Shader {
             stage: shader.stage, hash: key.finalize().to_hex()[..16].to_owned(),
@@ -1235,4 +1240,26 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn dev2_minimum_fixture_shader(candidate:bool,offset:u32)->Arc<Shader> {
+    use victory_shader::{RootType,emit::{HostShader,UserData,USER_NATIVE_RAW_SRV,native_minimum_kind}};
+    let kind=if candidate {native_minimum_kind(offset+8).unwrap()}else{USER_NATIVE_RAW_SRV};
+    let user_data=vec![UserData{index:0,slot:2,root:RootType::Other(kind),dword:0}];
+    Arc::new(Shader {
+        stage:"compute",hash:"dev2-native-minimum".into(),container:Vec::new(),
+        material_fields:None,ambient:None,probe:None,bake:false,
+        translated:OnceLock::from(Some(Translated{
+            host:HostShader {
+                stage:victory_shader::native::HwStage::Cs,dxil:Vec::new(),
+                user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                root_indexed_views:Vec::new(),half_views:Vec::new(),
+            },
+            threads:Some([1,1,1]),used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+            stores:false,stores_by_address:false,
+        })),
+        native_raw:OnceLock::new(),
+    })
 }
