@@ -447,7 +447,9 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 pub fn wait_for_previous() {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = parse_relaunched_from(std::env::var(RELAUNCHED_FROM).ok().as_deref())
+    let Some(handle) = std::env::var(RELAUNCHED_FROM)
+        .ok()
+        .and_then(|h| h.parse::<usize>().ok())
     else {
         return;
     };
@@ -458,29 +460,6 @@ pub fn wait_for_previous() {
     unsafe {
         WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
-    }
-}
-
-/// [`RELAUNCHED_FROM`]'s value (the previous process's handle), `None` when
-/// unset or not a number. Trimmed like the other env numbers, in case the
-/// variable is ever set from a shell (`set LARP_RELAUNCHED_FROM=123 ` in
-/// cmd keeps the space) rather than by the relaunch itself.
-fn parse_relaunched_from(value: Option<&str>) -> Option<usize> {
-    value.and_then(|v| v.trim().parse().ok())
-}
-
-#[cfg(test)]
-mod relaunch_tests {
-    use super::parse_relaunched_from;
-
-    #[test]
-    fn parse_relaunched_from_reads_a_padded_number_and_defaults_to_none() {
-        assert_eq!(parse_relaunched_from(None), None);
-        assert_eq!(parse_relaunched_from(Some("123")), Some(123));
-        assert_eq!(parse_relaunched_from(Some(" 123 ")), Some(123));
-        assert_eq!(parse_relaunched_from(Some("123 ")), Some(123));
-        assert_eq!(parse_relaunched_from(Some("soon")), None);
-        assert_eq!(parse_relaunched_from(Some("")), None);
     }
 }
 

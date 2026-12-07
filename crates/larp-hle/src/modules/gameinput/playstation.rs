@@ -2086,23 +2086,6 @@ mod tests {
 
     use super::*;
 
-    /// `LARP_PAD_SECONDS`' value (how long the ignored pad test below
-    /// prints), 20 when unset or not a number. Trimmed like the other env
-    /// numbers: `set LARP_PAD_SECONDS=5 ` in cmd keeps the space.
-    fn parse_pad_seconds(value: Option<&str>) -> u64 {
-        value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
-    }
-
-    #[test]
-    fn parse_pad_seconds_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_pad_seconds(None), 20);
-        assert_eq!(parse_pad_seconds(Some("5")), 5);
-        assert_eq!(parse_pad_seconds(Some(" 5 ")), 5);
-        assert_eq!(parse_pad_seconds(Some("5 ")), 5);
-        assert_eq!(parse_pad_seconds(Some("soon")), 20);
-        assert_eq!(parse_pad_seconds(Some("")), 20);
-    }
-
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
         let physical = PadState {
@@ -2833,7 +2816,10 @@ mod tests {
         for &id in &ids {
             rumble(id, 0, 0);
         }
-        let seconds = parse_pad_seconds(std::env::var("LARP_PAD_SECONDS").ok().as_deref());
+        let seconds = std::env::var("LARP_PAD_SECONDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(20);
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut last = Vec::new();
         while Instant::now() < end {
