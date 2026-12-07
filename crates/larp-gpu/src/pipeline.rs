@@ -28,7 +28,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 mod translations;
 pub use translations::TranslationCacheStats;
-use translations::{Key as TranslationKey, Lease, Variant};
+use translations::{How, Key as TranslationKey, Lease, Variant};
 
 /// An owned lease on a translation: it stays valid while this exists, even if
 /// the cache evicts its entry.
@@ -245,10 +245,10 @@ impl Shader {
             shader: self.key,
             variant,
         };
-        let began = std::time::Instant::now();
         // One translation of a kind at a time (the `making` lock), never with
-        // the cache's lock held over `make`.
-        let (done, made_here) = translations::get_or_make(
+        // the cache's lock held over `make`. A hit takes no clock; the wait or
+        // the make does, and only those are added to the translation time.
+        let (done, how, ns) = translations::get_or_make(
             key,
             &self.making[variant.index()],
             || {
@@ -270,8 +270,10 @@ impl Shader {
                 }
             },
         );
-        let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, Ordering::Relaxed);
+        if how != How::Found {
+            let ns = u64::try_from(ns.as_nanos()).unwrap_or(u64::MAX);
+            TRANSLATION_NS[usize::from(how == How::Waited)].fetch_add(ns, Ordering::Relaxed);
+        }
         if done.is_none() {
             self.failed.fetch_or(variant.bit(), Ordering::Relaxed);
         }
@@ -1144,9 +1146,11 @@ pub(crate) fn blobs_report() {
 #[cfg(feature = "diagnostics")]
 static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Compute programs translated (or taken from the cache), not replaced, whose console waves run
-/// as two host waves that meet around their LDS accesses, with their meetings made and left out
-/// (`larp_shader::emit::HostShader::lds_meetings`).
+/// Compute programs translated, not replaced, whose console waves run as two host waves that
+/// meet around their LDS accesses, with their meetings made and left out
+/// (`larp_shader::emit::HostShader::lds_meetings`). Counted per translation attempt: a program
+/// made again after the cache evicted its translation is counted again, so the totals are
+/// overstated relative to distinct programs.
 #[cfg(feature = "diagnostics")]
 static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1164,9 +1168,11 @@ pub(crate) fn lds_meetings_report() {
     );
 }
 
-/// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
-/// those instructions, by kind (`larp_shader::emit::lane_reads`): pixel reads within a quad,
-/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
+/// Programs translated that read other lanes as the console's lanes, and those instructions,
+/// by kind (`larp_shader::emit::lane_reads`): pixel reads within a quad, compute samples with
+/// implicit derivatives, `ds_bpermute_b32` in a compute wave of 64. Counted per translation
+/// attempt: a program made again after the cache evicted its translation is counted again, so
+/// the totals are overstated relative to distinct programs.
 #[cfg(feature = "diagnostics")]
 static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -1263,6 +1269,38 @@ mod translation_tests {
         // container and set its failure bit; the memo must short-circuit it.
         assert_eq!(shader.failed.load(Ordering::Relaxed) & Variant::Base.bit(), 0);
         assert!(!translations::contains_for_test(key));
+    }
+
+    #[test]
+    fn a_cache_hit_adds_nothing_to_the_translation_time() {
+        let key = TranslationKey {
+            shader: [0x77; 32],
+            variant: Variant::Base,
+        };
+        drop(translations::put_for_test(key, replaced_translation(), 8));
+        let shader = Shader {
+            stage: "vertex",
+            hash: "7777777777777777".to_owned(),
+            key: [0x77; 32],
+            container: Vec::new(),
+            making: [const { Mutex::new(()) }; 2],
+            failed: AtomicU8::new(0),
+            inline: None,
+        };
+        let before = [
+            TRANSLATION_NS[0].load(Ordering::Relaxed),
+            TRANSLATION_NS[1].load(Ordering::Relaxed),
+        ];
+        assert!(shader.translated().is_some());
+        let after = [
+            TRANSLATION_NS[0].load(Ordering::Relaxed),
+            TRANSLATION_NS[1].load(Ordering::Relaxed),
+        ];
+        assert_eq!(
+            before, after,
+            "a cache hit is neither a make nor a wait: it must not add to the translation time"
+        );
+        assert!(translations::remove_for_test(key));
     }
 
     #[test]

@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::Translated;
 
@@ -355,14 +356,27 @@ fn cache() -> std::sync::MutexGuard<'static, Option<Cache<Key, Translated>>> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How a request for a translation was satisfied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    /// Found in the cache: no translation ran.
+    Found,
+    /// Another thread's attempt finished while this call waited for the
+    /// `making` lock.
+    Waited,
+    /// This call ran `make` (or attempted to and failed).
+    Made,
+}
+
 /// The translation for `key`, made by `make` if absent. One `make` runs at a
 /// time per `making` (a shader's variant), and never with the cache's lock
-/// held. `made` says whether this call ran `make`.
+/// held. Returns how the request was satisfied and, for [`How::Waited`] and
+/// [`How::Made`], the time it took; a [`How::Found`] hit takes no clock.
 pub(crate) fn get_or_make(
     key: Key,
     making: &Mutex<()>,
     make: impl FnOnce() -> Option<(Arc<Translated>, u64)>,
-) -> (Option<Lease<Translated>>, bool) {
+) -> (Option<Lease<Translated>>, How, Duration) {
     get_or_make_in(&CACHE, capacity(), key, making, make)
 }
 
@@ -372,12 +386,16 @@ fn get_or_make_in<K: Copy + Eq + Hash, V>(
     key: K,
     making: &Mutex<()>,
     make: impl FnOnce() -> Option<(Arc<V>, u64)>,
-) -> (Option<Lease<V>>, bool) {
+) -> (Option<Lease<V>>, How, Duration) {
     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = held.get_or_insert_with(|| Cache::new(capacity)).get(key) {
-        return (Some(value), false);
+        return (Some(value), How::Found, Duration::ZERO);
     }
     drop(held);
+    // The miss path: the clock starts here and covers the wait for another
+    // thread's translation and this one's make. A hit never reads the clock,
+    // so it cannot be counted as waiting for a translation.
+    let began = Instant::now();
     // Single flight: another thread waits here rather than making the same
     // translation beside this one.
     let _making = making.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,15 +404,19 @@ fn get_or_make_in<K: Copy + Eq + Hash, V>(
         let store = held.get_or_insert_with(|| Cache::new(capacity));
         if let Some(value) = store.peek(key) {
             // Made while this thread waited for the lock.
-            return (Some(value), false);
+            return (Some(value), How::Waited, began.elapsed());
         }
     }
     let Some((value, bytes)) = make() else {
-        return (None, true);
+        return (None, How::Made, began.elapsed());
     };
     let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
     let store = held.get_or_insert_with(|| Cache::new(capacity));
-    (Some(store.insert(key, value, bytes)), true)
+    (
+        Some(store.insert(key, value, bytes)),
+        How::Made,
+        began.elapsed(),
+    )
 }
 
 /// Lets go of unleased translations, oldest use first, up to `target` bytes
@@ -704,17 +726,77 @@ mod tests {
             let start = Arc::clone(&start);
             threads.push(std::thread::spawn(move || {
                 start.wait();
-                let (lease, ran) = get_or_make_in(&cache, 100, 1u32, &making, || {
+                let (lease, how, _) = get_or_make_in(&cache, 100, 1u32, &making, || {
                     made.fetch_add(1, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     Some((Arc::new(byte), 8))
                 });
-                (lease.expect("made or found"), ran)
+                (lease.expect("made or found"), how)
             }));
         }
         let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(made.load(Ordering::SeqCst), 1, "only one make runs");
-        assert_eq!(results.iter().filter(|(_, ran)| *ran).count(), 1);
+        assert_eq!(
+            results.iter().filter(|(_, how)| *how == How::Made).count(),
+            1
+        );
+        assert_eq!(
+            results.iter().filter(|(_, how)| *how == How::Waited).count(),
+            1,
+            "the other call waited and found the made value"
+        );
         assert_eq!(*results[0].0, *results[1].0, "both callers see the made value");
+    }
+
+    #[test]
+    fn a_cache_hit_is_found_takes_no_clock_and_makes_nothing() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let cache = Arc::new(Mutex::new(None::<Cache<Key, Translated>>));
+        let making = Mutex::new(());
+        let key = Key {
+            shader: [3; 32],
+            variant: Variant::Base,
+        };
+        let made = AtomicU64::new(0);
+        fn make(made: &AtomicU64) -> Option<(Arc<Translated>, u64)> {
+            made.fetch_add(1, Ordering::SeqCst);
+            Some((translation(3), 8))
+        }
+        let (first, how, _) = get_or_make_in(&cache, 100, key, &making, || make(&made));
+        assert_eq!(how, How::Made);
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        drop(first);
+        let (again, how, elapsed) = get_or_make_in(&cache, 100, key, &making, || make(&made));
+        assert_eq!(how, How::Found);
+        assert_eq!(elapsed, Duration::ZERO, "a hit takes no clock");
+        assert_eq!(made.load(Ordering::SeqCst), 1, "a hit makes nothing");
+        assert!(again.is_some());
+    }
+
+    #[test]
+    fn a_translation_made_again_after_eviction_has_the_same_dxil() {
+        // The blob a pipeline is found by is named from its translation's
+        // host code (`blobs::name`): a translation let go and made again must
+        // give exactly the same bytes, or a remade pipeline would miss it.
+        let cache = Arc::new(Mutex::new(None::<Cache<Key, Translated>>));
+        let making = Mutex::new(());
+        let key = Key {
+            shader: [5; 32],
+            variant: Variant::Base,
+        };
+        let (first, how, _) = get_or_make_in(&cache, 100, key, &making, || Some((translation(5), 8)));
+        assert_eq!(how, How::Made);
+        let first = first.expect("made");
+        let dxil = first.host.dxil.clone();
+        drop(first);
+        let (_, removed) = {
+            let mut held = cache.lock().unwrap();
+            held.as_mut().expect("cache").reclaim_unleased(0)
+        };
+        drop(removed);
+        let (again, how, _) = get_or_make_in(&cache, 100, key, &making, || Some((translation(5), 8)));
+        assert_eq!(how, How::Made, "it had been let go, so this is a remake");
+        assert_eq!(again.expect("remade").host.dxil, dxil);
     }
 }
