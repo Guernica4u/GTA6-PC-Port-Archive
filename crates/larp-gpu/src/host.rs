@@ -2383,22 +2383,22 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // would be the second crash signature this path exists to avoid.
         crate::removal::park_forever();
     }
+    let host = host();
+    // Query once and record the first removal with its reason, hex code
+    // included; the text gets that one reason below.
+    if let Some(host) = host
+        && let Some(reason) = crate::removal::device_reason(&host.device)
+    {
+        crate::removal::mark(reason);
+    }
+    let removed = crate::removal::gone();
     let mut text = what.to_string();
-    let mut removed = crate::removal::gone();
     if let Some(reason) = crate::removal::reason()
         && !text.contains("; device removed:")
     {
         text.push_str(&format!("; device removed: {reason}"));
     }
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            crate::removal::mark(format!("{e} (0x{:08X})", e.code().0 as u32));
-            if !text.contains("; device removed:") {
-                text.push_str(&format!("; device removed: {e}"));
-            }
-        }
+    if let Some(host) = host {
         if removed {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
@@ -9507,9 +9507,6 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // A removal another thread already found gets no further
-                // device calls here: it enters the one failure path.
-                crate::removal::stop_if_gone("landing after the host GPU was removed");
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
@@ -13580,6 +13577,19 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// One wait for the card, in 1 s slices, checking for a removal between
+/// them. Shared by the failure-path waits ([`wait_slices`]) and the
+/// instrumentation threads ([`wait_slices_instrument`]).
+fn wait_event(event: HANDLE) -> crate::removal::WaitOutcome {
+    crate::removal::wait_in_slices(
+        crate::removal::global(),
+        crate::removal::WAIT_SLICE_MS,
+        // SAFETY: an event of ours.
+        |ms| unsafe { WaitForSingleObject(event, ms) } != windows::Win32::Foundation::WAIT_TIMEOUT,
+        || host().and_then(|host| crate::removal::device_reason(&host.device)),
+    )
+}
+
 /// The rest of a wait for the card, in 1 s slices; a removed host device
 /// ends the run here. With vkd3d-proton's fault report or breadcrumbs on
 /// (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's fences stay
@@ -13591,14 +13601,7 @@ fn unfinished_flights() {
 /// `LARP_REMOVAL_MONITOR=0`. A removal already recorded returns without
 /// asking the removed device.
 fn wait_slices(event: HANDLE, what: &'static str) {
-    let outcome = crate::removal::wait_in_slices(
-        crate::removal::global(),
-        crate::removal::WAIT_SLICE_MS,
-        // SAFETY: an event of ours.
-        |ms| unsafe { WaitForSingleObject(event, ms) } != windows::Win32::Foundation::WAIT_TIMEOUT,
-        || host().and_then(|host| crate::removal::device_reason(&host.device)),
-    );
-    if outcome == crate::removal::WaitOutcome::Removed {
+    if wait_event(event) == crate::removal::WaitOutcome::Removed {
         fail(format_args!(
             "host GPU device removed while {what} waited for the card"
         ));
@@ -13616,14 +13619,7 @@ fn wait_long(event: HANDLE, what: &'static str) {
 /// after a removal the thread parks instead of waiting on a fence that will
 /// never move. It does not report: the failure path owns that.
 fn wait_slices_instrument(event: HANDLE) {
-    let outcome = crate::removal::wait_in_slices(
-        crate::removal::global(),
-        crate::removal::WAIT_SLICE_MS,
-        // SAFETY: an event of ours.
-        |ms| unsafe { WaitForSingleObject(event, ms) } != windows::Win32::Foundation::WAIT_TIMEOUT,
-        || host().and_then(|host| crate::removal::device_reason(&host.device)),
-    );
-    if outcome == crate::removal::WaitOutcome::Removed {
+    if wait_event(event) == crate::removal::WaitOutcome::Removed {
         crate::removal::park_forever();
     }
 }

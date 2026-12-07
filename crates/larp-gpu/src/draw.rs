@@ -3800,8 +3800,7 @@ impl State {
         }
         // Whether the device was there before the pass: a view that removes
         // it is named below.
-        static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let mut alive = crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -3820,7 +3819,6 @@ impl State {
                         && let Some(why) = crate::descriptor::host::device_removed()
                     {
                         alive = false;
-                        GONE.store(true, Ordering::Relaxed);
                         let last: Vec<String> = slots[n - 63..=n]
                             .iter()
                             .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))

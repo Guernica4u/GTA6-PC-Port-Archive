@@ -40,6 +40,12 @@ pub(crate) const MONITOR_INTERVAL: Duration = Duration::from_millis(200);
 pub(crate) const WAIT_SLICE_MS: u32 = 1000;
 
 /// One memory/submission sample a second: 121 samples, about two minutes.
+///
+/// The frame report reads the same counters, but it may be seconds old at
+/// the removal and does not run at the menu or while the title is stalled.
+/// One second shows a VRAM or commit climb in the last seconds before the
+/// removal, which is what a history line is for, at a negligible cost in
+/// the 200 ms monitor thread.
 const SAMPLE_EVERY: u32 = 5;
 const RING_MOST: usize = 121;
 
@@ -417,7 +423,8 @@ fn query_system_events(limit: usize) -> Vec<String> {
     // recovered"; WHEA's 17-19 are corrected/fatal hardware errors;
     // nvlddmkm and amdkmpfd/amdkmdag report the driver's own resets.
     const XPATH: &str = "*[System[TimeCreated[timediff(@SystemTime) <= 300000] and \
-        (EventID=4101 or Provider[@Name='Microsoft-Windows-WHEA-Logger'] or \
+        ((Provider[@Name='Display'] and EventID=4101) or \
+        Provider[@Name='Microsoft-Windows-WHEA-Logger'] or \
         Provider[@Name='nvlddmkm'] or Provider[@Name='amdkmdag'])]]";
     let channel: Vec<u16> = "System".encode_utf16().chain(std::iter::once(0)).collect();
     let query: Vec<u16> = XPATH.encode_utf16().chain(std::iter::once(0)).collect();
@@ -512,6 +519,9 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(&rest[..stop])
 }
 
+/// The event's `<Data>` text is what names the display or driver fault in
+/// the report; the provider, ID and time alone say that an event happened,
+/// not what it said.
 fn data_text(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml;
