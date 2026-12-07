@@ -488,7 +488,7 @@ impl<'a> Movie<'a> {
                 && !extra_frames.is_empty()
             {
                 let inner = tags(body, 4..body.len())?;
-                let orig_frames = u16_at(body, 2)?;
+                let orig_frames = u16_at(body, 2)?.max(1);
                 let new_frames = orig_frames.checked_add(u16::try_from(extra_frames.len()).ok()?)?;
                 let mut new_body = Vec::with_capacity(body.len() + extra_frames.len() * 24);
                 new_body.extend(sprite_id.to_le_bytes());

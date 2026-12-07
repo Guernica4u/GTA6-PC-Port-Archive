@@ -124,13 +124,20 @@ fn pad_has_activity(pad: &PadState) -> bool {
         || pad.right_y.abs() > 0.25
 }
 
+#[cfg(windows)]
+fn note_device(device: victory_core::pad::ActiveDevice) {
+    if victory_core::pad::note_input_device(device) {
+        tracing::info!(?device, "prompts: active input device changed");
+    }
+}
+
 /// Clears controller-driven cursor hiding when the user moves or clicks the
 /// mouse inside the game window. Returns `true` if the cursor was hidden for
 /// controller input and should be restored immediately.
 #[cfg(windows)]
 pub(crate) fn note_mouse_activity() -> bool {
     if !overlay_captured() {
-        victory_core::pad::note_input_device(victory_core::pad::ActiveDevice::KeyboardMouse);
+        note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
     }
     GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
 }
@@ -1750,7 +1757,7 @@ mod host {
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
             {
-                victory_core::pad::note_input_device(device_kind);
+                note_device(device_kind);
                 if let Some(hwnd) = foreground_window()
                     && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
                 {
@@ -1790,9 +1797,7 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 if !overlay_captured() && held.iter().any(|&vk| is_gameplay_key(vk)) {
-                    victory_core::pad::note_input_device(
-                        victory_core::pad::ActiveDevice::KeyboardMouse,
-                    );
+                    note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
                 }
                 down.extend(held);
             }
@@ -2026,9 +2031,7 @@ mod host {
                 right_trigger: f32::from(u8::from(pressed(Action::Shoot))),
             };
             if raw.0.abs() > 2 || raw.1.abs() > 2 || pad_has_activity(&state) {
-                victory_core::pad::note_input_device(
-                    victory_core::pad::ActiveDevice::KeyboardMouse,
-                );
+                note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
             }
             state
         }
