@@ -979,7 +979,8 @@ static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 type This = *const Object;
 type Out = *mut *const c_void;
 
-/// The DLL's only export (ordinal 1): the input object, static and shared.
+/// The DLL's create export (ordinal 1; `GameInputInitialize` is the same
+/// object by name): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::info!("GameInputCreate");
     if out.is_null() {
@@ -987,6 +988,48 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     }
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write(&HUB.object) };
+    S_OK
+}
+
+/// The `IGameInput` v0 interface id: the vtable layout this module exposes.
+/// Data1/2/3 store little-endian.
+const IID_IGAMEINPUT_V0: [u8; 16] = [
+    0x7E, 0x2A, 0xBE, 0x11, // Data1
+    0x54, 0x42, // Data2
+    0x5A, 0x44, // Data3
+    0x9C, 0x09, 0xFF, 0xC4, 0x0F, 0x00, 0x69, 0x18, // Data4
+];
+
+/// Whether `riid` is the v0 `IGameInput` interface id.
+fn is_v0_iid(riid: *const c_void) -> bool {
+    if riid.is_null() {
+        return false;
+    }
+    // SAFETY: a COM interface id is 16 bytes; the caller passes one.
+    unsafe { *(riid.cast::<[u8; 16]>()) == IID_IGAMEINPUT_V0 }
+}
+
+/// `GameInputInitialize`, the public v0 entry point: the same `IGameInput`
+/// `GameInputCreate` gives, for the v0 interface id, and `E_NOINTERFACE` for
+/// any other, as a v0 runtime would answer (it knows no newer one). Nothing in
+/// the tree imports it -- the title imports `gameinput.dll` by ordinal -- but
+/// it is an export, not behaviour, so it costs the title nothing to have.
+pub extern "system" fn GameInputInitialize(
+    riid: *const c_void,
+    out: *mut *const c_void,
+) -> HRESULT {
+    tracing::info!("GameInputInitialize");
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the caller passes room for a pointer.
+    unsafe { out.write(std::ptr::null()) };
+    if !is_v0_iid(riid) {
+        return E_NOINTERFACE;
+    }
+    // SAFETY: checked non-null; the caller passes room for a pointer. The
+    // object is the static, shared one the create export hands out too.
+    unsafe { out.write((&HUB.object as *const Object).cast()) };
     S_OK
 }
 
@@ -1521,11 +1564,18 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
-        // Titles import it by ordinal only.
-        exports: vec![HleExport {
-            name: "#1",
-            address: GameInputCreate as *const () as usize,
-        }],
+        // Titles import create by ordinal; initialize by name, as the v0
+        // header exports it.
+        exports: vec![
+            HleExport {
+                name: "#1",
+                address: GameInputCreate as *const () as usize,
+            },
+            HleExport {
+                name: "GameInputInitialize",
+                address: GameInputInitialize as *const () as usize,
+            },
+        ],
     }
 }
 
@@ -2336,6 +2386,33 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn initialize_resolves_by_name_and_accepts_only_the_v0_iid() {
+        let r = HleResolver::new(HostPolicy::none());
+        let name = ImportSymbol::Name {
+            hint: 0,
+            name: "GameInputInitialize".into(),
+        };
+        assert_eq!(r.classify("GameInput.dll", &name), Some(Provenance::Hle));
+
+        let v0 = IID_IGAMEINPUT_V0;
+        assert!(is_v0_iid(v0.as_ptr().cast()));
+        assert!(!is_v0_iid([0u8; 16].as_ptr().cast()), "a foreign IID");
+        assert!(!is_v0_iid(std::ptr::null()), "no IID");
+    }
+
+    #[test]
+    fn initialize_clears_the_out_pointer_and_fails_as_a_v0_runtime_does() {
+        // A non-null out pointer: the call must clear it, not leave it be.
+        let mut out = IID_IGAMEINPUT_V0.as_ptr().cast::<c_void>();
+        assert_eq!(GameInputInitialize(std::ptr::null(), &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+        assert_eq!(
+            GameInputInitialize(std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 
     #[test]
