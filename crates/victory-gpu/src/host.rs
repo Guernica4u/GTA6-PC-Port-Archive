@@ -2448,6 +2448,7 @@ struct Deferred {
         std::hash::BuildHasherDefault<AddressHash>,
     >,
     placed_writes: Vec<(usize, usize)>,
+    direct_texture_readback: bool,
     page_writes: write_pages::Recording,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
@@ -2499,6 +2500,11 @@ impl Deferred {
     }
 
     /// Holds title memory in place until the list is reset.
+    fn cpu_landing(&self)->bool{
+        !self.backs.is_empty()||!self.texture_backs.is_empty()||!self.back_wanted.is_empty()
+            ||!self.writes.is_empty()||!self.after_gpu.is_empty()
+    }
+
     fn hold_placed(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
         self.placed
             .entry(std::sync::Arc::as_ptr(&shadow) as usize)
@@ -2726,6 +2732,7 @@ fn placed_landed(finished: u64) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    cpu_landing:bool,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -2784,6 +2791,7 @@ struct Sent {
 /// shaders (as on the console, where the card reads title memory when it
 /// runs, not when the list is submitted).
 struct Flight {
+    cpu_landing:bool,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -3307,6 +3315,31 @@ mod part_call_tests {
         }
         parts.iter().for_each(|p| p.reset());
     }
+}
+
+fn readback_cut_needed(flags:impl Iterator<Item=(bool,bool)>)->bool{
+    let mut prior_landing=false;
+    for (direct,landing) in flags{
+        if direct&&prior_landing{return true;}
+        prior_landing|=landing;
+    }
+    false
+}
+
+fn needs_readback_cut(runs:&[&HostList])->bool{
+    place::direct_readback_enabled()&&readback_cut_needed(runs.iter().map(|list|{
+        let d=list.deferred();
+        (d.direct_texture_readback,d.cpu_landing())
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn direct_readback_order_requires_older_cpu_landing_cut(){
+    assert!(readback_cut_needed([(false,true),(true,false)].into_iter()));
+    assert!(!readback_cut_needed([(true,false),(false,true)].into_iter()));
+    assert!(!readback_cut_needed([(true,false),(true,false)].into_iter()));
+    assert!(readback_cut_needed([(true,true),(false,false),(true,false)].into_iter()));
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -4321,7 +4354,16 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        self.execute_readback_ordered(runs);
+    }
+
+    // A previous CPU landing must not overwrite a later GPU-resident
+    // texture copy. Split only mixed groups, conservatively including
+    // unknown aliases/callbacks rather than guessing their byte ranges.
+    fn execute_readback_ordered(&self,runs:&[&HostList]){
+        if needs_readback_cut(runs){
+            for &list in runs{let _=self.submit(&[list],&[],false);}
+        }else{let _=self.submit(runs,&[],false);}
     }
 
     /// A queue's submission with [`Flight`]: the host lists `lists`, taken
@@ -4345,6 +4387,15 @@ impl Host {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
+        }
+        if place::direct_readback_enabled(){
+            let runs:Vec<&HostList>=order.iter().map(|&i|lists[i].host()).collect();
+            if needs_readback_cut(&runs){
+                self.execute_readback_ordered(&runs);
+                crate::list::recycle(lists,&order);
+                land();
+                return;
+            }
         }
         late_threads();
         self.send_late(lists, order, parts);
@@ -4373,6 +4424,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += order.len();
             items.push(Late::Run(Flight {
+                cpu_landing:sent.cpu_landing,
                 number: sent.number,
                 fence: *submitted,
                 lists,
@@ -4425,6 +4477,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += 1;
             items.push(Late::Run(Flight {
+                cpu_landing:sent.cpu_landing,
                 number,
                 fence: *submitted,
                 lists: Vec::new(),
@@ -4564,7 +4617,16 @@ impl Host {
         // waits for them first, one sent ahead only if preparing it reads
         // what they write.
         stage.next("submit: waiting for flights it reads from");
-        if !late {
+        let direct=place::direct_readback_enabled()&&runs.iter().any(|l|l.deferred().direct_texture_readback);
+        let older_cpu_landing=direct&&{
+            let l=line();
+            l.settling||l.line.iter().any(|item|match item{
+                Late::Run(f)=>f.cpu_landing,
+                Late::Write(..)=>true,
+                _=>false,
+            })
+        };
+        if !late||older_cpu_landing {
             self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
@@ -4803,6 +4865,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                cpu_landing:place::direct_readback_enabled()&&runs.iter().any(|l|l.deferred().cpu_landing()),
                 number: this_submission,
                 card,
                 texture_back_ranges,
