@@ -41,6 +41,38 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UP_QUEUE").is_some_and(|v| v == "1"))
 }
 
+/// Whether adjacent upload fills of one list are coalesced into one upload
+/// (`VICTORY_UP_COALESCE=1`; off by default; A/B-able with
+/// `VICTORY_AB=<s>,VICTORY_UP_COALESCE`).
+///
+/// A list's fills copy a few hundred bytes of title memory each into its
+/// upload memory, 7,000 to 12,000 a frame: some 500 ns a fill, most of it the
+/// kernel read of the source. Fills of one list often stand next to each
+/// other reading one span of title memory (the title's constants ring is
+/// filled ring-slot after ring-slot); one read of the span, scattered into
+/// each fill's own upload range, does the work of all of them
+/// ([`crate::host::refresh::run_end`]). The order of the fills, and of them
+/// against every other step, is unchanged.
+pub(super) fn coalesce() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UP_COALESCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_UP_COALESCE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "adjacent card-backed upload fills are coalesced: one upload of one span of title memory for the fills next to each other, \
+                 up to {} bytes apart and {} bytes long, scattered into their own upload ranges; in their order as before (VICTORY_UP_COALESCE)",
+                crate::host::refresh::COALESCE_GAP,
+                crate::host::refresh::COALESCE_MOST
+            );
+        }
+        on
+    })
+}
+
 /// The most bytes one submission sends this way; more go as before.
 const MOST: u64 = 512 << 20;
 
@@ -161,6 +193,21 @@ static QUEUE: Mutex<Option<Option<Queue>>> = Mutex::new(None);
 /// something could not be made; of those, because our buffers would have
 /// held more than [`keep`]; idle buffers let go to stay within it.
 pub(super) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Since the last frame-rate line, with [`coalesce`]: upload fills that one
+/// upload took (pairs), and the bytes of theirs that no upload of their own
+/// copied (the bytes the merge saved).
+static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `pairs` adjacent fills went up as one upload each pair joined, `saved`
+/// bytes of theirs no longer copied on their own ([`coalesce`]).
+pub(super) fn note_coalesced(pairs: u64, saved: u64) {
+    if pairs == 0 {
+        return;
+    }
+    COALESCED[0].fetch_add(pairs, Relaxed);
+    COALESCED[1].fetch_add(saved, Relaxed);
+}
 
 /// Our buffers' bytes alive now (for the line).
 static HELD: AtomicU64 = AtomicU64::new(0);
@@ -373,15 +420,25 @@ pub(super) fn trim() {
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let [subs, bytes, copies, before, kept, gone] = [0, 1, 2, 3, 4, 5].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
-    if subs + before > 0.0 {
+    let [coalesced, saved] = [0, 1].map(|i| COALESCED[i].swap(0, Relaxed) as f64 / frames);
+    if subs + before > 0.0 || coalesced > 0.0 {
         let bound = match keep() {
             Some(keep) => format!("at most {} MB (VICTORY_UP_QUEUE_KEEP_MB)", keep >> 20),
             None => "unbounded (VICTORY_UP_QUEUE_KEEP_MB=0)".into(),
         };
+        // (Off: not a word of it, as the line was.)
+        let merges = if coalesce() {
+            format!(
+                "; coalesced {coalesced:.1} pairs of adjacent upload fills a frame, {} MB of theirs no longer copied on their own (VICTORY_UP_COALESCE)",
+                saved / 1048576.0
+            )
+        } else {
+            String::new()
+        };
         tracing::info!(
             "copies in the card's memory brought up on a copy queue per frame (VICTORY_UP_QUEUE): {subs:.1} submissions, \
              {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with), \
-             {kept:.2} of them to keep our buffers within their bound; our buffers {} MB, {bound}; {gone:.2} idle ones let go",
+             {kept:.2} of them to keep our buffers within their bound; our buffers {} MB, {bound}; {gone:.2} idle ones let go{merges}",
             bytes / 1048576.0,
             HELD.load(Relaxed) >> 20
         );

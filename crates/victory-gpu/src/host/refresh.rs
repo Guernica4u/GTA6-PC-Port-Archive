@@ -1,4 +1,4 @@
-﻿//! Refresh batching, memory copy helpers, and pooled read-back buffers.
+//! Refresh batching, memory copy helpers, and pooled read-back buffers.
 
 use super::*;
 
@@ -367,8 +367,9 @@ pub(super) struct Batch {
     /// What title memory does not have yet of what flights and the
     /// submission write.
     pub(super) unlanded: early::Unlanded,
-    /// Fills not done yet (destination, source, bytes): [`wide_fills`].
-    pub(super) fills: Vec<(usize, usize, usize)>,
+    /// Fills not done yet: [`wide_fills`], and what they go into
+    /// ([`Fill`]).
+    pub(super) fills: Vec<Fill>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     pub(super) ahead: ByCopy<(usize, usize)>,
@@ -548,6 +549,182 @@ pub(super) fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shad
     if longest_first_on() && refreshes.len() > 2 {
         refreshes.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
     }
+}
+
+/// One fill not done yet: the list's upload memory at `dst` takes `len` bytes
+/// of title memory at `src`, before the next step that writes title memory or
+/// runs code of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fill {
+    pub(super) dst: usize,
+    pub(super) src: usize,
+    pub(super) len: usize,
+    /// The upload buffer `dst` lies in (its CPU address), 0 when it is not one
+    /// of the list's own upload buffers: a card-backed upload, which only the
+    /// card reads. Only fills of one such target are coalesced.
+    pub(super) target: usize,
+}
+
+/// The most bytes two fills' sources may lie apart and still come up in one
+/// read: upload ranges are placed on 256-byte boundaries, so a fill of a few
+/// hundred bytes ends short of the next range by less than that.
+pub(super) const COALESCE_GAP: usize = 256;
+
+/// The most bytes one coalesced upload reads: a run is cut at this, so one
+/// read stays a buffer of the cache's size and a run cannot grow unbounded.
+pub(super) const COALESCE_MOST: usize = 64 << 10;
+
+/// Whether `[a, a + n)` and `[b, b + m)` meet.
+fn meets(a: usize, n: usize, b: usize, m: usize) -> bool {
+    a < b.saturating_add(m) && b < a.saturating_add(n)
+}
+
+/// The fills one coalesced upload reads the sources of: from `first` on, the
+/// consecutive fills of its target whose sources and upload ranges are each
+/// within [`COALESCE_GAP`] of the one before, whose sources are one span at
+/// most [`COALESCE_MOST`] long, in their order. Nothing is reordered: only
+/// fills next to each other in the batch, with no step between them, join
+/// ([`Batch::fill`] is called at every step).
+///
+/// A fill whose destination overlaps the run's sources breaks the run: one
+/// read before any of the writes must not see bytes the fills' own order
+/// would have put there by then.
+fn run_end(fills: &[Fill], first: usize) -> usize {
+    let head = fills[first];
+    let Some(head_end) = head.src.checked_add(head.len) else { return first + 1 };
+    let Some(head_dst_end) = head.dst.checked_add(head.len) else { return first + 1 };
+    if head.target == 0 || head.len == 0 {
+        return first + 1;
+    }
+    // The run's sources and destinations so far, to keep one read before the
+    // writes from crossing them.
+    let (mut src_end, mut min_dst, mut max_dst_end, mut last_dst_end) = (head_end, head.dst, head_dst_end, head_dst_end);
+    let mut end = first + 1;
+    while let Some(next) = fills.get(end) {
+        let Some(next_end) = next.src.checked_add(next.len) else { break };
+        let source_gap = next.src.saturating_sub(src_end);
+        let target_gap = next.dst.saturating_sub(last_dst_end);
+        let ordered = !meets(next.src, next.len, min_dst, max_dst_end - min_dst)
+            && !meets(next.dst, next.len, head.src, next_end - head.src);
+        let keep = next.target == head.target
+            && next.len > 0
+            && next.src >= src_end
+            && next.dst >= last_dst_end
+            && source_gap <= COALESCE_GAP
+            && target_gap <= COALESCE_GAP
+            && next_end - head.src <= COALESCE_MOST
+            && ordered;
+        if !keep {
+            break;
+        }
+        src_end = next_end;
+        min_dst = min_dst.min(next.dst);
+        max_dst_end = max_dst_end.max(next.dst.saturating_add(next.len));
+        last_dst_end = next.dst.saturating_add(next.len);
+        end += 1;
+    }
+    end
+}
+
+/// Does the fills' work in their order: one upload per fill, or one for a run
+/// of them ([`run_end`]) when `coalesced`. `bulk` takes a run and says
+/// whether it read and wrote all of it; when it cannot, every fill of the run
+/// is done on its own, in order — a failed merged read may have written a
+/// prefix, and each fill's own fallback is what the old sequence would have
+/// left. Returns the merged pairs and the bytes of theirs that no upload of
+/// their own copied.
+fn fill_runs(
+    fills: &[Fill],
+    coalesced: bool,
+    mut one: impl FnMut(&Fill),
+    mut bulk: impl FnMut(&[Fill]) -> bool,
+) -> (u64, u64) {
+    let (mut pairs, mut saved) = (0u64, 0u64);
+    let mut at = 0;
+    while at < fills.len() {
+        let end = if coalesced { run_end(fills, at) } else { at + 1 };
+        if end == at + 1 {
+            one(&fills[at]);
+        } else if bulk(&fills[at..end]) {
+            pairs += (end - at - 1) as u64;
+            saved += fills[at + 1..end].iter().map(|f| f.len as u64).sum::<u64>();
+        } else {
+            for fill in &fills[at..end] {
+                one(fill);
+            }
+        }
+        at = end;
+    }
+    (pairs, saved)
+}
+
+/// The bytes between the fills of one run from their first source to their
+/// last: what one read of the run's sources covers.
+fn run_span(fills: &[Fill]) -> usize {
+    let first = fills[0].src;
+    fills
+        .last()
+        .and_then(|last| last.src.checked_add(last.len))
+        .and_then(|end| end.checked_sub(first))
+        .unwrap_or(0)
+}
+
+// A buffer for a merged read: the run's sources, gaps and all, are read into
+// it once and each fill's own bytes copied from it into its own destination,
+// so no byte outside a fill's range is written. Kept by the thread: the
+// fills of one part run on one thread, and one upload finishes before the
+// next.
+thread_local! {
+    static MERGED_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One upload for the run: one copy when the destinations lie as their
+/// sources do, else one read of the sources and each fill's piece copied from
+/// it. `false`: nothing was written, the fills go one at a time.
+fn coalesced_upload(fills: &[Fill]) -> bool {
+    let span = run_span(fills);
+    if span == 0 || span > COALESCE_MOST {
+        return false;
+    }
+    let contiguous = fills
+        .windows(2)
+        .all(|p| p[1].dst == p[0].dst + p[0].len && p[1].src == p[0].src + p[0].len);
+    if contiguous {
+        return copy_mapped(fills[0].dst as *mut u8, fills[0].src as *const u8, span, false);
+    }
+    MERGED_READ.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        if buffer.len() < span {
+            buffer.resize(span, 0);
+        }
+        if !copy_mapped(buffer.as_mut_ptr(), fills[0].src as *const u8, span, false) {
+            // A source page is not there: each fill's own copy falls back as
+            // it did before (and leaves its own holes alone in its own way).
+            return false;
+        }
+        for fill in fills {
+            let at = fill.src - fills[0].src;
+            // SAFETY: `at + len` is in the buffer the read filled, and the
+            // fill's destination is the caller's own writable upload memory
+            // of `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(buffer.as_ptr().add(at), fill.dst as *mut u8, fill.len) };
+        }
+        true
+    })
+}
+
+/// The fills of one part of `Batch::fill`, done in their order with the runs
+/// of [`run_end`] merged when `coalesced`.
+fn fill_part(fills: &[Fill], coalesced: bool) {
+    let (pairs, saved) = fill_runs(
+        fills,
+        coalesced,
+        |fill| {
+            copy_mapped(fill.dst as *mut u8, fill.src as *const u8, fill.len, false);
+        },
+        coalesced_upload,
+    );
+    super::upq::note_coalesced(pairs, saved);
 }
 
 impl Batch {
@@ -979,16 +1156,16 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
+        // (Both paths keep the fills' order; a run never crosses a part.)
+        let coalesced = super::upq::coalesce();
         if self.fills.len() < FEW {
-            for (dst, src, len) in self.fills.drain(..) {
-                copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            }
+            fill_part(&self.fills, coalesced);
+            self.fills.clear();
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                }
+                let from = i * PART;
+                fill_part(&fills[from..(from + PART).min(fills.len())], coalesced);
             });
         }
         let took = started.elapsed();
@@ -1761,5 +1938,152 @@ mod read_sparse_tests {
 
         // SAFETY: releases our test reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{COALESCE_GAP, Fill, coalesced_upload, fill_runs, run_end};
+
+    /// A fill of `len` bytes into `dst` of the upload buffer `target`, out of
+    /// title memory at `src`.
+    fn fill(dst: usize, src: usize, len: usize, target: usize) -> Fill {
+        Fill { dst, src, len, target }
+    }
+
+    /// Fills of 0x100, 0x80 and 0x40 bytes whose sources are one span (gaps 0
+    /// and 0) and whose upload ranges stand as close as the upload alignment
+    /// leaves them, all of one target: one upload takes all three.
+    fn span() -> [Fill; 3] {
+        [
+            fill(0x10_0000, 0x0100_0000, 0x100, 0x10_0000),
+            fill(0x10_0100, 0x0100_0100, 0x80, 0x10_0000),
+            fill(0x10_0200, 0x0100_0180, 0x40, 0x10_0000),
+        ]
+    }
+
+    #[test]
+    fn adjacent_sources_of_one_target_merge_within_the_bound() {
+        let fills = span();
+        assert_eq!(run_end(&fills, 0), 3, "sources touch: one read covers all three");
+        // A gap of at most COALESCE_GAP (the upload alignment) still merges;
+        // one byte more does not.
+        let mut gapped = span();
+        gapped[1].src += COALESCE_GAP;
+        gapped[2].src += COALESCE_GAP;
+        assert_eq!(run_end(&gapped, 0), 3, "a {} byte gap is the alignment pad", COALESCE_GAP);
+        gapped[1].src += 1;
+        gapped[2].src += 1;
+        assert_eq!(run_end(&gapped, 0), 1, "past the merge distance");
+        // As do the targets: the next fill of the list in another upload
+        // buffer, or not in one of the list's uploads at all, breaks the run.
+        let mut elsewhere = span();
+        elsewhere[1].target = 0x20_0000;
+        assert_eq!(run_end(&elsewhere, 0), 1, "same target only");
+        let mut outside = span();
+        outside[1].target = 0;
+        assert_eq!(run_end(&outside, 0), 1, "card-backed upload fills only");
+        let mut apart = span();
+        apart[1].dst += COALESCE_GAP + 1;
+        assert_eq!(run_end(&apart, 0), 1, "targets past the merge distance");
+        assert_eq!(run_end(&span(), 1), 3, "a run from the second fill on");
+    }
+
+    #[test]
+    fn a_run_is_cut_at_the_most_one_read_takes() {
+        // 16 KiB each, sources touching: four fills are 64 KiB, the fifth
+        // does not join the same read.
+        let mut fills = Vec::new();
+        for i in 0..6 {
+            fills.push(fill(0x10_0000 + i * 0x4000, 0x0100_0000 + i * 0x4000, 0x4000, 0x10_0000));
+        }
+        assert_eq!(run_end(&fills, 0), 4);
+        assert_eq!(run_end(&fills, 4), 6);
+    }
+
+    #[test]
+    fn a_fill_whose_destination_overlaps_the_runs_sources_does_not_join() {
+        // One read of the run's sources before any write must not read bytes
+        // an earlier fill's destination put there.
+        let fills = [
+            fill(0x10_0000, 0x10_0000, 0x100, 0x10_0000),
+            fill(0x10_0100, 0x10_0100, 0x100, 0x10_0000),
+        ];
+        assert_eq!(run_end(&fills, 0), 1);
+    }
+
+    #[test]
+    fn merged_pairs_and_their_bytes_are_counted_and_off_changes_nothing() {
+        let fills = span();
+        let mut singles = Vec::new();
+        let mut bulks = Vec::new();
+        let (pairs, saved) = fill_runs(
+            &fills,
+            true,
+            |f| singles.push((f.dst, f.src, f.len)),
+            |run| {
+                bulks.push(run.len());
+                true
+            },
+        );
+        assert_eq!(bulks, [3], "one upload for the three");
+        assert!(singles.is_empty(), "none of them went on its own");
+        assert_eq!(pairs, 2, "two pairs joined");
+        assert_eq!(saved, 0x80 + 0x40, "the bytes no upload of their own copied");
+        // Off: the old sequence, one fill at a time, in order, no merges.
+        let mut old = Vec::new();
+        let (pairs, saved) = fill_runs(
+            &fills,
+            false,
+            |f| old.push((f.dst, f.src, f.len)),
+            |_| panic!("no merged upload with VICTORY_UP_COALESCE off"),
+        );
+        assert_eq!(old, fills.map(|f| (f.dst, f.src, f.len)));
+        assert_eq!((pairs, saved), (0, 0));
+    }
+
+    #[test]
+    fn a_refused_merge_retries_every_fill_of_the_run_in_order() {
+        // A bulk upload that could not read the span may have written a
+        // prefix: every fill of the run goes again, in the order it stood in.
+        let fills = span();
+        let mut old = Vec::new();
+        let (pairs, saved) = fill_runs(
+            &fills,
+            true,
+            |f| old.push((f.dst, f.src, f.len)),
+            |_| false,
+        );
+        assert_eq!(old, fills.map(|f| (f.dst, f.src, f.len)));
+        assert_eq!((pairs, saved), (0, 0));
+    }
+
+    #[test]
+    fn one_read_scatters_each_fills_own_bytes() {
+        let source: Vec<u8> = (0u8..64).collect();
+        // Upload ranges with 8 bytes between them: one read of the sources,
+        // each fill's own bytes written, the gap left as it was.
+        let mut both = [0xcd; 72];
+        let base = both.as_mut_ptr() as usize;
+        let gapped = [
+            fill(base, source.as_ptr() as usize, 24, base),
+            fill(base + 32, source.as_ptr() as usize + 24, 40, base),
+        ];
+        assert_eq!(run_end(&gapped, 0), 2, "one read of the two sources");
+        assert!(coalesced_upload(&gapped));
+        assert_eq!(both[..24], source[..24]);
+        assert_eq!(both[32..], source[24..]);
+        assert!(both[24..32].iter().all(|&b| b == 0xcd), "no byte outside a fill's range is written");
+        // Destinations that lie as the sources do: one copy of the span.
+        let mut adjacent_dst = [0xcd; 64];
+        let at = adjacent_dst.as_mut_ptr() as usize;
+        let adjacent = [
+            fill(at, source.as_ptr() as usize, 24, at),
+            fill(at + 24, source.as_ptr() as usize + 24, 40, at),
+        ];
+        assert_eq!(run_end(&adjacent, 0), 2);
+        assert!(coalesced_upload(&adjacent));
+        assert_eq!(adjacent_dst[..24], source[..24]);
+        assert_eq!(adjacent_dst[24..], source[24..]);
     }
 }

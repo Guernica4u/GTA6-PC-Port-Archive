@@ -9944,6 +9944,30 @@ impl HostList {
         Some((buffer, gpu, data))
     }
 
+    /// The upload memory of this list that `[dst, dst + len)` lies in (its CPU
+    /// address), if any: one of its scratch chunks or one of the upload
+    /// buffers in `uploads` it holds until reset. A fill into it is a
+    /// card-backed upload — bytes only the card reads — and only fills of one
+    /// such target are coalesced ([`Fill`]). `0`: not one of the list's own
+    /// uploads, left as it was.
+    fn upload_target(&self, uploads: &[HeldUpload], dst: usize, len: usize) -> usize {
+        let end = dst.saturating_add(len);
+        {
+            let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((chunk, _)) = scratch
+                .chunks
+                .iter()
+                .find(|(chunk, size)| dst >= chunk.data && end <= chunk.data + *size as usize)
+            {
+                return chunk.data;
+            }
+        }
+        uploads
+            .iter()
+            .find(|upload| upload.data != 0 && dst >= upload.data && end <= upload.data + upload.size as usize)
+            .map_or(0, |upload| upload.data)
+    }
+
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
@@ -10488,7 +10512,8 @@ impl HostList {
                         continue;
                     }
                     if wide_fills() {
-                        batch.fills.push((dst, src, len));
+                        let target = if upq::coalesce() { self.upload_target(&deferred.uploads, dst, len) } else { 0 };
+                        batch.fills.push(Fill { dst, src, len, target });
                         bytes += len as u64;
                         continue;
                     }
