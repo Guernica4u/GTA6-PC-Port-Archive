@@ -544,6 +544,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const SAMPLE_MASK_X: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -641,6 +642,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         );
     }
     0
+}
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    front(this).put(SAMPLE_MASK_X, &[mask]);
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let asked = unsafe { crate::waits::Asked::of(count, groups) };
@@ -897,6 +901,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     crate::waits::Asked::from_word(word)
                 }),
             ),
+            SAMPLE_MASK_X => super::sample_mask_x(list, w[0]),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -985,6 +990,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask_x as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
@@ -1047,6 +1053,25 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn dr19_thin_sample_mask_order_and_reset() {
+        let list=super::super::boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_ref(&*list).cast();
+        assert!(super::super::host_list(this).is_some());
+        assert_ne!(table(true)[142],super::super::NEWER_LIST_FUNCTIONS.0[142]);
+        let mask=0x0001_0000_0001_0000u64;
+        let stream=[SAMPLE_MASK_X | 1<<16,mask];
+        assert_eq!(translate(this,&stream,||false),(1,false));
+        super::super::with_state(this,|host,state| {
+            assert_eq!(state.quad_sample_zero(),0b1010);
+            state.replay(host);
+            assert_eq!(state.quad_sample_zero(),0b1010);
+            state.reset(std::ptr::null());
+            assert_eq!(state.quad_sample_zero(),15);
+        });
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
