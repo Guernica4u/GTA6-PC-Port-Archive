@@ -15,12 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
-use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+use windows_sys::Win32::System::Console::{
+    FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -4979,17 +4981,48 @@ fn edits(window: HWND) {
     }
 }
 
+/// `SetStdHandle`, for [`detach_console`].
+fn set_std_handle(which: u32, handle: HANDLE) -> i32 {
+    // SAFETY: the handle is null or the caller's; `SetStdHandle` only stores it.
+    unsafe { SetStdHandle(which, handle) }
+}
+
+/// `FreeConsole`, for [`detach_console`].
+fn free_console() -> i32 {
+    // SAFETY: frees this process's console, if any; under [`detach_console`] it
+    // still has one.
+    unsafe { FreeConsole() }
+}
+
+/// Clears the three standard handles, then frees the console.
+///
+/// `FreeConsole` alone leaves the standard handles pointing into the console it
+/// freed. A Windows 11 ConPTY (a terminal, or an IDE's run pane) keeps the
+/// other end of those pipes and reads them until end-of-file; our stale write
+/// handle keeps the pipe open, so that reader hangs or fails where a console
+/// program that simply exits would hand it a clean close. Clearing each handle
+/// first drops our end. The pair is passed in so the order is testable.
+fn detach_console(set_std_handle: impl Fn(u32, HANDLE) -> i32, free_console: impl FnOnce() -> i32) {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        set_std_handle(which, null_mut());
+    }
+    free_console();
+}
+
 /// Shows the launcher until it is closed.
 pub(super) fn run() -> Result<()> {
     let mut processes = [0u32; 4];
     let mut token = 0;
     let startup = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
-    // SAFETY: a buffer of that length. Started from Explorer the console is
-    // ours alone, and not needed. GDI+ for the life of the process.
+    // SAFETY: `processes` is a buffer of that length. Started from Explorer the
+    // console is ours alone, and not needed.
+    let console_is_ours =
+        unsafe { GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 };
+    if console_is_ours {
+        detach_console(set_std_handle, free_console);
+    }
+    // SAFETY: plain process settings; GDI+ for the life of the process.
     unsafe {
-        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 {
-            FreeConsole();
-        }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         DPI.store(GetDpiForSystem().max(96), Ordering::Relaxed);
         anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, "GDI+ could not be started");
@@ -5848,5 +5881,31 @@ mod tests {
             Some("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0")
         );
         assert_eq!(json_string_field(sample, "missing"), None);
+    }
+
+    #[test]
+    fn the_standard_handles_are_cleared_before_the_console_is_freed() {
+        use std::cell::RefCell;
+        let log = RefCell::new(Vec::<String>::new());
+        detach_console(
+            |which, handle| {
+                log.borrow_mut().push(format!("set {which} null={}", handle.is_null()));
+                1
+            },
+            || {
+                log.borrow_mut().push("free".to_owned());
+                1
+            },
+        );
+        assert_eq!(
+            *log.borrow(),
+            [
+                format!("set {STD_INPUT_HANDLE} null=true"),
+                format!("set {STD_OUTPUT_HANDLE} null=true"),
+                format!("set {STD_ERROR_HANDLE} null=true"),
+                "free".to_owned(),
+            ],
+            "every standard handle is cleared, and only then is the console freed"
+        );
     }
 }
