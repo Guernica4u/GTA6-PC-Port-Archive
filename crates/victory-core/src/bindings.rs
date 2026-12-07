@@ -6,16 +6,20 @@
 //! key`, the keys that drive it after the `=`, first choice first (the first
 //! is the key its prompt shows), and `#` starting a comment. A missing file
 //! is the built-in table ([`Bindings::built_in`]); a line that does not read
-//! is logged once and ignored, never stopping the run. The keyboard and mouse
-//! layer (`VICTORY_KBM_GTA=1`) reads the file at the start of a run, and the
-//! F1 menu's Keyboard & Mouse page edits it and applies it live.
+//! is logged once and ignored, never stopping the run. The same file is also
+//! looked for in the title's storage folder, beside its `settings.xml` (the
+//! title's own settings), each place once: ours wins when both are there.
+//! The keyboard and mouse layer (`VICTORY_KBM_GTA=1`) reads the file at the
+//! start of a run, and the F1 menu's Keyboard & Mouse page edits it and
+//! applies it live.
 //!
 //! The input layer and the prompts both read the bindings, so the keys that
 //! work are the keys shown: [`key_label`] is what a prompt or the menu draws
 //! for a key.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -410,11 +414,44 @@ pub fn parse_file(text: &str) -> (Bindings, Vec<Issue>) {
     (bindings, issues)
 }
 
+/// The file's name: in our user folder and beside the title's `settings.xml`.
+const FILE: &str = "bindings.txt";
+
 /// The bindings file's path: `%LOCALAPPDATA%\revictory\bindings.txt` (else the
 /// platform's user folder, as [`crate::config`] resolves it).
 #[must_use]
 pub fn path() -> Option<PathBuf> {
-    crate::config::default_dir("bindings.txt").ok()
+    crate::config::default_dir(FILE).ok()
+}
+
+/// The places a `bindings.txt` is looked for, in order: `primary` (ours), then
+/// the folder of the title's `settings.xml` (its storage folder), each place
+/// once -- the same path can be named twice, e.g. when our user folder is the
+/// title's.
+fn places(primary: Option<PathBuf>, settings_file: Option<&Path>) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = primary.into_iter().collect();
+    if let Some(dir) = settings_file.and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
+        places.push(dir.join(FILE));
+    }
+    let mut seen = HashSet::new();
+    places.retain(|place| seen.insert(place.clone()));
+    places
+}
+
+/// The file the running game read, if one was found: the menu writes its edits
+/// back there, never to a second copy the player did not expect us to make.
+static LOADED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn remember(place: Option<PathBuf>) {
+    *LOADED.lock().unwrap_or_else(PoisonError::into_inner) = place;
+}
+
+/// The file a run reads and the menu writes: the place it was loaded from,
+/// else [`path`].
+#[must_use]
+pub fn current_path() -> Option<PathBuf> {
+    let loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    loaded.or_else(path)
 }
 
 /// Whether the keyboard and mouse layer is on (`VICTORY_KBM_GTA=1`, the switch
@@ -435,23 +472,44 @@ fn flag(value: &str) -> bool {
     )
 }
 
-/// The bindings in `path`, or the built-in table when it is missing or does
-/// not read; each line that does not read is logged once.
-#[must_use]
-pub fn load_from(path: &Path) -> Bindings {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Bindings::built_in(),
+/// The text of the file at `place`, if it reads; a missing file is `None` and
+/// a file that does not read is logged.
+fn read_text(place: &Path) -> Option<String> {
+    match std::fs::read_to_string(place) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            tracing::warn!(error = %error, path = %path.display(), "bindings: the file did not read; the built-in keys are used");
-            return Bindings::built_in();
+            tracing::warn!(error = %error, path = %place.display(), "bindings: the file did not read");
+            None
         }
-    };
-    let (bindings, issues) = parse_file(&text);
+    }
+}
+
+/// `text` as a table; each line that does not read is logged once.
+fn parse_text(text: &str) -> Bindings {
+    let (bindings, issues) = parse_file(text);
     for issue in issues {
         tracing::warn!(line = issue.line, text = %issue.text, "bindings: a line did not read and is ignored");
     }
     bindings
+}
+
+/// The bindings in the first of `places` that reads, with that place; the
+/// built-in table and no place when none does.
+fn first_readable(places: &[PathBuf]) -> (Bindings, Option<&Path>) {
+    for place in places {
+        if let Some(text) = read_text(place) {
+            return (parse_text(&text), Some(place));
+        }
+    }
+    (Bindings::built_in(), None)
+}
+
+/// The bindings in `path`, or the built-in table when it is missing or does
+/// not read; each line that does not read is logged once.
+#[must_use]
+pub fn load_from(path: &Path) -> Bindings {
+    read_text(path).map_or_else(Bindings::built_in, |text| parse_text(&text))
 }
 
 /// Writes `bindings` to `path` atomically (temp file + rename), making its folder.
@@ -468,23 +526,33 @@ pub fn save_to(path: &Path, bindings: &Bindings) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
-/// The bindings for a run: the file's, or the built-in table when it is
-/// missing; a missing file is written with the built-in table when the layer
-/// is on, so the player has one to edit.
+/// The bindings for a run: the first of our file ([`path`]) and the one beside
+/// the title's `settings.xml` (`settings_file`) that reads, each place once;
+/// the built-in table when neither does. A missing file is written with the
+/// built-in table when the layer is on, so the player has one to edit.
 #[must_use]
-pub fn load() -> Bindings {
-    let Some(path) = path() else {
-        tracing::warn!("bindings: there is no user folder; the built-in keys are used");
-        return Bindings::built_in();
-    };
-    let missing = !path.exists();
-    let bindings = load_from(&path);
-    if missing && enabled()
-        && let Err(error) = save_to(&path, &bindings)
+pub fn load_beside(settings_file: Option<&Path>) -> Bindings {
+    let places = places(path(), settings_file);
+    let (bindings, found) = first_readable(&places);
+    // The menu writes back where the file was read; with none, the place the
+    // built-in table is written to.
+    let write = found.map_or_else(|| places.first().cloned(), |place| Some(place.to_path_buf()));
+    remember(write);
+    let missing = !places.iter().any(|place| place.exists());
+    if missing
+        && enabled()
+        && let Some(place) = places.first()
+        && let Err(error) = save_to(place, &bindings)
     {
-        tracing::warn!(error = %error, path = %path.display(), "bindings: the file could not be written");
+        tracing::warn!(error = %error, path = %place.display(), "bindings: the file could not be written");
     }
     bindings
+}
+
+/// [`load_beside`] with no title file: our file alone.
+#[must_use]
+pub fn load() -> Bindings {
+    load_beside(None)
 }
 
 /// The bindings the running game reads: [`load`] once at the start, then the
@@ -536,7 +604,7 @@ pub fn reset() -> Result<(), String> {
 }
 
 fn write_file(bindings: &Bindings) -> Result<(), String> {
-    let Some(path) = path() else {
+    let Some(path) = current_path() else {
         return Err("there is no user folder for bindings.txt".to_owned());
     };
     save_to(&path, bindings).map_err(|error| format!("could not write {}: {error}", path.display()))
@@ -728,6 +796,80 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let missing = folder.path().join("bindings.txt");
         assert_eq!(load_from(&missing), Bindings::built_in());
+    }
+
+    #[test]
+    fn the_titles_folder_is_the_second_place_and_each_place_is_named_once() {
+        let ours = PathBuf::from("/revictory/bindings.txt");
+        let beside = PathBuf::from("/data/7952987A/storage/bindings.txt");
+        assert_eq!(
+            places(Some(ours.clone()), Some(Path::new("/data/7952987A/storage/settings.xml"))),
+            [ours.clone(), beside]
+        );
+        // The same file named by both places is one place.
+        assert_eq!(
+            places(Some(ours.clone()), Some(Path::new("/revictory/settings.xml"))),
+            vec![ours.clone()]
+        );
+        // A settings file with no folder names no place.
+        assert_eq!(
+            places(Some(ours.clone()), Some(Path::new("settings.xml"))),
+            vec![ours.clone()]
+        );
+        assert_eq!(places(Some(ours.clone()), None), [ours]);
+    }
+
+    #[test]
+    fn ours_wins_then_the_titles_file_then_neither() {
+        let our_folder = tempfile::tempdir().unwrap();
+        let title_folder = tempfile::tempdir().unwrap();
+        let primary = our_folder.path().join("bindings.txt");
+        let settings = title_folder.path().join("settings.xml");
+        let beside = title_folder.path().join("bindings.txt");
+        let lookup = || places(Some(primary.clone()), Some(&settings));
+
+        // Both present: ours wins, as documented.
+        std::fs::write(&primary, "jump = X\n").unwrap();
+        std::fs::write(&beside, "jump = Y\n").unwrap();
+        let current = lookup();
+        let (bindings, found) = first_readable(&current);
+        assert_eq!(found, Some(primary.as_path()));
+        assert_eq!(bindings.keys_for(Action::Jump), b"X");
+
+        // Only the title's: read from beside its settings.xml.
+        std::fs::remove_file(&primary).unwrap();
+        let current = lookup();
+        let (bindings, found) = first_readable(&current);
+        assert_eq!(found, Some(beside.as_path()));
+        assert_eq!(bindings.keys_for(Action::Jump), b"Y");
+
+        // Only ours.
+        std::fs::write(&primary, "jump = Z\n").unwrap();
+        std::fs::remove_file(&beside).unwrap();
+        let current = lookup();
+        let (bindings, found) = first_readable(&current);
+        assert_eq!(found, Some(primary.as_path()));
+        assert_eq!(bindings.keys_for(Action::Jump), b"Z");
+
+        // Neither: the built-in table, and no place to write back to.
+        std::fs::remove_file(&primary).unwrap();
+        let current = lookup();
+        let (bindings, found) = first_readable(&current);
+        assert_eq!(found, None);
+        assert_eq!(bindings, Bindings::built_in());
+    }
+
+    #[test]
+    fn a_found_file_with_no_entries_is_still_the_file_in_use() {
+        let folder = tempfile::tempdir().unwrap();
+        let beside = folder.path().join("bindings.txt");
+        std::fs::write(&beside, "").unwrap();
+        let current = places(None, Some(&folder.path().join("settings.xml")));
+        let (bindings, found) = first_readable(&current);
+        // Found (so the menu writes edits back there), but its empty table is
+        // the built-in one.
+        assert_eq!(found, Some(beside.as_path()));
+        assert_eq!(bindings, Bindings::built_in());
     }
 
     #[test]

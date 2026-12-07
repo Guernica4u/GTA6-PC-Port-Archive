@@ -3714,7 +3714,7 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         );
         ui.add_space(2.0);
     }
-    let file = bindings::path().map_or_else(
+    let file = bindings::current_path().map_or_else(
         || "bindings.txt (no user folder to keep it in)".to_owned(),
         |path| path.display().to_string(),
     );

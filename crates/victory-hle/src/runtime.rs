@@ -149,6 +149,12 @@ impl Title {
             self.storage.with_file_name("saves")
         }
     }
+
+    /// The title's own settings file (`settings.xml`, in its storage folder):
+    /// what the player's `bindings.txt` is looked for beside.
+    pub fn settings_file(&self) -> PathBuf {
+        self.storage.join("settings.xml")
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not
@@ -394,5 +400,14 @@ mod tests {
         assert_eq!(t.id, 0x639A_A8DD);
         assert_eq!(t.store_id, "9&C");
         assert_eq!(t.storage_bytes, 1024 << 20);
+    }
+
+    #[test]
+    fn the_settings_file_sits_in_the_titles_storage_folder() {
+        let t = Title {
+            storage: PathBuf::from("D:/data/7952987A/storage"),
+            ..Title::from_manifest("")
+        };
+        assert_eq!(t.settings_file(), PathBuf::from("D:/data/7952987A/storage/settings.xml"));
     }
 }

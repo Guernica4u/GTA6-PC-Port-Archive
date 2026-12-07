@@ -385,9 +385,12 @@ pub fn run(
     if execute {
         use crate::prompts::{CodeOffset, HookOffsets, PointerOffset, Style};
         // The player's keyboard and mouse bindings (`bindings.txt`), read once
-        // before the title runs: the emulated gamepad and the key-cap prompts
+        // before the title runs: ours in the user folder, or the one beside the
+        // title's `settings.xml`; the emulated gamepad and the key-cap prompts
         // both show and use these.
-        victory_core::bindings::install(victory_core::bindings::load());
+        victory_core::bindings::install(victory_core::bindings::load_beside(Some(
+            &victory_hle::runtime::title().settings_file(),
+        )));
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
