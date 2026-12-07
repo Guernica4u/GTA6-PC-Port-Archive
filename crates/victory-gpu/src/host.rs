@@ -3608,6 +3608,38 @@ fn relay_flight_count(items:&[Late])->usize{
     items.iter().filter(|l|matches!(l,Late::Run(_))).count()
 }
 
+// Rebuild the remaining flights' write intervals directly in their retained
+// vector. No temporary range vector or second coalescing allocation.
+fn relay_pending_ranges<const LEGACY:bool>(items:&[Late],written:&mut Vec<(usize,usize)>)->usize {
+    written.clear();
+    let mut lists=0;
+    #[cfg(test)]
+    if LEGACY {
+        let mut ranges=Vec::new();
+        for item in items {
+            if let Late::Run(flight)=item {
+                lists+=flight.order.len().max(1);
+                ranges.extend(flight.texture_back_ranges.iter().copied());
+            }
+        }
+        join_ranges(written,ranges);
+        return lists;
+    }
+    for item in items {
+        if let Late::Run(flight)=item {
+            lists+=flight.order.len().max(1);
+            written.extend(flight.texture_back_ranges.iter().copied().filter(|r|r.0<r.1));
+        }
+    }
+    written.sort_unstable();
+    written.dedup_by(|next,last|{
+        if next.0>last.1 {return false;}
+        last.1=last.1.max(next.1);
+        true
+    });
+    lists
+}
+
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
@@ -4326,16 +4358,7 @@ impl Host {
             kept.extend(landed);
             in_hand.clear();
             // What is still in the air, from the flights that are.
-            written.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
-                }
-            }
-            join_ranges(written, ranges);
+            *lists=relay_pending_ranges::<false>(items,written);
             *settling = false;
             // The landed lists are reset, and what queues stand at looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -10547,6 +10570,64 @@ mod dr20_relay_direct_prefix {
     }
     fn result_signature(result:Result<Vec<Late>,u64>)->Result<Vec<(u64,u64,u64)>,u64> {
         result.map(|items|signature(&items))
+    }
+
+    #[test]
+    fn dr48_relay_pending_ranges_exact_and_elapsed(){
+        let make=|flights:usize,range_count:usize|{
+            let mut line=fixture(flights,1);
+            for item in &mut line.line {
+                if let Late::Run(flight)=item {
+                    for j in 0..range_count {
+                        let at=((flight.number as usize*17+j*31)%257)*32;
+                        let end=if j%7==0 {at} else {at+32+(j%4)*32};
+                        flight.texture_back_ranges.push((at,end));
+                    }
+                }
+            }
+            line
+        };
+        let mut a=Vec::new();
+        let mut b=Vec::new();
+        for flights in [0,1,4,32,256] {
+            for ranges in [0,1,4,16] {
+                let mut line=make(flights,ranges);
+                for completed in 0..=flights {
+                    let mut batch=Vec::new();
+                    if completed>0 {let _=relay_take_into(&mut line,completed as u64,&mut batch);}
+                    assert_eq!(relay_pending_ranges::<true>(&line.line,&mut a),
+                        relay_pending_ranges::<false>(&line.line,&mut b));
+                    assert_eq!(a,b);
+                }
+            }
+        }
+        let mut failures=Vec::new();
+        for (flights,ranges) in [(0,0),(1,0),(1,4),(4,4),(32,4),(256,16)] {
+            let line=make(flights,ranges);
+            let measure=|legacy:bool|{
+                let mut written=Vec::new();
+                relay_pending_ranges::<false>(&line.line,&mut written);
+                let start=std::time::Instant::now();
+                for _ in 0..128 {
+                    let n=if legacy {relay_pending_ranges::<true>(black_box(&line.line),&mut written)}
+                        else {relay_pending_ranges::<false>(black_box(&line.line),&mut written)};
+                    black_box((n,&written));
+                }
+                start.elapsed().as_nanos()
+            };
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (base,new)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let n=measure(false);(measure(true),n)};
+                println!("DR48_RELAY_PENDING_PAIR flights={flights} ranges={ranges} pair={pair} baseline_ns={base} candidate_ns={new}");
+                deltas.push((new as f64/base as f64-1.0)*100.0);
+            }
+            deltas.sort_by(f64::total_cmp);
+            let pct=(deltas[7]+deltas[8])/2.0;
+            println!("DR48_RELAY_PENDING_GATE flights={flights} ranges={ranges} pct={pct:+.6}");
+            if pct>0.0 {failures.push((flights,ranges,pct));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 
     #[test]
