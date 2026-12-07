@@ -791,11 +791,36 @@ fn strand_hair_left_out_for(nvidia_mode: bool, force_on: bool, hash: &str) -> bo
     nvidia_mode && !force_on && STRAND_HAIR.contains(&hash)
 }
 
-fn strand_hair_left_out(shaders: &[Arc<Shader>]) -> bool {
+/// Strand-hair compute, by the program names in their containers
+/// (`CS_InterpolateStrands` x80, `CS_InterpolateStrandStyle`,
+/// `CSGenerateHairVB`, `CSGenerateHairIB`): on NVIDIA the driver compiler
+/// crashes on `CS_InterpolateStrands` (12-17 a session), and on driver
+/// 617.42 one such make ran 185 s and the device was removed
+/// (`DXGI_ERROR_DEVICE_REMOVED`). With the draws above left out nothing
+/// reads what these write, so they follow the draws: left out under
+/// `VICTORY_NVIDIA` unless `VICTORY_STRAND_HAIR=1` is explicitly set; AMD is
+/// untouched.
+const STRAND_HAIR_COMPUTE: [&[u8]; 4] =
+    [b"CS_InterpolateStrands_", b"CS_InterpolateStrandStyle_", b"CSGenerateHairVB_", b"CSGenerateHairIB_"];
+
+fn strand_hair_compute_left_out_for(nvidia_mode: bool, force_on: bool, stage: &str, container: &[u8]) -> bool {
+    nvidia_mode
+        && !force_on
+        && stage == "compute"
+        && STRAND_HAIR_COMPUTE.iter().any(|name| container.windows(name.len()).any(|w| w == *name))
+}
+
+fn strand_hair_left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static FORCE_ON: OnceLock<bool> = OnceLock::new();
     let force_on = *FORCE_ON.get_or_init(|| std::env::var_os("VICTORY_STRAND_HAIR").is_some_and(|v| v == "1"));
     let nvidia = victory_shader::emit::nvidia_mode();
-    shaders.iter().any(|s| strand_hair_left_out_for(nvidia, force_on, s.hash.as_str()))
+    if shaders.iter().any(|s| strand_hair_left_out_for(nvidia, force_on, s.hash.as_str())) {
+        return Some("strand-hair draw on NVIDIA (unwritten CS_InterpolateStrands; VICTORY_STRAND_HAIR=1 runs it)");
+    }
+    if shaders.iter().any(|s| strand_hair_compute_left_out_for(nvidia, force_on, s.stage, &s.container)) {
+        return Some("strand-hair compute on NVIDIA (driver compiler crash; VICTORY_STRAND_HAIR=1 runs it)");
+    }
+    None
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -806,10 +831,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if water_light_left_out(shaders) {
         return Some("water tiled light on NVIDIA wave32 (dark tile blocks; VICTORY_WATER_LIGHT=1 runs it)");
     }
-    if strand_hair_left_out(shaders) {
-        return Some("strand-hair draw on NVIDIA (unwritten CS_InterpolateStrands; VICTORY_STRAND_HAIR=1 runs it)");
-    }
-    None
+    strand_hair_left_out(shaders)
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -1651,6 +1673,35 @@ mod tests {
             parse_leave_out("02384a60fda6f2d0, 731A39171B568298, invalid, short"),
             vec!["02384a60fda6f2d0".to_owned(), "731a39171b568298".to_owned()]
         );
+    }
+
+    #[test]
+    fn strand_hair_draws_and_compute_stay_gated_to_nvidia() {
+        // The draws, by hash.
+        assert!(strand_hair_left_out_for(true, false, "f9f378aa4d487320"));
+        assert!(!strand_hair_left_out_for(false, false, "f9f378aa4d487320"));
+        assert!(!strand_hair_left_out_for(true, true, "f9f378aa4d487320"));
+        assert!(!strand_hair_left_out_for(true, false, "5dc3b25986622949"));
+        // The compute, by the program name in the container.
+        for name in [
+            &b"..smh_gen_388:CS_InterpolateStrands_94d04887_Wrapped.."[..],
+            b"..CS_InterpolateStrandStyle_6f35e8e0_Wrapped..",
+            b"..CSGenerateHairVB_c88a8f19_Wrapped..",
+            b"..CSGenerateHairIB_6b167b2c_Wrapped..",
+        ] {
+            assert!(strand_hair_compute_left_out_for(true, false, "compute", name));
+            assert!(!strand_hair_compute_left_out_for(false, false, "compute", name), "AMD is untouched");
+            assert!(!strand_hair_compute_left_out_for(true, true, "compute", name), "VICTORY_STRAND_HAIR=1 runs it");
+            assert!(!strand_hair_compute_left_out_for(true, false, "pixel", name));
+        }
+        // Other hair compute stays.
+        for name in [
+            &b"..CS_HairTileClassify_12345678_Wrapped.."[..],
+            b"..CS_VisHair_12345678_Wrapped..",
+            b"..CS_GenerateShadowMasks_HairOnly_12345678_Wrapped..",
+        ] {
+            assert!(!strand_hair_compute_left_out_for(true, false, "compute", name));
+        }
     }
 
     #[test]
