@@ -1,23 +1,97 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
-//! with the Windows username stripped out for safe bug reporting.
+//! with common profile paths redacted in text entries.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+// Wine's Windows user can differ from the host account. Match the profile
+// directory itself, including mixed separators and escaped log paths.
 fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let sep = ['/', '\\'];
+    for (i, _) in input.match_indices(sep) {
+        if i < copied {
+            continue;
+        }
+        // Only absolute paths. Leave ordinary asset folders like data/users/ intact.
+        if input[..i]
+            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
+        {
+            continue;
+        }
+        if input[i..].starts_with("//")
+            && (input[..i].ends_with("http:") || input[..i].ends_with("https:"))
+        {
+            continue;
+        }
+        let path = input[i..].trim_start_matches(sep);
+        let Some(end) = path.find(sep) else { continue };
+        let root = &path[..end];
+        if !root.eq_ignore_ascii_case("Users") && !root.eq_ignore_ascii_case("home") {
+            continue;
+        }
+        let rest = path[end..].trim_start_matches(sep);
+        let user = rest
+            .split(['/', '\\', '"', '\r', '\n', '\t', '\0'])
+            .next()
+            .unwrap_or_default();
+        // Preserve a trailing diagnostic. A space alone can be part of the name.
+        let user = user.split_once(": ").map_or(user, |(name, _)| name);
+        if user.is_empty() || matches!(user, "." | ".." | "<user>") {
+            continue;
+        }
+        let start = input.len() - rest.len();
+        out.push_str(&input[copied..start]);
+        out.push_str("<user>");
+        copied = start + user.len();
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::sanitize_text;
+
+    #[test]
+    fn masks_profile_components_without_relying_on_the_process_username() {
+        for (input, expected) in [
+            (r"D:\uSeRs\Example Name\logs", r"D:\uSeRs\<user>\logs"),
+            (r"C:/Users/Tést-user\cache", r"C:/Users/<user>\cache"),
+            (r"Z:\home\host-user\game", r"Z:\home\<user>\game"),
+            (
+                r#"{"path":"C:\\Users\\Example\\file"}"#,
+                r#"{"path":"C:\\Users\\<user>\\file"}"#,
+            ),
+            (
+                "a=/home/x/a b=/home/y/b",
+                "a=/home/<user>/a b=/home/<user>/b",
+            ),
+            ("\"/home/Example Name\"\r\nnext", "\"/home/<user>\"\r\nnext"),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
+            assert_eq!(sanitize_text(expected), expected);
         }
     }
-    out
+
+    #[test]
+    fn preserves_unrelated_diagnostics() {
+        assert_eq!(
+            sanitize_text(r"C:\Users\Example Name: access denied"),
+            r"C:\Users\<user>: access denied"
+        );
+        assert_eq!(
+            sanitize_text("https://users/example/log"),
+            "https://users/example/log"
+        );
+        let input = r"data/users/mesh /home/../lib D:\UsersBackup\file C:\Users\";
+        assert_eq!(sanitize_text(input), input);
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -67,8 +141,28 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+/// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
+fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
+    let first = out_dir.join(format!("larp-logs-{stamp}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for suffix in 1u64.. {
+        let candidate = out_dir.join(format!("larp-logs-{stamp}-{suffix}.zip"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the finite directory cannot contain every u64 suffix")
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    // create_new closes the race between choosing a free name and creating it.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
     let mut offset = 0u32;
 
@@ -81,7 +175,8 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        const UTF8_NAMES: u16 = 1 << 11;
+        local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -99,7 +194,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -135,6 +230,34 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// Writes an archive without losing a name if another collector wins the race.
+fn write_zip_unique(out_dir: &Path, stamp: u64, entries: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+    write_zip_unique_with(out_dir, stamp, entries, write_zip)
+}
+
+fn write_zip_unique_with(
+    out_dir: &Path,
+    stamp: u64,
+    entries: &[(String, Vec<u8>)],
+    mut write: impl FnMut(&Path, &[(String, Vec<u8>)]) -> Result<()>,
+) -> Result<PathBuf> {
+    loop {
+        let dest = next_zip_path(out_dir, stamp);
+        match write(&dest, entries) {
+            Ok(()) => return Ok(dest),
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io_error| io_error.kind() == io::ErrorKind::AlreadyExists)
+                }) =>
+            {
+                // Another process created this candidate after next_zip_path checked it.
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 /// The controls file larp reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
@@ -171,27 +294,32 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-pub fn run() -> Result<()> {
-    let exe = std::env::current_exe().context("locating larp.exe")?;
-    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let root = bin_dir.parent().unwrap_or(bin_dir);
-
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 1. logs\*.log beside larp
-    for dir in [root.join("logs"), bin_dir.join("logs")] {
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
+    for (dir, prefix) in [
+        (root.join("logs"), "logs"),
+        (bin_dir.join("logs"), "bin/logs"),
+    ] {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_file(format!("logs/{name}"), &p);
+                        add_text_file(entries, format!("{prefix}/{name}"), &p);
                     }
                 }
             }
         }
     }
+}
+
+pub fn run() -> Result<()> {
+    let exe = std::env::current_exe().context("locating larp.exe")?;
+    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let root = bin_dir.parent().unwrap_or(bin_dir);
+
+    let mut entries = Vec::new();
+    add_logs(&mut entries, root, bin_dir);
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
     let options = root.join("options.ini");
@@ -231,8 +359,7 @@ pub fn run() -> Result<()> {
     } else {
         root.to_path_buf()
     };
-    let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
-    write_zip(&zip_path, &entries)?;
+    let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -240,23 +367,139 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!("Logs zipped ({kb} KB): {}", zip_path.display());
+    println!("Review the ZIP before sharing. File names and other personal information may remain.");
     Ok(())
+}
+
+#[cfg(test)]
+mod zip_path_tests {
+    use super::{next_zip_path, write_zip, write_zip_unique, write_zip_unique_with};
+
+    #[test]
+    fn zip_path_uses_a_suffix_instead_of_replacing_an_existing_archive() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = next_zip_path(&dir, 42);
+        assert_eq!(first.file_name().unwrap(), "larp-logs-42.zip");
+        std::fs::write(&first, b"keep this archive").unwrap();
+
+        let second = next_zip_path(&dir, 42);
+        assert_eq!(second.file_name().unwrap(), "larp-logs-42-1.zip");
+        std::fs::write(&second, b"keep this archive too").unwrap();
+
+        let third = next_zip_path(&dir, 42);
+        assert_eq!(third.file_name().unwrap(), "larp-logs-42-2.zip");
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep this archive");
+        assert_eq!(std::fs::read(&second).unwrap(), b"keep this archive too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unique_writer_skips_names_claimed_before_it_starts() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("larp-logs-42.zip");
+        let second = dir.join("larp-logs-42-1.zip");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+
+        let path = write_zip_unique(&dir, 42, &[]).unwrap();
+        assert_eq!(path.file_name().unwrap(), "larp-logs-42-2.zip");
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unique_writer_retries_when_another_process_claims_the_name() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-race-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut attempts = 0;
+        let path = write_zip_unique_with(&dir, 42, &[], |dest, entries| {
+            attempts += 1;
+            if attempts == 1 {
+                std::fs::write(dest, b"created by racing process").unwrap();
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            write_zip(dest, entries)
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(path.file_name().unwrap(), "larp-logs-42-1.zip");
+        assert_eq!(
+            std::fs::read(dir.join("larp-logs-42.zip")).unwrap(),
+            b"created by racing process"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_zip_never_truncates_an_existing_archive() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("existing.zip");
+        std::fs::write(&dest, b"keep this archive").unwrap();
+
+        assert!(write_zip(&dest, &[]).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep this archive");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
 mod encoding_tests {
     use super::{add_text_file, decode_text};
 
+    #[test]
+    fn unicode_entry_names_are_marked_as_utf8_in_both_headers() {
+        let name = "logs/日本語.log";
+        let dest = std::env::temp_dir().join(format!("larp-zip-utf8-{}.zip", std::process::id()));
+        super::write_zip(&dest, &[(name.to_owned(), Vec::new())]).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_file(dest).unwrap();
+        let central = 30 + name.len();
+        for (flags, filename) in [(6, 30), (central + 8, central + 46)] {
+            assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
+            assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn same_named_logs_keep_their_source_directories() {
+        let root = std::env::temp_dir().join(format!("larp-log-paths-{}", std::process::id()));
+        let bin = root.join("bin");
+        for (dir, data) in [(&root, "root"), (&bin, "bin")] {
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            std::fs::write(dir.join("logs/play.log"), data).unwrap();
+        }
+        let mut entries = Vec::new();
+        super::add_logs(&mut entries, &root, &bin);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("logs/play.log".into(), b"root".to_vec()),
+                ("bin/logs/play.log".into(), b"bin".to_vec()),
+            ]
+        );
+    }
+
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
     /// the zip, decoded, with the profile path in it redacted. It was left
     /// out before: `fs::read_to_string` refused it and nothing said so.
     #[test]
     fn a_utf16_play_log_is_included_and_redacted() {
-        let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
-        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
-        let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
+        let text = r"INFO mods: C:\Users\Example Name\Larp\bin\larp.exe".to_owned()
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
