@@ -348,8 +348,15 @@ pub(crate) fn builder_rests(why: &'static str) {
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
+#[cfg(all(test,windows))]
+thread_local! {
+    pub(crate) static DR19_TEST_BUILDER_RUNS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
+    #[cfg(test)]
+    if let Some(value)=DR19_TEST_BUILDER_RUNS.get() { return value; }
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
@@ -1176,4 +1183,26 @@ mod tests {
             );
         }
     }
+}
+
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_test_ambient_pipeline(mut translated:Translated, name:&str)->host::HostPipeline {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let source="[numthreads(1,1,1)] void main() {}";
+    let mut code:Option<ID3DBlob>=None;
+    unsafe {
+        D3DCompile(source.as_ptr().cast(),source.len(),s!("dr19-ambient"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        translated.host.dxil=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),
+            code.GetBufferSize()).to_vec();
+    }
+    let shader=Arc::new(Shader {
+        stage:"compute",hash:name.to_owned(),material_fields:None,container:name.as_bytes().to_vec(),
+        ambient:crate::ambient::role(name.as_bytes()),probe:None,bake:false,
+        translated:OnceLock::from(Some(translated)),
+    });
+    host::HostPipeline::new(&[shader],None).expect("actual ambient control dispatch PSO")
 }
