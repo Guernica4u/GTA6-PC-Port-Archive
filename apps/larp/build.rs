@@ -2,7 +2,8 @@
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
-//! by the layer from `target/shader-replace/`, compiled. They are compiled
+//! by the layer from `target/shader-replace/` (or `shader-replace-diagnostics/`
+//! for a diagnostics build), compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
@@ -139,9 +140,18 @@ fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
+    // Diagnostics enables RT counter writes in DXC. Keep its timestamp cache
+    // separate so alternating builds cannot silently reuse the other bytecode.
+    let diagnostics = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let folder = if diagnostics { "shader-replace-diagnostics" } else { "shader-replace" };
+    let out = repo.join("target").join(folder);
+    // Keep the stamp outside the scanned directory of installable sidecars.
+    let marker = out.with_extension("rt-counts-mode");
+    let mode = if diagnostics { "on" } else { "off" };
+    let migrate = std::fs::read_to_string(&marker).ok().as_deref() != Some(mode);
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", marker.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
@@ -178,6 +188,7 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let rebuild_rt = migrate && source.contains("LARP_RT_COUNTS");
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
@@ -193,7 +204,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !rebuild_rt && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
@@ -237,4 +248,7 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if migrate {
+        std::fs::write(&marker, mode).unwrap_or_else(|e| panic!("{}: {e}", marker.display()));
+    }
 }

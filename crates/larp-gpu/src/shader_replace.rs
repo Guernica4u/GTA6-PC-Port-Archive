@@ -242,8 +242,8 @@ pub(super) fn missing_wide_variants() -> usize {
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first matching folder beside the executable or in the Cargo target
+/// directory. Installed packages may use `shader-replace` in either mode.
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
@@ -251,8 +251,7 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = folder_candidates(at, cfg!(feature = "diagnostics"));
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -260,6 +259,27 @@ fn folder() -> Result<PathBuf, String> {
             looked.join(", ")
         )
     })
+}
+
+fn folder_candidates(at: &Path, diagnostics: bool) -> Vec<PathBuf> {
+    let cargo = matches!(at.file_name().and_then(|n| n.to_str()), Some("debug" | "release"));
+    let ancestor = at.parent().and_then(Path::parent);
+    let mut paths = Vec::new();
+    if diagnostics {
+        paths.push(at.join("shader-replace-diagnostics"));
+    }
+    paths.push(at.join("shader-replace"));
+    let name = if diagnostics { "shader-replace-diagnostics" } else { "shader-replace" };
+    if let Some(parent) = at.parent().filter(|_| cargo) {
+        paths.push(parent.join(name));
+    }
+    if let Some(root) = ancestor {
+        paths.push(root.join(name));
+        if diagnostics && !cargo {
+            paths.push(root.join("shader-replace"));
+        }
+    }
+    paths
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1015,7 +1035,28 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, folder_candidates, nvidia_shadow_policy};
+    use std::path::Path;
+
+    #[test]
+    fn shader_folders_follow_build_mode_and_keep_packaged_layout() {
+        let native = Path::new("project/target/release");
+        let cross = Path::new("project/target/triple/debug");
+        let installed = Path::new("bundle/game/bin");
+        let target = Path::new("project/target");
+        for at in [native, cross] {
+            let release = folder_candidates(at, false);
+            let diagnostics = folder_candidates(at, true);
+            assert_eq!(release[0], at.join("shader-replace"));
+            assert!(release.contains(&target.join("shader-replace")));
+            assert!(diagnostics.contains(&target.join("shader-replace-diagnostics")));
+            assert!(!diagnostics.contains(&target.join("shader-replace")));
+        }
+        assert_eq!(folder_candidates(installed, true), [
+            installed.join("shader-replace-diagnostics"), installed.join("shader-replace"),
+            Path::new("bundle/shader-replace-diagnostics").to_owned(), Path::new("bundle/shader-replace").to_owned(),
+        ]);
+    }
 
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
