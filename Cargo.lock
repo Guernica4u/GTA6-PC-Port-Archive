@@ -777,6 +777,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "libmimalloc-sys",
+ "memchr",
  "mimalloc",
  "png",
  "tempfile",
