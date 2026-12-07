@@ -20,7 +20,9 @@ capture directory), a single positive integer also sets the number of
 consecutive frames to capture, including the trigger frame. Inspect the
 resulting images and select comparable views before running the comparison.
 
-The default comparison is exact RGBA. `--channel-tolerance` sets the largest
+The tool accepts PNGs with up to 8 bits per sample. It rejects 16-bit PNGs
+before creating the output directory because normalization to RGBA could
+discard differences. The default comparison is exact 8-bit RGBA. `--channel-tolerance` sets the largest
 per-channel difference to ignore when counting changed pixels.
 `--max-changed-fraction` sets the permitted fraction of changed pixels per
 frame. The report treats missing pairs and differing dimensions as failures

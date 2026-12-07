@@ -2,10 +2,12 @@
 
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 from PIL import Image
 
@@ -71,3 +73,27 @@ class FrameComparisonTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("outside the source tree", result.stderr)
         self.assertFalse((protected / "report").exists())
+
+    def assert_unsupported_depth(self):
+        output = self.root / "report"
+        result = self.compare(output)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("unsupported PNG bit depth 16", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_rejects_16_bit_grayscale(self):
+        for directory, value in ((self.before, 256), (self.after, 257)):
+            Image.new("I;16", (8, 8), value).save(directory / "frame.png")
+        self.assert_unsupported_depth()
+
+    def test_rejects_16_bit_rgb(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        for directory, red in ((self.before, 256), (self.after, 257)):
+            header = struct.pack(">IIBBBBB", 1, 1, 16, 2, 0, 0, 0)
+            scanline = b"\0" + struct.pack(">HHH", red, 0, 0)
+            png = b"\x89PNG\r\n\x1a\n"
+            png += chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(scanline)) + chunk(b"IEND", b"")
+            (directory / "frame.png").write_bytes(png)
+        self.assert_unsupported_depth()

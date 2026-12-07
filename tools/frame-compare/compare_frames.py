@@ -32,6 +32,17 @@ def frames_in(directory):
     }
 
 
+def validate_depth(path):
+    # PNG's first chunk is a 13-byte IHDR. Read its sample depth before
+    # Pillow can silently down-convert 16-bit RGB to 8-bit RGB.
+    with path.open("rb") as stream:
+        header = stream.read(33)
+    if len(header) != 33 or header[:16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR":
+        raise ValueError(f"invalid PNG header: {path}")
+    if header[24] not in (1, 2, 4, 8):
+        raise ValueError(f"unsupported PNG bit depth {header[24]}: {path} (use 8 bits or fewer)")
+
+
 def compare_pair(before_path, after_path, strip_path, tolerance, budget):
     from PIL import Image, ImageChops, ImageDraw
 
@@ -85,6 +96,8 @@ def compare(args):
     output = external_path(args.output)
     if any(output.is_relative_to(path.resolve()) for path in (args.baseline, args.candidate)):
         raise ValueError("the output must be outside both capture directories")
+    for image in sorted(set(before.values()) | set(after.values())):
+        validate_depth(image)
     output.mkdir(parents=True, exist_ok=False)
     rows = []
     for name in names:
