@@ -3578,7 +3578,7 @@ fn relay_take<const LEGACY:bool>(line:&mut Line, completed:u64)->Result<Vec<Late
     Ok(items)
 }
 
-fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<(),u64>{
+fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<usize,u64>{
     debug_assert!(items.is_empty());
     // Scan the actual queue once, stopping at the first incomplete flight.
     // No intermediate fence vector or full traversal of blocked work.
@@ -3597,13 +3597,16 @@ fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<()
     // Retain the allocation across settled batches, as relay_land clears
     // this vector under the same lock before the next relay_take call.
     line.in_hand.clear();
+    let mut count=0;
     line.in_hand.extend(items.iter().filter_map(|l|match l {
+        Late::Run(_)=>{count+=1;None},
         Late::Write(at,what,bytes)=>Some((*at,*what,*bytes)),
         _=>None,
     }));
-    Ok(())
+    Ok(count)
 }
 
+#[cfg(test)]
 fn relay_flight_count(items:&[Late])->usize{
     items.iter().filter(|l|matches!(l,Late::Run(_))).count()
 }
@@ -3653,6 +3656,9 @@ fn relay_worker() {
     };
     // Only the relay worker uses this allocation. It is empty after landing.
     let mut items=Vec::new();
+    // Reuse retirement scratch too; even empty-list flights must retain
+    // their position in the existing BURY_LAG sequence.
+    let mut landed=Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -3667,7 +3673,7 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(()) => host.relay_land(&mut items),
+            Ok(count) => host.relay_land(&mut items,count,&mut landed),
             Err(target) => {
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -4273,12 +4279,13 @@ impl Host {
     /// things of the line, flights the card has run and what follows them.
     /// In the line's order: each flight's read-backs, its bottom-of-pipe
     /// writes and the fence signals behind it.
-    fn relay_land(&self, items: &mut Vec<Late>) {
+    fn relay_land(&self, items: &mut Vec<Late>, count:usize,
+        landed:&mut Vec<(Vec<crate::list::Detached>,Vec<usize>)>) {
+        debug_assert!(landed.is_empty());
         let landing = crate::clock::Instant::now();
         let landed_at = crate::framegen::direct().then(std::time::Instant::now);
         let mut stage = crate::timeline::span("landing: the flights");
         {
-            let count=relay_flight_count(items);
             if count!=0 {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -4302,7 +4309,6 @@ impl Host {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
-        let mut landed = Vec::new();
         let mut telling = crate::clock::Instant::now();
         for item in items.drain(..) {
             telling = match item {
@@ -4355,7 +4361,7 @@ impl Host {
                 in_hand,
                 ..
             } = &mut *line;
-            kept.extend(landed);
+            kept.extend(landed.drain(..));
             in_hand.clear();
             // What is still in the air, from the flights that are.
             *lists=relay_pending_ranges::<false>(items,written);
@@ -10642,7 +10648,7 @@ mod dr20_relay_direct_prefix {
                     let candidate=relay_take_into(&mut b,completed,&mut scratch);
                     match legacy {
                         Ok(items)=>{
-                            assert_eq!(candidate,Ok(()));
+                            assert_eq!(candidate,Ok(completed as usize));
                             assert_eq!(signature(&items),signature(&scratch));
                             assert_eq!(relay_flight_count(&scratch),completed as usize);
                         }
@@ -10669,8 +10675,8 @@ mod dr20_relay_direct_prefix {
                 let start=std::time::Instant::now();
                 for line in &mut lines {
                     if reuse {
-                        if relay_take_into(line,black_box(completed),&mut scratch).is_ok(){
-                            black_box(relay_flight_count(&scratch));
+                        if let Ok(count)=relay_take_into(line,black_box(completed),&mut scratch){
+                            black_box(count);
                             scratch.clear();
                         }
                     }else if let Ok(items)=relay_take::<false>(line,black_box(completed)){
