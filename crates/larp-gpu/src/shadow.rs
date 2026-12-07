@@ -883,6 +883,11 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+fn wide_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -891,7 +896,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -932,6 +937,10 @@ fn wide(jobs: Vec<Job>) {
     let started = std::time::Instant::now();
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // This thread takes jobs too: as many others are woken as there are jobs
+    // beside its first, not all of them (`LARP_WIDE_WAKE_ALL=1`: all, as
+    // before). Each wake is a call into the kernel.
+    let wake = jobs.len() - 1;
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
@@ -950,7 +959,16 @@ fn wide(jobs: Vec<Job>) {
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("LARP_WIDE_WAKE_ALL").is_some_and(|v| v == "1"))
+        || wake >= wide_threads()
+    {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
