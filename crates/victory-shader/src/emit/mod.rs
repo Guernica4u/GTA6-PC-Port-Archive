@@ -131,6 +131,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
+    with_quad_coverage, with_multisample_quad_coverage,
     set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
@@ -145,7 +146,7 @@ pub use shader::{
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS,
+    USER_MEMORY_CARD, USER_RECORDS, USER_PIXEL_MASK, USER_PIXEL_SAMPLES,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
@@ -2355,6 +2356,106 @@ mod tests {
             drawn.push((label, texels));
         }
         drawn
+    }
+
+
+    // Independently exercise the new guest shader lowering, not the HLSL
+    // fixture used to verify the command-list ABI and root binding.
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact() {
+        dr19_translated_coverage_form(false, 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact_output() {
+        dr19_translated_coverage_form(true, 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dr19_translated_quad_coverage_exact_msaa() {
+        dr19_translated_coverage_form(true, 4);
+    }
+
+    #[cfg(windows)]
+    fn dr19_translated_coverage_form(multisample:bool, sample_count:u32) {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let words = [
+            0x7E00_02F2u32, 0x7E02_02F2, 0x7E04_02F2, 0x7E06_02F2,
+            0xF800_180F, 0x0302_0100, 0xBF81_0000,
+        ];
+        let sig = |name: &str, kind, interp, usage| SigElement {
+            name:name.into(), index:0, kind, comp:9, interp,
+            row:Some(0), col:0, cols:4, usage, half:false,
+        };
+        let position = sig("SV_Position",3,4,3);
+        let target = sig("SV_Target",16,0,15);
+        let translate = |masked:bool| {
+            // The multisample form needs only position; the existing
+            // single-sample fixture also declares perspective-center
+            // barycentrics, which the multisample admission rejects.
+            let input_addr=(1<<8)|(1<<9)|if multisample {0} else {1<<1};
+            let native=emit_native(&words,input_addr);
+            let isg1=container::signature(std::slice::from_ref(&position),true);
+            let osg1=container::signature(std::slice::from_ref(&target),false);
+            let bytes=crate::dxbc::build(&[(FourCC::ISG1,&isg1),(FourCC::OSG1,&osg1)]);
+            let c=Container::parse(&bytes).unwrap();
+            let p=ir::build(&native.patched_code(),native.wave64,native.vgprs).unwrap();
+            let st=structure::structure(&p).unwrap();
+            let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+            let io=io::raise(&p,&native).unwrap();
+            let run=||emit(&c,&native,&p,&st,&io,&res);
+            if !masked {run()} else if multisample {with_multisample_quad_coverage(run)}
+            else {with_quad_coverage(run)}
+        };
+        let plain=translate(false).unwrap();
+        let masked=translate(true).unwrap();
+        assert_eq!(plain.dxil,translate(false).unwrap().dxil);
+        assert_ne!(plain.dxil,masked.dxil);
+        assert!(!plain.user_data.iter().any(|u|u.root==RootType::Other(USER_PIXEL_MASK)));
+        let kind=if multisample {USER_PIXEL_SAMPLES} else {USER_PIXEL_MASK};
+        let index=|dword| masked.user_data.iter().find(|u|u.root==RootType::Other(kind) && u.dword==dword).unwrap().index;
+        let ms=triangle_mesh(TRIANGLE).unwrap();
+        let host=Host::new(true).expect("actual WARP device");
+        let root=host.root_signature_for(&[
+            (&ms,D3D12_SHADER_VISIBILITY_MESH),(&masked,D3D12_SHADER_VISIBILITY_PIXEL)
+        ]).expect("masked root signature");
+        for sample in 0..sample_count {
+        let pso=host.mesh_pipeline_with_samples(&root,&ms.dxil,&masked.dxil,sample_count,1<<sample).expect("masked mesh PSO");
+        for bits in 0..16u32 {
+            let mut data=vec![0;masked.user_data_dwords() as usize];
+            if multisample {
+                let raw=(0..4).fold(0u64,|m,i|m|(((0xffffu64 ^ (1<<sample))| (u64::from((bits>>i)&1)<<sample))<<(i*16)));
+                data[index(0) as usize]=raw as u32;
+                data[index(1) as usize]=(raw>>32) as u32;
+            } else {
+                data[index(0) as usize]=bits;
+            }
+            let texels=host.draw_samples(&root,&pso,&Draw {
+                roots:vec![(0,Root::Constants(vec![0])),(1,Root::Constants(data))],
+                textures:&[],samplers:&[],vertices:&[],stride:0,size:(16,16),mesh_groups:1,
+            },sample_count).expect("actual masked draw");
+            assert_eq!(texels.len(),256);
+            for (i,pixel) in texels.iter().enumerate() {
+                let lane=(i%2)+2*((i/16)%2);
+                assert_eq!(pixel[0]!=0.0,bits&(1<<lane)!=0,"mask={bits:#x} pixel={i}");
+            }
+            if sample_count > 1 {
+                for (i,pixel) in texels.iter().enumerate() {
+                    let lane=(i%2)+2*((i/16)%2);
+                    let expected=if bits&(1<<lane)!=0 {1.0/sample_count as f32} else {0.0};
+                    assert_eq!(pixel[0],expected,"sample={sample} mask={bits:#x} pixel={i}");
+                }
+            }
+            println!("DR19_TRANSLATED_MASK bits={bits:#x} pixels={} output_coverage={multisample} samples={sample_count} sample={sample}",texels.len());
+        }
+        }
     }
 
     /// A wave32 pixel program's own lane number is 0 to 31 also where the
