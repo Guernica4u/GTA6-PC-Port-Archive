@@ -63,7 +63,9 @@ type This = *const Object;
 // (`crates/larp-hle/src/modules/display.rs`) (GPL-3.0-or-later).
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     #[cfg(windows)]
-    if let Some([min, max, max_full]) = victory_gpu::hdr::display_info() {
+    // A title that asks again after a display change gets that display's
+    // numbers with `VICTORY_HDR_FOLLOW_DISPLAY=1`; otherwise the start query.
+    if let Some([min, max, max_full]) = victory_gpu::hdr::display_info_now() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance,
             // maxToneMapLuminance, maxFullFrameToneMapLuminance }, as on the

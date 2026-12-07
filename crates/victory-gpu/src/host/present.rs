@@ -781,6 +781,10 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // HDR10 (`VICTORY_HDR_FOLLOW_DISPLAY=1`): re-read the display hosting
+        // the window (at most once a second) and follow its nits and paper
+        // white; a no-op otherwise.
+        crate::hdr::follow(&p.swap_chain);
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -1424,7 +1428,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-pub(super) fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
