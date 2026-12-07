@@ -72,6 +72,10 @@ fn book() -> Option<&'static Recorder> {
         let ends = [
             walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
             walk_pipelines(&dir, |_, bytes| {
+                let info = entry_info(bytes, |_, _| None);
+                if let Some(id) = hex_to_16(&info.title_key) {
+                    keys.insert(id);
+                }
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
@@ -239,26 +243,130 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
-/// Effective warm key and primary shader group hash for one `known-pipelines.bin`
-/// entry. Untouched pipelines keep their stored 32-hex-char key verbatim so
-/// existing `warm-done.txt` entries stay valid; pipelines that reference an
-/// active `shader-replace/` override fold the override's BLAKE3 digest into the
-/// key so `victory warm` and `--check` automatically detect and warm only the
-/// affected pipelines.
-fn entry_key_and_group(
+/// Metadata for one physical row in `known-pipelines.bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownEntry {
+    /// Replacement-aware key used for `warm-done.txt`, `warm-bad.txt`, and
+    /// `slow-pipelines.txt` (equals `title_key` when no shader in this
+    /// pipeline has an active replacement).
+    pub warm_key: String,
+    /// Replacement-independent canonical title pipeline identity used for
+    /// `early-pipelines.txt` and `known-pipelines.bin` deduplication.
+    pub title_key: String,
+    /// Raw 32-hex-char key stored in the first 16 bytes of the book row
+    /// (kept as a backward-compatibility alias for `early-pipelines.txt`
+    /// entries written while a shader replacement pack was active).
+    pub stored_key: String,
+    /// Primary shader hash for worker compilation grouping (`PS` > `CS` > ...).
+    pub group: [u8; 32],
+}
+
+fn hex_to_16(key: &str) -> Option<[u8; 16]> {
+    if key.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(key.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// Canonical replacement-independent title pipeline key matching un-replaced
+/// [`Pending::new`](super::make::Pending::new) byte-for-byte.
+pub(super) fn title_key_from_parts<'a>(
+    shaders: impl IntoIterator<Item = (&'a str, &'a str, Option<victory_shader::emit::PixelMask>)>,
+    graphics_desc: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    for (stage, short_hash, mask) in shaders {
+        h.update(stage.as_bytes());
+        h.update(short_hash.as_bytes());
+        if let Some(mask) = mask {
+            h.update(b"masked");
+            h.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+        }
+    }
+    h.update(graphics_desc.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Replacement-aware pipeline key derived strictly from canonical `title_key`
+/// plus active `shader-replace/` digests (never double-folding a previously
+/// replaced key). Returns `title_key` unchanged when no replacement applies.
+pub(super) fn warm_key_from_parts<'a>(
+    title_key: &str,
+    replacements: impl IntoIterator<Item = (&'a str, &'a [u8; 32])>,
+) -> String {
+    let mut it = replacements.into_iter().peekable();
+    if it.peek().is_none() {
+        return title_key.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(title_key.as_bytes());
+    h.update(b"shader-replace");
+    for (stage, digest) in it {
+        h.update(stage.as_bytes());
+        h.update(digest);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+pub(super) fn title_key_for_shaders(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    let graphics_desc = graphics.map(GraphicsState::describe).unwrap_or_default();
+    title_key_from_parts(
+        shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.mask)),
+        &graphics_desc,
+    )
+}
+
+pub(super) fn warm_key_for_shaders(
+    title_key: &str,
+    shaders: &[Arc<Shader>],
+    replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+) -> String {
+    let mut replaced: Vec<(&'static str, [u8; 32])> = Vec::new();
+    for s in shaders {
+        // Masked twins never receive shader replacements (`Shader::translated`).
+        if s.mask.is_none()
+            && let Some(rep) = replace_lookup(&s.hash, s.stage)
+        {
+            replaced.push((s.stage, rep));
+        }
+    }
+    warm_key_from_parts(title_key, replaced.iter().map(|(s, d)| (*s, d)))
+}
+
+/// Effective warm key, canonical title key, stored key, and primary shader
+/// group hash for one `known-pipelines.bin` entry.
+///
+/// Reconstructs canonical `title_key` from the entry's `(stage, shader_hash,
+/// GraphicsState)` payload so legacy book rows written while a shader pack was
+/// active never double-fold and always match base `early-pipelines.txt` entries.
+/// Minimal or truncated synthetic rows (such as 16-byte test fixtures) fall
+/// back gracefully to `stored_key`.
+fn entry_info(
     e: &[u8],
     replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
-) -> (String, [u8; 32]) {
-    let base_bytes = e.get(..16).unwrap_or_default();
+) -> KnownEntry {
+    let stored_key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
     let mut best_hash = [0u8; 32];
     let mut best_rank = 0u8;
-    let mut replaced: Vec<(u8, [u8; 32])> = Vec::new();
+    let mut parsed_shaders: Vec<(&'static str, String)> = Vec::new();
+    let mut replaced: Vec<(&'static str, [u8; 32])> = Vec::new();
+    let mut canonical_title_key: Option<String> = None;
+
     if let Some(mut rest) = e.get(16..)
         && let Some((&count, after)) = rest.split_first()
+        && count > 0
     {
         rest = after;
+        let mut ok = true;
         for i in 0..count {
-            let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+            let Some((head, after)) = rest.split_first_chunk::<33>() else {
+                ok = false;
+                break;
+            };
             rest = after;
             let stage_idx = head[0];
             let rank = stage_group_rank(stage_idx);
@@ -266,47 +374,70 @@ fn entry_key_and_group(
                 best_rank = rank;
                 best_hash.copy_from_slice(&head[1..]);
             }
-            if let Some(&stage) = STAGES.get(usize::from(stage_idx)) {
-                let mut short = String::with_capacity(16);
-                for b in &head[1..9] {
-                    use std::fmt::Write;
-                    let _ = write!(short, "{b:02x}");
-                }
-                if let Some(rep) = replace_lookup(&short, stage) {
-                    replaced.push((stage_idx, rep));
-                }
+            let Some(&stage) = STAGES.get(usize::from(stage_idx)) else {
+                ok = false;
+                break;
+            };
+            let mut short = String::with_capacity(16);
+            for b in &head[1..9] {
+                use std::fmt::Write;
+                let _ = write!(short, "{b:02x}");
+            }
+            if let Some(rep) = replace_lookup(&short, stage) {
+                replaced.push((stage, rep));
+            }
+            parsed_shaders.push((stage, short));
+        }
+        if ok
+            && let Some((&has_graphics, g_rest)) = rest.split_first()
+        {
+            let graphics_desc = match has_graphics {
+                0 => Some(String::new()),
+                _ => GraphicsState::get(g_rest).map(|g| g.describe()),
+            };
+            if let Some(desc) = graphics_desc {
+                canonical_title_key = Some(title_key_from_parts(
+                    parsed_shaders.iter().map(|(s, h)| (*s, h.as_str(), None)),
+                    &desc,
+                ));
             }
         }
     }
-    let key = if replaced.is_empty() {
-        base_bytes.iter().map(|b| format!("{b:02x}")).collect()
-    } else {
-        let mut h = blake3::Hasher::new();
-        h.update(base_bytes);
-        h.update(b"shader-replace");
-        for (stage_idx, rep) in replaced {
-            h.update(&[stage_idx]);
-            h.update(&rep);
+
+    let (title_key, warm_key) = match canonical_title_key {
+        Some(canonical) => {
+            let warm = warm_key_from_parts(&canonical, replaced.iter().map(|(s, d)| (*s, d)));
+            (canonical, warm)
         }
-        h.finalize().to_hex()[..32].to_owned()
+        None => (stored_key.clone(), stored_key.clone()),
     };
-    (key, best_hash)
+    KnownEntry {
+        warm_key,
+        title_key,
+        stored_key,
+        group: best_hash,
+    }
 }
 
-/// The key of each pipeline known in `dir`, as the early list has it (with
-/// active `shader-replace/` digests folded into affected pipelines).
-pub fn keys(dir: &Path) -> Vec<String> {
+/// Returns one [`KnownEntry`] per physical row in `known-pipelines.bin`,
+/// preserving exact 1:1 row indexing with [`WarmWorker`].
+pub fn entries(dir: &Path) -> Vec<KnownEntry> {
     let has_rep = crate::shader_replace::has_any();
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
         if !has_rep {
-            all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+            all.push(entry_info(e, |_, _| None));
         } else {
-            let (key, _) = entry_key_and_group(e, |h, s| crate::shader_replace::key_digest(h, s).copied());
-            all.push(key);
+            all.push(entry_info(e, |h, s| crate::shader_replace::key_digest(h, s).copied()));
         }
     });
     all
+}
+
+/// The key of each pipeline known in `dir` (with active `shader-replace/`
+/// digests folded into affected pipelines).
+pub fn keys(dir: &Path) -> Vec<String> {
+    entries(dir).into_iter().map(|e| e.warm_key).collect()
 }
 
 /// Priority order when choosing a pipeline's primary shader for grouping:
@@ -325,18 +456,9 @@ fn stage_group_rank(stage_idx: u8) -> u8 {
     }
 }
 
-/// Returns `(key_hex, primary_shader_hash)` for every pipeline known in `dir`.
+/// Returns `(warm_key_hex, primary_shader_hash)` for every pipeline known in `dir`.
 pub fn keys_with_groups(dir: &Path) -> Vec<(String, [u8; 32])> {
-    let has_rep = crate::shader_replace::has_any();
-    let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
-        if !has_rep {
-            all.push(entry_key_and_group(e, |_, _| None));
-        } else {
-            all.push(entry_key_and_group(e, |h, s| crate::shader_replace::key_digest(h, s).copied()));
-        }
-    });
-    all
+    entries(dir).into_iter().map(|e| (e.warm_key, e.group)).collect()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -1150,24 +1272,104 @@ mod tests {
         entry.extend_from_slice(&sh);
         entry.push(0); // no graphics state
 
-        let (plain_key, group) = entry_key_and_group(&entry, |_, _| None);
-        assert_eq!(plain_key, "ab".repeat(16));
-        assert_eq!(group, sh);
+        let expected_title = title_key_from_parts([("compute", "123456789abcdef0", None)], "");
+        let plain = entry_info(&entry, |_, _| None);
+        assert_eq!(plain.title_key, expected_title);
+        assert_eq!(plain.warm_key, expected_title);
+        assert_eq!(plain.stored_key, "ab".repeat(16));
+        assert_eq!(plain.group, sh);
 
-        let (other_key, _) = entry_key_and_group(&entry, |h, s| {
+        let other = entry_info(&entry, |h, s| {
             (h == "0000000000000000" && s == "compute").then_some([1u8; 32])
         });
-        assert_eq!(other_key, plain_key);
+        assert_eq!(other.warm_key, plain.warm_key);
+        assert_eq!(other.title_key, plain.title_key);
 
-        let (rep_v1, _) = entry_key_and_group(&entry, |h, s| {
+        let rep_v1 = entry_info(&entry, |h, s| {
             (h == "123456789abcdef0" && s == "compute").then_some([1u8; 32])
         });
-        let (rep_v2, _) = entry_key_and_group(&entry, |h, s| {
+        let rep_v2 = entry_info(&entry, |h, s| {
             (h == "123456789abcdef0" && s == "compute").then_some([2u8; 32])
         });
-        assert_ne!(rep_v1, plain_key);
-        assert_ne!(rep_v2, plain_key);
-        assert_ne!(rep_v1, rep_v2);
-        assert_eq!(rep_v1.len(), 32);
+        assert_eq!(rep_v1.title_key, expected_title);
+        assert_eq!(rep_v2.title_key, expected_title);
+        assert_ne!(rep_v1.warm_key, plain.warm_key);
+        assert_ne!(rep_v2.warm_key, plain.warm_key);
+        assert_ne!(rep_v1.warm_key, rep_v2.warm_key);
+        assert_eq!(rep_v1.warm_key.len(), 32);
+    }
+
+    #[test]
+    fn canonical_title_key_eliminates_double_fold_handles_graphics_and_minimal_rows() {
+        let vs_bytes = b"synthetic-vertex-container";
+        let ps_bytes = b"synthetic-pixel-container";
+        let vs_full = *blake3::hash(vs_bytes).as_bytes();
+        let ps_full = *blake3::hash(ps_bytes).as_bytes();
+        let vs_short = blake3::hash(vs_bytes).to_hex()[..16].to_owned();
+        let ps_short = blake3::hash(ps_bytes).to_hex()[..16].to_owned();
+
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+
+        // Build two physical rows for the exact same graphics pipeline:
+        // row 0 has canonical title_key in e[..16], row 1 has a legacy replaced key in e[..16].
+        let expected_title = title_key_from_parts(
+            [("vertex", vs_short.as_str(), None), ("pixel", ps_short.as_str(), None)],
+            &g.describe(),
+        );
+        let build_row = |prefix: [u8; 16]| {
+            let mut row = prefix.to_vec();
+            row.push(2); // 2 shaders
+            row.push(0); // vertex
+            row.extend_from_slice(&vs_full);
+            row.push(1); // pixel
+            row.extend_from_slice(&ps_full);
+            row.push(1); // has graphics state
+            g.put(&mut row);
+            row
+        };
+        let canonical_prefix = hex_to_16(&expected_title).unwrap();
+        let legacy_prefix = [0xdeu8; 16];
+        let row_canonical = build_row(canonical_prefix);
+        let row_legacy = build_row(legacy_prefix);
+
+        let pack_a = |h: &str, s: &str| (h == ps_short && s == "pixel").then_some([0xaa; 32]);
+        let info_canonical = entry_info(&row_canonical, pack_a);
+        let info_legacy = entry_info(&row_legacy, pack_a);
+
+        // Both rows reconstruct the exact same title_key and warm_key (no double-fold!).
+        assert_eq!(info_canonical.title_key, expected_title);
+        assert_eq!(info_legacy.title_key, expected_title);
+        assert_eq!(info_canonical.warm_key, info_legacy.warm_key);
+        assert_ne!(info_canonical.warm_key, expected_title);
+        assert_eq!(info_canonical.stored_key, expected_title);
+        assert_eq!(info_legacy.stored_key, "de".repeat(16));
+        // Primary group prefers pixel over vertex.
+        assert_eq!(info_canonical.group, ps_full);
+
+        // When pack is removed, both rows return to canonical title_key.
+        let removed_legacy = entry_info(&row_legacy, |_, _| None);
+        assert_eq!(removed_legacy.warm_key, expected_title);
+        assert_eq!(removed_legacy.title_key, expected_title);
+
+        // Minimal 16-byte synthetic row (as used in warm_bad.rs) falls back to stored_key.
+        let minimal = [0x33u8; 16];
+        let min_info = entry_info(&minimal, pack_a);
+        assert_eq!(min_info.title_key, "33".repeat(16));
+        assert_eq!(min_info.warm_key, "33".repeat(16));
+        assert_eq!(min_info.stored_key, "33".repeat(16));
+
+        // Truncated row mid-shader list falls back cleanly for BOTH title_key and warm_key.
+        let mut truncated = [0x44u8; 16].to_vec();
+        truncated.push(2); // claims 2 shaders
+        truncated.push(1); // pixel (matches pack_a!)
+        truncated.extend_from_slice(&ps_full);
+        // second shader missing -> truncated
+        let trunc_info = entry_info(&truncated, pack_a);
+        assert_eq!(trunc_info.title_key, "44".repeat(16));
+        assert_eq!(trunc_info.warm_key, "44".repeat(16));
+        assert_eq!(trunc_info.stored_key, "44".repeat(16));
     }
 }
