@@ -68,7 +68,10 @@
 //!   4K interface as a second plane and `victory_gpu::compose` downsamples it
 //!   onto the output-size scene (the SlaktarnVI `VICTORY_UI_PLANE` layout,
 //!   ported from closed PR #79). The root size from
-//!   [`ui_root_scale_for`] still lays the interface out at 4K. It is off by
+//!   [`ui_root_scale_for`] still lays the interface out at 4K, and the map
+//!   family follows that interface size ([`map_layout`]): the screen map is
+//!   laid out at 3840x2160 like the plane it draws into, and the pause-map
+//!   cursor needs no move into a scaled space. It is off by
 //!   default: the one-plane root-size path is the default fix, and the split
 //!   path is an alternative presentation that needs an A/B. `2560x1440`
 //!   (1.5x) is not supported: the 61-byte `OUTPUT` site has no room for a
@@ -690,6 +693,24 @@ pub fn map_cursor_ui_transform(width: u32, height: u32) -> Option<(f32, f32, f32
     Some((inv_scale, off_x, off_y))
 }
 
+/// The size the screen map is laid out at and the pause-map cursor's
+/// transform, for a scene `output` and the interface plane's size when the
+/// split path carries the interface on a plane of its own
+/// ([`ui_plane::interface_size`]).
+///
+/// The map draws into the plane that carries the interface. With the split
+/// plane on, that plane is the interface (`3840x2160` at 1080p/720p), so the
+/// map takes the interface size: its blips, its target and its physical
+/// cursor pixels are all in the 4K plane, and the cursor transform into the
+/// centered `3840x2160` safezone is the identity (`None`, so the cursor
+/// patches stay off). Off, the map follows the output, as
+/// [`MAP_SIZE_HEIGHT`] gives it the output size, and the cursor moves into
+/// the safezone as before.
+pub fn map_layout(output: (u32, u32), interface: Option<(u32, u32)>) -> ((u32, u32), Option<(f32, f32, f32)>) {
+    let size = interface.unwrap_or(output);
+    (size, map_cursor_ui_transform(size.0, size.1))
+}
+
 /// Code for [`MAP_CURSOR_NORM`] (`+0x2324330`, 80 bytes).
 pub fn map_cursor_norm_code(width: u32, height: u32) -> Vec<u8> {
     let at = MAP_CURSOR_NORM.at;
@@ -969,6 +990,10 @@ pub fn ui_root_scale_for(height: Option<u32>) -> Option<f32> {
 /// `+0x2a61610` (which rebuilds the map when the sizes differ) asks the UI
 /// root provider's output-size slot (`+0x18`) instead of its root-size slot
 /// (`+0x30`).
+///
+/// With the split interface plane the map draws into the 3840x2160 interface
+/// plane instead, so these stay off and the map keeps the root's (that is, the
+/// interface's) size; see [`map_layout`], which decides which size applies.
 pub const MAP_SIZE_HEIGHT: Site = Site {
     at: 0x1833fe3,
     what: "screen map's height from the output, not the UI root",
@@ -1035,7 +1060,9 @@ pub fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
 /// (`VICTORY_ULTRAWIDE`) are always applied regardless of upscaler mode.
 /// With `VICTORY_SPLIT_UI_4K=1` the 1080p/720p output patch instead gives the
 /// interface a 4K plane of its own (see [`ui_plane`]) when the three sites it
-/// touches are the expected bytes.
+/// touches are the expected bytes. The map family then follows the interface
+/// plane ([`map_layout`]): the screen map is laid out at 3840x2160 like the
+/// plane it draws into, and the pause-map cursor needs no scaled-space move.
 ///
 /// `own_interface`: the title fits its interface to the output itself, so
 /// the interface scale ([`ui_scale_for_output`]) is not written, nor the
@@ -1085,6 +1112,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                 asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
             }
         }
+        // The map family's reference: the interface plane when it has one of
+        // its own (the split path), the output otherwise.
+        let interface = split_ui.then(|| {
+            ui_plane::interface_size((w, h)).expect("split output has an interface size")
+        });
+        let ((map_w, map_h), map_cursor) = map_layout((w, h), interface);
         let pixels = u64::from(w) * u64::from(h);
         if pixels > 3840u64 * 2160u64 {
             // 5K2K / larger than 4K back-buffer pool: grow from 64 MiB so 2-3 back buffers
@@ -1108,9 +1141,14 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
         if let Some(rs) = root_scale {
             let (rw, rh) = ((w as f32 * rs).round() as u32 & !1, (h as f32 * rs).round() as u32 & !1);
             asked.push((&UI_ROOT_SITE, ui_root_code(rw, rh), format!("{rw}x{rh}")));
-            asked.push((&MAP_SIZE_HEIGHT, repoint_load(&MAP_SIZE_HEIGHT, OUTPUT_HEIGHT_KEPT), "output height".into()));
-            asked.push((&MAP_SIZE_WIDTH, repoint_load(&MAP_SIZE_WIDTH, OUTPUT_WIDTH_KEPT), "output width".into()));
-            asked.push((&MAP_SIZE_CHECK, vec![0xff, 0x50, 0x18], "output-size slot".into()));
+            // Only when the map follows the output. On the split plane the map
+            // follows the interface, whose size is what the root size holds
+            // (rw x rh), so the loads stay as the title has them.
+            if (map_w, map_h) == (w, h) {
+                asked.push((&MAP_SIZE_HEIGHT, repoint_load(&MAP_SIZE_HEIGHT, OUTPUT_HEIGHT_KEPT), "output height".into()));
+                asked.push((&MAP_SIZE_WIDTH, repoint_load(&MAP_SIZE_WIDTH, OUTPUT_WIDTH_KEPT), "output width".into()));
+                asked.push((&MAP_SIZE_CHECK, vec![0xff, 0x50, 0x18], "output-size slot".into()));
+            }
         }
         let map_own_interface = own_interface;
         let own_interface = own_interface || root_scale.is_some();
@@ -1140,7 +1178,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
             }
         }
         if !map_own_interface
-            && let Some((inv_scale, off_x, off_y)) = map_cursor_ui_transform(w, h)
+            && let Some((inv_scale, off_x, off_y)) = map_cursor
         {
             // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
             let map_ok = unsafe {
@@ -1154,11 +1192,11 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
                     && matches(base, size, &MAP_CURSOR_MARKER_PHYS) == Patched::Done
             };
             if map_ok {
-                let label = format!("{w}x{h} (inv={inv_scale:.4}, off=({off_x:.1},{off_y:.1}))");
+                let label = format!("{map_w}x{map_h} (inv={inv_scale:.4}, off=({off_x:.1},{off_y:.1}))");
                 let rdi_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RDI_HELPER_OFF;
                 let rsi_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RSI_HELPER_OFF;
                 let rcx_xmm6_helper = MAP_CURSOR_NORM.at + MAP_CURSOR_RCX_XMM6_HELPER_OFF;
-                asked.push((&MAP_CURSOR_NORM, map_cursor_norm_code(w, h), label.clone()));
+                asked.push((&MAP_CURSOR_NORM, map_cursor_norm_code(map_w, map_h), label.clone()));
                 asked.push((&MAP_CURSOR_NORM_TO_PX, map_cursor_norm_to_px_code(inv_scale, off_x, off_y), label.clone()));
                 asked.push((&MAP_CURSOR_SET_UI, map_cursor_set_ui_code(), label.clone()));
                 asked.push((&MAP_CURSOR_PASS_PHYS, map_cursor_pass_phys_code(), label.clone()));
@@ -1217,6 +1255,32 @@ mod tests {
         assert_eq!(disp(&MAP_SIZE_WIDTH, &w), OUTPUT_WIDTH_KEPT as i64);
         assert_eq!(h, [0xc5, 0xf2, 0x2a, 0x0d, 0x11, 0x8a, 0x97, 0x07]);
         assert_eq!(w, [0xc5, 0xfa, 0x2a, 0x05, 0x6b, 0x85, 0x7a, 0x07]);
+    }
+
+    #[test]
+    fn the_map_family_follows_the_interface_plane_when_it_is_split() {
+        // 4K: one plane, the map is at the output and the cursor is 1:1.
+        assert_eq!(map_layout((3840, 2160), None), ((3840, 2160), None));
+        // 1080p split: the map draws into the 3840x2160 interface plane, so it
+        // takes the interface size, not the 1920x1080 output, and its cursor
+        // pixels already are safezone pixels (no scaled-space move).
+        assert_eq!(map_layout((1920, 1080), Some((3840, 2160))), ((3840, 2160), None));
+        // 720p split: the same interface plane.
+        assert_eq!(map_layout((1280, 720), Some((3840, 2160))), ((3840, 2160), None));
+        // Off (the default): the output size as today, with the cursor moved
+        // from physical output pixels into the 3840x2160 safezone (the
+        // interface scale, 2x at 1080p).
+        let ((mw, mh), cursor) = map_layout((1920, 1080), None);
+        assert_eq!((mw, mh), (1920, 1080));
+        let (inv, ox, oy) = cursor.expect("1080p moves into the safezone");
+        assert!((inv - 2.0).abs() < 1e-4 && ox.abs() < 1e-3 && oy.abs() < 1e-3);
+        // The split path's root size is exactly that interface size, so the
+        // map-size loads the title already has (the root's) stay as they are.
+        let rs = ui_root_scale_for(Some(1080)).expect("1080p scales its root");
+        assert_eq!(
+            ui_plane::interface_size((1920, 1080)),
+            Some(((1920.0 * rs) as u32, (1080.0 * rs) as u32))
+        );
     }
 
     #[test]

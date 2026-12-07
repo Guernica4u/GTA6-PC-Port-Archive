@@ -44,6 +44,17 @@ pub(super) fn plane_scale(output: (u32, u32)) -> Option<u32> {
     }
 }
 
+/// The interface plane's size for `output`: the scene times [`plane_scale`],
+/// so `3840x2160` at 1080p and 720p and 1:1 at 4K. This is the `uiResolution`
+/// value [`output_code`] writes into the settings (+0x1ec), and the size the
+/// map family must lay the pause map out at when the plane carries the
+/// interface (see `super::map_layout`). `None` for outputs the split path does
+/// not carry (1440p, non-16:9, others).
+pub(super) fn interface_size(output: (u32, u32)) -> Option<(u32, u32)> {
+    let scale = plane_scale(output)?;
+    Some((output.0 * scale, output.1 * scale))
+}
+
 /// `VICTORY_SPLIT_UI_4K` enables the separate interface plane at 1080p/720p.
 /// The default is off: the root-size path (PR #49) is the default fix, this
 /// is an alternative presentation path that a run must A/B first. `0`, `off`
@@ -185,6 +196,19 @@ mod tests {
         }
         assert!(output_code(2560, 1440).is_none());
         assert!(output_code(3840, 2160).is_none());
+    }
+
+    #[test]
+    fn the_interface_plane_is_4k_at_1080p_and_720p() {
+        // Both split outputs derive 3840x2160 with one integer lea; 4K is
+        // already the interface.
+        assert_eq!(interface_size((1920, 1080)), Some((3840, 2160)));
+        assert_eq!(interface_size((1280, 720)), Some((3840, 2160)));
+        assert_eq!(interface_size((3840, 2160)), Some((3840, 2160)));
+        // Unsupported outputs have no interface plane of their own.
+        for output in [(2560, 1440), (1920, 1200), (3440, 1440)] {
+            assert_eq!(interface_size(output), None, "{output:?}");
+        }
     }
 
     #[test]
