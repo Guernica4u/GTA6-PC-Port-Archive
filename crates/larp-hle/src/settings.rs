@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod folders;
+pub use folders::{remember_storage_places, StoragePlaces};
 mod extra;
 mod file;
 mod look;
@@ -432,8 +433,61 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "saves_dir", "keep_graph
 /// settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    layer_value_in(&text, key)
+    match read_settings_text(settings) {
+        Ok(Some(text)) => layer_value_in(&text, key),
+        Ok(None) | Err(_) => None,
+    }
+}
+
+/// The value of one of the layer's own keys, or why the settings file
+/// cannot be read. A missing file is `Ok(None)`: nothing was asked. A file
+/// that is there but cannot be read (locked, or not UTF-8 and not UTF-16)
+/// is an error, so a saves folder written in it is not silently ignored.
+pub fn layer_value_checked(settings: &Path, key: &str) -> Result<Option<String>, String> {
+    Ok(read_settings_text(settings)?.map(|text| layer_value_in(&text, key)).flatten())
+}
+
+/// The settings file's text. `Ok(None)` if there is no file. UTF-8 (with or
+/// without a BOM) and UTF-16 with a BOM (Notepad's "Unicode") are read.
+fn read_settings_text(settings: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(settings) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} cannot be read ({e})", settings.display())),
+    };
+    decode_settings_bytes(&bytes)
+        .map(Some)
+        .map_err(|why| format!("{} cannot be read ({why})", settings.display()))
+}
+
+fn decode_settings_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "it is not UTF-8 and has no UTF-16 byte order mark".to_owned())?;
+    Ok(text.trim_start_matches('\u{FEFF}').to_owned())
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("it is UTF-16 with an odd number of bytes".to_owned());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let text = String::from_utf16(&units).map_err(|_| "it is not valid UTF-16".to_owned())?;
+    Ok(text.trim_start_matches('\u{FEFF}').to_owned())
 }
 
 /// The folder the title's compiled pipelines are kept in this run (the
@@ -456,6 +510,43 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-layer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_no_saves_override_and_an_unreadable_one_is_an_error() {
+        let root = scratch("missing");
+        let missing = root.join("settings.ini");
+        assert_eq!(super::layer_value_checked(&missing, "saves_dir").unwrap(), None);
+        // A folder where the file should be cannot be read as a file.
+        let as_dir = root.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = super::layer_value_checked(&as_dir, "saves_dir").unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utf16_crlf_and_a_bom_round_trip_through_the_layer_key() {
+        let root = scratch("utf16");
+        let path = root.join("settings.ini");
+        let text = "\u{FEFF}[layer]\r\nsaves_dir = E:\\kayıtlar\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            super::layer_value_checked(&path, "saves_dir").unwrap().as_deref(),
+            Some(r"E:\kayıtlar")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {

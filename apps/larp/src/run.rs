@@ -43,7 +43,12 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // The saves folder the next start will use, known before the pipelines
+    // folder is opened, so a pipelines folder that is the saves folder (or
+    // inside it, or around it) is not used.
+    let saves_plan = saves_plan(&cfg, title.id)?;
+    let pipelines = pipelines_dir(&cfg, &settings, &saves_plan.folder)?;
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines.clone());
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -75,7 +80,14 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    let saves_dir = saves_dir(&cfg, title.id)?;
+    let saves_dir = saves_dir(&saves_plan, &storage, &pipelines, &cfg, title_dir)?;
+    larp_hle::settings::remember_storage_places(larp_hle::settings::StoragePlaces {
+        cache_root: cfg.cache_dir.clone(),
+        pipelines: pipelines.clone(),
+        storage: storage.clone(),
+        game: title_dir.to_path_buf(),
+        default_saves: storage.with_file_name("saves"),
+    });
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -294,7 +306,7 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+fn pipelines_dir(cfg: &larp_core::Config, settings: &Path, saves: &Path) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
@@ -304,6 +316,13 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
             PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
         };
         match cache_dir_at(&dir) {
+            Ok(dir) if larp_core::config::folders_overlap(&dir, saves) => {
+                tracing::warn!(
+                    "pipeline cache: {} (from {by}) is the saves folder or overlaps it ({}); the cache's pipelines folder is used",
+                    dir.display(),
+                    saves.display()
+                );
+            }
             Ok(dir) => {
                 let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
                 println!(
@@ -319,7 +338,15 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
             ),
         }
     }
-    cfg.cache_subdir("pipelines")
+    let fallback = cfg.cache_subdir("pipelines")?;
+    if larp_core::config::folders_overlap(&fallback, saves) {
+        anyhow::bail!(
+            "the pipelines folder {} and the saves folder {} overlap: move one of them, or the saves could be deleted with the cache",
+            fallback.display(),
+            saves.display()
+        );
+    }
+    Ok(fallback)
 }
 
 /// Whether warmed graphics pipelines stay resident: `LARP_KEEP_GRAPHICS_PIPELINES`
@@ -371,35 +398,176 @@ mod pipeline_residency_tests {
     }
 }
 
+/// The saves folder asked for, and the folder that will be used (the
+/// default beside the storage when nothing asks). Read before the pipelines
+/// folder is opened.
+#[derive(Debug)]
+struct SavesPlan {
+    /// The override, if one was asked for.
+    chosen: Option<std::path::PathBuf>,
+    /// What asked, for the log and the error.
+    by: String,
+    /// The folder this start uses: the override, else the default.
+    folder: std::path::PathBuf,
+    default: std::path::PathBuf,
+}
+
 /// Where the game saves are kept when the user moved them: `LARP_SAVES_DIR`,
 /// else `saves_dir` of the title's settings file (read here, before the title
 /// starts), else none (the `saves` folder beside the storage). Only the saves
 /// move: the settings file and the rest of the data folder stay. A folder
-/// that cannot be used ends the start, since the default folder would show
-/// other saves than the user's and the next save would split them.
-fn saves_dir(cfg: &larp_core::Config, title_id: u32) -> Result<Option<std::path::PathBuf>> {
-    use larp_core::config::{PipelinesFrom, saves_dir_at, saves_override};
-    let settings = cfg.data_dir.join(format!("{title_id:08X}")).join("settings.ini");
-    let setting = larp_hle::settings::layer_value(&settings, "saves_dir");
+/// that cannot be used, or a settings file that is there but cannot be read,
+/// ends the start, since the default folder would show other saves than the
+/// user's and the next save would split them.
+fn saves_plan(cfg: &larp_core::Config, title_id: u32) -> Result<SavesPlan> {
+    use larp_core::config::{PipelinesFrom, saves_override};
+    let title_data = cfg.data_dir.join(format!("{title_id:08X}"));
+    let settings = title_data.join("settings.ini");
+    let default = title_data.join("saves");
     let env = std::env::var_os("LARP_SAVES_DIR");
-    let Some((dir, from)) = saves_override(env.as_deref(), setting.as_deref()) else { return Ok(None) };
+    let env_asks = saves_override(env.as_deref(), None).is_some();
+    let setting = if env_asks {
+        None
+    } else {
+        match larp_hle::settings::layer_value_checked(&settings, "saves_dir") {
+            Ok(value) => value,
+            Err(e) => anyhow::bail!(
+                "{e}; the saves folder in it cannot be read, so the start stops instead of using the default saves folder"
+            ),
+        }
+    };
+    let Some((dir, from)) = saves_override(env.as_deref(), setting.as_deref()) else {
+        return Ok(SavesPlan {
+            chosen: None,
+            by: String::new(),
+            folder: default.clone(),
+            default,
+        });
+    };
     let by = match from {
         PipelinesFrom::Env => "LARP_SAVES_DIR".to_owned(),
         PipelinesFrom::Settings => format!("saves_dir in {}", settings.display()),
     };
-    match saves_dir_at(&dir) {
-        Ok(dir) => {
-            println!("saves          kept in {} (from {by})", dir.display());
-            Ok(Some(dir))
-        }
-        Err(e) => anyhow::bail!(
+    if let Err(e) = larp_core::config::check_saves_path(&dir) {
+        anyhow::bail!(
             "the saves folder {} (from {by}) cannot be used ({e:#}); set it right, or remove it to use the default folder",
             dir.display()
+        );
+    }
+    Ok(SavesPlan {
+        chosen: Some(dir.clone()),
+        by,
+        folder: dir,
+        default,
+    })
+}
+
+fn saves_dir(
+    plan: &SavesPlan,
+    storage: &Path,
+    pipelines: &Path,
+    cfg: &larp_core::Config,
+    game: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    use larp_core::config::{folders_overlap, saves_dir_at};
+    let Some(dir) = plan.chosen.as_ref() else {
+        return Ok(None);
+    };
+    let made = match saves_dir_at(dir) {
+        Ok(dir) => dir,
+        Err(e) => anyhow::bail!(
+            "the saves folder {} (from {}) cannot be used ({e:#}); set it right, or remove it to use the default folder",
+            dir.display(),
+            plan.by
         ),
+    };
+    let reserved = [
+        ("the cache", cfg.cache_dir.as_path()),
+        ("the pipelines folder", pipelines),
+        ("the title's storage", storage),
+        ("the game folder", game),
+    ];
+    if let Some((what, other)) = reserved
+        .iter()
+        .find(|(_, other)| folders_overlap(&made, other))
+    {
+        anyhow::bail!(
+            "the saves folder {} (from {}) overlaps {what} ({}); choose a folder of its own, or the saves could be deleted with it",
+            made.display(),
+            plan.by,
+            other.display()
+        );
+    }
+    println!("saves          kept in {} (from {})", made.display(), plan.by);
+    warn_if_new_saves_folder_is_empty(&made, &plan.default);
+    Ok(Some(made))
+}
+
+/// An empty folder the user moved the saves to, while the old folder has
+/// saves, is a new game and then an autosave. Say so, and where the old
+/// saves are. Nothing is copied.
+fn warn_if_new_saves_folder_is_empty(chosen: &Path, old: &Path) {
+    if larp_core::config::folders_overlap(chosen, old) {
+        return;
+    }
+    if folder_has_entries(chosen) || !folder_has_entries(old) {
+        return;
+    }
+    println!(
+        "saves          WARNING: {} is empty, and the old saves are in {}.",
+        chosen.display(),
+        old.display()
+    );
+    println!("saves          They were NOT copied. Copy them into the new folder, or the game starts a new game.");
+}
+
+fn folder_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+#[cfg(test)]
+mod saves_dir_tests {
+    use super::{saves_plan, SavesPlan};
+    use larp_core::Config;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-run-saves-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cfg(root: &std::path::Path) -> Config {
+        Config {
+            game_dir: None,
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_stops_the_saves_plan() {
+        let root = scratch("unreadable");
+        let title = root.join("data").join("00000001");
+        std::fs::create_dir_all(&title).unwrap();
+        // A directory in place of settings.ini cannot be read as a file.
+        std::fs::create_dir_all(title.join("settings.ini")).unwrap();
+        let err = saves_plan(&cfg(&root), 1).unwrap_err().to_string();
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_settings_file_uses_the_default_saves_folder() {
+        let root = scratch("missing");
+        let plan: SavesPlan = saves_plan(&cfg(&root), 1).expect("no file is no override");
+        assert!(plan.chosen.is_none());
+        assert_eq!(plan.folder, root.join("data").join("00000001").join("saves"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
-/// The title's calls into the console's ray-tracing structure builder
+
 /// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
 /// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
 /// the DLL's own when the host has no ray tracing), and the title's structure memory is the

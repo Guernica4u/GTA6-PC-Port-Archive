@@ -43,16 +43,16 @@ impl Kind {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Kind::Cache => "Shader cache folder",
-            Kind::Saves => "Save data folder",
+            Kind::Cache => larp_core::i18n::text("storage.cache.label"),
+            Kind::Saves => larp_core::i18n::text("storage.saves.label"),
         }
     }
 
     /// What the default folder is called in the menu.
     pub(super) fn default_name(self) -> &'static str {
         match self {
-            Kind::Cache => "the pipelines folder of the cache",
-            Kind::Saves => "the saves folder beside settings.ini",
+            Kind::Cache => larp_core::i18n::text("storage.cache.default_name"),
+            Kind::Saves => larp_core::i18n::text("storage.saves.default_name"),
         }
     }
 
@@ -99,6 +99,79 @@ pub(super) fn wanted(env: Option<&OsStr>, setting: Option<&str>) -> (Option<Path
     }
 }
 
+/// Folders a saves folder must not be, or be inside, and that must not be
+/// the saves folder: the cache (players are told to delete it), the
+/// pipelines folder, the title's storage and the game folder.
+#[derive(Clone, Debug, Default)]
+pub struct StoragePlaces {
+    pub cache_root: PathBuf,
+    pub pipelines: PathBuf,
+    pub storage: PathBuf,
+    pub game: PathBuf,
+    pub default_saves: PathBuf,
+}
+
+static PLACES: Mutex<StoragePlaces> = Mutex::new(StoragePlaces {
+    cache_root: PathBuf::new(),
+    pipelines: PathBuf::new(),
+    storage: PathBuf::new(),
+    game: PathBuf::new(),
+    default_saves: PathBuf::new(),
+});
+
+/// Remember where this run keeps its cache, pipelines, storage and game, for
+/// the Storage tab's checks.
+pub fn remember_storage_places(places: StoragePlaces) {
+    *PLACES.lock().unwrap_or_else(|e| e.into_inner()) = places;
+}
+
+fn places() -> StoragePlaces {
+    PLACES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Why `dir` cannot be the folder of `kind`, if it overlaps a folder it
+/// must stay apart from.
+fn overlap_reason(kind: Kind, dir: &Path) -> Option<String> {
+    let places = places();
+    let mut reserved: Vec<(&str, PathBuf)> = Vec::new();
+    match kind {
+        Kind::Saves => {
+            reserved.push(("the cache", places.cache_root));
+            reserved.push(("the pipelines folder", places.pipelines));
+            reserved.push(("the title's storage", places.storage));
+            reserved.push(("the game folder", places.game));
+        }
+        Kind::Cache => {
+            reserved.push(("the saves folder", places.default_saves));
+            if let Some(saves) = Kind::Saves.in_use() {
+                reserved.push(("the saves folder in use", saves));
+            }
+            // The saves folder written for the next start, if it differs.
+            let settings = crate::runtime::title().settings_file();
+            let setting = crate::settings::layer_value_checked(&settings, "saves_dir").ok().flatten();
+            let env = std::env::var_os("LARP_SAVES_DIR");
+            if let Some((dir, _)) = larp_core::config::saves_override(env.as_deref(), setting.as_deref()) {
+                reserved.push(("the saves folder of the next start", dir));
+            }
+        }
+    }
+    for (what, other) in reserved {
+        if other.as_os_str().is_empty() {
+            continue;
+        }
+        if larp_core::config::folders_overlap(dir, &other) {
+            return Some(format!("{} overlaps {what} ({})", dir.display(), other.display()));
+        }
+    }
+    None
+}
+
+/// The saves folder when none is chosen.
+pub(super) fn default_saves() -> Option<PathBuf> {
+    let title = crate::runtime::title();
+    (!title.storage.as_os_str().is_empty()).then(|| title.default_saves())
+}
+
 /// The folder the pipelines are kept in this run, set by `use_shader_cache`.
 static IN_USE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -111,18 +184,25 @@ pub(crate) fn in_use_is(dir: PathBuf) {
 /// ini value (a `;` or `#` would start a comment) and pass the start's own
 /// rules (outside the source tree, can be made). Made if it is not there.
 pub(super) fn validate(kind: Kind, dir: &Path) -> Result<PathBuf, String> {
+    if dir.to_str().is_none() {
+        return Err("this folder's path is not valid Unicode, so it cannot be written to settings.ini".to_owned());
+    }
     if dir.to_string_lossy().contains([';', '#']) {
         return Err(format!(
             "a folder with ; or # in its path cannot be saved in settings.ini (set {} instead)",
             kind.env()
         ));
     }
-    match kind {
+    let made = match kind {
         Kind::Cache => larp_core::config::cache_dir_at(dir),
-        // The same rules as `larp run`'s start (a drive root is refused).
+        // The same rules as `larp run`'s start (absolute, not a drive root).
         Kind::Saves => larp_core::config::saves_dir_at(dir),
     }
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("{e:#}"))?;
+    if let Some(why) = overlap_reason(kind, &made) {
+        return Err(why);
+    }
+    Ok(made)
 }
 
 /// `text` in at most `width` characters, its end kept (`...` before it).
@@ -193,6 +273,12 @@ pub(super) fn start_picker(kind: Kind, start: Option<PathBuf>) -> bool {
     let spawned = std::thread::Builder::new().name("larp-folder-dialog".into()).spawn(move || {
         let result = std::panic::catch_unwind(|| pick_folder(kind, owner, start.as_deref()))
             .unwrap_or_else(|_| Err("the folder dialog failed".to_owned()));
+        // Checked here, on the dialog's thread: creating the folder and
+        // comparing it with the cache must not run on the menu's thread.
+        let result = match result {
+            Ok(Some(dir)) => validate(kind, &dir).map(Some),
+            other => other,
+        };
         *pick_state() = Pick::Done(kind, result);
     });
     if spawned.is_err() {
@@ -205,20 +291,79 @@ pub(super) fn start_picker(kind: Kind, start: Option<PathBuf>) -> bool {
 /// Shows `dir` in Windows Explorer, from a thread of its own (nothing waits
 /// for it). A folder that is not there is refused with a short reason.
 pub(super) fn open_in_explorer(dir: &Path) -> Result<(), String> {
-    if !dir.is_dir() {
-        return Err(format!("{} does not exist (yet).", dir.display()));
-    }
     let dir = dir.to_path_buf();
     std::thread::Builder::new()
         .name("larp-open-folder".into())
         .spawn(move || {
-            // Explorer's own exit code is 1 on success: only a failure to start counts.
-            if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
-                tracing::warn!("settings: explorer.exe did not open {} ({e})", dir.display());
+            if !dir.is_dir() {
+                report_explorer(format!("{} does not exist (yet).", dir.display()));
+                return;
+            }
+            if let Err(e) = show_in_explorer(&dir) {
+                tracing::warn!("settings: Explorer did not open {} ({e})", dir.display());
+                report_explorer(e);
             }
         })
         .map(|_| ())
         .map_err(|e| format!("could not start: {e}"))
+}
+
+static EXPLORER_NOTE: Mutex<Option<String>> = Mutex::new(None);
+static EXPLORER_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn report_explorer(note: String) {
+    *explorer_note() = Some(note);
+    EXPLORER_REPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn explorer_note() -> std::sync::MutexGuard<'static, Option<String>> {
+    EXPLORER_NOTE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A failure from the Explorer thread, once.
+pub(super) fn take_explorer_note() -> Option<String> {
+    explorer_note().take()
+}
+
+/// Opens `dir` with the shell (`ShellExecuteW`), not a command line, so a
+/// path with a comma is not split and the system's Explorer is used.
+#[cfg(windows)]
+fn show_in_explorer(dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let file: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "explore".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are zero-ended and live for the call.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if r > 32 {
+        Ok(())
+    } else {
+        Err(format!("Explorer did not open {} (code {r})", dir.display()))
+    }
+}
+
+#[cfg(not(windows))]
+fn show_in_explorer(dir: &Path) -> Result<(), String> {
+    Err(format!("no Explorer on this host ({})", dir.display()))
 }
 
 /// The window the dialog belongs to: the foreground window if it is ours (the
@@ -284,7 +429,7 @@ fn pick_folder(kind: Kind, owner: isize, start: Option<&Path>) -> Result<Option<
                     let _ = dialog.SetFolder(&item);
                 }
             }
-            let parent = (owner != 0).then(|| HWND(owner as *mut core::ffi::c_void));
+            let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
             if let Err(e) = dialog.Show(parent) {
                 if e.code() == HRESULT::from_win32(ERROR_CANCELLED) {
                     return Ok(None);
@@ -368,8 +513,21 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_not_there_is_not_opened() {
-        let e = open_in_explorer(Path::new(r"Z:\no\such\folder")).unwrap_err();
-        assert!(e.contains("does not exist"), "{e}");
+        let started = open_in_explorer(Path::new(r"Z:\no\such\folder"));
+        assert!(started.is_ok(), "{started:?}");
+        let before = EXPLORER_REPORTS.load(std::sync::atomic::Ordering::SeqCst);
+        let mut reported = false;
+        for _ in 0..100 {
+            if EXPLORER_REPORTS.load(std::sync::atomic::Ordering::SeqCst) > before {
+                reported = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(reported, "the Explorer thread reports a missing folder");
+        if let Some(note) = take_explorer_note() {
+            assert!(note.contains("does not exist"), "{note}");
+        }
     }
 
     #[test]

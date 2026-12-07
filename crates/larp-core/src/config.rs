@@ -103,11 +103,26 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// [`cache_dir_at`] for the saves folder. A bare drive (or share) root such as
-/// `E:\` is refused: the title's save provider needs a folder with a parent
-/// and fails every save on a root, and the saves would be strewn over the
+/// [`cache_dir_at`] for the saves folder. A path that is not absolute is
+/// refused: `std::path::absolute` would resolve `saves`, `E:saves` or
+/// `\saves` against the folder the game was started from, so the saves
+/// could move between launches. A bare drive (or share) root such as `E:\`
+/// is refused: the title's save provider needs a folder with a parent and
+/// fails every save on a root, and the saves would be strewn over the
 /// drive's top level. Refused before anything is made.
 pub fn saves_dir_at(dir: &Path) -> Result<PathBuf> {
+    check_saves_path(dir)?;
+    cache_dir_at(dir)
+}
+
+/// The checks of [`saves_dir_at`] that do not create the folder: absolute,
+/// and not a drive root.
+pub fn check_saves_path(dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        dir.is_absolute(),
+        "{} is not an absolute path: write the full path (e.g. E:\\larp-saves), or it would be resolved against the folder the game was started from",
+        dir.display()
+    );
     let abs = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
     anyhow::ensure!(
         abs.parent().is_some_and(|p| !p.as_os_str().is_empty()),
@@ -115,7 +130,78 @@ pub fn saves_dir_at(dir: &Path) -> Result<PathBuf> {
         abs.display(),
         abs.join("larp-saves").display()
     );
-    cache_dir_at(&abs)
+    Ok(())
+}
+
+/// Whether `a` and `b` are the same folder, or one is inside the other.
+/// Compared after resolving the part that exists, so a folder not made yet
+/// still compares, and without regard to case on Windows.
+pub fn folders_same(a: &Path, b: &Path) -> bool {
+    let a = comparable_path(a);
+    let b = comparable_path(b);
+    a.components().count() == b.components().count() && is_same_or_inside(&a, &b)
+}
+
+pub fn folders_overlap(a: &Path, b: &Path) -> bool {
+    let a = comparable_path(a);
+    let b = comparable_path(b);
+    is_same_or_inside(&a, &b) || is_same_or_inside(&b, &a)
+}
+
+fn comparable_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    let resolved = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canon) => {
+                let mut out = canon;
+                for name in rest.iter().rev() {
+                    out.push(name);
+                }
+                break out;
+            }
+            Err(_) => match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_os_string());
+                    existing = parent;
+                }
+                _ => break absolute.clone(),
+            },
+        }
+    };
+    strip_verbatim(&resolved)
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.into_owned()
+    };
+    PathBuf::from(stripped)
+}
+
+fn is_same_or_inside(path: &Path, root: &Path) -> bool {
+    let mut path = path.components();
+    for root in root.components() {
+        match path.next() {
+            Some(part) if component_eq(part.as_os_str(), root.as_os_str()) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
 }
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
@@ -272,7 +358,31 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_saves_path_is_refused() {
+        for relative in ["saves", r"E:saves", r"\saves"] {
+            let e = check_saves_path(Path::new(relative)).unwrap_err().to_string();
+            assert!(e.contains("not an absolute path"), "{relative}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_saves_folder_inside_the_cache_overlaps_it() {
+        let root = scratch("overlap");
+        let cache = root.join("cache");
+        let inside = cache.join("saves");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert!(folders_overlap(&inside, &cache));
+        assert!(folders_overlap(&cache, &inside));
+        let beside = root.join("saves");
+        std::fs::create_dir_all(&beside).unwrap();
+        assert!(!folders_overlap(&beside, &cache));
+        assert!(folders_same(&beside, &beside));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_saves_folder_follows_the_same_rules() {
+
         assert_eq!(saves_override(None, None), None);
         assert_eq!(saves_override(None, Some("default")), None);
         assert_eq!(
