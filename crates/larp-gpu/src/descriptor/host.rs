@@ -1900,7 +1900,13 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if self.sampler {
+                // Invalidate lock-free sampler readers before mutating the host slot so
+                // no concurrent `mirror_sampler_fast` returns while `CreateSampler` runs.
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            } else {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1980,8 +1986,33 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
+            if self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Release);
+            }
         }
         Some(view)
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline]
+    fn sampler_record_key(handle: u64) -> u64 {
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+    }
+
+    /// Lock-free fast check for a sampler descriptor slot already mirrored from
+    /// the current record key; falls back to [`HostHeap::mirror`] on miss.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if !self.sampler || index >= self.count {
+            let _ = self.mirror(index, handle, false);
+            return;
+        }
+        let key = Self::sampler_record_key(handle);
+        if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+            return;
+        }
+        let _ = self.mirror(index, handle, false);
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -5025,6 +5056,156 @@ mod tests {
             .expect("fresh lookup at seq 2");
         assert!(Arc::ptr_eq(&next, &new_arc));
         assert_eq!((misses, hits, memo.filled), (2, 0, 1));
+    }
+
+    #[test]
+    fn sampler_fast_path_concurrent_rewrite_stress() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct SimSamplerSlot {
+            rec_tag: AtomicU32,
+            rec_i: AtomicU32,
+            rec_gen: AtomicU32,
+            made: AtomicU64,
+            host_key: AtomicU64,
+            slot_lock: Mutex<u64>,
+        }
+
+        impl SimSamplerSlot {
+            fn read_key(&self) -> u64 {
+                let tag = self.rec_tag.load(Ordering::Acquire);
+                let i = self.rec_i.load(Ordering::Acquire);
+                let g = self.rec_gen.load(Ordering::Acquire);
+                if tag == super::super::VIEW_TAG {
+                    (u64::from(g) << 32) | u64::from(i)
+                } else {
+                    0
+                }
+            }
+
+            fn mirror_locked(&self) {
+                let mut guard = self.slot_lock.lock().unwrap();
+                // Pre-invalidation before rewriting host slot, matching HostHeap::mirror.
+                self.made.store(0, Ordering::Release);
+                let key = self.read_key();
+                *guard = key;
+                self.host_key.store(key, Ordering::Release);
+                self.made.store(key, Ordering::Release);
+                assert_eq!(*guard, key);
+                assert_eq!(self.made.load(Ordering::Acquire), key);
+            }
+
+            fn mirror_fast(&self) -> (bool, u64) {
+                let key = self.read_key();
+                if key != 0 && self.made.load(Ordering::Acquire) == key {
+                    let observed_host = self.host_key.load(Ordering::Acquire);
+                    assert!(
+                        observed_host >= key,
+                        "fast path hit stale host slot: key={key:#x} observed_host={observed_host:#x}"
+                    );
+                    return (true, key);
+                }
+                self.mirror_locked();
+                (false, key)
+            }
+        }
+
+        let slot = Arc::new(SimSamplerSlot {
+            rec_tag: AtomicU32::new(super::super::VIEW_TAG),
+            rec_i: AtomicU32::new(1),
+            rec_gen: AtomicU32::new(1),
+            made: AtomicU64::new(0),
+            host_key: AtomicU64::new(0),
+            slot_lock: Mutex::new(0),
+        });
+        slot.mirror_locked();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let fast_hits = Arc::new(AtomicU64::new(0));
+        let slow_mirrors = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|scope| {
+            let slot_w = slot.clone();
+            let done_w = done.clone();
+            scope.spawn(move || {
+                for g in 2u32..=25_001 {
+                    slot_w.rec_gen.store(g, Ordering::Release);
+                    if g % 4 == 0 {
+                        slot_w.mirror_locked();
+                    }
+                }
+                done_w.store(true, Ordering::Release);
+            });
+
+            for _ in 0..4 {
+                let slot_r = slot.clone();
+                let done_r = done.clone();
+                let fh = fast_hits.clone();
+                let sm = slow_mirrors.clone();
+                scope.spawn(move || {
+                    while !done_r.load(Ordering::Acquire) {
+                        let (hit, _) = slot_r.mirror_fast();
+                        if hit {
+                            fh.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            sm.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        slot.mirror_locked();
+        let final_key = (25_001u64 << 32) | 1;
+        assert_eq!(slot.host_key.load(Ordering::Acquire), final_key);
+        assert_eq!(slot.made.load(Ordering::Acquire), final_key);
+        assert!(fast_hits.load(Ordering::Relaxed) > 0, "expected fast-path hits");
+        assert!(slow_mirrors.load(Ordering::Relaxed) > 0, "expected slow fallback mirrors");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_sampler_fast_hit_vs_mutex() {
+        use std::hint::black_box;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+
+        const ITERS: u64 = 2_000_000;
+        let key = (42u64 << 32) | 7;
+        let made = AtomicU64::new(key);
+        let mtx = Mutex::new(key);
+
+        let t0 = Instant::now();
+        let mut hits = 0u64;
+        for _ in 0..ITERS {
+            if black_box(made.load(Ordering::Acquire)) == black_box(key) {
+                hits += 1;
+            }
+        }
+        let fast_ns = t0.elapsed().as_nanos() as f64;
+        black_box(hits);
+
+        let t1 = Instant::now();
+        let mut locked_hits = 0u64;
+        for _ in 0..ITERS {
+            let g = mtx.lock().unwrap();
+            if black_box(*g) == black_box(key) {
+                locked_hits += 1;
+            }
+        }
+        let mutex_ns = t1.elapsed().as_nanos() as f64;
+        black_box(locked_hits);
+
+        println!(
+            "sampler_fast_hit_vs_mutex ({ITERS} iters): mutex={:.2} ms ({:.2} ns/op), lock_free_acquire={:.2} ms ({:.2} ns/op), speedup={:.2}x",
+            mutex_ns / 1e6,
+            mutex_ns / ITERS as f64,
+            fast_ns / 1e6,
+            fast_ns / ITERS as f64,
+            mutex_ns / fast_ns.max(1.0),
+        );
     }
 
     /// A slot given back and taken again at once keeps what its new taker
