@@ -20,6 +20,7 @@
 
 pub mod feed;
 pub mod input;
+pub(crate) mod keyhint;
 pub(crate) mod paint;
 pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
@@ -185,6 +186,78 @@ pub(crate) fn toggle_hud() {
     let shown = !HUD.fetch_xor(true, Relaxed);
     save("hud_shown", if shown { "1" } else { "0" });
     tracing::info!(shown, "overlay: the HUD (F3)");
+}
+
+/// The switch's own spelling: `0`, `off` or `false` (ASCII case and
+/// surrounding space ignored) is off; anything else, including an empty
+/// value, is on.
+fn switch_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+}
+
+/// Resolves whether the KeyHint legend starts on. `VICTORY_KEYHINT` wins;
+/// otherwise the saved `keyhint_shown` setting, on when neither says
+/// otherwise. With the overlay itself off it never shows.
+fn keyhint_initial_state(env: Option<&std::ffi::OsStr>, saved: Option<&str>, overlay_on: bool) -> bool {
+    if !overlay_on {
+        return false;
+    }
+    match env {
+        Some(value) => !switch_off(&value.to_string_lossy()),
+        None => saved.is_none_or(|value| !switch_off(value)),
+    }
+}
+
+/// The KeyHint legend is requested (F4; saved in `overlay.txt`).
+static KEYHINT: AtomicBool = AtomicBool::new(false);
+/// `VICTORY_KEYHINT`, read once: `Some(false)` is the switch off, `Some(true)`
+/// on, `None` not set.
+static KEYHINT_ENV: OnceLock<Option<bool>> = OnceLock::new();
+
+fn keyhint_env() -> Option<bool> {
+    *KEYHINT_ENV.get_or_init(|| {
+        std::env::var_os("VICTORY_KEYHINT").map(|value| !switch_off(&value.to_string_lossy()))
+    })
+}
+
+fn keyhint_at_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let saved = saved("keyhint_shown");
+        let env = std::env::var_os("VICTORY_KEYHINT");
+        KEYHINT.store(keyhint_initial_state(env.as_deref(), saved.as_deref(), enabled()), Relaxed);
+    });
+}
+
+/// Whether the KeyHint legend is shown: the overlay and `VICTORY_KEYHINT` on,
+/// and F4's choice (on unless turned off).
+pub(crate) fn keyhint_shown() -> bool {
+    keyhint_at_start();
+    enabled() && keyhint_env() != Some(false) && KEYHINT.load(Relaxed)
+}
+
+/// Enables or disables the KeyHint legend and persists the choice to
+/// `overlay.txt`. `VICTORY_KEYHINT=0` keeps it off whatever the menu says.
+pub(crate) fn set_keyhint(shown: bool) {
+    keyhint_at_start();
+    if keyhint_env() == Some(false) {
+        return;
+    }
+    if KEYHINT.swap(shown, Relaxed) != shown {
+        save("keyhint_shown", if shown { "1" } else { "0" });
+        tracing::info!(shown, "overlay: the KeyHint legend");
+    }
+}
+
+pub(crate) fn toggle_keyhint() {
+    keyhint_at_start();
+    if keyhint_env() == Some(false) {
+        tracing::info!("overlay: the KeyHint legend stays off (VICTORY_KEYHINT=0)");
+        return;
+    }
+    let shown = !KEYHINT.fetch_xor(true, Relaxed);
+    save("keyhint_shown", if shown { "1" } else { "0" });
+    tracing::info!(shown, "overlay: the KeyHint legend (F4)");
 }
 
 fn speedo_at_start() {
@@ -370,6 +443,27 @@ mod tests {
         assert!(!pipeline_banner_initial_state(None, Some("0")));
         assert!(!pipeline_banner_initial_state(Some(OsStr::new("0")), Some("1")));
         assert!(pipeline_banner_initial_state(Some(OsStr::new("1")), Some("0")));
+    }
+
+    #[test]
+    fn keyhint_defaults_on_only_with_the_overlay_and_env_zero_disables_it() {
+        use std::ffi::OsStr;
+        // On by default, but only while the overlay itself is on.
+        assert!(keyhint_initial_state(None, None, true));
+        assert!(!keyhint_initial_state(None, None, false));
+        // VICTORY_KEYHINT=0 is the switch, and wins over the saved setting.
+        assert!(!keyhint_initial_state(Some(OsStr::new("0")), None, true));
+        assert!(!keyhint_initial_state(Some(OsStr::new("off")), None, true));
+        assert!(!keyhint_initial_state(Some(OsStr::new(" false ")), Some("1"), true));
+        // An explicit on wins over a saved off, as the other switches do.
+        assert!(keyhint_initial_state(Some(OsStr::new("1")), Some("0"), true));
+        assert!(keyhint_initial_state(Some(OsStr::new("on")), Some("0"), true));
+        // F4's saved choice stands when the switch is not set.
+        assert!(!keyhint_initial_state(None, Some("0"), true));
+        assert!(keyhint_initial_state(None, Some("1"), true));
+        // And nothing shows with the overlay off, whatever the switch says.
+        assert!(!keyhint_initial_state(Some(OsStr::new("1")), None, false));
+        assert!(!keyhint_initial_state(None, Some("1"), false));
     }
 
     #[test]

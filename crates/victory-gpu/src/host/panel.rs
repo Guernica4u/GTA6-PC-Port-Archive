@@ -448,10 +448,23 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, bool, Option<u32>),
+    drawn_for: (
+        f32,
+        (u32, u32),
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<overlay::feed::Context>,
+        bool,
+        bool,
+        Option<u32>,
+    ),
     boot_logo_since: Option<Instant>,
     speedo_seq: u64,
     speedo_metric: bool,
+    keyhint_seq: u64,
     menu: MenuState,
     actions: Vec<Action>,
     /// Frame generation's rates, from the presenter (`crate::framegen`).
@@ -493,6 +506,7 @@ impl Panel {
             || overlay::picker::is_open()
             || overlay::hud_shown()
             || overlay::speedo_shown()
+            || overlay::keyhint::visible()
             || overlay::boot_logo_shown()
             || banner_on
             || overlay::achievement_shown()
@@ -525,10 +539,11 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false, false, false, false, None),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false, None, false, false, None),
             boot_logo_since: None,
             speedo_seq: 0,
             speedo_metric: false,
+            keyhint_seq: 0,
             menu: MenuState::default(),
             actions: Vec::new(),
             generation: None,
@@ -763,6 +778,7 @@ impl Panel {
         hud: bool,
         speedo: bool,
         speedo_metric: bool,
+        keyhint: bool,
         boot_welcome: Option<f32>,
         toast: bool,
     ) {
@@ -807,6 +823,11 @@ impl Panel {
                 if telemetry.in_vehicle {
                     ui::vehicle_speedo(ctx, &telemetry, speedo_metric);
                 }
+            }
+            // The keys of what the player is doing: for looking, not for
+            // clicking, so it goes while the menu has the input.
+            if keyhint && !interactive {
+                overlay::keyhint::draw(ctx);
             }
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
@@ -881,6 +902,8 @@ impl Panel {
             overlay::hud_shown(),
             overlay::speedo_shown(),
         );
+        let keyhint_context = overlay::feed::context();
+        let keyhint = overlay::keyhint::visible();
         // Gameplay toasts defer while the F1 menu or Account Picker is open;
         // explicit preview toasts triggered from the Achievements tab render
         // right away so the player can test both styles and sounds live.
@@ -924,6 +947,8 @@ impl Panel {
             picker,
             hud,
             speedo,
+            keyhint,
+            keyhint_context,
             boot_logo,
             banner_visible,
             toast_id,
@@ -931,12 +956,16 @@ impl Panel {
         let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
         let speedo_metric = overlay::speedo_metric();
         let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
+        // A lit key follows the pad: redraw when the stand-in pad changed.
+        let keyhint_seq = if keyhint { overlay::feed::pad_seq() } else { 0 };
+        let keyhint_dirty = keyhint && keyhint_seq != self.keyhint_seq;
         let mark = rec_mark();
         let marked = self.mark != mark;
         if menu
             || picker
             || self.fresh
             || speedo_dirty
+            || keyhint_dirty
             || boot_animating
             || banner_visible
             || toast
@@ -947,6 +976,7 @@ impl Panel {
             self.mark = mark;
             self.speedo_seq = speedo_seq;
             self.speedo_metric = speedo_metric;
+            self.keyhint_seq = keyhint_seq;
             self.run(
                 host,
                 list,
@@ -957,6 +987,7 @@ impl Panel {
                 hud,
                 speedo,
                 speedo_metric,
+                keyhint,
                 boot_logo.then_some(boot_elapsed),
                 toast,
             );

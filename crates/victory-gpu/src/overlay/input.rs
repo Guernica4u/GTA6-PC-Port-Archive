@@ -190,14 +190,16 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if marks_issue(vk, key_down, repeat) && crate::capture::request_mark() {
             return Some(0);
         }
-        if vk == VK_F1 || vk == VK_F3 {
+        if vk == VK_F1 || vk == VK_F3 || vk == VK_F4 {
             if key_down && !repeat {
-                if vk == VK_F1 {
-                    if !super::picker::is_open() {
-                        super::set_menu(!super::menu_open());
+                match vk {
+                    VK_F1 => {
+                        if !super::picker::is_open() {
+                            super::set_menu(!super::menu_open());
+                        }
                     }
-                } else {
-                    super::toggle_hud();
+                    VK_F3 => super::toggle_hud(),
+                    _ => super::toggle_keyhint(),
                 }
             }
             return Some(0);

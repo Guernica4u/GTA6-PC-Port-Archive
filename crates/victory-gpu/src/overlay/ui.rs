@@ -673,6 +673,19 @@ fn chip_button(ui: &mut egui::Ui, text: &str, active: bool, enabled: bool) -> eg
     )
 }
 
+/// One key cap of the KeyHint legend: the bound key, amber while it is held,
+/// the same chip the menu's Keyboard & Mouse page shows.
+pub(crate) fn keycap(ui: &mut egui::Ui, key: &str, held: bool) {
+    egui::Frame::new()
+        .fill(if held { ROSE } else { GLASS_WELL })
+        .stroke(Stroke::new(1.0f32, if held { ROSE } else { BORDER_HOVER }))
+        .corner_radius(2.0)
+        .inner_margin(Margin { left: 5, right: 5, top: 2, bottom: 2 })
+        .show(ui, |ui| {
+            ui.label(RichText::new(key).size(9.5).monospace().strong().color(if held { INK_DARK } else { TEXT }));
+        });
+}
+
 fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
     let resp = egui::Frame::new()
         .fill(color.gamma_multiply(0.10))
@@ -3329,6 +3342,31 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
     entry_row_by_name(ui, state, "VICTORY_HUD_GRAPH", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_CPU_RAM", None, inspector);
     entry_row_by_name(ui, state, "VICTORY_HUD_DEV", Some(("Submit ms & Late command lists", DIM)), inspector);
+
+    section_label(ui, "KeyHint");
+
+    let mut keyhint_on = super::keyhint_shown();
+    let keyhint_active = glass_row(
+        ui,
+        state,
+        "overlay.keyhint",
+        "Show the control legend",
+        Some(("Bottom of the picture: the bound keys for walking, driving, aiming, the phone or cover", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        keyhint_on,
+        |ui| {
+            if vice_toggle(ui, &mut keyhint_on).changed() {
+                super::set_keyhint(keyhint_on);
+            }
+        },
+    );
+    if keyhint_active {
+        *inspector = InspectorInfo {
+            title: "KeyHint Control Legend".to_owned(),
+            body: "Shows the keys bound in Keyboard & Mouse for what the player is doing — on foot, at the wheel, aiming, on the phone or in cover — at the bottom of the picture, and lights a key while it is held. F4 shows and hides it; the choice is saved in overlay.txt (VICTORY_KEYHINT=0 disables).".to_owned(),
+            reset_entry: None,
+        };
+    }
 
     section_label(ui, "Pipeline Compile Progress");
 

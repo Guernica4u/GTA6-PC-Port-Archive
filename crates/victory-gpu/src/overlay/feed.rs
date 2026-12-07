@@ -1428,6 +1428,140 @@ pub(crate) fn vehicle_telemetry() -> VehicleTelemetry {
     VEHICLE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// What the player is doing right now: the context the KeyHint legend
+/// follows. The title's input layer (`victory_hle::modules::gameinput`)
+/// publishes it from the phone, the player's seat and the stand-in pad; the
+/// overlay only reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Context {
+    /// On foot, out of a vehicle and off the phone.
+    Walking = 1,
+    /// Seated in a vehicle.
+    Driving = 2,
+    /// On foot, aiming (the aim control held).
+    Aiming = 3,
+    /// The in-game phone is open.
+    Phone = 4,
+    /// On foot, in cover (the cover control held).
+    Cover = 5,
+}
+
+impl Context {
+    /// The context `raw` names; `None` for the unknown (`0`, or a value this
+    /// build has no rows for). The legend shows nothing then, rather than
+    /// keeping the rows of the context the player was in.
+    #[must_use]
+    pub(crate) fn from_byte(raw: u8) -> Option<Self> {
+        Some(match raw {
+            1 => Self::Walking,
+            2 => Self::Driving,
+            3 => Self::Aiming,
+            4 => Self::Phone,
+            5 => Self::Cover,
+            _ => return None,
+        })
+    }
+}
+
+static CONTEXT: AtomicU8 = AtomicU8::new(0);
+
+/// Publishes what the player is doing, for the KeyHint legend.
+pub fn publish_context(context: Context) {
+    CONTEXT.store(context as u8, Relaxed);
+}
+
+/// What the player is doing as last published (`None` until the title's input
+/// layer says, and for a context this build does not know).
+#[inline]
+pub(crate) fn context() -> Option<Context> {
+    Context::from_byte(CONTEXT.load(Relaxed))
+}
+
+/// What the keyboard's stand-in pad read at the last publish: the buttons,
+/// triggers and sticks the title is being told. The KeyHint legend lights the
+/// row whose control is held from it, so what is lit is what the title sees.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pad {
+    /// The gamepad buttons, as `victory_hle::modules::gameinput` sends them.
+    pub buttons: u32,
+    /// The left trigger (`0.0..=1.0`).
+    pub left_trigger: f32,
+    /// The right trigger (`0.0..=1.0`).
+    pub right_trigger: f32,
+    /// The left stick's horizontal axis (`-1.0..=1.0`).
+    pub left_x: f32,
+    /// The left stick's vertical axis (`-1.0..=1.0`, up positive).
+    pub left_y: f32,
+    /// The right stick's horizontal axis (`-1.0..=1.0`).
+    pub right_x: f32,
+    /// The right stick's vertical axis (`-1.0..=1.0`, up positive).
+    pub right_y: f32,
+}
+
+/// The pad, as bits: buttons, four 2-bit axes and the two triggers at 0.5.
+static PAD_BITS: AtomicU64 = AtomicU64::new(0);
+/// Bumped when the pad changes, so the panel redraws the lit row.
+static PAD_SEQ: AtomicU64 = AtomicU64::new(0);
+static PAD_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Publishes what the stand-in pad reads right now, for the KeyHint legend
+/// (`victory_hle::modules::gameinput`, once a poll).
+pub fn publish_pad(pad: Pad) {
+    let bits = u64::from(pad.buttons)
+        | (u64::from(quantise(pad.left_x)) << 32)
+        | (u64::from(quantise(pad.left_y)) << 34)
+        | (u64::from(quantise(pad.right_x)) << 36)
+        | (u64::from(quantise(pad.right_y)) << 38)
+        | (u64::from(pad.left_trigger > 0.5) << 40)
+        | (u64::from(pad.right_trigger > 0.5) << 41);
+    let was = PAD_BITS.swap(bits, Relaxed);
+    if !PAD_SEEN.swap(true, Relaxed) || was != bits {
+        PAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The stand-in pad as last published, if anything was.
+pub(crate) fn pad() -> Option<Pad> {
+    if PAD_SEQ.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let bits = PAD_BITS.load(Relaxed);
+    let axis = |shift: u32| ((bits >> shift) & 0x3) as u32;
+    let tick = |v: u32| match v {
+        0 => 0.0,
+        1 => 1.0,
+        2 => -1.0,
+        _ => 0.0,
+    };
+    let trigger = |shift: u32| if (bits >> shift) & 0x1 == 1 { 1.0 } else { 0.0 };
+    Some(Pad {
+        buttons: bits as u32,
+        left_trigger: trigger(40),
+        right_trigger: trigger(41),
+        left_x: tick(axis(32)),
+        left_y: tick(axis(34)),
+        right_x: tick(axis(36)),
+        right_y: tick(axis(38)),
+    })
+}
+
+/// How many times the published pad changed (0: never published).
+#[inline]
+pub(crate) fn pad_seq() -> u64 {
+    PAD_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// An axis as one of four states: at rest, up, down, both.
+fn quantise(v: f32) -> u32 {
+    match (v > 0.35, v < -0.35) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    }
+}
+
 /// Whether the title is currently on its initial `boot_flow` starting screen
 /// (`ACCOUNT PICKER (Y) / PLAYER (A)`), where the centered ReVIctory welcome
 /// logo is drawn.
@@ -1447,6 +1581,18 @@ pub(crate) fn boot_screen_active() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_byte_reads_back_or_is_unknown() {
+        assert_eq!(Context::from_byte(0), None);
+        assert_eq!(Context::from_byte(1), Some(Context::Walking));
+        assert_eq!(Context::from_byte(2), Some(Context::Driving));
+        assert_eq!(Context::from_byte(3), Some(Context::Aiming));
+        assert_eq!(Context::from_byte(4), Some(Context::Phone));
+        assert_eq!(Context::from_byte(5), Some(Context::Cover));
+        assert_eq!(Context::from_byte(6), None);
+        assert_eq!(Context::from_byte(255), None);
+    }
 
     #[test]
     fn a_section_is_replaced() {

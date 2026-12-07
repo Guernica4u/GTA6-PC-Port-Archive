@@ -162,6 +162,42 @@ pub(crate) fn cursor_locked() -> bool {
             || victory_gpu::overlay::feed::freecam_enabled())
 }
 
+/// What the KeyHint legend should show now: the phone first (it owns the
+/// screen), then a vehicle, then an aim or cover the stand-in pad carries,
+/// else on foot. Pure over its inputs so its order has a test.
+#[cfg(windows)]
+fn shown_context_for(
+    phone_open: bool,
+    seated: bool,
+    pad: Option<PadState>,
+) -> victory_gpu::overlay::feed::Context {
+    use victory_gpu::overlay::feed::Context;
+    if phone_open {
+        return Context::Phone;
+    }
+    if seated {
+        return Context::Driving;
+    }
+    let Some(pad) = pad else { return Context::Walking };
+    if pad.left_trigger > 0.5 {
+        Context::Aiming
+    } else if pad.buttons & RIGHT_SHOULDER != 0 {
+        Context::Cover
+    } else {
+        Context::Walking
+    }
+}
+
+/// [`shown_context_for`] from the title and the pad as they are now.
+#[cfg(windows)]
+fn shown_context(pad: Option<PadState>) -> victory_gpu::overlay::feed::Context {
+    shown_context_for(
+        victory_gpu::phone_screen::is_phone_open(),
+        crate::vehicle::seat() != crate::vehicle::Seat::None,
+        pad,
+    )
+}
+
 /// Whether the overlay's menu or the in-world phone YouTube app has input:
 /// the title then reads nothing held.
 fn overlay_captured() -> bool {
@@ -701,6 +737,8 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// The last pad this slot carried, for the KeyHint legend.
+    pad: PadState,
 }
 
 struct State {
@@ -839,6 +877,27 @@ impl Hub {
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        // What the KeyHint legend draws: the pad the title reads (for the lit
+        // row) and what the player is doing (for the rows themselves).
+        #[cfg(windows)]
+        {
+            let shown = {
+                let state = self.state();
+                state.first_shown_pad(self.one_pad)
+            };
+            if let Some(pad) = shown {
+                victory_gpu::overlay::feed::publish_pad(victory_gpu::overlay::feed::Pad {
+                    buttons: pad.buttons,
+                    left_trigger: pad.left_trigger,
+                    right_trigger: pad.right_trigger,
+                    left_x: pad.left_x,
+                    left_y: pad.left_y,
+                    right_x: pad.right_x,
+                    right_y: pad.right_y,
+                });
+            }
+            victory_gpu::overlay::feed::publish_context(shown_context(shown));
+        }
         self.deliver(events);
     }
 
@@ -878,6 +937,15 @@ impl Hub {
 }
 
 impl State {
+    /// The pad the title reads first — the one pad, or the first host pad
+    /// that is there — as the last poll left it.
+    fn first_shown_pad(&self, one_pad: bool) -> Option<PadState> {
+        if one_pad {
+            return Some(self.slots[FALLBACK].pad);
+        }
+        self.slots[..PADS].iter().find(|slot| slot.connected).map(|slot| slot.pad)
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -921,6 +989,11 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        // The pad as this poll leaves it, for the KeyHint legend: the title's
+        // own reading comes last, so a key it still holds is still lit there.
+        if let Some(Value::Pad(pad)) = &value {
+            slot.pad = *pad;
+        }
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -2175,6 +2248,28 @@ mod tests {
             // SAFETY: the slot holds a method of that shape.
             unsafe { std::mem::transmute(DEVICE.0[0xa8 / 8]) };
         assert_eq!(device(std::ptr::null()), E_NOTIMPL);
+    }
+
+    /// The KeyHint legend's rows follow the phone, the seat and the pad, in
+    /// that order.
+    #[cfg(windows)]
+    #[test]
+    fn keyhint_context_follows_the_phone_seat_and_pad() {
+        use victory_gpu::overlay::feed::Context;
+        let pad = |buttons: u32, left_trigger: f32| PadState {
+            buttons,
+            left_trigger,
+            ..PadState::default()
+        };
+        // The phone owns the screen, even in a vehicle.
+        assert_eq!(shown_context_for(true, true, Some(pad(0, 1.0))), Context::Phone);
+        // A vehicle beats an aim or cover held in it.
+        assert_eq!(shown_context_for(false, true, Some(pad(RIGHT_SHOULDER, 1.0))), Context::Driving);
+        // On foot: aim, then cover, then walking.
+        assert_eq!(shown_context_for(false, false, Some(pad(0, 1.0))), Context::Aiming);
+        assert_eq!(shown_context_for(false, false, Some(pad(RIGHT_SHOULDER, 0.0))), Context::Cover);
+        assert_eq!(shown_context_for(false, false, Some(PadState::default())), Context::Walking);
+        assert_eq!(shown_context_for(false, false, None), Context::Walking);
     }
 
     #[derive(Default)]
