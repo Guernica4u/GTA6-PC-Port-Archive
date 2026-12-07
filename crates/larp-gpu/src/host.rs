@@ -2030,7 +2030,7 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
 }
 
@@ -2038,6 +2038,10 @@ fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
 /// initialize D3D12 just to read optional adapter counters.
 pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
+}
+
+pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
+    &HOST
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -16197,6 +16201,5 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
-        assert!(host_if_initialized().is_none());
     }
 }

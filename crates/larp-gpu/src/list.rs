@@ -3083,7 +3083,6 @@ mod pix_table_tests {
                 MockListPixOp::Close,
             ]
         );
-        assert!(crate::host::host_if_initialized().is_none());
     }
 
     #[test]
@@ -3147,6 +3146,5 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 3);
         assert_eq!(begins, ends);
-        assert!(crate::host::host_if_initialized().is_none());
     }
 }

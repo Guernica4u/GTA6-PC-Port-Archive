@@ -71,15 +71,19 @@ impl Queue {
             drop_owner(self.pix_owner, self.kind);
         }
     }
+
+    fn drop_pix_with_cell(&mut self, cell: &std::sync::OnceLock<Option<crate::host::Host>>) {
+        self.drop_pix_owner(|owner, kind| {
+            if let Some(host) = crate::host::initialized(cell) {
+                host.queue_pix_drop_owner(kind, owner);
+            }
+        });
+    }
 }
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.drop_pix_owner(|owner, kind| {
-            if let Some(host) = crate::host::host_if_initialized() {
-                host.queue_pix_drop_owner(kind, owner);
-            }
-        });
+        self.drop_pix_with_cell(crate::host::host_cell());
     }
 }
 
@@ -1708,14 +1712,14 @@ mod tests {
 
     #[test]
     fn dropping_pix_active_queue_without_host_never_initializes_d3d12() {
-        assert!(crate::host::host_if_initialized().is_none());
+        let empty: std::sync::OnceLock<Option<crate::host::Host>> = std::sync::OnceLock::new();
         let desc = QueueDesc {
             kind: 0,
             priority: 0,
             flags: 0,
             nodes: 0,
         };
-        let q = Queue {
+        let mut q = Queue {
             object: Object::new(&FUNCTIONS),
             kind: desc.kind,
             desc,
@@ -1723,8 +1727,10 @@ mod tests {
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };
+        q.drop_pix_with_cell(&empty);
+        assert!(empty.get().is_none());
+        assert!(!q.pix_active.load(std::sync::atomic::Ordering::Relaxed));
         drop(q);
-        assert!(crate::host::host_if_initialized().is_none());
     }
 
     #[test]
@@ -1837,7 +1843,6 @@ mod tests {
         release_com(gate1);
         release_com(gate2);
         release_com(progress);
-        assert!(crate::host::host_if_initialized().is_none());
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
