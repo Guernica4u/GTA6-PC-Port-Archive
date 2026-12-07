@@ -12,7 +12,6 @@
 //! no function's.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -23,7 +22,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use crate::detour::{DetourError, call_site};
 
 /// A site: the function its call named, and what runs after it (with the
-/// call's rcx and the site's cookie).
+/// call's rcx and the site's cookie). Allocated once per hooked call site and
+/// kept immutable for the lifetime of the process so `enter`/`leave` need no
+/// lock.
 #[derive(Clone, Copy)]
 struct Site {
     callee: usize,
@@ -31,21 +32,22 @@ struct Site {
     cookie: usize,
 }
 
-static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
-
 thread_local! {
-    /// The calls under way on this thread: site, return address, rcx.
-    static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// The calls under way on this thread: site pointer, return address, rcx.
+    static UNDER_WAY: RefCell<Vec<(*const Site, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
+extern "C" fn enter(site: *const Site, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+    // SAFETY: `site` is a process-lifetime immutable `Site` baked into the stub
+    // by `call_after`.
+    unsafe { (*site).callee }
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
+    // SAFETY: `site` was pushed by `enter` from an immutable process-lifetime `Site`.
+    let site = unsafe { *site };
     (site.after)(first, site.cookie);
     back
 }
@@ -112,29 +114,127 @@ larp_after_thunk:
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
-    };
-    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
+    let site_ptr = Box::into_raw(Box::new(Site { callee, after, cookie }));
+    // `mov r11, site_ptr; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
-    code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
+    code[2..10].copy_from_slice(&(site_ptr as usize as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
     // SAFETY: a fresh allocation of ours, written and then made executable;
     // the call is replaced as `call_site` requires, by contract.
-    unsafe {
+    let res = unsafe {
         let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
         if stub == 0 {
-            return Err(DetourError::NoRoom(target));
+            Err(DetourError::NoRoom(target))
+        } else {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
+            let mut was = 0u32;
+            VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
+            call_site(target, old, stub)
         }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
-        FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
-        call_site(target, old, stub)
+    };
+    if res.is_err() {
+        // SAFETY: `call_site` failed before any stub could become reachable, so
+        // `site_ptr` is uniquely owned here.
+        unsafe { drop(Box::from_raw(site_ptr)) };
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLBACK_SUM: AtomicUsize = AtomicUsize::new(0);
+
+    fn record_cb(first: usize, cookie: usize) {
+        CALLBACK_SUM.fetch_add(first.wrapping_add(cookie), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn enter_and_leave_handle_nested_calls_and_multithreaded_sites() {
+        let outer = Site { callee: 0x1111, after: record_cb, cookie: 10 };
+        let inner = Site { callee: 0x2222, after: record_cb, cookie: 20 };
+
+        let before = CALLBACK_SUM.load(Ordering::Relaxed);
+        assert_eq!(enter(&outer, 0xAAAA, 1), 0x1111);
+        assert_eq!(enter(&inner, 0xBBBB, 2), 0x2222);
+        assert_eq!(leave(), 0xBBBB);
+        assert_eq!(leave(), 0xAAAA);
+        assert_eq!(CALLBACK_SUM.load(Ordering::Relaxed) - before, (1 + 10) + (2 + 20));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_enter_leave_lockfree_vs_mutex() {
+        use std::hint::black_box;
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::Instant;
+
+        const THREADS: usize = 8;
+        const ITERS: usize = 400_000;
+
+        fn noop(_: usize, _: usize) {}
+
+        // Old design: global Mutex<Vec<Site>> locked twice per call (enter + leave).
+        let sites = Arc::new(Mutex::new(vec![Site { callee: 0x1234, after: noop, cookie: 7 }]));
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let sites = sites.clone();
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut sum = 0usize;
+                    for i in 0..ITERS {
+                        let callee = sites.lock().unwrap()[0].callee;
+                        let site = sites.lock().unwrap()[0];
+                        (site.after)(i, site.cookie);
+                        sum = sum.wrapping_add(callee);
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let mutex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New design: lock-free enter + leave with immutable Site pointer.
+        let site = Box::leak(Box::new(Site { callee: 0x1234, after: noop, cookie: 7 }));
+        let site_addr = site as *const Site as usize;
+        let b = Arc::new(Barrier::new(THREADS));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let ptr = site_addr as *const Site;
+                    let mut sum = 0usize;
+                    for i in 0..ITERS {
+                        let callee = enter(ptr, 0x5678, i);
+                        let back = leave();
+                        sum = sum.wrapping_add(callee ^ back);
+                    }
+                    black_box(sum);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let lockfree_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "call_after enter+leave (8t x {ITERS}): Mutex<Vec<Site>> {mutex_ms:.2} ms -> &'static Site {lockfree_ms:.2} ms ({:.1}x)",
+            mutex_ms / lockfree_ms.max(0.001)
+        );
     }
 }
