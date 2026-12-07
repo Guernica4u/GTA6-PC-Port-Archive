@@ -570,9 +570,11 @@ pub(crate) fn bound(this: This) {
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
-/// use starts that, see [`make`]).
+/// use starts that, see [`make`]). An `Arc`, not a borrow: the eviction sweep
+/// may let a pipeline no draw has asked for go while another thread is using
+/// this one (`VICTORY_PIPELINE_KEEP_N`).
 #[cfg(windows)]
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -586,7 +588,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// pixel. Asked only once the title's pipeline is made: the masked pixel shader reads the
 /// position where the vertex or mesh shader writes it, which that translation says.
 #[cfg(windows)]
-pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline_masked(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -940,6 +942,8 @@ static FUNCTIONS: Table<24> = {
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
+mod keep;
+#[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
 mod library;
@@ -953,6 +957,15 @@ pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// Once a submission, before the host's sweep: drops a frame's worth of the
+/// host pipelines no draw has asked for in `VICTORY_PIPELINE_KEEP_N` frames
+/// and, once a second, logs what the pipelines in memory cost
+/// (`VICTORY_PIPELINE_KEEP_LOG`); `crate::pipeline::keep`.
+#[cfg(windows)]
+pub(crate) fn evict_tick() {
+    keep::tick();
 }
 
 /// For the overlay: host pipelines made, loaded and started early since the

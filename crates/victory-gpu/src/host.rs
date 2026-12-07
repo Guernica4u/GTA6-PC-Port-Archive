@@ -697,6 +697,10 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // Host pipelines no draw has asked for in `VICTORY_PIPELINE_KEEP_N`
+    // frames go, a frame's worth at a time; the per-second line is here too
+    // (`VICTORY_PIPELINE_KEEP_LOG`). Independent of `VICTORY_SWEEP`.
+    crate::pipeline::evict_tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;

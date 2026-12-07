@@ -33,10 +33,16 @@
 //!   `VICTORY_PIPELINE_KEEP_ONCE_MS`), so a one-time draw the lasting list
 //!   does not know can only be lost once. Off by default: a driver's compile
 //!   can take many seconds and the wait holds the title's thread.
+//!
+//! A host pipeline kept for the draws after its first use may itself be
+//! dropped from memory when no draw asks for it for a while
+//! (`VICTORY_PIPELINE_KEEP_N`, [`super::keep`]): the slot above is cleared,
+//! so the next draw takes the first-use path and loads the pipeline from the
+//! library instead of compiling it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -49,7 +55,22 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
-    made: OnceLock<Option<HostPipeline>>,
+    /// What a first use found and filled: `None` while it is being made,
+    /// `Some(None)` when it can have no host pipeline, `Some(Some(..))` while
+    /// that is kept in memory. The eviction sweep (`VICTORY_PIPELINE_KEEP_N`)
+    /// clears it back to `None`, so the next draw takes the first-use path
+    /// again and loads from the pipeline library rather than compiling.
+    made: RwLock<Option<Option<Arc<HostPipeline>>>>,
+    /// The frame a draw or dispatch last asked for it, or the frame it was
+    /// kept: the eviction sweep's age (`VICTORY_PIPELINE_KEEP_N`).
+    pub(super) last_draw: AtomicU64,
+    /// The submission the recording of that last ask was to become, and
+    /// (read at eviction) the newest submission all before which have
+    /// finished: a pipeline whose submission is still in the air is left
+    /// alone.
+    pub(super) drawn_in: AtomicU64,
+    /// In the sweep's list of the pipelines draws have asked for.
+    pub(super) listed: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -94,10 +115,9 @@ impl Pending {
 
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let made = OnceLock::new();
-        if let Some(why) = left_out(&shaders) {
+        let left_out = left_out(&shaders);
+        if let Some(why) = left_out {
             tracing::info!(shaders = ?shaders, why, "host pipeline left out");
-            let _ = made.set(None);
         }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
@@ -105,12 +125,53 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
-            made,
+            made: RwLock::new(left_out.map(|_| None)),
+            last_draw: AtomicU64::new(u64::MAX),
+            drawn_in: AtomicU64::new(0),
+            listed: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
         }
+    }
+
+    /// The host pipeline state as the `OnceLock` held it: `None` while it is
+    /// being made, `Some(None)` when it can have none, `Some(Some(..))` while
+    /// it is kept in memory.
+    fn made(&self) -> Option<Option<Arc<HostPipeline>>> {
+        self.made.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The host pipeline while it is kept in memory.
+    pub(super) fn resident(&self) -> Option<Arc<HostPipeline>> {
+        self.made().flatten()
+    }
+
+    /// Ready's fast path: the host pipeline if it is made, noting the draw
+    /// for the eviction sweep under the same lock the sweep clears it with,
+    /// so a pipeline a draw is about to use is never the one it takes.
+    fn kept_for_draw(&self, frame: u64, watching: bool) -> Option<Option<Arc<HostPipeline>>> {
+        let made = self.made.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if watching && made.as_ref().is_some_and(Option::is_some) {
+            self.note_drawn(frame);
+        }
+        made
+    }
+
+    /// A draw or dispatch asked for it in `frame`.
+    fn note_drawn(&self, frame: u64) {
+        if !super::keep::counting() {
+            return;
+        }
+        self.last_draw.store(frame, Ordering::Relaxed);
+        let started = crate::host::submissions().0;
+        self.drawn_in.store(
+            started
+                .saturating_add(crate::queue::queued())
+                .saturating_add(1),
+            Ordering::Relaxed,
+        );
     }
 
     pub(super) fn key(&self) -> &str {
@@ -161,10 +222,12 @@ impl Pending {
     }
 
     fn make(&self) {
+        #[cfg(test)]
+        MAKES.fetch_add(1, Ordering::Relaxed);
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
-        if self.made.get().is_none() {
+        if self.made().is_none() {
             let _ = super::library::take_last_backed();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
@@ -208,7 +271,7 @@ impl Pending {
                     // ~0.3-1 ms if a draw ever asks for it.
                     drop(made);
                 } else {
-                    let _ = self.made.set(made);
+                    self.store_made(made);
                     KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
                 }
             } else {
@@ -219,12 +282,29 @@ impl Pending {
                         KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                let _ = self.made.set(made);
+                self.store_made(made);
             }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    /// Keeps what a make came to (`None`: no host pipeline), unless another
+    /// make got there first. A pipeline the eviction sweep took starts a new
+    /// keep: its next draw's make is a reload from the pipeline library, and
+    /// its age runs from the frame it was kept in.
+    fn store_made(&self, made: Option<HostPipeline>) {
+        let mut slot = self.made.write().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let resident = made.is_some();
+        *slot = Some(made.map(Arc::new));
+        drop(slot);
+        if resident {
+            self.last_draw.store(crate::frame::current(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -279,6 +359,44 @@ static RELEASED_UNASKED: AtomicU64 = AtomicU64::new(0);
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
+/// Drops the host pipeline of `p` from memory if no draw has asked for it in
+/// `n` frames (`VICTORY_PIPELINE_KEEP_N`). It leaves the pipeline exactly as
+/// its first use left it: not made, and queued again by the next draw, whose
+/// make loads it from the pipeline library instead of compiling it.
+/// Returns the host pipeline taken, for the caller to drop outside the locks
+/// (freeing a PSO is a driver call).
+///
+/// The decision is made under the same queue lock a draw's [`start`] takes,
+/// and with the slot's write lock: a draw that found it resident has already
+/// noted itself ([`Pending::kept_for_draw`]), and one that arrives after
+/// finds it gone and queues its own reload.
+pub(super) fn evict(p: &Pending, frame: u64, n: u64) -> Option<Arc<HostPipeline>> {
+    if n == 0 {
+        return None;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = p.made.write().unwrap_or_else(|e| e.into_inner());
+    let decided = super::keep::may_evict(
+        n,
+        frame,
+        p.last_draw.load(Ordering::Relaxed),
+        false,
+        p.drawn_in.load(Ordering::Relaxed),
+        crate::host::submissions().1,
+    );
+    if !decided || !matches!(slot.as_ref(), Some(Some(_))) {
+        return None;
+    }
+    let taken = slot.take().flatten();
+    // Queued again by the next draw: the queue state a make leaves is
+    // `MAKING`, which `start` would not queue past. The reload is a first
+    // ask of a new host pipeline (the lasting wait past the budget is for
+    // one, and it is not the frame of the old ask).
+    p.queue_state.store(NOT_QUEUED, Ordering::Release);
+    p.asked.store(u64::MAX, Ordering::Relaxed);
+    taken
+}
+
 /// From how many ms making one host pipeline is logged
 /// (`VICTORY_PIPELINE_SLOW_LOG_MS`, 2000; `0` turns it off). Pipelines the
 /// driver compiles fresh take 0.2 to 50 s, and the frames that need one
@@ -298,6 +416,10 @@ fn slow_log_ms() -> Option<u64> {
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// Makes run (tests: that a pipeline the sweep took is made again).
+#[cfg(test)]
+static MAKES: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed or hung on
 /// (`warm-bad.txt` beside the pipeline library). Recorded entries use
@@ -502,7 +624,7 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{}", super::known::format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }
-    let _ = p.made.set(None);
+    *p.made.write().unwrap_or_else(|e| e.into_inner()) = None;
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
@@ -526,7 +648,7 @@ fn lost(slot: usize) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
+    match p.made() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
@@ -665,18 +787,26 @@ fn async_geometry_on() -> bool {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use. A losing budgeted drop never takes one-time work
 /// that cannot be made again ([`first_use_wait`], #335).
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    // Fast path: already resident (zero locks; one relaxed load once `used` is set).
-    if let Some(made) = p.made.get() {
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+    // Fast path: already resident (one lock on the slot; with the eviction
+    // sweep off, nothing else).
+    let watching = super::keep::counting();
+    let frame = crate::frame::current();
+    if watching {
+        super::keep::note(p);
+    }
+    if let Some(made) = p.kept_for_draw(frame, watching) {
         if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
             super::library::note_used(&p.key);
         }
-        return made.as_ref();
+        return made;
     }
     // Cold path: `start(p, REQUESTED)` sets `p.used` and checks `p.queue_state`
     // under `QUEUE.lock()`, serializing against `try_release_unasked` so a
     // pre-warmed PSO can never be dropped while a draw skips re-queuing it.
-    let frame = crate::frame::current();
+    // The same path is taken after the eviction sweep has cleared the slot:
+    // the make that follows loads from the pipeline library, as the first
+    // use's did.
     // The lasting wait past the budget is for the frame it was first asked in
     // ([`wait_lasting`]): a pipeline asked for again in the next frame loses one
     // frame's output instead.
@@ -686,13 +816,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             .is_ok();
     start(p, REQUESTED);
     if p.is_async_geometry() && async_geometry_on() {
-        return p.made.get()?.as_ref();
+        return p.kept_for_draw(frame, watching)?;
     }
     let lasting = p.lasting();
     match first_use_wait(lasting, p.dropped_once.load(Ordering::Relaxed), keep_once().is_some()) {
         FirstUseWait::Budgeted => {
             wait(p, frame);
-            if p.made.get().is_none() {
+            if p.made().is_none() {
                 // This pipeline has now lost one draw or dispatch to a frame's
                 // budget: with `VICTORY_PIPELINE_KEEP_ONCE_MS` set, its next
                 // ask waits in full for it (below), so a one-time draw unknown
@@ -705,27 +835,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The frame's budget first (a quick one is made at once, as
             // before); past it, the lasting wait.
             wait(p, frame);
-            if p.made.get().is_none() && first_ask {
+            if p.made().is_none() && first_ask {
                 wait_lasting(p, frame);
             }
         }
         FirstUseWait::KeepOnce => wait_keep_once(p, frame),
     }
-    p.made.get()?.as_ref()
+    p.kept_for_draw(frame, watching)?
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.used.store(true, Ordering::Release);
+    if super::keep::counting() {
+        super::keep::note(p);
+    }
     p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    let kept = p.resident();
+    if kept.is_some() {
+        p.note_drawn(crate::frame::current());
+    }
+    kept.is_some()
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -847,7 +984,7 @@ fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -885,7 +1022,7 @@ fn wait(p: &Pending, frame: u64) {
             ms = waited.as_millis() as u64,
             kind = p.stall_kind(),
             rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),
-            made = p.made.get().is_some(),
+            made = p.made().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
@@ -896,7 +1033,7 @@ fn wait(p: &Pending, frame: u64) {
             rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),
             frame,
             being_made = self::waiting(),
-            made = p.made.get().is_some(),
+            made = p.made().is_some(),
             shaders = ?p.shaders,
             "pipeline compile wait stalled frame"
         );
@@ -1010,7 +1147,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         give_back_lasting(&mut spent, frame, left, waited);
     }
-    let kept = p.made.get().is_some();
+    let kept = p.made().is_some();
     LASTING_WAITS[0].fetch_add(u64::from(kept), Ordering::Relaxed);
     LASTING_WAITS[1].fetch_add(u64::from(!kept), Ordering::Relaxed);
     LASTING_WAITS[2].fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
@@ -1195,6 +1332,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority == EARLY && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
+    if super::keep::counting() {
+        super::keep::note(p);
+    }
     if !workers() {
         if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) {
             super::library::note_used(&p.key);
@@ -1207,7 +1347,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let first_use = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let first_use = priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel);
-        if p.made.get().is_none()
+        if p.made().is_none()
             && let Some(new) = queue.push(p, priority)
         {
             if new {
@@ -1523,10 +1663,10 @@ mod tests {
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let started = Instant::now();
         // A loaded runner may take seconds to hand the work to a worker.
-        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(60) {
+        while p.made().is_none() && started.elapsed() < Duration::from_secs(60) {
             std::thread::yield_now();
         }
-        assert!(matches!(p.made.get(), Some(None)));
+        assert!(matches!(p.made(), Some(None)));
     }
 
     /// A pipeline the compiler crashed on is not made again: no compile.
@@ -1537,7 +1677,7 @@ mod tests {
         bad_keys(|keys| keys.insert(p.key.clone()));
         let before = SKIPPED_BAD.load(Ordering::Relaxed);
         p.make();
-        assert!(matches!(p.made.get(), Some(None)));
+        assert!(matches!(p.made(), Some(None)));
         assert!(SKIPPED_BAD.load(Ordering::Relaxed) > before);
     }
 
@@ -1551,7 +1691,7 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         assert!(ready(&p).is_none());
-        assert!(p.made.get().is_none());
+        assert!(p.made().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
 
@@ -1848,5 +1988,101 @@ mod tests {
         let p_compute = Pending::new(Vec::new(), None);
         assert!(!p_compute.is_async_geometry());
         assert_eq!(p_compute.stall_kind(), "compute");
+    }
+
+    /// A host pipeline with no driver objects behind it: the COM wrappers
+    /// release a static test object. For the eviction tests, which are about
+    /// what the sweep does to a kept pipeline, not about the driver.
+    fn fake_host() -> HostPipeline {
+        use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
+        use windows::core::Interface;
+        static TABLE: crate::object::Table<3> = crate::object::Table([
+            crate::object::answer as *const (),
+            crate::object::add_ref as *const (),
+            crate::object::release as *const (),
+        ]);
+        static OBJECT: crate::object::Object = crate::object::Object::new(&TABLE);
+        let raw = std::ptr::addr_of!(OBJECT).cast_mut().cast::<std::ffi::c_void>();
+        HostPipeline {
+            compute: false,
+            mesh: false,
+            // SAFETY: a static object with an `IUnknown` table; the wrappers
+            // release it, and its count never frees it.
+            pso: unsafe { ID3D12PipelineState::from_raw(raw) },
+            root: unsafe { ID3D12RootSignature::from_raw(raw) },
+            stages: Vec::new(),
+            slots: 0,
+            inputs: Vec::new(),
+            rects: false,
+            any_stores: false,
+            is_bake: false,
+            has_probe: false,
+            needs_view_heap: false,
+            is_ui_composite: false,
+            mesh_split: 1,
+            #[cfg(feature = "diagnostics")]
+            any_watched: false,
+            name: "fake pipeline".to_owned(),
+            state: String::new(),
+        }
+    }
+
+    /// A `Pending` that has made and kept a host pipeline.
+    fn with_host(key: &str) -> Arc<Pending> {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = key.to_owned();
+        *p.made.write().unwrap() = Some(Some(Arc::new(fake_host())));
+        Arc::new(p)
+    }
+
+    /// The sweep takes a pipeline no draw has asked for in `n` frames out of
+    /// memory, and leaves it as a first use leaves an unmade one: the next
+    /// draw queues it again, and its make (the one builder, which loads from
+    /// the pipeline library by the pipeline's name) keeps it anew. Off (0)
+    /// and too young: kept.
+    #[test]
+    fn an_aged_out_pipeline_is_made_again_through_the_first_use_path() {
+        let p = with_host("eviction-reload-test");
+        // Off: kept.
+        p.last_draw.store(700, Ordering::Relaxed);
+        assert!(evict(&p, 1_000, 0).is_none());
+        assert!(p.resident().is_some());
+        // Too young: kept.
+        p.last_draw.store(999, Ordering::Relaxed);
+        assert!(evict(&p, 1_000, 300).is_none());
+        assert!(p.resident().is_some());
+        // 300 frames without a draw: taken.
+        p.last_draw.store(700, Ordering::Relaxed);
+        let taken = evict(&p, 1_000, 300).expect("the kept host pipeline");
+        drop(taken);
+        assert!(p.made().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // The next draw queues it as it queues a first use ...
+        let makes = MAKES.load(Ordering::Relaxed);
+        assert!(ready(&p).is_none());
+        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // ... and its make (the path that loads from the library) runs.
+        let started = Instant::now();
+        while p.made().is_none() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p.made(), Some(None)));
+        assert!(MAKES.load(Ordering::Relaxed) > makes);
+    }
+
+    /// A pipeline whose last draw's submission has not finished is left
+    /// alone (the sweep asks again once it has).
+    #[test]
+    fn the_sweep_leaves_a_pipeline_whose_work_is_in_the_air() {
+        let p = with_host("eviction-submitted-test");
+        let (_, finished) = crate::host::submissions();
+        p.last_draw.store(0, Ordering::Relaxed);
+        p.drawn_in.store(finished + 1, Ordering::Relaxed);
+        assert!(evict(&p, 1_000, 300).is_none());
+        assert!(p.resident().is_some());
+        // That submission has finished.
+        p.drawn_in.store(finished, Ordering::Relaxed);
+        assert!(evict(&p, 1_000, 300).is_some());
+        assert!(p.resident().is_none());
     }
 }

@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
@@ -2049,7 +2050,7 @@ impl State {
         self.pixel_mask = victory_shader::emit::quad_pixels(mask);
     }
 
-    fn graphics_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+    fn graphics_pipeline(&self) -> Option<Arc<HostPipeline>> {
         let plain = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if self.pixel_mask.is_none() || plain.compute {
             return Some(plain);
@@ -4731,7 +4732,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             record_drop(DropReason::Bind);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4741,8 +4742,8 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        if let Some(watched) = Self::watching(p) {
-            self.watch_bound(list, p, true, false, watched);
+        if let Some(watched) = Self::watching(&p) {
+            self.watch_bound(list, &p, true, false, watched);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -4776,7 +4777,7 @@ impl State {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
             }
-            if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
+            if let Some((param, word)) = compute_word(&p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.quiet().SetComputeRoot32BitConstant(param, threads[0], word) };
                 // The parameter no longer holds what `bind` gave it.
@@ -4789,7 +4790,7 @@ impl State {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         #[cfg(feature = "diagnostics")]
-        let rt = self.rt_begin(list, p);
+        let rt = self.rt_begin(list, &p);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
@@ -4804,13 +4805,13 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role, [x, y, z])
+            && self.ambient(list, &p, role, [x, y, z])
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
-            self.light_probe(list, p, true);
+            self.light_probe(list, &p, true);
         }
     }
 
@@ -5615,7 +5616,7 @@ impl State {
         let pipeline = (!skipped).then(|| self.graphics_pipeline()).flatten();
         // A program that runs each console group as several host groups
         // (`victory_shader::emit::USER_MESH_SPLIT`).
-        let x = x.saturating_mul(pipeline.map_or(1, |p| p.mesh_split));
+        let x = x.saturating_mul(pipeline.as_ref().map_or(1, |p| p.mesh_split));
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let drop_reason = if skipped {
@@ -5623,7 +5624,7 @@ impl State {
         } else if let Some(p) = pipeline {
             if mesh_test() == 1 || !mesh_kept(self.pipeline) {
                 Some(DropReason::Other)
-            } else if !self.prepare_with(list, p, false, true) {
+            } else if !self.prepare_with(list, &p, false, true) {
                 Some(DropReason::Prepare)
             } else if let Some(l6) = list.list.list6() {
                 #[cfg(feature = "diagnostics")]
@@ -5638,11 +5639,11 @@ impl State {
                 }
                 // SAFETY: an open list with everything set.
                 unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                self.drew(list, Some(p));
+                self.drew(list, Some(&p));
                 self.mesh_scissor(list, false);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                self.flash_direct(p, x, 0);
+                self.flash_direct(&p, x, 0);
                 None
             } else {
                 Some(DropReason::Other)
@@ -6922,13 +6923,13 @@ impl State {
         let drop_reason = if skipped {
             Some(DropReason::Other)
         } else if let Some(p) = pipeline {
-            if !self.prepare_with(list, p, false, false) {
+            if !self.prepare_with(list, &p, false, false) {
                 Some(DropReason::Prepare)
             } else {
                 // A pipeline with the rectangle geometry stage draws the title's
                 // vertices as they are; any other gets its rectangles expanded.
                 let rects = self.topology == RECTANGLES && !p.rects;
-                if !rects || self.rectangles(list, p, vertices, first) {
+                if !rects || self.rectangles(list, &p, vertices, first) {
                     // Rectangles were expanded into their own vertex buffers.
                     let (count, from) = if rects {
                         (vertices / 3 * 6, 0)
@@ -6940,7 +6941,7 @@ impl State {
                     // The title's UI composite is a triangle over the screen: frame
                     // generation's HUD-less picture is taken right before it.
                     if vertices == 3 && instances == 1 {
-                        self.before_ui_composite(list, p);
+                        self.before_ui_composite(list, &p);
                     }
                     // The velocity pass is a fullscreen triangle too: its camera
                     // goes to FSR 4's ML generation (`crate::framegen::camera`).
@@ -6952,10 +6953,10 @@ impl State {
                         list.list
                             .DrawInstanced(count, instances, from, first_instance)
                     };
-                    self.drew(list, Some(p));
+                    self.drew(list, Some(&p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
-                    self.flash_direct(p, count, instances);
+                    self.flash_direct(&p, count, instances);
                     None
                 } else {
                     Some(DropReason::Other)
@@ -7066,7 +7067,7 @@ impl State {
         let pipeline = (!skipped).then(|| self.graphics_pipeline()).flatten();
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !pipeline.is_some_and(|p| p.rects);
+        let lost = self.topology == RECTANGLES && !pipeline.as_ref().is_some_and(|p| p.rects);
         if lost {
             once!("indexed rectangles not drawn");
         }
@@ -7075,7 +7076,7 @@ impl State {
         } else if let Some(p) = pipeline {
             if lost {
                 Some(DropReason::Other)
-            } else if !self.prepare_with(list, p, true, false) {
+            } else if !self.prepare_with(list, &p, true, false) {
                 Some(DropReason::Prepare)
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -7085,10 +7086,10 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
-                self.drew(list, Some(p));
+                self.drew(list, Some(&p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                self.flash_direct(p, indices, instances);
+                self.flash_direct(&p, indices, instances);
                 None
             }
         } else {
@@ -7423,9 +7424,9 @@ impl State {
             }
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED, false),
-            MESH => self.prepare_with(list, p, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DRAW | INDEXED => self.prepare_with(list, &p, kind == INDEXED, false),
+            MESH => self.prepare_with(list, &p, false, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -7448,7 +7449,7 @@ impl State {
             self.mesh_scissor(list, true);
         }
         #[cfg(feature = "diagnostics")]
-        let rt = if kind == DISPATCH { self.rt_begin(list, p) } else { None };
+        let rt = if kind == DISPATCH { self.rt_begin(list, &p) } else { None };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7469,20 +7470,20 @@ impl State {
         // What the execution ran, read back once the list has run.
         #[cfg(feature = "diagnostics")]
         if crate::flash::on() {
-            crate::flash::executed(list, p, (kind, stride, max), arguments, &args, (&bounded, at), from_batch);
+            crate::flash::executed(list, &p, (kind, stride, max), arguments, &args, (&bounded, at), from_batch);
         }
         if kind == DISPATCH {
             self.buffers_written();
             // The reflections' resolve runs indirectly (`crate::ambient`).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
-                && self.ambient(list, p, role, [0, 0, 0])
+                && self.ambient(list, &p, role, [0, 0, 0])
             {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
         } else {
-            self.drew(list, Some(p));
+            self.drew(list, Some(&p));
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
