@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -163,6 +164,16 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Check the runtime folder, cache/data folders, game files and
+    /// settings; print PASS/WARN/FAIL with fixes.
+    Doctor {
+        /// The game folder, in place of `LARP_GAME_DIR`.
+        #[arg(long, value_name = "DIR")]
+        game_dir: Option<PathBuf>,
+        /// Print the checks as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -283,6 +294,13 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Doctor { game_dir, json } => {
+            let code = doctor::run(game_dir, json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

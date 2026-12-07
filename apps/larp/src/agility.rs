@@ -53,7 +53,7 @@ pub fn choose() {
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
-fn agility_version(dll: &[u8]) -> Option<u32> {
+pub(crate) fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
     let at = dll.windows(4).position(|w| w == signature)?;
     let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
