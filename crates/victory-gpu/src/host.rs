@@ -7557,6 +7557,30 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     got
 }
 
+#[cfg(test)]
+pub(crate) static PRC_CARD_SPAN_SUCCESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Try one contiguous card read for a caller that can retry all bytes.
+/// Unlike read(), a failed pull does not demote the whole span or read it
+/// through the BAR: the caller keeps its original per-page fallback.
+#[track_caller]
+pub(crate) fn try_copy_card_span(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len < crate::pull::LEAST || !crate::um::resident(src as usize, len) || !crate::safecopy::on() {
+        return false;
+    }
+    let _cost = crate::texture::cost(1);
+    #[cfg(feature = "diagnostics")]
+    let _cpu = crate::texture::read_profile(src as usize, len);
+    #[cfg(feature = "diagnostics")]
+    let moved = crate::clock::Instant::now();
+    let ok = crate::pull::read(src as usize, dst, len);
+    #[cfg(test)]
+    if ok { PRC_CARD_SPAN_SUCCESS.fetch_add(1, Ordering::Relaxed); }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    ok
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
