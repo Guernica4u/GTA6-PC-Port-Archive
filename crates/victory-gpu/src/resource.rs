@@ -5112,6 +5112,128 @@ mod tests {
     /// build).
     #[cfg(windows)]
     #[test]
+    fn exact_twin_write_publication() {
+        let host = crate::host::host().expect("D3D12 host");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 55, 1) };
+        let mut depth = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10,
+            null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+        assert!(twin_resource(depth).is_some(), "real depth twin required");
+        let list = host.new_list().expect("recording");
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 0, vec![]));
+        assert!(list.twin_use(depth, true, false));
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 0, vec![(false, [None, Some(false)])]));
+        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true));
+        assert_eq!(list.test_twin_publications(), (true, 0, vec![(true, [None, Some(false)])]));
+        list.twins_written();
+        for _ in 0..128 { list.twins_written(); }
+        assert_eq!(list.test_twin_publications(), (false, 1, vec![(false, [Some(true), Some(false)])]));
+        assert!(list.twin_use(depth, true, true));
+        list.twins_written();
+        assert_eq!(list.test_twin_publications(), (false, 2, vec![(false, [Some(true), Some(false)])]));
+        // A pending write from an aborted preparation is retained until
+        // the next publication, or discarded at the list reset boundary.
+        assert!(list.twin_use(depth, true, true));
+        assert!(list.test_twin_publications().0);
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        list.twins_written();
+        assert_eq!(list.test_twin_publications(), (false, 2, vec![]));
+        println!("DR14_TWIN_PUBLICATION idle_calls=384 idle_scans=0 writer_calls=2 writer_scans=2 reset=exact");
+    }
+    
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "real D3D12 twin publication paths"]
+    fn pr_twin_publication_paired() {
+        let host=crate::host::host().expect("host");
+        let null=std::ptr::null();
+        let desc=ResourceDesc { flags:6, ..texture(4,4,55,1) };
+        let mut resources=Vec::new();
+        for _ in 0..32 {
+            let mut depth=null;
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,
+                null.cast(),&RESOURCE_IIDS[0],&mut depth),S_OK);
+            assert!(twin_resource(depth).is_some());
+            resources.push(depth);
+        }
+        for (count,mode) in [(0usize,0),(1,0),(32,0),(1,1),(32,1),(32,2),(1,2)] {
+            let measure=|candidate:bool| {
+                let list=host.new_list().expect("recording");
+                for &depth in &resources[..count] {assert!(if candidate {list.twin_use(depth,true,false)}else{list.pr_baseline_twin_use(depth,true,false)});}
+                let mut elapsed=0u128;
+                let mut writers=0;
+                for i in 0..2048 {
+                    let started=std::time::Instant::now();
+                    if mode==1 || mode==2 && i%16==0 {
+                        assert!(if candidate {list.twin_use(resources[i%count],true,true)}else{list.pr_baseline_twin_use(resources[i%count],true,true)});
+                        writers+=1;
+                    }
+                    if candidate {list.twins_written();} else {list.pr_baseline_twins_written();}
+                    elapsed+=started.elapsed().as_nanos();
+                }
+                let (pending,scans,states)=list.test_twin_publications();
+                assert!(!pending);
+                assert_eq!(scans,if candidate {writers}else{2048});
+                assert_eq!(states.len(),count);
+                assert!(states.iter().all(|(writing,_)|!*writing));
+                if mode==0 {assert!(states.iter().all(|(_,behind)|*behind==[None,Some(false)]));}
+                list.close();
+                elapsed
+            };
+            let _=(measure(false),measure(true));
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {(measure(false),measure(true))}
+                    else {let c=measure(true);(measure(false),c)};
+                println!("PR_TWIN count={count} mode={mode} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+        }
+        for depth in resources {object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth);}
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn pr_twin_multiple_pending_exact() {
+        let host=crate::host::host().expect("host");
+        let null=std::ptr::null();
+        let desc=ResourceDesc { flags:6, ..texture(4,4,55,1) };
+        let mut resources=Vec::new();
+        for _ in 0..3 {
+            let mut depth=null;
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,
+                null.cast(),&RESOURCE_IIDS[0],&mut depth),S_OK);
+            resources.push(depth);
+        }
+        let list=host.new_list().expect("recording");
+        // Grow from a pending inline writer to a multiwriter map before publishing.
+        assert!(list.twin_use(resources[0],true,true));
+        assert!(list.twin_use(resources[1],true,true));
+        assert!(list.twin_use(resources[2],true,false));
+        assert!(list.twin_use(resources[0],true,true));
+        list.twins_written();
+        let (pending,scans,states)=list.test_twin_publications();
+        assert!(!pending);
+        assert_eq!(scans,1);
+        assert_eq!(states.iter().filter(|(writing,behind)| !writing && behind[0]==Some(true)).count(),2);
+        assert!(list.twin_use(resources[2],true,true));
+        list.twins_written();
+        let (pending,scans,states)=list.test_twin_publications();
+        assert!(!pending);
+        assert_eq!(scans,2);
+        assert!(states.iter().all(|(writing,behind)| !writing && behind[0]==Some(true)));
+        list.close();
+        drop(list);
+        for depth in resources {object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth);}
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
