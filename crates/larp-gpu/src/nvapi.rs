@@ -178,6 +178,21 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
     })
 }
 
+/// Total bytes of CPU-visible video memory (the BAR1 aperture) NVAPI reports
+/// for `device`, whether or not `LARP_CVV` asked for CVV heaps. Read by
+/// `larp gpu-report` only: it initialises NVAPI, but no NGX or FidelityFX
+/// library is touched.
+pub fn bar1_bytes(device: &ID3D12Device) -> Option<u64> {
+    let api = api()?;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    // SAFETY: `device.as_raw()` is a live `ID3D12Device` and `total`/`free`
+    // are valid writable out-parameters for
+    // `NvAPI_D3D12_QueryCpuVisibleVidmem`.
+    let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
+    (status == 0 && total != 0).then_some(total)
+}
+
 /// Create a CPU-visible VRAM heap via `NvAPI_D3D12_CreateHeap2` (`CUSTOM` + `WRITE_COMBINE` + `L0`,
 /// which honours `NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM` while permitting UAV + `COMMON`).
 pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Heap> {

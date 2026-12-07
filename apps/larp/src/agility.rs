@@ -13,7 +13,10 @@
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
 //! `larp.exe`. vkd3d-proton reads neither export.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use larp_gpu::capabilities::AgilityRuntime;
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
@@ -40,16 +43,36 @@ pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
+    let system = os_runtime();
+    let local = bytes.as_deref().map(agility_version);
+    let (version, why, quiet) = match (off, local) {
+        (true, _) => (system, "LARP_AGILITY=0", false),
+        (false, None) => (system, "no D3D12\\D3D12Core.dll beside larp.exe", false),
+        (false, Some(None)) => (system, "D3D12\\D3D12Core.dll is no Agility SDK runtime", false),
+        (false, Some(Some(620))) => (620, "the version of D3D12\\D3D12Core.dll beside larp.exe", true),
+        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll beside larp.exe", false),
     };
-    D3D12SDKVersion.store(version, Ordering::Relaxed);
-    eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    let _ = RUNTIME.set(AgilityRuntime {
+        requested_sdk_version: version,
+        system_sdk_version: system,
+        source: why.to_owned(),
+    });
+    if version != D3D12SDKVersion.load(Ordering::Relaxed) {
+        D3D12SDKVersion.store(version, Ordering::Relaxed);
+    }
+    if !quiet {
+        eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    }
 }
+
+/// The runtime choice [`choose`] made, for `larp gpu-report`. `None` only if
+/// no report ever asked before `choose` ran (it runs first in `main`).
+pub fn runtime() -> Option<AgilityRuntime> {
+    RUNTIME.get().cloned()
+}
+
+/// What [`choose`] decided, once.
+static RUNTIME: OnceLock<AgilityRuntime> = OnceLock::new();
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.

@@ -203,10 +203,13 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 1. Open **PowerShell** or **Command Prompt** and run:
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
+   & "C:\path\to\Larp\bin\larp.exe" gpu-report --out "$env:TEMP\larp-gpu-report.md"
    ```
+   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) to a file with no absolute paths or usernames. Add `--json` for a single machine-readable object.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
+   - The `gpu-report` output (Markdown or JSON), so the driver/capability lines in your log can be matched with the hardware
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
 
