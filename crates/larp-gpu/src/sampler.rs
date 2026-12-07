@@ -76,7 +76,7 @@ impl Fields {
                 1
             },
             ComparisonFunc: if reduction == 1 {
-                D3D12_COMPARISON_FUNC(self.compare as i32)
+                comparison_func(self.compare)
             } else {
                 D3D12_COMPARISON_FUNC_NEVER
             },
@@ -148,6 +148,14 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    }
+}
+
+/// Maps a console comparison function (`1..=8`) to host D3D12, falling back to `NEVER`.
+fn comparison_func(func: u32) -> D3D12_COMPARISON_FUNC {
+    match func {
+        1..=8 => D3D12_COMPARISON_FUNC(func as i32),
+        _ => D3D12_COMPARISON_FUNC_NEVER,
     }
 }
 
@@ -353,5 +361,24 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn comparison_func_rejects_out_of_range_values() {
+        assert_eq!(comparison_func(0), D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(comparison_func(1), D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(comparison_func(2), D3D12_COMPARISON_FUNC_LESS);
+        assert_eq!(comparison_func(7), D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        assert_eq!(comparison_func(8), D3D12_COMPARISON_FUNC_ALWAYS);
+        assert_eq!(comparison_func(9), D3D12_COMPARISON_FUNC_NEVER);
+        assert_eq!(comparison_func(u32::MAX), D3D12_COMPARISON_FUNC_NEVER);
+
+        let mut w = [0u32; 27];
+        for invalid in [0u32, 9, 10, u32::MAX] {
+            w[16] = invalid;
+            let d = console(&w, true);
+            assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+            assert_eq!((d.Filter.0 >> 7) & 3, 0, "compare={invalid} must not set comparison reduction");
+        }
     }
 }
