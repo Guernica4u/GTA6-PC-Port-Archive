@@ -708,14 +708,17 @@ unsafe fn item_key(pools: usize, item: usize) -> u32 {
     }
     // SAFETY: by contract; the reads are the ones `fill` makes before its probe.
     unsafe {
-        let pool = u32::from(((item + 0x30) as *const u8).read());
+        // Only the low five bits are the pool, in the key and as the index
+        // into the 32-entry table alike: the other three must not take the
+        // read past the table's end.
+        let pool = u32::from(((item + 0x30) as *const u8).read()) & 0x1F;
         let p = ((pools + pool as usize * 8) as *const usize).read();
         let base = (p as *const u64).read();
         let size = u64::from(((p + 8) as *const u32).read());
         let index = ((item as u64).wrapping_sub(base) / size) as u32 & 0x1_FFFF;
         let generations = ((p + 0x28) as *const usize).read();
         let generation = ((generations + index as usize * 4) as *const u32).read();
-        ((pool & 0x1F) << 17) | index | ((generation << 5) & 0xFFC0_0000)
+        (pool << 17) | index | ((generation << 5) & 0xFFC0_0000)
     }
 }
 
@@ -825,6 +828,31 @@ mod frame_item_lookup_tests {
         pool[0x28..0x30].copy_from_slice(&(generations.as_ptr() as u64).to_le_bytes());
         let pools = [pool.as_ptr() as usize; 32];
         // SAFETY: every read lands in the arrays above.
+        let key = unsafe { super::item_key(pools.as_ptr() as usize, items.as_ptr() as usize + 3 * 0x40) };
+        assert_eq!(key, (7 << 17) | 3 | ((0x0123_4567u32 << 5) & 0xFFC0_0000));
+    }
+
+    /// The pool byte's upper three bits are not the pool: `0x27` is pool 7,
+    /// for the table read as for the key. Only entry 7 of the table is the
+    /// item's pool; entry 39, where the whole byte would index, is a decoy
+    /// whose items are another size, so reading it would give another key.
+    #[test]
+    fn the_pool_bytes_upper_bits_do_not_index_the_table() {
+        let generations = [0x0123_4567u32; 8];
+        let mut items = vec![0u8; 0x40 * 8];
+        items[3 * 0x40 + 0x30] = 0x27;
+        let mut pool = [0u8; 0x30];
+        pool[..8].copy_from_slice(&(items.as_ptr() as u64).to_le_bytes());
+        pool[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+        pool[0x28..0x30].copy_from_slice(&(generations.as_ptr() as u64).to_le_bytes());
+        let decoy_generations = [0u32; 8];
+        let mut decoy = [0u8; 0x30];
+        decoy[..8].copy_from_slice(&(items.as_ptr() as u64).to_le_bytes());
+        decoy[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+        decoy[0x28..0x30].copy_from_slice(&(decoy_generations.as_ptr() as u64).to_le_bytes());
+        let mut pools = [decoy.as_ptr() as usize; 64];
+        pools[7] = pool.as_ptr() as usize;
+        // SAFETY: every read lands in the arrays above, entry 39 included.
         let key = unsafe { super::item_key(pools.as_ptr() as usize, items.as_ptr() as usize + 3 * 0x40) };
         assert_eq!(key, (7 << 17) | 3 | ((0x0123_4567u32 << 5) & 0xFFC0_0000));
     }
