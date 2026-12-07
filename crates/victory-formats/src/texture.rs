@@ -806,6 +806,11 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        let columns = self
+            .flips
+            .as_ref()
+            .map_or(0, |flips| flips[0].iter().fold(0, |all, &bit| all | bit));
+        let xor_chunks = self.flips.is_some() && xor_copy_chunks();
         for z in 0..depth {
             let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -817,42 +822,50 @@ impl Layout {
                     continue;
                 };
                 let (row, xor) = self.row(flips, m, y, first + z);
-                let mut tiled_row = (base + row) as usize;
-                let columns = flips[0].iter().fold(0, |a, &f| a | f);
-                if xor & columns == 0 {
+                let tiled_row = (base + row) as usize;
+                let (tiled_row, xor) = if xor & columns == 0 {
                     // No column sets the bits the row flips: they add.
-                    tiled_row += xor as usize;
-                }
-                if xor & columns != 0 {
+                    (tiled_row + xor as usize, 0)
+                } else {
+                    (tiled_row, xor as usize)
+                };
+                if xor != 0 && !xor_chunks {
                     // XOR modes: the row flips bits the columns set too.
                     for &(tiled, linear, len) in &runs {
                         copy_run::<DETILE>(
                             src,
                             dst,
-                            tiled_row + (tiled ^ xor as usize),
+                            tiled_row + (tiled ^ xor),
                             linear_row + linear,
                             len,
                         );
                     }
                 } else {
                     match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                        Some(8) if (tiled_row | xor).is_multiple_of(8) => {
+                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row, xor)
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                        Some(16) if (tiled_row | xor).is_multiple_of(16) => {
+                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row, xor)
                         }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                        Some(32) if (tiled_row | xor).is_multiple_of(32) => {
+                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row, xor)
                         }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row, xor),
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row, xor);
                 }
             }
         }
         Ok(())
     }
+}
+
+fn xor_copy_chunks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TILE_XOR_CHUNKS").is_some_and(|value| value == "1")
+    })
 }
 
 fn copy_run<const DETILE: bool>(
@@ -879,22 +892,23 @@ fn copy_runs<const N: usize, const DETILE: bool>(
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
+    xor: usize,
 ) {
     if N == 0 {
         for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+            copy_run::<DETILE>(src, dst, tiled_row + (tiled ^ xor), linear_row + linear, len);
         }
     } else if DETILE {
         let tiled = src.as_chunks::<N>().0;
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
         for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+            *out = tiled[(tiled_row + (offset ^ xor)) / N];
         }
     } else {
         let tiled = dst.as_chunks_mut::<N>().0;
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+            tiled[(tiled_row + (offset ^ xor)) / N] = *input;
         }
     }
 }
@@ -1369,15 +1383,16 @@ mod tests {
                     (n, Pipes::SERIES_S, 5),
                 ]
             }) {
-                let l = Layout::for_gpu(
-                    &Desc {
-                        depth: 2,
-                        ..desc(73, 39, 7, n, swizzle)
-                    },
-                    pipes,
-                    pipe_bank_xor,
-                )
-                .unwrap();
+                let mut shape = Desc {
+                    depth: 2,
+                    ..desc(73, 39, 7, n, swizzle)
+                };
+                let [width, height, _] =
+                    Layout::for_gpu(&shape, pipes, pipe_bank_xor).unwrap().block;
+                // Include complete tiles and partial right and bottom edges.
+                shape.width = shape.width.max(2 * width + 3);
+                shape.height = shape.height.max(2 * height + 1);
+                let l = Layout::for_gpu(&shape, pipes, pipe_bank_xor).unwrap();
                 let n = n as usize;
                 let tiled: Vec<_> = (0..l.size)
                     .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
