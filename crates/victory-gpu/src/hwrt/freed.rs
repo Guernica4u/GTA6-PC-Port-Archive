@@ -210,11 +210,11 @@ impl<K: AddressKey, V> Shard<K, V> {
 
 /// All values live in one table. The indexed layout partitions that table
 /// by address instead of maintaining a second copy of its keys.
-pub(super) struct AddressMap<K, V>(Layout<K, V>);
+pub(super) struct AddressMap<K, V, S = RandomState>(Layout<K, V, S>);
 
-enum Layout<K, V> {
-    Flat(HashMap<K, V>),
-    Learning(HashMap<K, V>),
+enum Layout<K, V, S> {
+    Flat(HashMap<K, V, S>),
+    Learning(HashMap<K, V, S>),
     Partitioned(Box<Partitions<K, V>>),
 }
 
@@ -224,7 +224,7 @@ const LEARN_KEYS: usize = 12;
 const MAX_FLATTEN_KEYS: usize = 1024;
 const LAYOUT_SAMPLE: usize = 384;
 
-fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
+fn concentrated<K: AddressKey, V, S>(map: &HashMap<K, V, S>) -> bool {
     // Stop as soon as the sample exceeds the permitted number of distinct
     // bands. The bounded set avoids allocation during layout selection.
     let mut bands = [0u64; LAYOUT_SAMPLE / 8];
@@ -299,6 +299,28 @@ impl Hasher for DirectHash {
             self.write_u8(byte);
         }
     }
+}
+
+// Only callers explicitly selecting a flat hasher change behavior.
+// The default path preserves the original map on early flattening.
+pub(super) trait FlatHash: BuildHasher + Default {
+    fn from_flat<K: AddressKey,V>(map:HashMap<K,V>)->HashMap<K,V,Self> where Self:Sized;
+}
+impl FlatHash for RandomState {
+    fn from_flat<K: AddressKey,V>(map:HashMap<K,V>)->HashMap<K,V,Self> {map}
+}
+impl Default for DirectHashBuilder {
+    fn default()->Self {Self::seeded()}
+}
+impl FlatHash for DirectHashBuilder {
+    fn from_flat<K:AddressKey,V>(map:HashMap<K,V>)->HashMap<K,V,Self> {
+        let mut out=HashMap::with_capacity_and_hasher(map.len(),Self::seeded());
+        out.extend(map);
+        out
+    }
+}
+impl DirectHashBuilder {
+    pub(super) fn separate(self)->Self {Self(self.0 ^ 0x9e37_79b9_7f4a_7c15)}
 }
 
 type DirectMap<K, V> = HashMap<K, V, DirectHashBuilder>;
@@ -377,6 +399,18 @@ impl<K: AddressKey, V> Overflow<K, V> {
                 if entry.get().map.is_empty() {
                     entry.remove();
                 }
+                old
+            }
+        }
+    }
+
+    fn take_if(&mut self,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+        match self {
+            Self::Learning(shard)|Self::Flat(shard)=>take_if(&mut shard.map,key,predicate),
+            Self::Bands(bands)=>{
+                let Entry::Occupied(mut entry)=bands.entry(key.address()>>BAND_SHIFT) else {return None;};
+                let old=take_if(&mut entry.get_mut().map,key,predicate);
+                if entry.get().map.is_empty() {entry.remove();}
                 old
             }
         }
@@ -558,13 +592,21 @@ impl<K: AddressKey, V> Partitions<K, V> {
     }
 }
 
-impl<K: AddressKey, V> AddressMap<K, V> {
-    pub(super) fn new(indexed: bool) -> Self {
-        Self(if indexed {
-            Layout::Learning(HashMap::new())
-        } else {
-            Layout::Flat(HashMap::new())
-        })
+#[inline]
+fn take_if<K:AddressKey,V,S:BuildHasher>(map:&mut HashMap<K,V,S>,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+    let Entry::Occupied(entry)=map.entry(key) else {return None;};
+    if predicate(entry.get()) {Some(entry.remove())} else {None}
+}
+
+impl<K: AddressKey, V> AddressMap<K,V> {
+    pub(super) fn new(indexed:bool)->Self {
+        Self::new_with_hasher(indexed,RandomState::new())
+    }
+}
+impl<K: AddressKey, V, S:FlatHash> AddressMap<K,V,S> {
+    pub(super) fn new_with_hasher(indexed:bool,hasher:S)->Self {
+        let map=HashMap::with_hasher(hasher);
+        Self(if indexed {Layout::Learning(map)} else {Layout::Flat(map)})
     }
 
     pub(super) fn get(&self,key:&K)->Option<&V> {self.get_inline(key)}
@@ -652,7 +694,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         };
         let (old, dispersed) = parts.overflow.insert(key, value);
         if dispersed && let Some(map) = parts.flatten_early() {
-            self.0 = Layout::Flat(map);
+            self.0 = Layout::Flat(S::from_flat(map));
         }
         old
     }
@@ -668,6 +710,21 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                     parts.direct[slot].remove(key)
                 } else {
                     parts.overflow.remove(key)
+                }
+            }
+        }
+    }
+
+    // Inspect the exact generation and remove it with a single hash probe.
+    #[inline]
+    pub(super) fn take_if(&mut self,key:K,predicate:impl FnOnce(&V)->bool)->Option<V> {
+        match &mut self.0 {
+            Layout::Flat(map)|Layout::Learning(map)=>take_if(map,key,predicate),
+            Layout::Partitioned(parts)=>{
+                if let Some(slot)=parts.direct_at(key.address()) {
+                    take_if(&mut parts.direct[slot],key,predicate)
+                } else {
+                    parts.overflow.take_if(key,predicate)
                 }
             }
         }
@@ -751,7 +808,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
 }
 
 #[cfg(test)]
-impl<K: AddressKey, V> std::ops::Index<&K> for AddressMap<K, V> {
+impl<K: AddressKey, V, S:FlatHash> std::ops::Index<&K> for AddressMap<K,V,S> {
     type Output = V;
 
     fn index(&self, key: &K) -> &V {
@@ -854,6 +911,32 @@ impl Drop for Activity<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_removal_matches_original_exact_layouts() {
+        for indexed in [false,true] {
+            let mut a=AddressMap::new(indexed);
+            let mut b=AddressMap::new(indexed);
+            for i in 0..1024u64 {
+                let key=(i*64,3,false);
+                a.insert(key,i);b.insert(key,i);
+            }
+            for i in 0..512u64 {
+                let key=((64+i%4)*(1u64<<BLOCK_SHIFT)+i*64,9,true);
+                a.insert(key,i);b.insert(key,i);
+            }
+            for i in 0..2048u64 {
+                for key in [(i*64,3,false),((64+i%4)*(1u64<<BLOCK_SHIFT)+i*64,9,true)] {
+                    let old=if a.get(&key).is_some_and(|v|*v%3==0) {a.remove(&key)} else {None};
+                    assert_eq!(b.take_if(key,|v|*v%3==0),old);
+                }
+            }
+            let mut x:Vec<_>=a.iter().map(|(k,v)|(*k,*v)).collect();
+            let mut y:Vec<_>=b.iter().map(|(k,v)|(*k,*v)).collect();
+            x.sort_unstable();y.sort_unstable();
+            assert_eq!(x,y);
+        }
+    }
 
     #[test]
     fn hot_index_paths_match_flat_after_churn_and_eviction() {
@@ -1154,7 +1237,7 @@ mod tests {
     fn wrapped_shards_do_not_collect_unrelated_addresses() {
         const BLOCK: u64 = 1 << BLOCK_SHIFT;
         const CYCLE: u64 = BLOCK * SHARDS as u64;
-        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(0))));
+        let mut map = AddressMap::<_,_,RandomState>(Layout::Partitioned(Box::new(Partitions::new(0))));
         for key in [
             0,
             CYCLE - 1,
@@ -1183,7 +1266,7 @@ mod tests {
     #[test]
     fn seeded_direct_hash_preserves_composite_keys_and_aligned_addresses() {
         let home = (1u64 << 40) >> BAND_SHIFT;
-        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(home))));
+        let mut map = AddressMap::<_,_,RandomState>(Layout::Partitioned(Box::new(Partitions::new(home))));
         let mut reference = HashMap::new();
         let base = home << BAND_SHIFT;
         for i in 0..1536u64 {
@@ -1219,7 +1302,7 @@ mod tests {
     #[test]
     fn direct_window_at_top_of_address_space_does_not_wrap() {
         let home = u64::MAX >> BAND_SHIFT;
-        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(home))));
+        let mut map = AddressMap::<_,_,RandomState>(Layout::Partitioned(Box::new(Partitions::new(home))));
         for key in [0, u64::MAX - 1, u64::MAX] {
             map.insert(key, key);
         }
@@ -1244,7 +1327,7 @@ mod tests {
     #[test]
     fn disjoint_notices_in_one_overflow_band_remove_each_key_once() {
         const BAND: u64 = 2 << BAND_SHIFT;
-        let mut map = AddressMap(Layout::Partitioned(Box::new(Partitions::new(0))));
+        let mut map = AddressMap::<_,_,RandomState>(Layout::Partitioned(Box::new(Partitions::new(0))));
         for key in [0, BAND + 1, BAND + 4, BAND + 7, 2 * BAND] {
             map.insert(key, key);
         }
