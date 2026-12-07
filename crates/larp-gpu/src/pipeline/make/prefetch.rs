@@ -19,14 +19,18 @@ pub(super) fn enabled() -> bool {
     TX.get().is_some() && !STOP.load(Relaxed)
 }
 
-fn requested(value: Option<&str>, all_resident: bool) -> bool {
-    !all_resident && value.map(str::trim) == Some("1")
+fn requested(value: Option<&str>, all_resident: bool, keep_drawn: bool) -> bool {
+    value.map(str::trim) == Some("1") && !all_resident && !keep_drawn
 }
 
 pub(in crate::pipeline) fn start(dir: &Path) {
     let switch = std::env::var("LARP_PSO_LOOKAHEAD").ok();
-    if !requested(switch.as_deref(), super::keep_graphics_pipelines())
-        || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+    // The same first asks feed drawn retention. Skip sampling and replay when it is on.
+    if !requested(
+        switch.as_deref(),
+        super::keep_graphics_pipelines(),
+        super::keep_drawn_pipelines_enabled(),
+    ) || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
     {
         return;
     }
@@ -277,13 +281,21 @@ mod tests {
 
     #[test]
     fn full_residency_does_not_start_a_redundant_worker() {
-        assert!(!requested(Some("1"), true));
+        assert!(!requested(Some("1"), true, false));
+    }
+
+    #[test]
+    fn default_drawn_retention_skips_sampling_and_replay() {
+        let keep = super::super::parse_keep_drawn_pipelines;
+        assert!(!requested(Some("1"), false, keep(None)));
+        assert!(!requested(Some("1"), false, keep(Some("1"))));
+        assert!(requested(Some("1"), false, keep(Some("0"))));
     }
 
     #[test]
     fn lookahead_trims_the_opt_in_switch() {
         for value in ["1", "1 ", " 1", "\t1\r\n"] {
-            assert!(requested(Some(value), false));
+            assert!(requested(Some(value), false, false));
         }
         for value in [
             None,
@@ -294,7 +306,7 @@ mod tests {
             Some("false"),
             Some("01"),
         ] {
-            assert!(!requested(value, false));
+            assert!(!requested(value, false, false));
         }
     }
 
