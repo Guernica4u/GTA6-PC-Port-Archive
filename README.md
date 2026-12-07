@@ -638,3 +638,5 @@ improvements adapted from the wider community (full commit attribution is preser
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party
 redistributables (`bin/fidelityfx-2.4.0/` and `bin/streamline/`) and format tables
 (`crates/victory-formats/src/bcpack-tables.bin`) remain under their respective terms.
+
+**The DualSense's internal speaker needs USB, and the pad's Bluetooth pairing must be disconnected.** With the pad still paired over Bluetooth, Windows keeps the audio path on the Bluetooth link even when the USB cable is connected: the logs show oute-6 → pad-speaker group and channels=4 usable=true, but nothing is audible. Disconnect (or remove) the Bluetooth device, replug USB, and restart the game — then dial sounds, the radio and the scanner reach the pad speaker, while voice chat stays on the default output. Note also that Windows switches the default playback device to `Speakers (DualSense Wireless Controller)` on plug-in; set it back to the TV/desktop output so only the pad's route-6 sounds go to the controller.
