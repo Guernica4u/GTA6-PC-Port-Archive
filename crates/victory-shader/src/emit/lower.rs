@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_NATIVE_CARRY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -9839,13 +9844,12 @@ impl<'a> Lower<'a> {
                 } else {
                     src32(self, 1)?
                 };
-                let r = self.s.m.bin(c, Bin::Add, a, b);
-                let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                if name == "s_add_u32" {
+                    let (r, carry) = self.add_sub_carry(c, true, a, b, None);
+                    (r, Some(carry))
                 } else {
-                    None
-                };
-                (r, carry)
+                    (self.s.m.bin(c, Bin::Add, a, b), None)
+                }
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -10083,6 +10087,19 @@ impl<'a> Lower<'a> {
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
     /// scalar and vector add-with-carry instructions set it.
     fn add_sub_carry(&mut self, c: usize, add: bool, a: V, b: V, cin: Option<V>) -> (V, V) {
+        let fast = true;
+        #[cfg(all(test, windows))]
+        let fast = TEST_NATIVE_CARRY.get();
+        if fast && add {
+            // Keep the sum and carry together for native multiword lowering.
+            let (r, carry) = self.native_add_carry(c, a, b);
+            if let Some(cin) = cin {
+                let one = self.s.m.cast(c, Cast::ZExt, cin, self.s.t.i32);
+                let (r, next) = self.native_add_carry(c, r, one);
+                return (r, self.s.m.bin(c, Bin::Or, carry, next));
+            }
+            return (r, carry);
+        }
         let op = if add { Bin::Add } else { Bin::Sub };
         let mut r = self.s.m.bin(c, op, a, b);
         // Without a carry in: a + b wraps below a; a - b borrows when a < b.
@@ -10103,6 +10120,13 @@ impl<'a> Lower<'a> {
             carry = self.s.m.bin(c, Bin::Or, carry, more);
         }
         (r, carry)
+    }
+
+    fn native_add_carry(&mut self, c: usize, a: V, b: V) -> (V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let pair = self.s.m.named_struct("dx.types.i32c", vec![i32t, i1t]);
+        let result = self.s.op(c, "binaryWithCarryOrBorrow.i32", Attr::ReadNone, pair, 44, &[a,b]);
+        (self.s.m.extract(c, result, 0), self.s.m.extract(c, result, 1))
     }
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
