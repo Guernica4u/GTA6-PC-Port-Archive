@@ -3629,12 +3629,15 @@ mod texture_at_cache_tests {
         assert_eq!(layouts[0].offset, 128);
         assert_eq!(row_sizes[0], 64);
         assert_eq!(rows[0], 8);
+        assert_eq!(layouts[1].offset, 4224);
         // Plane 1 (stencil): R8_TYPELESS (60), 512B pitch, row_size = 16*1 = 16.
         assert_eq!(layouts[2].format, 60);
         assert_eq!(layouts[2].row_pitch, 512);
+        assert_eq!(layouts[2].offset, 8320);
         assert_eq!(row_sizes[2], 16);
         assert_eq!(rows[2], 8);
-        assert_ne!(total, u64::MAX);
+        assert_eq!(layouts[3].offset, 12416);
+        assert_eq!(total, 15888);
         // Plane 2 is out of range.
         assert!(subresource(&desc, 4).is_none());
     }
@@ -3642,7 +3645,7 @@ mod texture_at_cache_tests {
     #[test]
     fn texel_block_handles_packed_2x1_formats() {
         // DXGI_FORMAT_R8G8_B8G8_UNORM (68): 4 bytes per 2x1 block.
-        let desc = ResourceDesc {
+        let mut desc = ResourceDesc {
             dimension: 3, // TEXTURE2D
             alignment: 0,
             width: 6,
@@ -3655,7 +3658,13 @@ mod texture_at_cache_tests {
             layout: 0,
             flags: 0,
         };
-        let (fp, rows, row_size) = subresource(&desc, 0).expect("format 68 footprint");
+        let (fp, rows, row_size) = subresource(&desc, 0).expect("format 68 even width");
+        assert_eq!((fp.width, fp.height, rows, row_size), (6, 3, 3, 12));
+        assert_eq!(fp.row_pitch, 256);
+
+        // Odd width rounds up to the 2x1 storage block width (5 -> 6 -> 12 bytes).
+        desc.width = 5;
+        let (fp, rows, row_size) = subresource(&desc, 0).expect("format 68 odd width");
         assert_eq!((fp.width, fp.height, rows, row_size), (6, 3, 3, 12));
         assert_eq!(fp.row_pitch, 256);
     }
@@ -3681,8 +3690,9 @@ mod texture_at_cache_tests {
             (47, 16, 8, 2, 2, 2, false),
             (40, 16, 8, 2, 2, 1, true),
             (55, 16, 8, 2, 2, 1, true),
-            (68, 12, 6, 2, 2, 1, false),
-            (69, 12, 6, 2, 2, 1, false),
+            // 10x6 with 3 mips exercises an odd-width mip (mip 1 = 5x3) on packed 2x1 formats.
+            (68, 10, 6, 3, 2, 1, false),
+            (69, 10, 6, 3, 2, 1, false),
         ];
 
         for (fmt, width, height, mips, array_size, planes, allow_ds) in cases {
