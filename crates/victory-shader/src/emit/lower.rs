@@ -34,6 +34,7 @@ type Why = &'static str;
 thread_local! {
     pub(super) static TEST_VECTOR_CBV_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static TEST_VECTOR_CBV_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CROSS_ROW_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -17804,15 +17805,32 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            // A proven single aligned row cannot wrap between its dwords.
-            // Exclude rebased views, which have additional per-access range semantics.
+            let cross = true;
+            #[cfg(all(test, windows))]
+            let cross = TEST_CROSS_ROW_FUSION.get();
+            // Fuse only within proven aligned rows, never across a wrapping
+            // byte address. Rebased views retain their per-dword range checks.
             if raw.is_some() && !self.based.contains_key(&h)
-                && residue.is_some_and(|r| r % 4 == 0 && r + 4 * (count - 1) < 16)
+                && let Some(r) = residue.filter(|&r| r % 4 == 0)
+                && (cross || r + 4 * (count - 1) < 16)
+                && count > (r + 4 * (count - 1)) / 16 + 1
             {
-                #[cfg(all(test, windows))]
-                TEST_VECTOR_CBV_HITS.set(TEST_VECTOR_CBV_HITS.get() + count - 1);
-                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                let mut first = 0;
+                while first < count {
+                    let component = (r + 4 * first) & 15;
+                    let n = (count - first).min((16 - component) / 4);
+                    let start = if first == 0 {
+                        byte
+                    } else {
+                        let off = self.s.m.i32(4 * first);
+                        self.s.m.bin(c, Bin::Add, byte, off)
+                    };
+                    #[cfg(all(test, windows))]
+                    TEST_VECTOR_CBV_HITS.set(TEST_VECTOR_CBV_HITS.get() + n - 1);
+                    for (k, x) in self.raw_dwords(h, start, n).into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + first as u8 + k as u8), x, guard);
+                    }
+                    first += n;
                 }
                 return Ok(());
             }
