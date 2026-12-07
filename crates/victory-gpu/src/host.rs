@@ -1297,7 +1297,12 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<TwinUses>,
+    // Zero: no pending write; a retained twin identity: exactly one writer;
+    // usize::MAX: multiple writers. Updated only under the twins lock.
+    twins_pending: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    twin_publications: std::sync::atomic::AtomicU32,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -1642,6 +1647,42 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+// Keep the first retained twin directly in the authoritative recording state.
+// Only promote to a hash table when a distinct second twin appears.
+#[derive(Default)]
+struct TwinUses {
+    one: Option<(usize,TwinUse)>,
+    many: std::collections::HashMap<usize,TwinUse>,
+}
+impl TwinUses {
+    #[inline]
+    fn use_for<const INLINE:bool>(&mut self,key:usize,make:impl FnOnce()->TwinUse)->&mut TwinUse {
+        if INLINE && self.many.is_empty() {
+            if self.one.as_ref().is_none_or(|(k,_)| *k==key) {
+                return &mut self.one.get_or_insert_with(||(key,make())).1;
+            }
+            let (old,value)=self.one.take().expect("distinct retained twin");
+            self.many.insert(old,value);
+        }
+        self.many.entry(key).or_insert_with(make)
+    }
+    fn clear(&mut self) { self.one=None; self.many.clear(); }
+    fn is_empty(&self)->bool { self.one.is_none() && self.many.is_empty() }
+    #[inline]
+    fn get_mut(&mut self,key:&usize)->Option<&mut TwinUse> {
+        if let Some((old,value))=&mut self.one {
+            return (*old==*key).then_some(value);
+        }
+        self.many.get_mut(key)
+    }
+    fn values(&self)->impl Iterator<Item=&TwinUse> {
+        self.one.iter().map(|(_,value)|value).chain(self.many.values())
+    }
+    fn values_mut(&mut self)->impl Iterator<Item=&mut TwinUse> {
+        self.one.iter_mut().map(|(_,value)|value).chain(self.many.values_mut())
+    }
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -4055,6 +4096,9 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twins_pending: Default::default(),
+                #[cfg(test)]
+                twin_publications: Default::default(),
                 plane_late: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -5243,7 +5287,11 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.clear();
+            self.twins_pending.store(0, Ordering::Release);
+        }
         self.plane_late
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5410,6 +5458,18 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_impl::<true>(resource,colour,write)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_baseline_twin_use(&self,resource:crate::object::This,colour:bool,write:bool)->bool {
+        self.twin_use_impl::<false>(resource,colour,write)
+    }
+
+    #[inline]
+    fn twin_use_impl<const TRACK:bool>(
+        &self,resource:crate::object::This,colour:bool,write:bool,
+    )->bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -5420,9 +5480,8 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        let u = twins
-            .entry(std::sync::Arc::as_ptr(&twin) as usize)
-            .or_insert_with(|| TwinUse {
+        let key=std::sync::Arc::as_ptr(&twin) as usize;
+        let u = twins.use_for::<TRACK>(key, || TwinUse {
                 depth: depth.clone(),
                 twin: twin.clone(),
                 needs: [false; 2],
@@ -5443,7 +5502,17 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                if TRACK && !u.writing {
+                    let pending=self.twins_pending.load(Ordering::Relaxed);
+                    if pending==0 {
+                        self.twins_pending.store(key,Ordering::Release);
+                    } else if pending!=key && pending!=usize::MAX {
+                        self.twins_pending.store(usize::MAX,Ordering::Release);
+                    }
+                }
+                u.writing = true;
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -5629,12 +5698,48 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if self.twins_pending.load(Ordering::Acquire)==0 { return; }
+        let mut twins=self.twins.lock().unwrap_or_else(|e|e.into_inner());
+        let pending=self.twins_pending.load(Ordering::Relaxed);
+        if pending==0 { return; }
+        #[cfg(test)]
+        self.twin_publications.fetch_add(1,Ordering::Relaxed);
+        let mut publish=|u:&mut TwinUse| {
+            if u.writing {
+                u.writing=false;
+                u.behind[0]=Some(true);
+                self.changed_something();
+            }
+        };
+        if pending==usize::MAX {
+            for u in twins.values_mut() { publish(u); }
+        } else {
+            publish(twins.get_mut(&pending).expect("retained pending twin"));
+        }
+        self.twins_pending.store(0,Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_baseline_twins_written(&self) {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values_mut().filter(|u| u.writing) {
+        #[cfg(test)]
+        self.twin_publications.fetch_add(1, Ordering::Relaxed);
+        for u in twins.many.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_twin_publications(&self) -> (bool, u32, Vec<(bool, [Option<bool>; 2])>) {
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            self.twins_pending.load(Ordering::Acquire)!=0,
+            self.twin_publications.load(Ordering::Relaxed),
+            twins.values().map(|u| (u.writing, u.behind)).collect(),
+        )
     }
 
     /// At submission: the list that moves each texture this list uses from
