@@ -7229,15 +7229,28 @@ impl Batch {
             return;
         }
         let started = crate::clock::Instant::now();
+        // Keep the original iteration and ownership path outside admitted card runs.
+        let card = crate::um::card_range_active() && crate::safecopy::on();
         if self.fills.len() < FEW {
-            for (dst, src, len) in self.fills.drain(..) {
-                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            if card && adjacent_card_pair(&self.fills) {
+                copy_card_fills(&self.fills);
+                self.fills.clear();
+            } else {
+                for (dst, src, len) in self.fills.drain(..) {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                let from = i * PART;
+                let group = &fills[from..(from+PART).min(fills.len())];
+                if card && adjacent_card_pair(group) {
+                    copy_card_fills(group);
+                } else {
+                    for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
                 }
             });
         }
@@ -7555,6 +7568,92 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
         });
     }
     got
+}
+
+// Check adjacent shape before any per-range residency lookup.
+fn adjacent_card_pair(fills: &[(usize,usize,usize)]) -> bool {
+    fills.windows(2).any(|p| {
+        let (_,src,len) = p[0];
+        let (_,next,n) = p[1];
+        len >= crate::pull::LEAST && n >= crate::pull::LEAST
+            && len.checked_add(n).is_some_and(|sum|sum <= 16 << 20)
+            && src.checked_add(len) == Some(next)
+            && crate::um::resident(src,len)
+    })
+}
+
+fn copy_card_fills(fills: &[(usize,usize,usize)]) {
+    copy_fill_runs(fills, |src,len| crate::um::resident(src,len), try_card_fill_run,
+        |dst,src,len| copy_mapped(dst as *mut u8,src as *const u8,len,false));
+}
+
+// Only consecutive fills in an existing batch can share a pull. Do not
+// reorder, span a writer, or alter the fallback for any individual fill.
+fn copy_fill_runs(fills: &[(usize, usize, usize)],
+    mut eligible: impl FnMut(usize, usize) -> bool,
+    mut bulk: impl FnMut(&[(usize, usize, usize)]) -> bool,
+    mut single: impl FnMut(usize,usize,usize)) {
+    const MAX: usize = 16 << 20;
+    let mut first = 0;
+    while first < fills.len() {
+        let (dst, src, len) = fills[first];
+        let mut stop = first + 1;
+        let mut total = len;
+        if len >= crate::pull::LEAST && len <= MAX
+            && fills.get(stop).is_some_and(|&(_,next,n)| n >= crate::pull::LEAST && src.checked_add(len)==Some(next))
+            && eligible(src,len) {
+            while let Some(&(_, next, n)) = fills.get(stop) {
+                if n < crate::pull::LEAST || src.checked_add(total) != Some(next)
+                    || total.checked_add(n).is_none_or(|sum| sum > MAX) { break; }
+                total += n;
+                stop += 1;
+            }
+        }
+        if stop == first+1 {
+            single(dst,src,len);
+        } else if !bulk(&fills[first..stop]) {
+            // A failed pull may have written a prefix. Retry EVERY original
+            // fill, in order, preserving sparse and BAR fallback semantics.
+            for &(dst,src,len) in &fills[first..stop] { single(dst,src,len); }
+        }
+        first = stop;
+    }
+}
+
+#[cfg(test)]
+static PR_CARD_FILL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn try_card_fill_run(fills: &[(usize,usize,usize)]) -> bool {
+    let src = fills[0].1;
+    let len = fills.iter().map(|f| f.2).sum();
+    if !crate::safecopy::on() || !crate::um::resident(src,len) { return false; }
+    let _cost = crate::texture::cost(1);
+    #[cfg(feature = "diagnostics")]
+    let _cpu = crate::texture::read_profile(src,len);
+    #[cfg(feature = "diagnostics")]
+    let moved = crate::clock::Instant::now();
+    let ok = crate::pull::read_fills(fills);
+    #[cfg(test)]
+    if ok { PR_CARD_FILL_HITS.fetch_add(1,Ordering::Relaxed); }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::MoveUs,moved.elapsed().as_micros() as u64);
+    ok
+}
+
+#[cfg(test)]
+#[test]
+fn card_fill_runs_preserve_boundaries_and_full_fallback() {
+    let n = crate::pull::LEAST;
+    let fills = [(1,n,n),(2,2*n,n),(3,4*n,n),(4,5*n,n),(5,6*n,1),(6,6*n+1,n)];
+    let mut runs = Vec::new();
+    let mut fallback = Vec::new();
+    copy_fill_runs(&fills, |_,_| true, |run| { runs.push(run.to_vec()); run[0].0 == 1 },
+        |d,s,n| fallback.push((d,s,n)));
+    assert_eq!(runs,vec![fills[..2].to_vec(),fills[2..4].to_vec()]);
+    assert_eq!(fallback,fills[2..]);
+    let mut singles = Vec::new();
+    copy_fill_runs(&fills, |_,_| true, |_| false, |d,s,n| singles.push((d,s,n)));
+    assert_eq!(singles,fills);
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
@@ -10481,6 +10580,109 @@ fn long_frame() {
                 texture_mb = crate::two(d[5] as f64 / 1e6),
                 "long frame"
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "paired real CPU fallback copy timings"]
+fn prc_card_fill_runs_real_fallback_paired() {
+    let n = crate::pull::LEAST;
+    let input: Vec<u8> = (0..64*n).map(|i| (i.wrapping_mul(17) ^ (i >> 8)) as u8).collect();
+    for count in [1usize, 4, 32] {
+        for stride in [1usize, 2] {
+            let mut output = vec![0u8; count*n];
+            let fills: Vec<_> = (0..count).map(|i| (
+                unsafe { output.as_mut_ptr().add(i*n) } as usize,
+                unsafe { input.as_ptr().add(i*n*stride) } as usize,
+                n,
+            )).collect();
+            assert!(!crate::um::resident(fills[0].1, n));
+            let one = |d: usize, s: usize, len: usize| {
+                copy_mapped(d as *mut u8, s as *const u8, len, false);
+            };
+            let measure = |candidate: bool| {
+                let began = std::time::Instant::now();
+                for _ in 0..64 {
+                    if candidate {
+                        if crate::um::card_range_active() && crate::safecopy::on() && adjacent_card_pair(&fills) {
+                            copy_card_fills(&fills);
+                        } else {
+                            for &(d,s,len) in &fills { one(d,s,len); }
+                        }
+                    } else {
+                        for &(d,s,len) in &fills { one(d,s,len); }
+                    }
+                    std::hint::black_box(&fills);
+                }
+                began.elapsed().as_nanos()
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..12 {
+                let (baseline,candidate) = if pair%2 == 0 { (measure(false),measure(true)) }
+                    else { let c=measure(true); (measure(false),c) };
+                println!("PRC_CARD_RUN count={count} stride={stride} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            for i in 0..count {
+                assert_eq!(&output[i*n..(i+1)*n], &input[i*n*stride..i*n*stride+n]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires actual card memory and patched RADV"]
+fn pr_card_fill_actual_activation() {
+    let strict=std::env::var_os("VICTORY_PRC_REQUIRE_CARD").is_some();
+    let _=host().expect("host");
+    let n=crate::pull::LEAST;
+    let Some(at)=crate::um::own(64*n,true) else {
+        assert!(!strict,"real card allocation unavailable");
+        println!("PR_CARD_FILL_ACTUAL SKIP unavailable card memory");
+        return;
+    };
+    if !crate::um::resident(at,64*n) || !crate::safecopy::on() {
+        assert!(!strict,"real card range unavailable");
+        println!("PR_CARD_FILL_ACTUAL SKIP unavailable residency");
+        return;
+    }
+    let input:Vec<u8>=(0..64*n).map(|i|(i.wrapping_mul(17)^(i>>8)) as u8).collect();
+    unsafe {std::ptr::copy_nonoverlapping(input.as_ptr(),at as *mut u8,input.len());}
+    let mut warm=vec![0u8;n];
+    if !crate::pull::read(at,warm.as_mut_ptr(),n) {
+        assert!(!strict,"real card pull unavailable");
+        println!("PR_CARD_FILL_ACTUAL SKIP unavailable pull");
+        return;
+    }
+    assert_eq!(warm,input[..n]);
+    for count in [1usize,4,32] {
+        for stride in [1usize,2] {
+            for pair in 0..8 {
+                let mut elapsed=[0u128;2];
+                for arm in [pair%2,1-pair%2] {
+                    let mut out:Vec<Vec<u8>>=(0..count).map(|_|vec![0xcd;n]).collect();
+                    let fills:Vec<_>=out.iter_mut().enumerate().map(|(i,d)|
+                        (d.as_mut_ptr() as usize,at+i*n*stride,n)).collect();
+                    let hits=PR_CARD_FILL_HITS.load(Ordering::Relaxed);
+                    let bytes=crate::pull::PULLED[0].load(Ordering::Relaxed);
+                    let start=std::time::Instant::now();
+                    if arm==0 {
+                        for &(d,s,len) in &fills {copy_mapped(d as *mut u8,s as *const u8,len,false);}
+                    }else{
+                        let mut batch=Batch::default();
+                        batch.fills=fills;
+                        batch.fill();
+                    }
+                    elapsed[arm]=start.elapsed().as_nanos();
+                    assert_eq!(PR_CARD_FILL_HITS.load(Ordering::Relaxed)-hits,u64::from(arm==1 && count>1 && stride==1));
+                    assert_eq!(crate::pull::PULLED[0].load(Ordering::Relaxed)-bytes,(count*n) as u64);
+                    for (i,d) in out.iter().enumerate() {assert_eq!(d.as_slice(),&input[i*n*stride..i*n*stride+n]);}
+                }
+                println!("PR_CARD_FILL_ACTUAL PASS count={count} stride={stride} pair={pair} baseline_ns={} candidate_ns={}",elapsed[0],elapsed[1]);
+            }
         }
     }
 }
