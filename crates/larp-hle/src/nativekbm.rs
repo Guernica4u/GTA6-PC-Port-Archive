@@ -273,6 +273,11 @@ pub(crate) fn mapper_updates() -> u64 {
     MAPPER_UPDATES.load(Ordering::Relaxed)
 }
 
+/// The tick is in the mapper's update (`crate::keymap::apply` runs there).
+pub(crate) fn tick_placed() -> bool {
+    TICK_IN.load(Ordering::Acquire)
+}
+
 /// The device delivers the mouse to the mapper itself
 /// (`LARP_NATIVE_KBM_MOUSE`, attached): `crate::menumappings` sends none.
 pub(crate) fn delivers_mouse() -> bool {
@@ -468,6 +473,10 @@ fn release_if_asked(device: usize) {
             let mut stick = STICK.lock().unwrap_or_else(|e| e.into_inner());
             stick.at = [0.0; 2];
         }
+        {
+            let mut flight = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            flight.at = [0.0; 2];
+        }
         let flags: u32 = 3;
         for (stored, param) in [(STORED_MOUSE_X, MOUSE_X), (STORED_MOUSE_Y, MOUSE_Y)] {
             // SAFETY: the title's sender with the device's own stored value.
@@ -546,7 +555,25 @@ unsafe extern "C" fn tick_hook() {
         native_tick();
         crate::mouselook::tick();
     }
+    if crate::playerstate::active() {
+        crate::playerstate::tick();
+    }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
+    if crate::menumappings::recompile_pending() {
+        // `keymap::apply`: compiled before the title's update, the mapper's
+        // lock held across both (recursive: the update takes it again), so
+        // the update's first step rebuilds the action bindings from the new
+        // data before anything reads them (`crate::menumappings::recompile_at_update_start`).
+        with_mapper_lock(|| {
+            let ran = crate::menumappings::recompile_at_update_start();
+            // SAFETY: the detour stored the copy before the hook could be reached.
+            unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
+            if ran {
+                crate::menumappings::after_update_rebuild();
+            }
+        });
+        return;
+    }
     // SAFETY: the detour stored the copy before the hook could be reached.
     unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
 }
@@ -731,13 +758,244 @@ fn centred_axis(dx: i32, dy: i32, context: u32) -> Option<[f32; 2]> {
     Some(stick.at)
 }
 
+/// `LARP_NATIVE_FLIGHT_MOUSE_RANGE` (default 400, kept in 50..=5000): the mouse
+/// counts that push the flight stick from the centre to the edge.
+fn flight_mouse_range() -> f32 {
+    static RANGE: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("LARP_NATIVE_FLIGHT_MOUSE_RANGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|r| r.is_finite())
+            .map_or(400.0, |r| r.clamp(50.0, 5000.0))
+    });
+    *RANGE
+}
+
+/// `LARP_NATIVE_FLIGHT_MOUSE_RETURN_MS` (default 0, kept in 0..=10000): the
+/// flight stick's half-life back to the centre with the mouse still. 0 (the
+/// default): it HOLDS where the
+/// mouse left it, as the PC reference's mouse flight; it comes back only by
+/// the mouse, or at once on leaving the seat, the pause or the map.
+fn flight_mouse_return_ms() -> f32 {
+    static HALF_LIFE: LazyLock<f32> =
+        LazyLock::new(|| return_ms_from(std::env::var("LARP_NATIVE_FLIGHT_MOUSE_RETURN_MS").ok().as_deref()));
+    *HALF_LIFE
+}
+
+/// [`flight_mouse_return_ms`] from the variable's text (unset or not a
+/// number: 0, the stick holds).
+fn return_ms_from(v: Option<&str>) -> f32 {
+    ms_from(v, 0.0)
+}
+
+/// A time in ms from a variable's text, kept in 0..=10000; unset or not a
+/// number: `default`.
+fn ms_from(v: Option<&str>, default: f32) -> f32 {
+    v.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|r| r.is_finite())
+        .map_or(default, |r| r.clamp(0.0, 10_000.0))
+}
+
+/// `LARP_NATIVE_FLIGHT_MOUSE_IDLE_RECENTER_MS` (default 1500, kept in 0..=10000):
+/// with the mouse still this long, the flight stick goes back to the centre
+/// (it holds while the mouse
+/// works, and does not stay deflected for ever). 0: it holds (no recenter).
+fn flight_mouse_idle_recenter_ms() -> f32 {
+    static IDLE: LazyLock<f32> =
+        LazyLock::new(|| ms_from(std::env::var("LARP_NATIVE_FLIGHT_MOUSE_IDLE_RECENTER_MS").ok().as_deref(), 1500.0));
+    *IDLE
+}
+
+/// `LARP_NATIVE_FLIGHT_MOUSE_RECENTER_RAMP_MS` (default 300, kept in 0..=10000): the
+/// idle recenter is a linear ramp this long from where the stick was to the
+/// centre (smooth: no jolt of the aircraft); 0 = at once.
+fn flight_mouse_recenter_ramp_ms() -> f32 {
+    static RAMP: LazyLock<f32> =
+        LazyLock::new(|| ms_from(std::env::var("LARP_NATIVE_FLIGHT_MOUSE_RECENTER_RAMP_MS").ok().as_deref(), 300.0));
+    *RAMP
+}
+
+/// The idle recenter: `t_us` after the ramp started from `from`, the stick at
+/// `from * (1 - t / ramp)` (0 at the end; `ramp_ms` 0 = at once); a
+/// coordinate below 0.002 is 0.
+fn recenter_ramp(from: [f32; 2], t_us: u64, ramp_ms: f32) -> [f32; 2] {
+    if ramp_ms <= 0.0 {
+        return [0.0; 2];
+    }
+    let k = (1.0 - t_us as f32 / (ramp_ms * 1000.0)).max(0.0);
+    from.map(|v| {
+        let v = v * k;
+        if v.abs() < 0.002 { 0.0 } else { v }
+    })
+}
+
+/// The flight stick (`LARP_NATIVE_FLIGHT_MOUSE`, `keymap_mouse_axes.tsv` mode
+/// `voo`): in the pilot's seat of an aircraft the mouse's counts move a
+/// point that starts at the centre, kept in the unit disc, and that HOLDS
+/// where the mouse left it (by default; with a half-life
+/// [`flight_mouse_return_ms`] it goes back to the centre); that point is `MOUSE_X/Y`, read by the aircraft's roll (`*_ROLL_LR`) and
+/// pitch (`*_PITCH_UD`) as the left stick's position. The camera does not
+/// take it (`crate::mouselook` while `crate::vehicle::flight_mouse_active`).
+/// On leaving the seat (or out of play), one 0: the source record is sticky.
+struct FlightStick {
+    on: bool,
+    at: [f32; 2],
+    last_us: u64,
+    next_log_us: u64,
+    /// The last update with mouse motion ([`now_us`]).
+    moved_us: u64,
+    /// The next "stick held" line (the mouse still, the stick off centre).
+    next_hold_log_us: u64,
+    /// The idle recenter's ramp is running, from this point.
+    ramping: bool,
+    ramp_from: [f32; 2],
+}
+
+static FLIGHT: Mutex<FlightStick> = Mutex::new(FlightStick {
+    on: false,
+    at: [0.0; 2],
+    last_us: 0,
+    next_log_us: 0,
+    moved_us: 0,
+    next_hold_log_us: 0,
+    ramping: false,
+    ramp_from: [0.0; 2],
+});
+
+/// The point after `dt_us` of return to the centre (half-life `half_ms`, 0 =
+/// none) and the motion `(dx, dy)` (`range` counts = the radius), kept in the
+/// unit disc; a coordinate below 0.002 is 0 (the stick at rest sends 0).
+fn flight_step(at: [f32; 2], dt_us: u64, half_ms: f32, dx: i32, dy: i32, range: f32) -> [f32; 2] {
+    let k = if half_ms > 0.0 && dt_us > 0 {
+        0.5f32.powf(dt_us as f32 / (half_ms * 1000.0))
+    } else {
+        1.0
+    };
+    let unit = 1.0 / range;
+    let p = clamp_unit_disc([at[0] * k + dx as f32 * unit, at[1] * k + dy as f32 * unit]);
+    p.map(|v| if v.abs() < 0.002 { 0.0 } else { v })
+}
+
+/// The values to send as `MOUSE_X/Y` while flying (`Some`), one 0 when the
+/// flight ends, or `None`: not flying, the other paths as usual.
+fn flight_axis(dx: i32, dy: i32, flying: bool) -> Option<[f32; 2]> {
+    let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = larp_gpu::frame::current();
+    let now = now_us();
+    if !flying {
+        if !f.on {
+            return None;
+        }
+        tracing::info!(
+            last_x = f.at[0],
+            last_y = f.at[1],
+            frame,
+            "native kbm: flight mouse off (not the pilot of an aircraft, or out of play): one 0 sent as MOUSE_X/Y, the mouse turns the camera again"
+        );
+        f.on = false;
+        f.at = [0.0; 2];
+        return Some([0.0; 2]);
+    }
+    if !f.on {
+        f.on = true;
+        f.at = [0.0; 2];
+        f.last_us = now;
+        f.moved_us = now;
+        f.next_hold_log_us = 0;
+        f.ramping = false;
+        let half = flight_mouse_return_ms();
+        let mode = if half > 0.0 { "back to the centre (half-life)" } else { "holds where the mouse left it" };
+        tracing::info!(
+            range_counts = flight_mouse_range(),
+            return_half_life_ms = half,
+            idle_recenter_ms = flight_mouse_idle_recenter_ms(),
+            recenter_ramp_ms = flight_mouse_recenter_ramp_ms(),
+            mode,
+            frame,
+            "native kbm: flight mouse on (the pilot's seat of an aircraft): MOUSE_X = roll, MOUSE_Y = pitch, as a centred stick; the camera follows the aircraft"
+        );
+    }
+    let dt = now.saturating_sub(f.last_us);
+    f.last_us = now;
+    f.at = flight_step(f.at, dt, flight_mouse_return_ms(), dx, dy, flight_mouse_range());
+    let idle_us = (flight_mouse_idle_recenter_ms() * 1000.0) as u64;
+    let still_us = now.saturating_sub(f.moved_us);
+    if dx != 0 || dy != 0 {
+        f.moved_us = now;
+        if f.ramping {
+            // The mouse moved during the ramp: the stick goes on from where
+            // the ramp left it.
+            f.ramping = false;
+            tracing::info!(
+                x = f.at[0],
+                y = f.at[1],
+                frame,
+                "native kbm: flight mouse: idle recenter stopped, the mouse moved (the stick goes on from here)"
+            );
+        }
+    } else if idle_us > 0 && still_us >= idle_us && (f.ramping || f.at != [0.0; 2]) {
+        // The mouse still for `LARP_NATIVE_FLIGHT_MOUSE_IDLE_RECENTER_MS`: the
+        // stick back to the centre by a short ramp.
+        if !f.ramping {
+            f.ramping = true;
+            f.ramp_from = f.at;
+            tracing::info!(
+                from_x = f.at[0],
+                from_y = f.at[1],
+                still_ms = still_us / 1000,
+                ramp_ms = flight_mouse_recenter_ramp_ms(),
+                frame,
+                "native kbm: flight mouse: the mouse still for idle_recenter_ms, the flight stick goes back to the centre (ramp)"
+            );
+        }
+        f.at = recenter_ramp(f.ramp_from, still_us - idle_us, flight_mouse_recenter_ramp_ms());
+        if f.at == [0.0; 2] {
+            f.ramping = false;
+            tracing::info!(
+                still_ms = still_us / 1000,
+                frame,
+                "native kbm: flight mouse: the flight stick is at the centre (idle recenter done)"
+            );
+        }
+    } else if !f.ramping && f.at != [0.0; 2] && now >= f.next_hold_log_us && still_us >= 500_000 {
+        // The mouse still and the stick off centre: what the aircraft gets
+        // now (the proof of the hold, at most one line every 2 s).
+        f.next_hold_log_us = now + 2_000_000;
+        tracing::info!(
+            x = f.at[0],
+            y = f.at[1],
+            still_ms = now.saturating_sub(f.moved_us) / 1000,
+            return_half_life_ms = flight_mouse_return_ms(),
+            frame,
+            "native kbm: flight mouse: the mouse is still, the flight stick stays at (x, y) (at most one line every 2 s)"
+        );
+    }
+    if (dx != 0 || dy != 0) && now >= f.next_log_us {
+        f.next_log_us = now + 1_000_000;
+        tracing::info!(
+            x = f.at[0],
+            y = f.at[1],
+            dx,
+            dy,
+            frame,
+            "native kbm: flight mouse: MOUSE_X/Y sent as the flight stick's position (at most one line a second)"
+        );
+    }
+    Some(f.at)
+}
+
 /// `LARP_NATIVE_MOUSE_LOOK`: the raw counts since the last mapper update,
 /// summed, as one `MOUSE_X` and one `MOUSE_Y` (`crate::mouselook::UNIT`
 /// each) by the device's own sender, which sends a value only when it
 /// changed (so one 0 at the first update without motion, as the source
 /// records keep their last value). Runs in the tick, before the title's
 /// update applies the queue: the events count in this update.
+///
+/// In the pilot's seat of an aircraft with `LARP_NATIVE_FLIGHT_MOUSE` on
+/// (`crate::vehicle::update_flight_mouse`, read here once per update) the
+/// values are the flight stick's position ([`flight_axis`]).
 fn send_look_motion(base: usize) {
+    let flying = crate::vehicle::update_flight_mouse();
     if !ATTACHED.load(Ordering::Relaxed) || !UPDATE_OURS.load(Ordering::Relaxed) {
         return;
     }
@@ -755,9 +1013,11 @@ fn send_look_motion(base: usize) {
     } else {
         1.0
     };
-    // A stick minigame that reads the stick's POSITION (keymap_mouse_axes.tsv
-    // `posicao`): the centred axis, else the motion of this update.
-    let values = centred_axis(dx, dy, crate::contextprobe::position_axis_context());
+    // The flight stick in the pilot's seat (keymap_mouse_axes.tsv `voo`);
+    // else a stick minigame that reads the stick's POSITION (`posicao`): the
+    // centred axis; else the motion of this update.
+    let values = flight_axis(dx, dy, flying)
+        .or_else(|| centred_axis(dx, dy, crate::contextprobe::position_axis_context()));
     for (i, (stored, param, counts)) in [(STORED_MOUSE_X, MOUSE_X, dx), (STORED_MOUSE_Y, MOUSE_Y, dy)].into_iter().enumerate() {
         let v = values.map_or(counts as f32 * crate::mouselook::UNIT * gain, |p| p[i]);
         // SAFETY: the device's stored value (inside the static device object).
@@ -1027,6 +1287,11 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
         }
         0x1000 => {
             COUNTS.mouse.fetch_add(1, Ordering::Relaxed);
+            // A mouse button with a route (the right button with
+            // INTERACT_LOCKON_VEH's prompt on screen): its alias, as a key.
+            if crate::keymap::live() && crate::keymap::has_routes(param) {
+                keymap_key(&mut e, param, pressed);
+            }
         }
         0x2000 => {
             COUNTS.cursor.fetch_add(1, Ordering::Relaxed);
@@ -1103,6 +1368,17 @@ pub(crate) fn esc_route() -> (u32, String) {
     )
 }
 
+/// The contexts on now for the routes by context (rule R1 of
+/// `crate::contextprobe`; before it is read, the slots' tops and the asks).
+fn contexts_on() -> Vec<u32> {
+    crate::contextprobe::active_contexts().unwrap_or_else(|| crate::contextprobe::contexts_now(250_000))
+}
+
+/// The parameter each routed key's press went as, for its release.
+static KEY_ROUTES: crate::keymap::RouteMemory = crate::keymap::RouteMemory::new();
+static ROUTE_LINES: AtomicU64 = AtomicU64::new(0);
+const ROUTE_LINES_MAX: u64 = 24;
+
 /// A key of the device on its way to the mapper: Esc goes where
 /// [`esc_route`] says (a line per press); a key with no binding is counted.
 fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
@@ -1132,6 +1408,22 @@ fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
         };
         param = route;
         e.id = (route << 8) | (e.id & 0xff);
+    } else if crate::keymap::has_routes(vk) {
+        // A key routed by prompt (F with the lockpick's prompt on screen) or
+        // by context (Q is the radio only in a vehicle): the alias chosen at
+        // the press; the release goes there too.
+        let routed = KEY_ROUTES.param(vk, pressed, &contexts_on(), &crate::keymap::prompts_seen());
+        if pressed && ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < ROUTE_LINES_MAX {
+            tracing::info!(
+                key = %crate::keymap::key_name(vk),
+                sent_as = %crate::keymap::key_name(routed),
+                actions = %crate::keymap::bindings_on(routed).join(","),
+                frame = larp_gpu::frame::current(),
+                "keymap: routed key pressed (the route by context that holds now)"
+            );
+        }
+        param = routed;
+        e.id = (routed << 8) | (e.id & 0xff);
     }
     if pressed && !crate::keymap::has_binding(param) {
         set_bit(&UNBOUND_SEEN, param as usize & 0xff);
@@ -1572,7 +1864,72 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::raw_residual;
+    use super::{flight_step, raw_residual, return_ms_from};
+
+    /// The idle recenter: a linear ramp from where the stick was to exactly
+    /// 0 (half way at half the ramp), at once with a ramp of 0, and the
+    /// defaults (1.5 s still, 300 ms ramp; 0 = holds).
+    #[test]
+    fn the_flight_stick_recenters_after_the_idle_time() {
+        use super::{ms_from, recenter_ramp};
+        assert_eq!(ms_from(None, 1500.0), 1500.0);
+        assert_eq!(ms_from(Some("0"), 1500.0), 0.0);
+        assert_eq!(ms_from(None, 300.0), 300.0);
+        let from = [0.6, -1.0];
+        assert_eq!(recenter_ramp(from, 0, 300.0), from);
+        let half = recenter_ramp(from, 150_000, 300.0);
+        assert!((half[0] - 0.3).abs() < 1e-6 && (half[1] + 0.5).abs() < 1e-6, "{half:?}");
+        assert_eq!(recenter_ramp(from, 300_000, 300.0), [0.0; 2]);
+        assert_eq!(recenter_ramp(from, 5_000_000, 300.0), [0.0; 2]);
+        assert_eq!(recenter_ramp(from, 0, 0.0), [0.0; 2]);
+    }
+
+    /// The default flight stick HOLDS: no variable, or
+    /// one that is not a number, is no return; the mouse still for a long
+    /// time keeps the deflection; the mouse brings it back to the centre.
+    #[test]
+    fn the_flight_stick_holds_by_default() {
+        assert_eq!(return_ms_from(None), 0.0);
+        assert_eq!(return_ms_from(Some("abc")), 0.0);
+        assert_eq!(return_ms_from(Some(" 300 ")), 300.0);
+        assert_eq!(return_ms_from(Some("-5")), 0.0);
+        assert_eq!(return_ms_from(Some("99999")), 10_000.0);
+        let half = return_ms_from(None);
+        // Mouse forward 400 counts (range 400): the stick all the way forward.
+        let p = flight_step([0.0; 2], 0, half, 0, -400, 400.0);
+        assert!(p[0] == 0.0 && (p[1] + 1.0).abs() < 1e-6, "{p:?}");
+        // 30 s with the mouse still, one update every 16 ms: still there.
+        let mut q = p;
+        for _ in 0..1875 {
+            q = flight_step(q, 16_000, half, 0, 0, 400.0);
+        }
+        assert_eq!(q, p);
+        // The mouse back 400 counts: the centre again (exactly 0).
+        assert_eq!(flight_step(q, 16_000, half, 0, 400, 400.0), [0.0, 0.0]);
+    }
+
+    /// The flight stick: the counts push it (range = radius), it stays in the
+    /// unit disc, it goes back to the centre by its half-life, and it rests
+    /// at exactly 0.
+    #[test]
+    fn the_flight_stick_moves_holds_and_returns() {
+        // 200 counts of 400 to the right: half way.
+        let p = flight_step([0.0; 2], 0, 300.0, 200, 0, 400.0);
+        assert!((p[0] - 0.5).abs() < 1e-6 && p[1] == 0.0, "{p:?}");
+        // Pushed past the edge: on the edge, same angle.
+        let p = flight_step([0.0; 2], 0, 300.0, 4000, 4000, 400.0);
+        let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+        assert!((r - 1.0).abs() < 1e-5 && (p[0] - p[1]).abs() < 1e-6, "{p:?}");
+        // One half-life with the mouse still: half the deflection.
+        let p = flight_step([0.8, -0.4], 300_000, 300.0, 0, 0, 400.0);
+        assert!((p[0] - 0.4).abs() < 1e-5 && (p[1] + 0.2).abs() < 1e-5, "{p:?}");
+        // No return (0): it stays.
+        assert_eq!(flight_step([0.3, 0.1], 5_000_000, 0.0, 0, 0, 400.0), [0.3, 0.1]);
+        // Long after: exactly 0, the stick at rest.
+        assert_eq!(flight_step([1.0, -1.0], 10_000_000, 300.0, 0, 0, 400.0), [0.0, 0.0]);
+        // Mouse down (+Y counts) is the stick's +Y, as the pad's down.
+        assert!(flight_step([0.0; 2], 0, 300.0, 0, 100, 400.0)[1] > 0.0);
+    }
 
     /// The raw counts balance across windows: what comes in is sent, thrown
     /// away by a release, or still waiting (carried to the next window).

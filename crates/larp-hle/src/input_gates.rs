@@ -17,6 +17,13 @@
 //!   motion through the device) and `LARP_MENU_MAPPINGS` (its look mappings),
 //!   and the direct camera off (`LARP_MOUSE_CAMERA` unset or `stick`: the
 //!   other camera path).
+//! - `LARP_NATIVE_FLIGHT_MOUSE` (the native path's counterpart of the virtual
+//!   pad's `LARP_FLIGHT_MOUSE`): in the pilot's seat of an aircraft the mouse is
+//!   the flight stick (`MOUSE_X` = roll, `MOUSE_Y` = pitch, a centred stick that
+//!   goes back to the centre) and the camera follows the aircraft
+//!   (`crate::vehicle`, `crate::nativekbm`, `crate::mouselook`). Needs
+//!   `LARP_NATIVE_MOUSE_LOOK`; off unless `LARP_NATIVE_FLIGHT_MOUSE=1` (off, the
+//!   mouse turns the camera there too, as before).
 //!
 //! A switch asked for without what it needs is off as a whole, with a
 //! warning naming what is missing. All off is the upstream layer.
@@ -39,6 +46,8 @@ pub struct Asked {
     /// with mouse and keyboard, unless `LARP_MOUSE_CAMERA` turns it off or
     /// is left unset with the native mouse look asked for.
     pub mouse_camera_direct: bool,
+    /// `LARP_NATIVE_FLIGHT_MOUSE`; `None`: unset (off).
+    pub flight_mouse: Option<bool>,
 }
 
 /// What is on, every dependency met.
@@ -49,6 +58,8 @@ pub struct Gates {
     pub keymap: bool,
     pub mouse_look: bool,
     pub menu_mappings: bool,
+    /// The mouse flies the aircraft from the pilot's seat.
+    pub flight_mouse: bool,
 }
 
 impl Gates {
@@ -93,6 +104,10 @@ pub fn resolve(asked: &Asked) -> (Gates, Vec<String>) {
             ("no LARP_MOUSE_CAMERA=direct", !asked.mouse_camera_direct),
         ],
     );
+    let flight_mouse = match asked.flight_mouse {
+        Some(wanted) => needs("LARP_NATIVE_FLIGHT_MOUSE", wanted, &[("LARP_NATIVE_MOUSE_LOOK=1", mouse_look)]),
+        None => false,
+    };
     (
         Gates {
             kbm,
@@ -100,6 +115,7 @@ pub fn resolve(asked: &Asked) -> (Gates, Vec<String>) {
             keymap,
             mouse_look,
             menu_mappings,
+            flight_mouse,
         },
         warnings,
     )
@@ -125,6 +141,7 @@ pub fn asked_from_env() -> Asked {
         mouse_look: on("LARP_NATIVE_MOUSE_LOOK"),
         menu_mappings: on("LARP_MENU_MAPPINGS"),
         mouse_camera_direct: crate::mousehook::direct_camera_asked(on("LARP_NATIVE_MOUSE_LOOK")),
+        flight_mouse: std::env::var("LARP_NATIVE_FLIGHT_MOUSE").ok().map(|v| v.trim() == "1"),
     }
 }
 
@@ -140,6 +157,7 @@ static GATES: LazyLock<Gates> = LazyLock::new(|| {
         keymap = gates.keymap,
         menu_mappings = gates.menu_mappings,
         mouse_look = gates.mouse_look,
+        flight_mouse = gates.flight_mouse,
         turned_off = warnings.len(),
         "input gates: the native input path's switches, resolved together (a switch without what it needs is off as a whole)"
     );
@@ -162,14 +180,17 @@ mod tests {
         for bits in 0..16u8 {
             for kbm_mouse in [None, Some(false), Some(true)] {
                 for mouse_camera_direct in [false, true] {
-                    out.push(Asked {
-                        kbm: bits & 1 != 0,
-                        keymap: bits & 2 != 0,
-                        mouse_look: bits & 4 != 0,
-                        menu_mappings: bits & 8 != 0,
-                        kbm_mouse,
-                        mouse_camera_direct,
-                    });
+                    for flight_mouse in [None, Some(false), Some(true)] {
+                        out.push(Asked {
+                            kbm: bits & 1 != 0,
+                            keymap: bits & 2 != 0,
+                            mouse_look: bits & 4 != 0,
+                            menu_mappings: bits & 8 != 0,
+                            kbm_mouse,
+                            mouse_camera_direct,
+                            flight_mouse,
+                        });
+                    }
                 }
             }
         }
@@ -183,6 +204,9 @@ mod tests {
             assert!(!g.kbm_mouse || g.kbm, "{asked:?}");
             assert!(!g.keymap || g.kbm, "{asked:?}");
             assert!(!g.mouse_look || (g.kbm && g.kbm_mouse && g.menu_mappings && !asked.mouse_camera_direct), "{asked:?}");
+            assert!(!g.flight_mouse || g.mouse_look, "{asked:?}");
+            // The flight mouse is on only when asked for, with the mouse look.
+            assert_eq!(g.flight_mouse, g.mouse_look && asked.flight_mouse == Some(true), "{asked:?}");
             // Nothing on that was not asked for (the mouse unset follows the keys).
             assert!(!g.kbm || asked.kbm);
             assert!(!g.keymap || asked.keymap);
@@ -192,7 +216,8 @@ mod tests {
             // A switch asked for and left off says why.
             let dropped = (asked.keymap && !g.keymap)
                 || (asked.mouse_look && !g.mouse_look)
-                || (asked.kbm_mouse == Some(true) && !g.kbm_mouse);
+                || (asked.kbm_mouse == Some(true) && !g.kbm_mouse)
+                || (asked.flight_mouse == Some(true) && !g.flight_mouse);
             assert_eq!(dropped, !warnings.is_empty(), "{asked:?} {warnings:?}");
             // Resolving what is on again changes nothing (a fixed point).
             let again = Asked {
@@ -202,6 +227,7 @@ mod tests {
                 mouse_look: g.mouse_look,
                 menu_mappings: g.menu_mappings,
                 mouse_camera_direct: asked.mouse_camera_direct,
+                flight_mouse: Some(g.flight_mouse),
             };
             assert_eq!(resolve(&again), (g, Vec::new()), "{asked:?}");
         }
@@ -232,6 +258,7 @@ mod tests {
             mouse_look: true,
             menu_mappings: true,
             mouse_camera_direct: false,
+            flight_mouse: None,
         });
         assert!(warnings.is_empty());
         assert_eq!(
@@ -241,9 +268,37 @@ mod tests {
                 kbm_mouse: true,
                 keymap: true,
                 mouse_look: true,
-                menu_mappings: true
+                menu_mappings: true,
+                flight_mouse: false
             }
         );
+    }
+
+    /// `LARP_NATIVE_FLIGHT_MOUSE` unset or `0` keeps the mouse on the camera; `=1`
+    /// turns it on with the mouse look, and without it is off with a warning.
+    #[test]
+    fn the_flight_mouse_is_opt_in() {
+        let whole = Asked {
+            kbm: true,
+            kbm_mouse: Some(true),
+            keymap: true,
+            mouse_look: true,
+            menu_mappings: true,
+            mouse_camera_direct: false,
+            flight_mouse: Some(false),
+        };
+        let (g, warnings) = resolve(&whole);
+        assert!(g.mouse_look && !g.flight_mouse && warnings.is_empty());
+        let (g, _) = resolve(&Asked { flight_mouse: None, ..whole });
+        assert!(!g.flight_mouse, "unset is off");
+        let (g, warnings) = resolve(&Asked { flight_mouse: Some(true), ..whole });
+        assert!(g.flight_mouse && warnings.is_empty());
+        let (g, warnings) = resolve(&Asked {
+            mouse_look: false,
+            flight_mouse: Some(true),
+            ..whole
+        });
+        assert!(!g.flight_mouse && warnings.len() == 1, "{warnings:?}");
     }
 
     /// The legacy path goes off only when the keys reach the mapper by action.

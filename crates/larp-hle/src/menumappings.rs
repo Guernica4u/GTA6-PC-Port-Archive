@@ -224,7 +224,7 @@ struct Source {
     param2: u32,
 }
 
-const SOURCES: [Source; 13] = [
+const SOURCES: [Source; 15] = [
     Source {
         name: "CURSOR_X",
         param: CURSOR_X,
@@ -293,6 +293,20 @@ const SOURCES: [Source; 13] = [
         param: MOUSE_Y,
         param2: INVALID_SOURCE,
     },
+    // The flight stick (`LARP_NATIVE_FLIGHT_MOUSE`, `keymap_mouse_axes.tsv` mode
+    // `voo`): the same axes in sources of their own, with the flags of the
+    // aircraft's own left-stick mapping (the title's flight invert, if any),
+    // not the camera's or the wheel's.
+    Source {
+        name: "FLIGHT_MOUSE_X",
+        param: MOUSE_X,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "FLIGHT_MOUSE_Y",
+        param: MOUSE_Y,
+        param2: INVALID_SOURCE,
+    },
 ];
 const S_X: usize = 0;
 const S_Y: usize = 1;
@@ -307,6 +321,8 @@ const S_MOUSE_X: usize = 9;
 const S_MOUSE_Y: usize = 10;
 const S_RADIAL_X: usize = 11;
 const S_RADIAL_Y: usize = 12;
+const S_FLIGHT_X: usize = 13;
+const S_FLIGHT_Y: usize = 14;
 
 /// `LARP_NATIVE_MOUSE_LOOK` (`crate::mouselook`): the look actions get the
 /// mouse's relative axes, with the flags of the stick mapping the layout has
@@ -345,12 +361,15 @@ const RADIAL_MAPPINGS: [(&str, u32, usize, &[u32]); 4] = [
 /// (`posicao:<contexts>` or `delta`, [`mouse_axis_position_contexts`]) (tabs).
 const MOUSE_AXES_TSV: &str = include_str!("keymap_mouse_axes.tsv");
 
-/// [`MOUSE_AXES_TSV`]: `(action, source, contexts)`, the wheel's own left out.
+/// [`MOUSE_AXES_TSV`]: `(action, source, contexts)`, the wheel's own left out
+/// and the flight axes (mode `voo`, [`flight_mouse_axes`]) too: these are the
+/// stick minigames' (contexts that switch the camera off).
 pub(crate) fn mouse_axes() -> &'static [(&'static str, usize, Vec<u32>)] {
     static LIST: LazyLock<Vec<(&'static str, usize, Vec<u32>)>> = LazyLock::new(|| {
         MOUSE_AXES_TSV
             .lines()
             .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter(|l| !is_flight_row(l))
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
                 let source = match f.get(1).map(|s| s.trim()) {
@@ -372,6 +391,50 @@ pub(crate) fn mouse_axes() -> &'static [(&'static str, usize, Vec<u32>)] {
     });
     &LIST
 }
+
+/// A line of [`MOUSE_AXES_TSV`] in mode `voo` (4th column).
+fn is_flight_row(line: &str) -> bool {
+    line.split('\t').nth(3).is_some_and(|m| m.trim() == "voo")
+}
+
+/// The flight axes of [`MOUSE_AXES_TSV`] (mode `voo`), `(action, source)`:
+/// the aircraft's pitch and roll on the left stick, own actions of the
+/// flight sets that are children of `InVehicle` (`0x5B9AE1EA` FLY,
+/// `0x50343D6E` PLANE). That context is the car's too, so the gate is the
+/// pilot's seat (`crate::vehicle::flight_mouse_active`), where
+/// `crate::nativekbm` sends the flight stick's position. Empty with
+/// `LARP_NATIVE_FLIGHT_MOUSE` off (no mapping added).
+pub(crate) fn flight_mouse_axes() -> &'static [(&'static str, usize)] {
+    static LIST: LazyLock<Vec<(&'static str, usize)>> = LazyLock::new(|| {
+        if !crate::input_gates::gates().flight_mouse {
+            return Vec::new();
+        }
+        MOUSE_AXES_TSV
+            .lines()
+            .filter(|l| !l.starts_with('#') && is_flight_row(l))
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let source = match f.get(1).map(|s| s.trim()) {
+                    Some("X") => S_FLIGHT_X,
+                    Some("Y") => S_FLIGHT_Y,
+                    _ => return None,
+                };
+                let action = f[0].trim();
+                (!action.is_empty()).then(|| (&*Box::leak(action.to_owned().into_boxed_str()), source))
+            })
+            .collect()
+    });
+    &LIST
+}
+
+/// The actions whose left-stick mapping gives the flight sources' flags
+/// (whole axis; bit 0 = inverted, the title's own option if it has one).
+const FLIGHT_FLAGS_FROM: [(&str, u32, usize, &[u32]); 2] = [
+    ("INPUT_VEH_FLY_ROLL_LR", SEQ_DIRECT, S_FLIGHT_X, &[PAD_LX, PAD_RX]),
+    ("INPUT_VEH_FLY_PITCH_UD", SEQ_DIRECT, S_FLIGHT_Y, &[PAD_LY, PAD_RY]),
+];
+const _: () = assert!(joaat("INPUT_VEH_FLY_ROLL_LR") == 0x3c8a_b570);
+const _: () = assert!(joaat("INPUT_VEH_FLY_PITCH_UD") == 0xe67e_1e57);
 
 /// The contexts where the title reads an axis of [`MOUSE_AXES_TSV`] as the
 /// stick's POSITION (4th column `posicao:<hashes>`, a subset of the row's
@@ -611,6 +674,7 @@ fn active_mappings() -> &'static [(&'static str, u32, usize)] {
                     .map(|&(action, sequence, source, _)| (action, sequence, source)),
             );
             list.extend(mouse_axes().iter().map(|&(action, source, _)| (action, SEQ_DIRECT, source)));
+            list.extend(flight_mouse_axes().iter().map(|&(action, source)| (action, SEQ_DIRECT, source)));
         }
         list
     });
@@ -804,7 +868,7 @@ unsafe fn stick_flags(resolver: usize, root: usize, action: u32, wanted: &[u32])
 }
 
 /// The flags each look source got last (logged when they change).
-static LOOK_FLAGS_LOGGED: Mutex<[Option<(u8, u32)>; 6]> = Mutex::new([None; 6]);
+static LOOK_FLAGS_LOGGED: Mutex<[Option<(u8, u32)>; 8]> = Mutex::new([None; 8]);
 
 // ---------------------------------------------------------------------------
 // The compile detour.
@@ -1063,7 +1127,11 @@ unsafe fn inject(resolver: usize) {
     // title's invert option), read before ours go in.
     if menu && crate::mouselook::active() {
         let mut logged = LOOK_FLAGS_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, &(action, _, source, wanted)) in LOOK_MAPPINGS.iter().chain(&RADIAL_MAPPINGS).enumerate() {
+        // The flight sources too, from the aircraft's own stick mapping, when
+        // the flight axes are in (`LARP_NATIVE_FLIGHT_MOUSE`).
+        let flight: &[(&str, u32, usize, &[u32])] =
+            if flight_mouse_axes().is_empty() { &[] } else { &FLIGHT_FLAGS_FROM };
+        for (k, &(action, _, source, wanted)) in LOOK_MAPPINGS.iter().chain(&RADIAL_MAPPINGS).chain(flight).enumerate() {
             // SAFETY: the resolver the title just compiled and its root.
             let got = unsafe { stick_flags(resolver, root, action_hash(action), wanted) };
             let flags = got.map_or(FLAGS_WHOLE_AXIS, |(f, _)| f);
@@ -1335,9 +1403,114 @@ fn is_key_source(source: u32) -> bool {
     KEY_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).contains(&source)
 }
 
-/// `crate::keymap::apply`: the title's compile again for each resolver
-/// (our hook puts the keys in use in). On the mapper's thread, under its
-/// lock (the event queue's detour).
+/// The mapper's busy count (`0x1ba5240`): the title compiles only while it
+/// is 0 (`0x1c82340`), and `0x1405270` rebuilds the bindings only then.
+const MAPPER_BUSY: usize = MAPPER + 0x28;
+/// "Rebuild the action bindings" (`mapper + 0x2788`, byte): set by the
+/// resolver's listener after every compile (`0x5895ff0` -> `0x5896050` ->
+/// `0x58961e0(mapper, resolver, 1)` -> `0x58962c0`), taken at the START of
+/// the mapper's update by `0x1405270`, which destroys and makes again every
+/// binding object of every action record (`0x1405320`); `0x41cb330` then
+/// empties both per-frame sets of changed bindings (`0x4db8710`, mapper
+/// `+0x320`/`+0x7c0`) before anything in the update reads them.
+const MAPPER_REBUILD: usize = MAPPER + 0x2788;
+/// The action records (count, array of 0x160-byte records; a record's
+/// binding objects: `+4` count, `+8` array).
+const RECORDS_COUNT: usize = MAPPER + 0x44;
+const RECORDS: usize = MAPPER + 0x48;
+const RECORD_SIZE: usize = 0x160;
+
+/// The action records and the binding objects they hold now (read under
+/// the mapper's lock).
+fn binding_objects() -> (usize, usize) {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the mapper's fields inside the image (checked at install) and
+    // its record array, read under its lock on the mapper's thread.
+    unsafe {
+        let count = ((base + RECORDS_COUNT) as *const u32).read() as usize;
+        let records = ((base + RECORDS) as *const usize).read();
+        if records == 0 || count > 0x4000 {
+            return (count, 0);
+        }
+        let bindings = (0..count).map(|i| ((records + i * RECORD_SIZE + 4) as *const u32).read() as usize).sum();
+        (count, bindings)
+    }
+}
+
+/// `crate::keymap::apply` was asked and not done yet.
+pub(crate) fn recompile_pending() -> bool {
+    *KEYS_ON && BASE.load(Ordering::Acquire) != 0 && crate::keymap::recompile_asked()
+}
+
+/// `crate::keymap::apply`, at the START of the mapper's update
+/// (`crate::nativekbm`'s tick, the mapper's lock held across this and the
+/// title's update): the compile wipes the resolver's compiled source map
+/// (its arrays freed), which every binding object points into (`+0x10`), and
+/// only flags the rebuild. The title compiles outside its update and the
+/// update's first step rebuilds the bindings; compiled from the event
+/// detour (the middle of the update, the old place), the update went on
+/// with the old bindings over freed arrays (a crash after "restore all",
+/// `0x54cf590` -> `0xee8afb`: a binding of the changed set with a garbage
+/// vtable; ). `false`: not run now
+/// (the mapper is busy: as the title, wait).
+pub(crate) fn recompile_at_update_start() -> bool {
+    if !recompile_pending() {
+        return false;
+    }
+    let busy = {
+        let base = BASE.load(Ordering::Acquire);
+        // SAFETY: a field of the mapper inside the image, under its lock.
+        unsafe { ((base + MAPPER_BUSY) as *const u32).read() }
+    };
+    if busy != 0 {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(busy, "keymap: apply waits: the mapper is busy (+0x28), the title does not compile then either");
+        }
+        return false;
+    }
+    if !crate::keymap::take_recompile() {
+        return false;
+    }
+    let (records, before) = binding_objects();
+    recompile();
+    tracing::info!(
+        changed = crate::keymap::queued_changes(),
+        records,
+        bindings_before = before,
+        rebuild_flag = read_u8(MAPPER_REBUILD),
+        frame = larp_gpu::frame::current(),
+        "keymap: apply ran in the tick under the lock (before the title's update: its first step, 0x1405270, rebuilds the action bindings from the new data; rebuild_flag must be 1 here)"
+    );
+    true
+}
+
+/// After the title's update that followed [`recompile_at_update_start`]:
+/// the rebuild must have been done (flag taken) in that update.
+pub(crate) fn after_update_rebuild() {
+    let flag = read_u8(MAPPER_REBUILD);
+    let (records, after) = binding_objects();
+    if flag == 0 {
+        tracing::info!(
+            records,
+            bindings_after = after,
+            frame = larp_gpu::frame::current(),
+            "keymap: the title's update rebuilt the action bindings from the new data (0x1405270 took the flag; 0x41cb330 emptied the sets of changed bindings) before it read any"
+        );
+    } else {
+        tracing::warn!(
+            rebuild_flag = flag,
+            records,
+            bindings_after = after,
+            frame = larp_gpu::frame::current(),
+            "keymap: the title's update did NOT rebuild the action bindings after the compile (flag still set): bindings point into the old compiled data until it does"
+        );
+    }
+}
+
+/// The title's compile again for each resolver (our hook puts the keys in
+/// use in). On the mapper's thread, under its lock, at the start of its
+/// update ([`recompile_at_update_start`]).
 fn recompile() {
     let base = BASE.load(Ordering::Acquire);
     let list = RESOLVERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1426,8 +1599,13 @@ unsafe extern "C" fn process_events_hook() {
     // Under the mapper's lock, as the title's list of active contexts wants.
     crate::contextprobe::poll_cursor_contexts();
     menucursor::watch_state();
-    if *KEYS_ON && crate::keymap::take_recompile() {
-        recompile();
+    // `keymap::apply` is NOT compiled here (the middle of the mapper's
+    // update: that crash); `crate::nativekbm`'s tick does it first.
+    if recompile_pending() && !crate::nativekbm::tick_placed() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("keymap: apply asked but the mapper's tick is not placed: the new keys wait (no compile in the middle of the update)");
+        }
     }
     if live() {
         if crate::nativekbm::delivers_mouse() {

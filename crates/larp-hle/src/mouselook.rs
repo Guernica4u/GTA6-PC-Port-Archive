@@ -54,7 +54,10 @@
 //!   (`0x4162b0`), and `0x3b6aac` keeps the auto-heading off while
 //!   `now - cam+0x384 < meta+0x1d4` (1500 ms; `0x416268` when 0). A detour
 //!   on `0xb69ce0` puts that back: the title's answer first; if no, "yes"
-//!   while the look source is the mouse class and [`HOLD_MS`] after it.
+//!   for [`HOLD_MS`] after the last REAL mouse motion (non-zero counts sent,
+//!   `note_sent`). Not by the source's class as the PC reference: with value 0 the look
+//!   source is only the last device used, so a key held to walk, drive or
+//!   fly kept the camera held for ever. With the flight mouse no hold at all.
 //! - The sensitivity `t` is the title's own setting (`crate::mousesens`):
 //!   `mouse{Horizontal,Vertical}LookSensitivity`, or
 //!   `mouseAim{Horizontal,Vertical}Sensitivity` while the title's camera
@@ -532,6 +535,8 @@ struct Window {
     /// Calls that wrote a non-zero input length (`+0x80`), and its maximum.
     length_calls: u64,
     max_length: f32,
+    /// Calls with the flight mouse on: no turn written (the mouse flies).
+    flight_calls: u64,
 }
 
 static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(|| Mutex::new(Window::default()));
@@ -592,6 +597,21 @@ unsafe fn mouse_branch(node: usize) -> bool {
     if !lr_mouse && !ud_mouse {
         w.pad_calls += 1;
         return false;
+    }
+    if crate::vehicle::flight_mouse_active() {
+        // The flight mouse: `MOUSE_X/Y` are the aircraft's stick position
+        // (`crate::nativekbm`'s flight stick), not a look. The node gives no
+        // turn and no "looked" length (the title's code would turn the
+        // position into a steady turn): the camera follows the aircraft.
+        // SAFETY: the node's output and state fields, checked writable above
+        // (`mapped`); the camera's own thread.
+        unsafe {
+            (output as *mut [f32; 4]).write([0.0; 4]);
+            ((node + NODE_LAST_INPUT) as *mut [f32; 4]).write([0.0; 4]);
+            ((node + NODE_LENGTH) as *mut [f32; 4]).write([0.0; 4]);
+        }
+        w.flight_calls += 1;
+        return true;
     }
     if !lr_mouse || !ud_mouse {
         // One axis from the pad: the PC reference takes the mouse branch for both.
@@ -689,14 +709,21 @@ unsafe fn mouse_branch(node: usize) -> bool {
 type LookTestFn = unsafe extern "C" fn(usize, usize) -> u8;
 type TimerFn = unsafe extern "C" fn(usize);
 
-/// The PC reference's `0x3b6aac` second test: the last update with the mouse as the
-/// look source (`cam+0x384`, `0x3fbda0`) is less than `hold_us` old.
+/// The PC reference's `0x3b6aac` second test (`cam+0x384`, `0x3fbda0`): the last real
+/// mouse motion ([`LAST_MOUSE_US`]) is less than `hold_us` old (0 = never).
 fn within_hold(now_us: u64, last_mouse_us: u64, hold_us: u64) -> bool {
     last_mouse_us != 0 && now_us >= last_mouse_us && now_us - last_mouse_us < hold_us
 }
 
-/// When the look source was last the mouse class (0 = never), in [`now_us`].
+/// When the mouse last really moved (non-zero counts sent as `MOUSE_X/Y`,
+/// [`note_sent`]; 0 = never), in [`now_us`]. The PC reference stamps each update whose
+/// look source is of the keyboard/mouse class; here the source with value 0
+/// is only the last device used (a key held to walk or drive kept the camera
+/// held for ever), so only real motion
+/// stamps (on foot, in vehicles and in flight).
 static LAST_MOUSE_US: AtomicU64 = AtomicU64::new(0);
+/// The mouse counts of the last real motion (for the hold's log).
+static LAST_MOTION_COUNTS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Set by the look test inside one `0xb69a10` call: the mouse holds the
@@ -720,6 +747,14 @@ struct FollowWindow {
     min_title_weight: f32,
     /// Neither: the title's own auto-center ran.
     free: u64,
+    /// Tests with the flight mouse on (no hold, the title's auto-center).
+    flight: u64,
+    /// The look source of the keyboard/mouse class without real mouse
+    /// motion, where the title would recenter: not held (the old rule held).
+    keyboard_ignored: u64,
+    /// Hold turned on (real motion) / off (no motion for the hold time).
+    hold_on: u64,
+    hold_off: u64,
     cfg_mode: &'static str,
     last_block: usize,
     last_follow: usize,
@@ -729,6 +764,9 @@ static FOLLOW_WINDOW: LazyLock<Mutex<FollowWindow>> = LazyLock::new(|| Mutex::ne
 static FIRST_HOLD: AtomicBool = AtomicBool::new(false);
 /// The hold state of the last test, to log the release once.
 static WAS_HELD: AtomicBool = AtomicBool::new(false);
+/// The next time a hold ON / OFF line may be logged ([`now_us`]).
+static NEXT_HOLD_ON_LOG_US: AtomicU64 = AtomicU64::new(0);
+static NEXT_HOLD_OFF_LOG_US: AtomicU64 = AtomicU64::new(0);
 
 /// The look source of `INPUT_LOOK_LR` or `_UD` is the keyboard, mouse or
 /// cursor class (the PC reference's `0x4162b0`: one axis is enough).
@@ -749,10 +787,33 @@ unsafe extern "C" fn look_test_hook(block: usize, cfg: usize) -> u8 {
     let base = BASE.load(Ordering::Acquire);
     let now = now_us();
     let (mouse, lr) = look_source_is_mouse(base);
-    if mouse {
-        LAST_MOUSE_US.store(now, Ordering::Relaxed);
+    // The flight mouse (`crate::vehicle::flight_mouse_active`): the mouse is
+    // the aircraft's stick, not a look. No hold, and with the look source of
+    // the keyboard/mouse class not the title's "looking" either (its look
+    // actions carry the stick's position there): the title's own auto-center
+    // puts the camera back behind the aircraft. A pad look stays the title's.
+    if crate::vehicle::flight_mouse_active() {
+        HELD_THIS_CALL.with(|c| c.set(false));
+        WAS_HELD.store(false, Ordering::Relaxed);
+        let looked_now = looked && !mouse;
+        let mut w = FOLLOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if w.tests == 0 {
+            w.min_title_weight = FOLLOW_FREE;
+        }
+        w.tests += 1;
+        w.flight += 1;
+        w.title_looked += u64::from(looked);
+        w.mouse_source += u64::from(mouse);
+        w.free += u64::from(!looked_now);
+        w.last_block = block;
+        return u8::from(looked_now);
     }
-    let held = mouse || within_hold(now, LAST_MOUSE_US.load(Ordering::Relaxed), *HOLD_US);
+    // The hold: only real mouse motion in the last `HOLD_US` (stamped by
+    // `note_sent`), not the class of the look source (a key as the last
+    // device used is "keyboard ignored": the title's auto-center runs).
+    let last_motion = LAST_MOUSE_US.load(Ordering::Relaxed);
+    let held = within_hold(now, last_motion, *HOLD_US);
+    let keyboard_ignored = mouse && !held;
     HELD_THIS_CALL.with(|c| c.set(held));
     let cfg_bytes = if cfg == 0 { None } else { crate::memcheck::read::<[u8; 0x48]>(cfg) };
     let cfg_mode = if let Some(c) = cfg_bytes {
@@ -774,10 +835,57 @@ unsafe extern "C" fn look_test_hook(block: usize, cfg: usize) -> u8 {
         w.title_looked += u64::from(looked);
         w.mouse_source += u64::from(mouse);
         w.window_only += u64::from(held && !mouse);
+        w.keyboard_ignored += u64::from(keyboard_ignored && !looked);
         w.held += u64::from(held && !looked);
         w.free += u64::from(!held && !looked);
         w.cfg_mode = cfg_mode;
         w.last_block = block;
+    }
+    let was_held = WAS_HELD.swap(held, Ordering::Relaxed);
+    if held != was_held {
+        let mut w = FOLLOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if held {
+            w.hold_on += 1;
+        } else {
+            w.hold_off += 1;
+        }
+    }
+    // The ON/OFF lines, at most one of each kind every 2 s (the summary counts them all).
+    let log_now = |next: &AtomicU64| {
+        let at = next.load(Ordering::Relaxed);
+        if now >= at {
+            next.store(now + 2_000_000, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    if held && !was_held && log_now(&NEXT_HOLD_ON_LOG_US) {
+        tracing::info!(
+            reason = "real mouse motion",
+            counts = LAST_MOTION_COUNTS.load(Ordering::Relaxed),
+            since_motion_ms = now.saturating_sub(last_motion) / 1000,
+            lr_source = %lr.map_or_else(|| "no action".to_owned(), |l| param_label(l.param())),
+            title_looked = looked,
+            hold_ms = *HOLD_US / 1000,
+            frame = larp_gpu::frame::current(),
+            "mouse look: hold ON: the mouse moved, the follow camera stays where the player put it (until hold_ms without motion)"
+        );
+    }
+    if !held && was_held && log_now(&NEXT_HOLD_OFF_LOG_US) {
+        let reason = if mouse {
+            "no mouse motion (a keyboard/mouse class source without motion is ignored)"
+        } else {
+            "no mouse motion (pad source)"
+        };
+        tracing::info!(
+            reason,
+            since_motion_ms = now.saturating_sub(last_motion) / 1000,
+            lr_source = %lr.map_or_else(|| "no action".to_owned(), |l| param_label(l.param())),
+            hold_ms = *HOLD_US / 1000,
+            frame = larp_gpu::frame::current(),
+            "mouse look: hold OFF: no real mouse motion for hold_ms, the title's own auto-center (its delay, then its follow speed) is back"
+        );
     }
     if held && !FIRST_HOLD.swap(true, Ordering::Relaxed) {
         let (time, flag, length_sq) = if mapped(block, 0x98, false) {
@@ -805,13 +913,6 @@ unsafe extern "C" fn look_test_hook(block: usize, cfg: usize) -> u8 {
             hold_ms = *HOLD_US / 1000,
             frame = larp_gpu::frame::current(),
             "mouse look: the follow camera's auto-center is held by the mouse (the PC reference 0x3fbda0/0x3b6aac at 0xb69ce0): the camera stays where the player left it"
-        );
-    }
-    if WAS_HELD.swap(held, Ordering::Relaxed) && !held {
-        tracing::info!(
-            hold_ms = *HOLD_US / 1000,
-            frame = larp_gpu::frame::current(),
-            "mouse look: the look source left the mouse and the PC reference window ran out: the title's own auto-center (its delay, then its follow speed) is back"
         );
     }
     u8::from(looked || held)
@@ -888,13 +989,17 @@ fn follow_summary() {
         weight_raised = w.weight_raised,
         min_title_weight = w.min_title_weight,
         title_free = w.free,
+        flight_mouse = w.flight,
+        keyboard_ignored = w.keyboard_ignored,
+        hold_on = w.hold_on,
+        hold_off = w.hold_off,
         cfg_mode = w.cfg_mode,
         block_last_look_ms = time,
         block_looked_now = flag,
         follow_weight = weight,
         recenter_after_ms = recenter_at,
         hold_ms = *HOLD_US / 1000,
-        "mouse look: follow camera auto-center, the last ~5 s (held_by_mouse = updates the title would have recentered and the mouse kept the camera free; title_free = the title's own auto-center ran)"
+        "mouse look: follow camera auto-center, the last ~5 s (held_by_mouse = updates the title would have recentered and real mouse motion kept the camera free; keyboard_ignored = a keyboard/mouse class source without motion, not held; title_free = the title's own auto-center ran)"
     );
 }
 
@@ -915,6 +1020,11 @@ static NEVER_MOUSE_SUMMARIES: AtomicU64 = AtomicU64::new(0);
 /// `MOUSE_X/Y` events went out, `zero`: one of them was the 0 after motion).
 pub(crate) fn note_sent(dx: i32, dy: i32, events: u32, zero: bool) {
     SENT_UPDATES.fetch_add(1, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        // Real motion: the follow camera's hold window starts again (look_test_hook).
+        LAST_MOUSE_US.store(now_us().max(1), Ordering::Relaxed);
+        LAST_MOTION_COUNTS.store(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
+    }
     SENT_X.fetch_add(i64::from(dx), Ordering::Relaxed);
     SENT_Y.fetch_add(i64::from(dy), Ordering::Relaxed);
     SENT_EVENTS.fetch_add(u64::from(events), Ordering::Relaxed);
@@ -973,6 +1083,7 @@ pub(crate) fn tick() {
         pad_calls = w.pad_calls,
         mixed_calls = w.mixed_calls,
         repeat_calls = w.repeat_calls,
+        flight_calls = w.flight_calls,
         nodes = w.nodes.len(),
         lr_source = %label(lr),
         ud_source = %label(ud),

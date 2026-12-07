@@ -48,6 +48,8 @@ pub mod memcheck;
 pub mod menucursor;
 pub mod menumappings;
 pub mod nativekbm;
+pub mod playerstate;
+pub mod promptroute;
 pub mod settings;
 pub mod vehicle;
 

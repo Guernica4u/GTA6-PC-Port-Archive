@@ -1,6 +1,10 @@
 # Right-stick axes owned by contexts that switch the camera off (INPUT_LOOK_LR/UD
 # disallowed): MOUSE_X/MOUSE_Y as a source of their own (`menumappings`, like the weapon
-# wheel). Columns: action, mouse axis (X/Y), contexts (hashes).
+# wheel). Columns: action, mouse axis (X/Y), contexts (hashes), mode: `posicao:<contexts>`
+# (the title reads the stick's POSITION there: the axis is sent centred), `delta` (the
+# motion), `voo` (pitch/roll of the flight sets, children of InVehicle: only in the pilot's
+# seat of an aircraft, `crate::vehicle::seat`, with `LARP_NATIVE_FLIGHT_MOUSE`; a centred stick
+# that goes back to the centre).
 INPUT_LOCKPICK_RIGHT_LR	X	479A57FA,D8F9E406	posicao:D8F9E406
 INPUT_LOCKPICK_RIGHT_UD	Y	479A57FA,D8F9E406	posicao:D8F9E406
 INPUT_SCRIPT_RIGHT_AXIS_X	X	243F5354	delta
@@ -9,3 +13,7 @@ INPUT_MINIGAME_ROTATE_RIGHT_STICK_X	X	1A773CEE	delta
 INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y	Y	1A773CEE	delta
 INPUT_LOCKPICK_SINGLE_STICK_LR	X	F4FDC93B	posicao:F4FDC93B
 INPUT_LOCKPICK_SINGLE_STICK_UD	Y	F4FDC93B	posicao:F4FDC93B
+INPUT_VEH_FLY_ROLL_LR	X	5B9AE1EA	voo
+INPUT_VEH_FLY_PITCH_UD	Y	5B9AE1EA	voo
+INPUT_VEH_PLANE_ROLL_LR	X	50343D6E	voo
+INPUT_VEH_PLANE_PITCH_UD	Y	50343D6E	voo

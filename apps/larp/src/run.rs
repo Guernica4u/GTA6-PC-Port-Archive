@@ -278,6 +278,11 @@ pub fn run(
     // title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The prompts on screen for the key table's routes by prompt (only when
+    // the table has one, with `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1 only),
+    // before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptroute::install(image.base()) };
     // The title's device in use follows the last device with real input
     // again, starting on the keyboard without a host pad (with
     // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
@@ -298,6 +303,11 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The player's state for the key table's routes by state (only when the
+    // table has one, with `LARP_NATIVE_KEYMAP=1`), or its change log
+    // (`LARP_PLAYER_STATE_PROBE=1`); off by default; build 1.0.2.1 only.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::playerstate::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
