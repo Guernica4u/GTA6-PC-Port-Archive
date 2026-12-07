@@ -260,6 +260,20 @@ pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
 }
 
+/// Retain the thread-local label allocation across pipeline constructions.
+pub(crate) fn label_reuse(text: &str) {
+    LABEL.with(|l| {
+        let mut label = l.borrow_mut();
+        label.clear();
+        label.push_str(text);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_label() -> String {
+    LABEL.with(|l| l.borrow().clone())
+}
+
 /// A library call of this thread, listed in [`CALLS`] until dropped.
 struct Call(u32, u64);
 
