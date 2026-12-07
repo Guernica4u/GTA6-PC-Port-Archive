@@ -37,7 +37,7 @@ fn strict_json_exit_status_matches_the_process_exit_code() {
     assert!(
         strict
             .stdout
-            .contains("\"summary\": {\"pass\": 7, \"warn\": 1, \"fail\": 0}"),
+            .contains("\"summary\": {\"pass\": 9, \"warn\": 1, \"fail\": 0}"),
         "strict JSON should show exactly one warning:\n{}",
         strict.stdout
     );
@@ -58,7 +58,7 @@ fn strict_json_exit_status_matches_the_process_exit_code() {
     assert!(
         relaxed
             .stdout
-            .contains("\"summary\": {\"pass\": 7, \"warn\": 1, \"fail\": 0}"),
+            .contains("\"summary\": {\"pass\": 9, \"warn\": 1, \"fail\": 0}"),
         "non-strict JSON should still show the one warning:\n{}",
         relaxed.stdout
     );
@@ -132,14 +132,11 @@ fn fixture_with_one_warning(dump: &Path) -> Option<Fixture> {
     let fixture = Fixture { dir };
 
     link(&dump.join(EXE), &fixture.dir.join(EXE))?;
-    let ttdb = Path::new("data")
-        .join("ttdb")
-        .join("graphics")
-        .join("ttdb_graphics.ttpf");
-    if let Some(parent) = fixture.dir.join(&ttdb).parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    link(&dump.join(&ttdb), &fixture.dir.join(&ttdb))?;
+    link_tree(
+        &dump.join("data").join("ttdb"),
+        &fixture.dir.join("data").join("ttdb"),
+    )?;
+    link_tree(&dump.join("pack"), &fixture.dir.join("pack"))?;
 
     for entry in std::fs::read_dir(dump).ok()?.flatten() {
         let path = entry.path();
@@ -155,6 +152,22 @@ fn fixture_with_one_warning(dump: &Path) -> Option<Fixture> {
     }
     // Deliberately no MicrosoftGame.config: the fixture's one warning.
     Some(fixture)
+}
+
+/// Hard-links every file below `from` into the same relative place under
+/// `to`, so a whole `data\ttdb` or `pack` tree is present without copying.
+fn link_tree(from: &Path, to: &Path) -> Option<()> {
+    std::fs::create_dir_all(to).ok()?;
+    for entry in std::fs::read_dir(from).ok()?.flatten() {
+        let path = entry.path();
+        let target = to.join(path.file_name()?);
+        if path.is_dir() {
+            link_tree(&path, &target)?;
+        } else if path.is_file() {
+            link(&path, &target)?;
+        }
+    }
+    Some(())
 }
 
 /// A folder the fixture can be hard-linked into: the temporary folder when
