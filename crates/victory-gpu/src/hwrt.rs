@@ -3460,6 +3460,7 @@ impl TitleGeometryKey {
         }
     }
 
+    #[inline(always)]
     fn matches(&self, g: &OwnedGeometry) -> bool {
         match *g {
             OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
@@ -3484,12 +3485,16 @@ enum TitleLayout {
 }
 
 impl TitleLayout {
+    #[inline(always)]
     fn matches(&self, geometries: &[OwnedGeometry]) -> bool {
-        match self {
-            Self::Empty => geometries.is_empty(),
-            Self::Single(key) => geometries.len() == 1 && key.matches(&geometries[0]),
-            Self::Many(keys) => keys.len() == geometries.len()
-                && keys.iter().zip(geometries).all(|(key, geometry)| key.matches(geometry)),
+        match geometries {
+            [] => matches!(self, Self::Empty),
+            [geometry] => matches!(self, Self::Single(key) if key.matches(geometry)),
+            _ => {
+                let Self::Many(keys) = self else { return false; };
+                keys.len() == geometries.len()
+                    && keys.iter().zip(geometries).all(|(key, geometry)| key.matches(geometry))
+            }
         }
     }
 }
