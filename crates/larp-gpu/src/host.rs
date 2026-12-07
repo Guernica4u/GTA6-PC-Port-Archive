@@ -14108,20 +14108,6 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = over.is_empty()
-            && scene.placement.is_whole(desc.Width, desc.Height)
-            && copy_compatible
-            && scene.color_space.filter(|space| matches!(space, 0 | 1 | 12))
-                .is_none_or(|space| space == desired_color_space.0 as u32)
-            && own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
-        if !whole && viewed.is_none() {
-            tracing::warn!(format = desc.Format.0, "present: the scene cannot be sampled for composition");
-            return None;
-        }
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -14195,8 +14181,9 @@ impl Host {
                 }
             }
         }
+        let needs_drain = p.color_space.needs_drain();
         if p.color_space.should_attempt(desired_color_space, std::time::Instant::now()) {
-            if p.color_space.applied() != DXGI_COLOR_SPACE_CUSTOM {
+            if needs_drain {
                 // Generated pictures still waiting belong to the previous
                 // encoding. Drain them only when a color-space attempt is due.
                 settle_now(WHY_SYNC);
@@ -14205,8 +14192,27 @@ impl Host {
             }
             crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
         }
-        let color_space = p.color_space.applied();
-        if color_space != desired_color_space {
+        let color_space = p.color_space.output(format);
+        // Keep the input encoding independent of the output fallback. When
+        // PresentX omits it, infer it from the original target, as before.
+        let scene_color_space = if color_space != desired_color_space {
+            Some(scene.color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .unwrap_or(desired_color_space.0 as u32))
+        } else {
+            scene.color_space
+        };
+        // A direct copy is valid only when the source and actual output
+        // encodings agree. Otherwise compose into the current color space.
+        let whole = over.is_empty()
+            && scene.placement.is_whole(desc.Width, desc.Height)
+            && copy_compatible
+            && scene_color_space.filter(|space| matches!(space, 0 | 1 | 12))
+                .is_none_or(|space| space == color_space.0 as u32)
+            && own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
+        if !whole && viewed.is_none() {
+            tracing::warn!(format = desc.Format.0, "present: the scene cannot be sampled for composition");
             return None;
         }
         // Frame generation shows the frame itself, behind the frames it
@@ -14231,7 +14237,7 @@ impl Host {
                 [width, height],
                 format,
                 scene.placement,
-                scene.color_space,
+                scene_color_space,
                 color_space,
                 read_now || !copy_compatible,
                 hudless.clone(),
@@ -14305,7 +14311,7 @@ impl Host {
                     texture,
                     format: viewed?,
                     placement: scene.placement,
-                    color_space: scene.color_space,
+                    color_space: scene_color_space,
                 };
                 let overlays: Vec<_> = over.iter().map(|plane| crate::planes::Plane {
                     texture: &plane.0.texture,
@@ -14359,7 +14365,7 @@ impl Host {
                         texture: bare,
                         format: viewed,
                         placement: scene.placement,
-                        color_space: scene.color_space,
+                        color_space: scene_color_space,
                     })
                 });
                 crate::barriers::record_textures(list, &from_read);

@@ -187,8 +187,19 @@ pub(crate) fn target_color_space(format: DXGI_FORMAT, plane_color_space: Option<
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(1);
 
-/// The applied color space and retry schedule of one swap chain. A failed
-/// request leaves `applied` unchanged; only a successful DXGI call updates it.
+/// DXGI's default encoding for a newly created swap chain. FP16 defaults to
+/// linear scRGB; the integer RGB formats default to SDR gamma 2.2.
+fn default_color_space(format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    }
+}
+
+/// The applied color space and retry schedule of one swap chain. Only a
+/// successful DXGI call updates `applied`; a failed request keeps the last
+/// applied encoding or uses the format's default until a call succeeds.
 pub(crate) struct ColorSpaceState {
     applied: DXGI_COLOR_SPACE_TYPE,
     requested: DXGI_COLOR_SPACE_TYPE,
@@ -208,8 +219,23 @@ impl ColorSpaceState {
         }
     }
 
-    pub(crate) fn applied(&self) -> DXGI_COLOR_SPACE_TYPE {
-        self.applied
+    pub(crate) fn output(&self, format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
+        if self.applied == DXGI_COLOR_SPACE_CUSTOM {
+            default_color_space(format)
+        } else {
+            self.applied
+        }
+    }
+
+    /// Once a frame may have been presented, drain old-encoding work before
+    /// another SetColorSpace1 attempt, even if the initial request failed.
+    pub(crate) fn needs_drain(&self) -> bool {
+        self.applied != DXGI_COLOR_SPACE_CUSTOM || self.retry_at.is_some()
+    }
+
+    fn fallback_succeeded(&mut self, fallback: DXGI_COLOR_SPACE_TYPE) {
+        // Keep the requested target and its retry deadline.
+        self.applied = fallback;
     }
 
     /// Check before draining generated frames as well as before calling
@@ -255,7 +281,8 @@ pub(crate) fn reset(color_space: &mut ColorSpaceState) {
 
 /// Attempt the scene plane's color space before composition and frame
 /// generation, after `should_attempt` permits the change. Failed requests
-/// retry after 100 ms, doubling up to one second, with one warning per target.
+/// retain an applied encoding or try the format default, then retry the
+/// original target after 100 ms, doubling up to one second.
 pub(crate) fn show_color_space(
     swap_chain: &IDXGISwapChain3,
     color_space: &mut ColorSpaceState,
@@ -271,11 +298,6 @@ pub(crate) fn show_color_space(
     match unsafe { swap_chain.SetColorSpace1(wanted) } {
         Ok(()) => {
             color_space.succeeded(wanted);
-            HDR_ACTIVE.store(
-                wanted == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                    || wanted == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-                Ordering::Relaxed,
-            );
             tracing::info!(
                 color_space = wanted.0,
                 format = format.0,
@@ -287,6 +309,14 @@ pub(crate) fn show_color_space(
         }
         Err(error) => {
             let delay = color_space.failed(Instant::now());
+            if color_space.applied == DXGI_COLOR_SPACE_CUSTOM {
+                let fallback = default_color_space(format);
+                // SAFETY: the same live swap chain. If this also fails,
+                // present using the format default and keep retrying.
+                if fallback != wanted && unsafe { swap_chain.SetColorSpace1(fallback) }.is_ok() {
+                    color_space.fallback_succeeded(fallback);
+                }
+            }
             if !color_space.warned {
                 color_space.warned = true;
                 tracing::warn!(
@@ -297,11 +327,18 @@ pub(crate) fn show_color_space(
                     support,
                     frame,
                     retry_ms = delay.as_millis() as u64,
-                    "swap chain color space not set; retrying with backoff"
+                    output_color_space = color_space.output(format).0,
+                    "swap chain color space not set; presenting with fallback and retrying with backoff"
                 );
             }
         }
     }
+    let output = color_space.output(format);
+    HDR_ACTIVE.store(
+        output == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            || output == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        Ordering::Relaxed,
+    );
 }
 
 #[cfg(test)]
@@ -329,12 +366,12 @@ mod tests {
             assert!(state.should_attempt(wanted, now));
             let delay = Duration::from_millis(milliseconds);
             assert_eq!(state.failed(now), delay);
-            assert_eq!(state.applied(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            assert_eq!(state.applied, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             assert!(!state.should_attempt(wanted, now + delay - Duration::from_nanos(1)));
             now += delay;
         }
         state.succeeded(wanted);
-        assert_eq!(state.applied(), wanted);
+        assert_eq!(state.applied, wanted);
         assert!(!state.should_attempt(wanted, now + MAX_RETRY));
     }
 
@@ -354,9 +391,31 @@ mod tests {
         assert!(state.should_attempt(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, now));
         state.failed(now);
         reset(&mut state);
-        assert_eq!(state.applied(), DXGI_COLOR_SPACE_CUSTOM);
+        assert_eq!(state.applied, DXGI_COLOR_SPACE_CUSTOM);
         assert!(state.should_attempt(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, now));
         assert_eq!(state.failed(now), FIRST_RETRY);
+    }
+
+    #[test]
+    fn failed_initial_requests_present_with_format_defaults_and_retry() {
+        let sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let scrgb = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        let now = Instant::now();
+        let mut state = ColorSpaceState::new();
+        assert!(!state.needs_drain());
+        assert!(state.should_attempt(pq, now));
+        state.failed(now);
+        assert_eq!(state.output(DXGI_FORMAT_R10G10B10A2_UNORM), sdr);
+        assert_eq!(state.output(DXGI_FORMAT_R16G16B16A16_FLOAT), scrgb);
+        assert!(state.needs_drain());
+        state.fallback_succeeded(sdr);
+        assert_eq!(state.requested, pq);
+        assert!(!state.should_attempt(pq, now));
+        assert!(state.should_attempt(pq, now + FIRST_RETRY));
+        state.succeeded(pq);
+        assert_eq!(state.output(DXGI_FORMAT_R10G10B10A2_UNORM), pq);
+        assert!(!state.should_attempt(pq, now + MAX_RETRY));
     }
 
     #[test]
@@ -370,7 +429,7 @@ mod tests {
         assert!(second.should_attempt(wanted, now));
         second.succeeded(wanted);
         assert!(!first.should_attempt(wanted, now));
-        assert_eq!(first.applied(), DXGI_COLOR_SPACE_CUSTOM);
-        assert_eq!(second.applied(), wanted);
+        assert_eq!(first.applied, DXGI_COLOR_SPACE_CUSTOM);
+        assert_eq!(second.applied, wanted);
     }
 }
