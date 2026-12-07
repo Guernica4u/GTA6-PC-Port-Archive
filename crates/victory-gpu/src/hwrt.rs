@@ -3583,6 +3583,7 @@ fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool
     let Some(first)=slots.first() else {return (true,true)};
     let (page,rb,mut off,mut at)=key(first);
     if off%8!=0 || at%8!=0 {return (false,false);}
+    if slots.len() == 1 { return (true,true); }
     for slot in &slots[1..] {
         let (np,nr,no,na)=key(slot);
         if no%8!=0 || na%8!=0 {return (false,false);}
@@ -3601,22 +3602,36 @@ fn wave_sizes_order<T>(slots:&[T],key:impl Fn(&T)->(usize,usize,u64,u64))->(bool
 fn wave_sizes_unique_monotonic_or_hash<T>(slots:&[T],key:&impl Fn(&T)->(usize,usize,u64,u64))->bool {
     if slots.len()<=1 {return wave_sizes_unique_scattered(slots,key);}
     let (_,_,mut off,mut at)=key(&slots[0]);
+    if off%8!=0 || at%8!=0 {return false;}
     let (_,_,second_off,second_at)=key(&slots[1]);
     let off_up=second_off>off;
     let at_up=second_at>at;
-    // Strict monotonicity of the offset alone proves both page/offset and
-    // readback/offset uniqueness even when page identities differ.
+    let mut off_unique=true;
+    let mut at_unique=true;
     for slot in &slots[1..] {
         let (_,_,no,na)=key(slot);
-        if no%8!=0 || na%8!=0 {return false;}
-        if na==at {return false;}
-        if no==off || (no>off)!=off_up || (na>at)!=at_up {
+        if no%8!=0 || na%8!=0 || na==at {return false;}
+        off_unique &= no!=off && (no>off)==off_up;
+        at_unique &= (na>at)==at_up;
+        if !off_unique && !at_unique {
             return wave_sizes_unique_scattered(slots,key);
         }
         off=no;
         at=na;
     }
-    true
+    // A strict order proves that coordinate unique even across pages.
+    // Allocate only the hash sets for coordinates not proved unique.
+    if off_unique && at_unique {return true;}
+    if off_unique {
+        let mut gpu=std::collections::HashSet::with_capacity(slots.len());
+        return slots.iter().all(|slot|gpu.insert(key(slot).3));
+    }
+    let mut pages=std::collections::HashSet::with_capacity(slots.len());
+    let mut readback=std::collections::HashSet::with_capacity(slots.len());
+    slots.iter().all(|slot|{
+        let (page,rb,off,_)=key(slot);
+        pages.insert((page,off)) && readback.insert((rb,off))
+    })
 }
 
 #[cold]
@@ -8507,11 +8522,11 @@ impl HwRtManager {
             };
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
-        Self::record_wave_postbuild_sizes::<true>(&l, &mut sized, batch_sizes);
+        Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized, batch_sizes);
     }
 
     #[inline]
-    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool>(
+    fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
         sized: &mut [(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
         batch_sizes: bool,
@@ -8548,6 +8563,12 @@ impl HwRtManager {
                 (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
             })
         } else {(false,false)};
+        // Reuse the original single-page monotonic proof instead of
+        // probing the layout again. Short gapped waves are equally safe.
+        if FAST_RUN && already_sorted && (2..=32).contains(&sized.len()) {
+            Self::record_single_page_wave_sizes(l, sized);
+            return;
+        }
         if batch_sizes && !can_batch {
             // Queries were deferred, but aliases/duplicate slots forbid
             // reordering. Emit exactly the original sequence.
@@ -8620,6 +8641,56 @@ impl HwRtManager {
             }
             l.ResourceBarrier(&barriers(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
+    }
+
+    // Called only for a proven single-page, strictly monotonic wave.
+    #[inline]
+    fn record_single_page_wave_sizes(
+        l: &ID3D12GraphicsCommandList4,
+        sized: &[(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
+    ) {
+        let (buffer, readback, ..) = &sized[0];
+        let mut sources = [0u64; 32];
+        let mut ends = [0usize; 32];
+        let mut runs = 0;
+        for (i, slot) in sized.iter().enumerate() {
+            sources[i] = slot.4;
+            if i + 1 == sized.len()
+                || slot.2.checked_add(8) != Some(sized[i + 1].2)
+                || slot.3.checked_add(8) != Some(sized[i + 1].3) {
+                ends[runs] = i + 1;
+                runs += 1;
+            }
+        }
+        // SAFETY: all slots share the same retained resources, have
+        // disjoint aligned offsets and GPU addresses, and builds ended.
+        // Each run has exactly the original postbuild/copy extent.
+        unsafe {
+            let mut start = 0;
+            for &end in &ends[..runs] {
+                l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: sized[start].3,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                    &sources[start..end],
+                );
+                start = end;
+            }
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            start = 0;
+            for &end in &ends[..runs] {
+                let off = sized[start].2;
+                l.CopyBufferRegion(readback, off, buffer, off, (end - start) as u64 * 8);
+                start = end;
+            }
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        WAVE_SIZE_SAVED.fetch_add((sized.len() - runs) as u64, Ordering::Relaxed);
     }
 
     fn flush_blas_batch(
@@ -10434,46 +10505,61 @@ mod tests {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
         let (readback, rb) = h.shared_buffer(256).unwrap();
         let at = unsafe { page.GetGPUVirtualAddress() };
-        for n in [1u64, 5] {
-            let run = |fast: bool| {
+        for (n, gap) in [(1u64, false), (2, false), (5, false), (8, false), (16, false), (17, false), (24, false), (30, false), (5, true)] {
+            let run = |arm: u32| {
                 unsafe { std::ptr::write_bytes(rb, 0xA5, 256); }
                 let list = h.new_list().unwrap();
                 for b in [&blas, &page, &readback] { list.keep(b); }
                 let l = list4(&list).unwrap();
                 let mut slots: Vec<_> = (0..n).map(|i| {
-                    let off = 16 + i * 8;
+                    let off = 16 + i * if gap { 16 } else { 8 };
                     (page.clone(), readback.clone(), off, at + off, source)
                 }).collect();
                 let start = std::time::Instant::now();
                 for _ in 0..64 {
-                    if fast {
-                        HwRtManager::record_wave_postbuild_sizes::<true>(&l, &mut slots, true);
-                    } else {
-                        HwRtManager::record_wave_postbuild_sizes::<false>(&l, &mut slots, true);
+                    match arm {
+                        0 => HwRtManager::record_wave_postbuild_sizes::<false, false>(&l, &mut slots, true),
+                        1 => HwRtManager::record_wave_postbuild_sizes::<true, false>(&l, &mut slots, true),
+                        _ => HwRtManager::record_wave_postbuild_sizes::<true, true>(&l, &mut slots, true),
                     }
                 }
                 let ns = start.elapsed().as_nanos();
                 list.close(); h.execute(&[&list]); list.reset();
                 assert_eq!(h.log_messages(), None);
                 let bytes = unsafe { std::slice::from_raw_parts(rb, 256) };
-                assert!(bytes[..16].iter().chain(&bytes[16 + n as usize * 8..]).all(|&b| b == 0xA5));
                 let value = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
                 assert!(value > 0 && value <= as_bytes(sizes.ResultDataMaxSizeInBytes));
-                for i in 0..n as usize {
-                    assert_eq!(u64::from_le_bytes(bytes[16+i*8..24+i*8].try_into().unwrap()), value);
+                for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+                    let written = (0..n as usize).any(|j| i == 2 + j * if gap { 2 } else { 1 });
+                    if written {
+                        assert_eq!(u64::from_le_bytes(chunk.try_into().unwrap()), value);
+                    } else {
+                        assert!(chunk.iter().all(|&b| b == 0xA5));
+                    }
                 }
                 (ns, bytes.to_vec())
             };
-            let (_, expected) = run(false);
-            assert_eq!(run(true).1, expected);
+            let (_, expected) = run(0);
+            assert_eq!(run(1).1, expected);
+            assert_eq!(run(2).1, expected);
             for block in 0..32 {
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
-                let ns = order.map(|arm| {
-                    let (ns, bytes) = run(arm == 1);
-                    assert_eq!(bytes, expected);
-                    ns
-                });
-                println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                if !gap && (n == 1 || n == 5) {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if arm == 0 { 0 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_POSTBUILD_NATIVE n={n} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
+                for aa in [true, false] {
+                    let ns = order.map(|arm| {
+                        let (ns, bytes) = run(if aa || arm == 0 { 1 } else { 2 });
+                        assert_eq!(bytes, expected);
+                        ns
+                    });
+                    println!("WAVE_CONTIGUOUS_NATIVE n={n} gap={gap} aa={aa} block={block} order={order:?} ns={ns:?} oracle=exact");
+                }
             }
         }
     }
@@ -10502,17 +10588,42 @@ mod tests {
     #[ignore="paired wave uniqueness benchmark"]
     fn wave_unique_fast_path_bench() {
         use std::{hint::black_box,time::Instant};
-        for (scenario,n) in [("single",1),("contiguous8",8),("contiguous64",64),("scattered64",64)] {
-            let slots:Vec<_>=(0..n).map(|i| (if scenario=="scattered64" {i as usize%2} else {1},2,i*8,0x10000+i*8)).collect();
+        for (scenario,n) in [("single",1),("contiguous8",8),("contiguous64",64),("scattered64",64),("offset_order",64),("gpu_order",64)] {
+            let slots:Vec<_>=(0..n).map(|i| {
+                let page=if scenario=="scattered64" {i as usize%2} else {1};
+                let off=if scenario=="gpu_order" {(i*17%n)*8} else {i*8};
+                let at=if scenario=="offset_order" {0x10000+(i*17%n)*8} else {0x10000+i*8};
+                (page,2,off,at)
+            }).collect();
             for block in 0..8 {
                 for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
                     let start=Instant::now();
                     for _ in 0..4096 {
                         let slots=black_box(&slots);
-                        assert!(if new {wave_sizes_unique(slots,|v|*v)} else {wave_sizes_unique_scattered(slots,|v|*v)});
+                        assert!(if new {wave_sizes_order(slots,|v|*v).0} else {wave_sizes_unique_scattered(slots,|v|*v)});
                     }
                     println!("wave_unique,{scenario},{block},{new},{}",start.elapsed().as_nanos());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wave_partial_order_matches_hash_oracle() {
+        for n in 2..=96u64 {
+            for mode in 0..8 {
+                let mut slots:Vec<_>=(0..n).map(|i|{
+                    let off=if mode%2==0 {i*8} else {(i*17%n)*8};
+                    let at=if mode%2==0 {0x10000+(i*17%n)*8} else {0x10000+i*8};
+                    ((i%3) as usize,(i%5) as usize,off,at)
+                }).collect();
+                match mode/2 {
+                    1 if n>2 => {slots[2].3=slots[0].3;}
+                    2 if n>2 => {slots[2].0=slots[0].0; slots[2].2=slots[0].2;}
+                    3 => {slots[0].2+=1;}
+                    _ => {}
+                }
+                assert_eq!(wave_sizes_order(&slots,|v|*v).0,wave_sizes_unique_scattered(&slots,|v|*v));
             }
         }
     }
