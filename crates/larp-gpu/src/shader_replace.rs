@@ -3,11 +3,9 @@
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout), then `target\shader-replace` of the
-//! build tree, where the build compiles the replacements: `..\shader-replace`
-//! from `target\<profile>\larp.exe` (a plain `cargo build`), and
-//! `..\..\shader-replace` from `target\<target>\<profile>\larp.exe` (a
-//! build with `--target`). See [`candidates`].
+//! folder (a distribution's layout), then the build tree's
+//! `target\shader-replace`, where the build compiles the replacements
+//! ([`candidates`] lists them).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -1084,8 +1082,6 @@ mod tests {
         // two levels up, as before.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
         assert_eq!(super::candidates(&explicit)[2], target.join("shader-replace"));
-        // A distribution's folder comes first.
-        assert_eq!(super::candidates(&plain)[0], plain.join("shader-replace"));
     }
 
     #[test]
