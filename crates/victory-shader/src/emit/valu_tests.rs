@@ -2879,3 +2879,64 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+#[test]
+#[ignore = "native high multiply signed unsigned 24/32 bit exact oracle"]
+fn dr20_mul_high_exact() {
+    let edge=[0,1,0x007f_ffff,0x0080_0000,0x00ff_ffff,0x0100_0000,0x7fff_ffff,0x8000_0000,u32::MAX];
+    let inputs: Vec<[u32;4]> = edge.into_iter().flat_map(|a|edge.into_iter().map(move |b|[a,b,0,0]))
+        .chain((0..256u32).map(|i|[0x9e37_79b9u32.wrapping_mul(i+1),0x85eb_ca6bu32.wrapping_mul(i+7).rotate_left(i&31),0,0])).collect();
+    let mut ran=0;
+    for fast in [false,true] {
+        lower::TEST_VECTOR_MUL_HIGH.set(fast);
+        for opcode in [0x16a,0x16c,0x10a,0x10c] {
+            let shader=build_valu_cs(&vop3(opcode,0,vgpr(1),vgpr(2),0));
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let (a,b)=(inp[0],inp[1]);
+                let want=match opcode {
+                    0x16a => (u64::from(a)*u64::from(b)>>32) as u32,
+                    0x16c => (i64::from(a as i32)*i64::from(b as i32)>>32) as u32,
+                    0x10a => (i64::from((a<<8) as i32>>8)*i64::from((b<<8) as i32>>8)>>32) as u32,
+                    _ => (u64::from(a&0xffffff)*u64::from(b&0xffffff)>>32) as u32,
+                };
+                assert_eq!(got,want,"opcode={opcode:x} fast={fast} {inp:?}");
+                ran+=1;
+            });
+        }
+    }
+    lower::TEST_VECTOR_MUL_HIGH.set(true);
+    assert_eq!(ran,2696);
+    println!("DR20_MUL_HIGH_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired native high multiply export"]
+fn dr20_mul_high_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    // Two address/hash-like high products connected by an integer add.
+    let mut chain=vop3(0x16a,5,vgpr(1),vgpr(2),0).to_vec();
+    chain.extend(vop3(0x16a,6,vgpr(5),vgpr(3),0));
+    chain.extend(vop3(0x36d,0,vgpr(5),vgpr(6),vgpr(4)));
+    let bodies=[
+        vop3(0x16a,0,vgpr(1),vgpr(2),0).to_vec(),
+        vop3(0x16c,0,vgpr(1),vgpr(2),0).to_vec(),
+        vop3(0x10a,0,vgpr(1),vgpr(2),0).to_vec(),
+        vop3(0x10c,0,vgpr(1),vgpr(2),0).to_vec(),
+        chain,
+        vop3(0x169,0,vgpr(1),vgpr(2),0).to_vec(),
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_VECTOR_MUL_HIGH.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR20_MUL_HIGH_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_VECTOR_MUL_HIGH.set(true);
+}
