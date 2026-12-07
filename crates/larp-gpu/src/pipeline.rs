@@ -6,8 +6,10 @@
 //! Host pipelines are made on a pipeline's first draw, not at creation:
 //! The title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
-//! containers are shared by content hash and translated once, on first
-//! use (decision 0003).
+//! containers are shared by content hash and translated on first
+//! use (decision 0003); a translation is leased by the host pipelines that
+//! use it, and one nothing leases may be let go and made again
+//! (`translations`, `LARP_TRANSLATION_CACHE_MB`).
 //!
 //! shortcut: only vertex plus pixel pipelines from streams and compute
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
@@ -18,10 +20,19 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+mod translations;
+pub use translations::TranslationCacheStats;
+use translations::{Key as TranslationKey, Lease, Variant};
+
+/// An owned lease on a translation: it stays valid while this exists, even if
+/// the cache evicts its entry.
+pub(crate) type TranslationLease = Lease<Translated>;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -61,9 +72,17 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    translated: OnceLock<Option<Translated>>,
-    /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    /// Its full content hash: its key in the translation cache.
+    key: [u8; 32],
+    /// Its translation and quad mask variant, made one at a time.
+    making: [Mutex<()>; 2],
+    /// The [`Variant`]s it does not translate, a bit each: told once, and
+    /// re-requesting does not try again.
+    failed: AtomicU8,
+    /// A translation made with the shader rather than by the cache
+    /// ([`quad_mask_stage`]): a pixel stage the title has no program for,
+    /// kept for the shader's life.
+    inline: Option<Arc<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -72,24 +91,38 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
+/// Every container seen, by full content hash. Containers stay for the run in
+/// this slice; only translations are leased and bounded
+/// ([`translations`]).
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// What the shader table keeps in memory: containers and their bytes,
-/// translations and their bytes.
+/// translations kept and the bytes of their host code. Containers stay for
+/// the run; translations are bounded by `LARP_TRANSLATION_CACHE_MB`.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [
-        KEPT[0].load(Relaxed),
-        KEPT[1].load(Relaxed),
-        KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
-    ]
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (containers, container_bytes) = match shaders.as_ref() {
+        Some(shaders) => (
+            shaders.len() as u64,
+            shaders.values().map(|s| s.container.len() as u64).sum(),
+        ),
+        None => (0, 0),
+    };
+    let (translations, translation_bytes) = translations::resident();
+    [containers, container_bytes, translations, translation_bytes]
+}
+
+/// What the translation cache holds now and has done since the start.
+pub fn translation_cache_stats() -> TranslationCacheStats {
+    translations::stats()
+}
+
+/// Lets go of unleased translations, oldest first, up to `target` bytes (`0`
+/// for every one), for a failed host commit. Containers stay; see
+/// [`SHADERS`]. Only the translation cache's lock is taken.
+pub(crate) fn reclaim_translations(target: u64) -> u64 {
+    translations::reclaim_unleased(target)
 }
 
 /// The shared container for `bytes`.
@@ -104,14 +137,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                key: *full.as_bytes(),
                 container: bytes.to_vec(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
+                making: [const { Mutex::new(()) }; 2],
+                failed: AtomicU8::new(0),
+                inline: None,
             })
         })
         .clone()
@@ -138,182 +171,248 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
-    /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
-    pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
-            &self.translated,
-            || {
-                let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
-                drop(zone);
-                // A program that does not translate, with a replacement whose interface is made
-                // from the console layout (`shader_replace::without_translation`).
-                let mut without = false;
-                if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
-                {
-                    tracing::debug!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its replacement is used without a translation"
-                    );
-                    done = Ok(t);
-                    without = true;
-                }
-                // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
-                }
-                // Our own code for the program in place of the translation's, its bindings the
-                // translation's (`shader_replace`); after the save, which keeps the translator's
-                // output.
-                match &mut done {
-                    Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
-                        t.replaced = applied.is_some();
-                        if without && applied.is_none() {
-                            done = Err("it does not translate, and its replacement was refused".to_owned());
-                        }
-                    }
-                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
-                }
-                if let Ok(t) = &done {
-                    crate::halves::translated(&self.hash, self.stage, &t.host);
-                    #[cfg(feature = "diagnostics")]
-                    if let [made, left] = t.host.lds_meetings
-                        && made + left > 0
-                    {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
-                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
-                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
-                        tracing::debug!(
-                            hash = %self.hash,
-                            made,
-                            left,
-                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
-                             since they met"
-                        );
-                    }
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                match &done {
-                    Ok(t) => tracing::trace!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader: translated"
-                    ),
-                    // One of the title's known ones (#81): counted, and said in one line for all.
-                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
-                        tracing::debug!(
-                            stage = self.stage,
-                            hash = %self.hash,
-                            error = %e,
-                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
-                        );
-                        known::met();
-                    }
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its pipelines' draws are dropped"
-                    ),
-                }
-                if let Some(e) = larp_shader::emit::live_quads_fell_back() {
-                    tracing::debug!(
-                        hash = %self.hash,
-                        error = %e,
-                        "killed lanes: leave at the kill in this program, which does not translate with them going on \
-                         with their quad"
-                    );
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
-                    if kills > 0 {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        LIVE_QUADS[0].fetch_add(1, Relaxed);
-                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
-                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
-                    }
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
-                        if n > 0 {
-                            LANE_READS[2 * k].fetch_add(1, Relaxed);
-                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
-                        }
-                    }
-                }
-                done.ok()
-            },
-        )
+    /// The translation, made on first use and leased to the caller: the cache
+    /// may evict its entry, but the returned value stays valid. A shader that
+    /// does not translate is logged once and gives none.
+    pub(crate) fn translated(&self) -> Option<TranslationLease> {
+        self.lease(Variant::Base)
     }
 
-    /// A pixel program's quad mask variant, made on first use: its translation
-    /// that begins by killing the pixels the draw's quad sample mask leaves out
-    /// and is depth-tested after it runs
+    /// A pixel program's quad mask variant, made on first use and leased: its
+    /// translation that begins by killing the pixels the draw's quad sample
+    /// mask leaves out and is depth-tested after it runs
     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
     /// a program that does not translate, and for one whose code is a
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
-    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
-            &self.quad,
+    pub(crate) fn quad_translated(&self) -> Option<TranslationLease> {
+        if self.stage != "pixel" || self.inline.is_some() {
+            return None;
+        }
+        let base = self.translated()?;
+        if base.replaced {
+            tracing::warn!(
+                hash = %self.hash,
+                "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                 mask are drawn whole"
+            );
+            return None;
+        }
+        drop(base);
+        self.lease(Variant::Quad)
+    }
+
+    /// Whether this shader's translation was found not to translate (and is
+    /// not tried again): for the diagnostics that name what a pipeline lacks.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn translation_failed(&self) -> bool {
+        self.failed(Variant::Base)
+    }
+
+    fn failed(&self, variant: Variant) -> bool {
+        self.failed.load(Ordering::Relaxed) & variant.bit() != 0
+    }
+
+    /// [`Shader::translated`] or [`Shader::quad_translated`]'s translation,
+    /// from the cache or made now, leased to the caller.
+    fn lease(&self, variant: Variant) -> Option<TranslationLease> {
+        if let Some(inline) = &self.inline {
+            return Some(Lease::new(Arc::clone(inline)));
+        }
+        if self.failed(variant) {
+            return None;
+        }
+        let key = TranslationKey {
+            shader: self.key,
+            variant,
+        };
+        let began = std::time::Instant::now();
+        // One translation of a kind at a time (the `making` lock), never with
+        // the cache's lock held over `make`.
+        let (done, made_here) = translations::get_or_make(
+            key,
+            &self.making[variant.index()],
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                // A thread that waited for another's attempt sees its
+                // negative result here, under the same lock, and does not
+                // translate or log again.
+                if self.failed(variant) {
                     return None;
                 }
-                let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
-                drop(zone);
-                match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
+                match self.make(variant) {
+                    Some(translated) => {
+                        let bytes = translated.host.dxil.len() as u64;
+                        Some((Arc::new(translated), bytes))
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            error = %e,
-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
-                        );
+                    None => {
+                        self.failed.fetch_or(variant.bit(), Ordering::Relaxed);
                         None
                     }
                 }
             },
-        )
+        );
+        let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, Ordering::Relaxed);
+        if done.is_none() {
+            self.failed.fetch_or(variant.bit(), Ordering::Relaxed);
+        }
+        done
+    }
+
+    fn make(&self, variant: Variant) -> Option<Translated> {
+        match variant {
+            Variant::Base => self.make_base(),
+            Variant::Quad => self.make_quad(),
+        }
+    }
+
+    /// The translation of the container, with our replacements and the save
+    /// switch; a shader that does not translate is logged once.
+    fn make_base(&self) -> Option<Translated> {
+        let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+        let mut done = translate(&self.container, false);
+        drop(zone);
+        // A program that does not translate, with a replacement whose interface is made
+        // from the console layout (`shader_replace::without_translation`).
+        let mut without = false;
+        if let Err(e) = &done
+            && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+        {
+            tracing::debug!(
+                stage = self.stage,
+                hash = %self.hash,
+                error = %e,
+                "shader: does not translate, its replacement is used without a translation"
+            );
+            done = Ok(t);
+            without = true;
+        }
+        // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+        // translated (`.dxil`), by the hash crash reports name it with
+        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let stem = format!("{}.{}", self.hash, self.stage);
+            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+            if let Ok(t) = &done {
+                let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+            }
+        }
+        // Our own code for the program in place of the translation's, its bindings the
+        // translation's (`shader_replace`); after the save, which keeps the translator's
+        // output.
+        match &mut done {
+            Ok(t) => {
+                let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                t.replaced = applied.is_some();
+                if without && applied.is_none() {
+                    done = Err("it does not translate, and its replacement was refused".to_owned());
+                }
+            }
+            Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+        }
+        if let Ok(t) = &done {
+            crate::halves::translated(&self.hash, self.stage, &t.host);
+            #[cfg(feature = "diagnostics")]
+            if let [made, left] = t.host.lds_meetings
+                && made + left > 0
+            {
+                LDS_MEETINGS[0].fetch_add(1, Ordering::Relaxed);
+                LDS_MEETINGS[1].fetch_add(u64::from(made), Ordering::Relaxed);
+                LDS_MEETINGS[2].fetch_add(u64::from(left), Ordering::Relaxed);
+                tracing::debug!(
+                    hash = %self.hash,
+                    made,
+                    left,
+                    "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
+                     since they met"
+                );
+            }
+            KEPT[2].fetch_add(1, Ordering::Relaxed);
+            KEPT[3].fetch_add(t.host.dxil.len() as u64, Ordering::Relaxed);
+        }
+        match &done {
+            Ok(t) => tracing::trace!(
+                stage = self.stage,
+                hash = %self.hash,
+                user_data = t.host.user_data.len(),
+                samplers = t.host.samplers.len(),
+                "shader: translated"
+            ),
+            // One of the title's known ones (#81): counted, and said in one line for all.
+            Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                tracing::debug!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                );
+                known::met();
+            }
+            Err(e) => tracing::warn!(
+                stage = self.stage,
+                hash = %self.hash,
+                error = %e,
+                "shader: does not translate, its pipelines' draws are dropped"
+            ),
+        }
+        if let Some(e) = larp_shader::emit::live_quads_fell_back() {
+            tracing::debug!(
+                hash = %self.hash,
+                error = %e,
+                "killed lanes: leave at the kill in this program, which does not translate with them going on \
+                 with their quad"
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        if done.is_ok() && self.stage == "pixel" {
+            let kills = larp_shader::emit::live_quad_kills(&self.container);
+            if kills > 0 {
+                LIVE_QUADS[0].fetch_add(1, Ordering::Relaxed);
+                LIVE_QUADS[1].fetch_add(kills as u64, Ordering::Relaxed);
+                tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if done.is_ok() {
+            for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                if n > 0 {
+                    LANE_READS[2 * k].fetch_add(1, Ordering::Relaxed);
+                    LANE_READS[2 * k + 1].fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        done.ok()
+    }
+
+    /// The pixel program's quad mask variant (`larp_shader::emit::translate_quad_masked`).
+    fn make_quad(&self) -> Option<Translated> {
+        let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+        let done = translate(&self.container, true);
+        drop(zone);
+        match done {
+            Ok(t) => {
+                let first = depth_first(&self.container);
+                let stores = t.stores || t.stores_images;
+                tracing::trace!(
+                    hash = %self.hash,
+                    depth_tested_first_on_the_console = first,
+                    stores,
+                    "quad mask variant: translated"
+                );
+                #[cfg(feature = "diagnostics")]
+                crate::draw::quad_variant_translated(first, stores);
+                Some(t)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    hash = %self.hash,
+                    error = %e,
+                    "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -324,23 +423,6 @@ impl Shader {
 /// waited for another's to be made. Read by the "host pipelines: all made" line.
 pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// `cell`'s translation, made by `init` on first use, its time counted in
-/// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
-    if let Some(t) = cell.get() {
-        return t.as_ref();
-    }
-    let began = std::time::Instant::now();
-    let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        init()
-    });
-    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
-}
 
 /// Whether the console depth-tests the pixel program of `container` before it
 /// runs (its depth control's test-before-the-program bit, 12, with no depth,
@@ -366,15 +448,15 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let lease = first.translated()?;
+    let host = match larp_shader::emit::quad_mask_ps(&lease.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let translated = Arc::new(Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -382,14 +464,16 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
+    });
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
-        translated,
-        quad: OnceLock::new(),
+        key: [0; 32],
+        making: [const { Mutex::new(()) }; 2],
+        failed: AtomicU8::new(0),
+        inline: Some(translated),
     }))
 }
 
@@ -1097,6 +1181,28 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_translation_is_not_tried_again() {
+        let shader = Shader {
+            stage: "pixel",
+            hash: "0000000000000000".to_owned(),
+            key: [0x42; 32],
+            container: Vec::new(),
+            making: [const { Mutex::new(()) }; 2],
+            failed: AtomicU8::new(Variant::Base.bit()),
+            inline: None,
+        };
+        assert!(shader.translation_failed());
+        // The negative memo short-circuits `translated`, so the empty
+        // container is never handed to the translator: `None`, at once.
+        assert!(shader.translated().is_none());
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,655 @@
+//! Translated shaders kept in memory, bounded in bytes and leased by their
+//! users.
+//!
+//! A translation is made on first use and kept as an `Arc<Translated>`: the
+//! cache holds one reference, and every user holds a [`Lease`] (an owned
+//! `Arc` clone) for as long as it needs the bytes. A host pipeline's stage
+//! holds one for the pipeline's life (`super::host::Stage`), so a draw never
+//! makes or evicts a translation. A pipeline being made holds them until the
+//! host object is created. Nothing borrows a translation from the cache: a
+//! lease keeps the value valid even if the cache evicts its entry.
+//!
+//! The cache lets an entry go only when nothing but the cache holds it
+//! (`Arc::strong_count == 1`), oldest use first. A later request makes the
+//! translation again, or reads it from the disk cache (`crate::shader_cache`).
+//! Correctness never depends on residency. The containers themselves stay in
+//! [`SHADERS`](super::SHADERS) for the run in this slice; see the commit
+//! message for what a full container-ownership change would need.
+//!
+//! `LARP_TRANSLATION_CACHE_MB=0` turns eviction off: every translation made in
+//! the run is kept, as before. The default budget is 512 MiB.
+//!
+//! Locks: the cache's lock is never held while a translation runs or reads
+//! the disk. Translation is serialized per shader by the `making` locks in
+//! [`Shader`](super::Shader), and the cache lock is taken alone, after them.
+//! [`reclaim_unleased`] takes only the cache lock and drops the leases it
+//! removes after the lock is let go. The commit-failure path may call it
+//! while `larp-hle`'s `xmem` holds its physical-pages table; no path in this
+//! module takes that table, so there is no inversion.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use super::Translated;
+
+/// The default in-memory budget for translations, in MiB.
+const DEFAULT_MB: u64 = 512;
+
+/// The most entries one insert looks at while it looks for room.
+const EVICT_SCAN: usize = 256;
+
+/// What identifies a cached translation: its container's full BLAKE3, and
+/// whether it is the translation or the pixel program's quad mask variant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub(crate) shader: [u8; 32],
+    pub(crate) variant: Variant,
+}
+
+/// Which translation of a container [`Key`] names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Variant {
+    /// The container's translation (`larp_shader::emit::translate`).
+    Base,
+    /// A pixel program's quad mask variant
+    /// (`larp_shader::emit::translate_quad_masked`).
+    Quad,
+}
+
+impl Variant {
+    /// Its index in a shader's `making` locks and failure bits.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Variant::Base => 0,
+            Variant::Quad => 1,
+        }
+    }
+
+    /// Its bit in a shader's failure byte.
+    pub(crate) const fn bit(self) -> u8 {
+        1 << self.index()
+    }
+}
+
+/// An owned lease on a cached value: the cache may evict its entry, but the
+/// value stays alive and unchanged while this exists.
+pub(crate) struct Lease<V>(Arc<V>);
+
+impl<V> Lease<V> {
+    pub(crate) fn new(value: Arc<V>) -> Lease<V> {
+        Lease(value)
+    }
+}
+
+impl<V> Clone for Lease<V> {
+    fn clone(&self) -> Lease<V> {
+        Lease(Arc::clone(&self.0))
+    }
+}
+
+impl<V> Deref for Lease<V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        &self.0
+    }
+}
+
+/// What the translation cache holds now and has done since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslationCacheStats {
+    /// Translations kept (the base translation and the quad mask variant each
+    /// count once).
+    pub entries: u64,
+    /// Their bytes: the host code of each, as `HostShader::dxil`.
+    pub bytes: u64,
+    /// The budget; 0 keeps every translation for the run.
+    pub capacity_bytes: u64,
+    /// Requests that found a translation.
+    pub hits: u64,
+    /// Requests that did not: a translation is made (or attempted).
+    pub misses: u64,
+    /// Unleased entries let go to stay within the budget or for a failed
+    /// commit.
+    pub evictions: u64,
+    /// Requests for a translation that had been evicted, and had to be made
+    /// again.
+    pub reloads: u64,
+}
+
+struct Entry<V> {
+    value: Arc<V>,
+    /// Its bytes, as counted when it was inserted.
+    bytes: u64,
+    /// Its place in [`Cache::lru`].
+    stamp: u64,
+}
+
+/// Values kept in memory, bounded in bytes, oldest use evicted first.
+///
+/// Generic so the lease and eviction rules can be tested without a shader or
+/// a host.
+pub(crate) struct Cache<K, V> {
+    entries: HashMap<K, Entry<V>>,
+    /// Keys by last use, oldest first.
+    lru: BTreeMap<u64, K>,
+    bytes: u64,
+    capacity: u64,
+    clock: u64,
+    /// Keys whose entries were let go while unleased: a later insert of one
+    /// is a reload.
+    evicted: HashSet<K>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    reloads: u64,
+}
+
+impl<K: Copy + Eq + Hash, V> Cache<K, V> {
+    pub(crate) fn new(capacity: u64) -> Cache<K, V> {
+        Cache {
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            bytes: 0,
+            capacity,
+            clock: 0,
+            evicted: HashSet::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            reloads: 0,
+        }
+    }
+
+    /// The value for `key`, counted as a hit or a miss. A hit is now the most
+    /// recently used.
+    pub(crate) fn get(&mut self, key: K) -> Option<Lease<V>> {
+        match self.touch(key) {
+            Some(value) => {
+                self.hits += 1;
+                Some(value)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// [`Cache::get`] without counting a hit or miss: for a second look after
+    /// waiting for another thread's translation.
+    fn peek(&mut self, key: K) -> Option<Lease<V>> {
+        self.touch(key)
+    }
+
+    /// Keeps `value` for `key` after a miss. The returned lease keeps it alive
+    /// whatever the budget; several may be held.
+    fn insert(&mut self, key: K, value: Arc<V>, bytes: u64) -> Lease<V> {
+        if self.evicted.remove(&key) {
+            self.reloads += 1;
+        }
+        if let Some(old) = self.remove(key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        let stamp = self.next_stamp();
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            Entry {
+                value: Arc::clone(&value),
+                bytes,
+                stamp,
+            },
+        );
+        self.lru.insert(stamp, key);
+        self.evict_to_fit(Some(key));
+        Lease::new(value)
+    }
+
+    /// Lets go of unleased entries, oldest use first, until `target` bytes are
+    /// let go (`0` lets go of every unleased entry), whatever the budget:
+    /// what a failed host commit asks for. Returns the bytes let go and the
+    /// leases removed, to be dropped after the caller lets the cache's lock
+    /// go.
+    pub(crate) fn reclaim_unleased(&mut self, target: u64) -> (u64, Vec<Arc<V>>) {
+        if self.capacity == 0 {
+            return (0, Vec::new());
+        }
+        let target = if target == 0 { u64::MAX } else { target };
+        // The oldest unleased entries, enough to meet the target. (A leased
+        // one is skipped; its user keeps it alive and it cannot be evicted.)
+        let mut keys = Vec::new();
+        let mut wanted: u64 = 0;
+        for key in self.lru.values().copied() {
+            if let Some(entry) = self.entries.get(&key)
+                && Arc::strong_count(&entry.value) == 1
+            {
+                wanted = wanted.saturating_add(entry.bytes);
+                keys.push(key);
+                if wanted >= target {
+                    break;
+                }
+            }
+        }
+        let mut bytes = 0;
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(entry) = self.remove(key) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                self.evictions += 1;
+                self.evicted.insert(key);
+                bytes += entry.bytes;
+                removed.push(entry.value);
+            }
+        }
+        (bytes, removed)
+    }
+
+    pub(crate) fn stats(&self) -> TranslationCacheStats {
+        TranslationCacheStats {
+            entries: self.entries.len() as u64,
+            bytes: self.bytes,
+            capacity_bytes: self.capacity,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            reloads: self.reloads,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key: K) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    /// `key`'s value, made the most recently used; a lease on it.
+    fn touch(&mut self, key: K) -> Option<Lease<V>> {
+        let entry = self.entries.get(&key)?;
+        let value = Arc::clone(&entry.value);
+        let old = entry.stamp;
+        let now = self.next_stamp();
+        self.lru.remove(&old);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.stamp = now;
+        }
+        self.lru.insert(now, key);
+        Some(Lease::new(value))
+    }
+
+    /// Removes `key`, leaving its bytes to the caller to subtract.
+    fn remove(&mut self, key: K) -> Option<Entry<V>> {
+        let entry = self.entries.remove(&key)?;
+        self.lru.remove(&entry.stamp);
+        Some(entry)
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Evicts unleased entries, oldest first, until the cache fits; `protect`
+    /// is the entry just inserted or grown, which its caller holds.
+    fn evict_to_fit(&mut self, protect: Option<K>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut scanned = 0;
+        while self.bytes > self.capacity && scanned < EVICT_SCAN && scanned < self.entries.len() {
+            let Some((stamp, key)) = self.lru.pop_first() else {
+                break;
+            };
+            scanned += 1;
+            let leased = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| Arc::strong_count(&entry.value) > 1);
+            if Some(key) == protect || leased {
+                // A live user holds it, or it is the entry just added: it
+                // stays, at the most-recently-used end, and the search goes on
+                // with the entries after it.
+                let now = self.next_stamp();
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    debug_assert_eq!(entry.stamp, stamp);
+                    entry.stamp = now;
+                }
+                self.lru.insert(now, key);
+                continue;
+            }
+            let Some(entry) = self.remove(key) else {
+                continue;
+            };
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            self.evictions += 1;
+            self.evicted.insert(key);
+        }
+    }
+}
+
+/// The translations kept in memory.
+static CACHE: Mutex<Option<Cache<Key, Translated>>> = Mutex::new(None);
+
+fn cache() -> std::sync::MutexGuard<'static, Option<Cache<Key, Translated>>> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The translation for `key`, made by `make` if absent. One `make` runs at a
+/// time per `making` (a shader's variant), and never with the cache's lock
+/// held. `made` says whether this call ran `make`.
+pub(crate) fn get_or_make(
+    key: Key,
+    making: &Mutex<()>,
+    make: impl FnOnce() -> Option<(Arc<Translated>, u64)>,
+) -> (Option<Lease<Translated>>, bool) {
+    get_or_make_in(&CACHE, capacity(), key, making, make)
+}
+
+fn get_or_make_in<K: Copy + Eq + Hash, V>(
+    cache: &Mutex<Option<Cache<K, V>>>,
+    capacity: u64,
+    key: K,
+    making: &Mutex<()>,
+    make: impl FnOnce() -> Option<(Arc<V>, u64)>,
+) -> (Option<Lease<V>>, bool) {
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = held.get_or_insert_with(|| Cache::new(capacity)).get(key) {
+        return (Some(value), false);
+    }
+    drop(held);
+    // Single flight: another thread waits here rather than making the same
+    // translation beside this one.
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let store = held.get_or_insert_with(|| Cache::new(capacity));
+        if let Some(value) = store.peek(key) {
+            // Made while this thread waited for the lock.
+            return (Some(value), false);
+        }
+    }
+    let Some((value, bytes)) = make() else {
+        return (None, true);
+    };
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let store = held.get_or_insert_with(|| Cache::new(capacity));
+    (Some(store.insert(key, value, bytes)), true)
+}
+
+/// Lets go of unleased translations, oldest use first, up to `target` bytes
+/// (`0` for every unleased one), for a failed host commit. Only the cache's
+/// lock is taken; the translations removed are freed after it is let go.
+/// Returns the bytes let go; 0 when the cache is unbounded
+/// (`LARP_TRANSLATION_CACHE_MB=0`).
+pub(crate) fn reclaim_unleased(target: u64) -> u64 {
+    let (bytes, removed) = {
+        let mut cache = cache();
+        match cache.as_mut() {
+            Some(cache) => cache.reclaim_unleased(target),
+            None => (0, Vec::new()),
+        }
+    };
+    drop(removed);
+    bytes
+}
+
+/// What the cache holds now and has done since the start.
+pub(crate) fn stats() -> TranslationCacheStats {
+    let cache = cache();
+    match cache.as_ref() {
+        Some(cache) => cache.stats(),
+        None => TranslationCacheStats {
+            capacity_bytes: capacity(),
+            ..Default::default()
+        },
+    }
+}
+
+/// The cache's budget in bytes, from `LARP_TRANSLATION_CACHE_MB`: 512 MiB by
+/// default, 0 for no eviction (as before this cache was bounded).
+fn capacity() -> u64 {
+    static CAPACITY: OnceLock<u64> = OnceLock::new();
+    *CAPACITY.get_or_init(|| {
+        let value = std::env::var("LARP_TRANSLATION_CACHE_MB").ok();
+        let mb = mb_from(value.as_deref());
+        if mb == 0 {
+            tracing::info!(
+                "shader translations: kept for the whole run (LARP_TRANSLATION_CACHE_MB=0), as before"
+            );
+        } else {
+            tracing::info!(
+                mb,
+                "shader translations: bounded in memory; unleased translations are let go and made again when next needed"
+            );
+        }
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// The megabyte count in `LARP_TRANSLATION_CACHE_MB`; junk is the default.
+fn mb_from(value: Option<&str>) -> u64 {
+    let Some(value) = value else {
+        return DEFAULT_MB;
+    };
+    match value.trim().parse::<u64>() {
+        Ok(mb) => mb,
+        Err(_) => {
+            tracing::warn!(
+                value,
+                default_mb = DEFAULT_MB,
+                "shader translations: LARP_TRANSLATION_CACHE_MB is not a megabyte count, the default is used"
+            );
+            DEFAULT_MB
+        }
+    }
+}
+
+/// For `super::kept`: translations kept and their bytes.
+pub(crate) fn resident() -> (u64, u64) {
+    let cache = cache();
+    cache.as_ref().map_or((0, 0), |cache| {
+        (cache.entries.len() as u64, cache.bytes)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(byte: u8, bytes: usize) -> Arc<Vec<u8>> {
+        Arc::new(vec![byte; bytes])
+    }
+
+    #[test]
+    fn a_lease_held_while_another_thread_evicts_keeps_its_value() {
+        let cache = Arc::new(Mutex::new(Cache::new(100)));
+        let lease = cache
+            .lock()
+            .unwrap()
+            .insert(1u32, value(1, 60), 60);
+        let held_by_the_caller = lease.clone();
+        let evictor = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let mut cache = cache.lock().unwrap();
+                cache.insert(2, value(2, 60), 60);
+                cache.insert(3, value(3, 60), 60);
+                let (_, removed) = cache.reclaim_unleased(0);
+                drop(removed);
+            })
+        };
+        evictor.join().unwrap();
+        // The leased translation is still exactly what it was; it was never
+        // evicted, so no later request had to make it again.
+        assert_eq!(lease.len(), 60);
+        assert!(lease.iter().all(|&b| b == 1));
+        assert_eq!(held_by_the_caller.len(), 60);
+        let cache = cache.lock().unwrap();
+        assert!(cache.contains(1));
+        // The unleased entries were let go.
+        assert!(!cache.contains(2));
+        assert!(!cache.contains(3));
+    }
+
+    #[test]
+    fn an_unleased_entry_is_evicted_and_a_later_request_reloads_it() {
+        let mut cache = Cache::new(100);
+        let first = cache.insert(1u32, value(1, 60), 60);
+        drop(first);
+        let second = cache.insert(2u32, value(2, 60), 60);
+        assert!(!cache.contains(1), "the unleased oldest entry is evicted");
+        assert!(cache.contains(2));
+        drop(second);
+        // A later request misses (counted by `get`) and inserts again.
+        assert!(cache.get(1).is_none());
+        let reloaded = cache.insert(1u32, value(1, 60), 60);
+        assert_eq!(reloaded.len(), 60);
+        let stats = cache.stats();
+        assert_eq!(stats.reloads, 1);
+        assert_eq!(stats.misses, 1);
+        // 1 was evicted for 2, then 2 for the reloaded 1.
+        assert_eq!(stats.evictions, 2);
+    }
+
+    #[test]
+    fn a_permanent_cache_keeps_everything_and_reclaims_nothing() {
+        let mut cache = Cache::new(0);
+        let first = cache.insert(1u32, value(1, 64), 64);
+        let second = cache.insert(2u32, value(2, 64), 64);
+        assert!(cache.contains(1));
+        assert!(cache.contains(2));
+        assert_eq!(cache.reclaim_unleased(0).0, 0);
+        assert_eq!(cache.stats().evictions, 0);
+        drop((first, second));
+    }
+
+    #[test]
+    fn stats_count_entries_bytes_hits_misses_evictions_and_reloads() {
+        let mut cache = Cache::new(100);
+        let first = cache.get(1); // miss
+        assert!(first.is_none());
+        cache.insert(1u32, value(1, 40), 40);
+        assert!(cache.get(1).is_some()); // hit
+        assert!(cache.get(2).is_none()); // miss
+        cache.insert(2u32, value(2, 40), 40);
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.bytes, 80);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 2);
+    }
+
+    #[test]
+    fn a_live_lease_is_not_counted_as_evictable() {
+        let mut cache = Cache::new(1000);
+        let lease = cache.insert(1u32, value(1, 40), 40);
+        let _held = lease.clone();
+        assert_eq!(cache.reclaim_unleased(0).0, 0);
+        assert!(cache.contains(1));
+    }
+
+    #[test]
+    fn the_budget_is_read_from_megabytes() {
+        assert_eq!(mb_from(None), DEFAULT_MB);
+        assert_eq!(mb_from(Some("0")), 0);
+        assert_eq!(mb_from(Some(" 128 ")), 128);
+        assert_eq!(mb_from(Some("not a number")), DEFAULT_MB);
+    }
+
+    #[test]
+    fn reclaim_takes_the_oldest_unleased_entries_first() {
+        let mut cache = Cache::new(1000);
+        for (key, byte) in [(1u32, 1), (2, 2), (3, 3)] {
+            let lease = cache.insert(key, value(byte, 40), 40);
+            drop(lease);
+        }
+        let (bytes, removed) = cache.reclaim_unleased(40);
+        drop(removed);
+        assert_eq!(bytes, 40);
+        assert!(!cache.contains(1), "the oldest is let go first");
+        assert!(cache.contains(2));
+        assert!(cache.contains(3));
+    }
+
+    fn translation(byte: u8) -> Arc<Translated> {
+        Arc::new(Translated {
+            host: larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Ps,
+                dxil: vec![byte; 8],
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        })
+    }
+
+    #[test]
+    fn a_translation_lease_keeps_its_dxil_even_after_eviction_pressure() {
+        let mut cache = Cache::new(100);
+        let key = Key {
+            shader: [7; 32],
+            variant: Variant::Base,
+        };
+        let lease = cache.insert(key, translation(7), 8);
+        // Other translations fill the cache; the leased one cannot go.
+        for byte in 1..=4 {
+            let other = Key {
+                shader: [byte; 32],
+                variant: Variant::Base,
+            };
+            let held = cache.insert(other, translation(byte), 40);
+            drop(held);
+        }
+        let (_, removed) = cache.reclaim_unleased(0);
+        drop(removed);
+        assert!(cache.contains(key));
+        assert_eq!(lease.host.dxil, vec![7; 8]);
+    }
+
+    #[test]
+    fn concurrent_requests_of_a_key_make_one_translation() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let cache = Arc::new(Mutex::new(None::<Cache<u32, usize>>));
+        let making = Arc::new(Mutex::new(()));
+        let made = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for byte in [1usize, 2] {
+            let cache = Arc::clone(&cache);
+            let making = Arc::clone(&making);
+            let made = Arc::clone(&made);
+            let start = Arc::clone(&start);
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                let (lease, ran) = get_or_make_in(&cache, 100, 1u32, &making, || {
+                    made.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    Some((Arc::new(byte), 8))
+                });
+                (lease.expect("made or found"), ran)
+            }));
+        }
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(made.load(Ordering::SeqCst), 1, "only one make runs");
+        assert_eq!(results.iter().filter(|(_, ran)| *ran).count(), 1);
+        assert_eq!(*results[0].0, *results[1].0, "both callers see the made value");
+    }
+}

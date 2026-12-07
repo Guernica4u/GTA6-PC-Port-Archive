@@ -1749,13 +1749,28 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let _ = let_go(false);
+}
+
+/// [`let_go_idle`] whatever the idle wait, for a failed host commit: a copy
+/// only its table holds, and that nothing reads, is let go at once.
+/// Returns the bytes let go (queued for release once the submissions in
+/// flight finish, as [`let_go_idle`]'s are).
+pub(crate) fn reclaim_unheld() -> u64 {
+    let (_, bytes) = let_go(true);
+    bytes
+}
+
+/// [`let_go_idle`] with `force` skipping the idle wait. Returns how many
+/// windows went and their bytes.
+fn let_go(force: bool) -> (u64, u64) {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return (0, 0);
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
@@ -1770,15 +1785,16 @@ pub(crate) fn let_go_idle() {
                 let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && (force || crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES))
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
-    if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    let went = gone.len() as u64;
+    let bytes = gone.iter().map(|s| s.len).sum::<u64>();
+    if went > 0 {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
@@ -1795,6 +1811,7 @@ pub(crate) fn let_go_idle() {
     if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
+    (went, bytes)
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -4033,6 +4050,20 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+}
+
+/// Lets go of every upload arena whose last submission has finished, for a
+/// failed host commit, whatever the idle wait. Returns the bytes released.
+pub(crate) fn reclaim_uploads(finished: u64) -> u64 {
+    let (released, bytes) = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.reclaim(finished),
+        Err(_) => return 0,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released upload arenas for a failed commit");
+    }
+    drop(released);
+    bytes
 }
 
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).

@@ -411,7 +411,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
+                .filter(|s| s.translation_failed())
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
@@ -425,9 +425,11 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 
-// The resident gameplay run reached about 65 GiB of process private commit.
-// Warn about comparable workloads at startup without imposing a hard limit.
-const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
+// The resident gameplay run reached about 65 GiB of process private commit,
+// and keeping the graphics pipelines again took 11.7 GB. Warn at startup when
+// that is a risk. (The old 64 GiB threshold fired on every 64 GB PC, whose
+// commit limit cannot exceed its RAM plus page file, and so said nothing.)
+const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 16 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
@@ -2471,9 +2473,17 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        let translations = super::translation_cache_stats();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
+            shader_cache_entries = translations.entries,
+            shader_cache_mb = translations.bytes >> 20,
+            shader_cache_capacity_mb = translations.capacity_bytes >> 20,
+            shader_cache_hits = translations.hits,
+            shader_cache_misses = translations.misses,
+            shader_cache_evictions = translations.evictions,
+            shader_cache_reloads = translations.reloads,
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             created_in_play = from_blob.n + compiled.n,
             created_in_play_from_blob = from_blob.n,
@@ -2757,9 +2767,11 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            key: [0; 32],
             container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
+            making: [const { Mutex::new(()) }; 2],
+            failed: AtomicU8::new(0),
+            inline: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }

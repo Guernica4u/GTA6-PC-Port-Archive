@@ -1269,6 +1269,17 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// Whether a failed commit asked for the larger reclaimable stores to be
+/// trimmed at the next sweep (`crate::reclaim::reclaim_commit`).
+static RECLAIM_SOON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the next [`sweep`] to trim host copies and upload arenas without
+/// their idle waits. Called from a failed commit's path, where their locks
+/// and COM releases are not safe to take.
+pub(crate) fn reclaim_soon() {
+    RECLAIM_SOON.store(true, Ordering::Relaxed);
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -1288,6 +1299,13 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
+    if RECLAIM_SOON.swap(false, Ordering::Relaxed) {
+        // A commit failed since the last sweep: let go whatever is only
+        // held by its table now, not after the usual idle waits.
+        crate::shadow::reclaim_unheld();
+        crate::shadow::reclaim_uploads(finished);
+        crate::heapfeed::reclaim_uploads(finished);
+    }
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
 }

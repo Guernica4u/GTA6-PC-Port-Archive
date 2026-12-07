@@ -713,6 +713,17 @@ fn log_memory() {
         kept[2],
         mb(kept[3]),
     );
+    let cache = crate::pipeline::translation_cache_stats();
+    tracing::debug!(
+        entries = cache.entries,
+        bytes = cache.bytes,
+        capacity_mib = cache.capacity_bytes >> 20,
+        hits = cache.hits,
+        misses = cache.misses,
+        evictions = cache.evictions,
+        reloads = cache.reloads,
+        "shader translation cache"
+    );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \

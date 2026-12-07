@@ -484,6 +484,16 @@ fn retained_cap_reads_megabytes_with_a_default() {
 }
 
 #[test]
+fn the_same_translation_names_the_same_blob_when_made_again() {
+    // A translation evicted and made again from the same container gives the
+    // same code (and the disk cache serves exactly those bytes), so the name
+    // the blob is found by does not change: a remade pipeline reuses its blob.
+    let first = name("compute", b"root", &[b"translated code"], "");
+    let again = name("compute", b"root", &[b"translated code"], "");
+    assert_eq!(first, again);
+}
+
+#[test]
 fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(blobs_switch(None));
     assert!(blobs_switch(Some("1")));
