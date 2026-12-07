@@ -14484,7 +14484,9 @@ impl Host {
                         Some(staging) => {
                             own.copy_to_back(&self.device, graphics, &buffer, staging);
                         }
-                        None => own.behind(graphics),
+                        None => {
+                            own.behind(graphics);
+                        }
                     }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));

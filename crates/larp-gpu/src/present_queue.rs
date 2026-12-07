@@ -34,10 +34,10 @@ pub(crate) struct PresentQueue {
     queue: ID3D12CommandQueue,
     /// Signalled on the graphics queue, waited for on this one.
     behind: ID3D12Fence,
-    behind_sent: AtomicU64,
+    behind_sent: Signals,
     /// Signalled on this queue behind each present.
     after: ID3D12Fence,
-    after_sent: AtomicU64,
+    after_sent: Signals,
     /// Signalled on this queue for [`PresentQueue::idle`].
     idle: ID3D12Fence,
     idle_sent: AtomicU64,
@@ -61,6 +61,44 @@ struct Plain {
     old: Vec<ID3D12Resource>,
     /// Our lists here, each with the value of `after` behind its present.
     lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+}
+
+/// The values of a fence signalled on one queue and waited for on the
+/// other. A value counts only once its signal was sent: a wait for a value
+/// nothing sets stops its queue for good, and with it the other queue,
+/// which waits for that one in turn (the present for the graphics queue's
+/// work, the graphics queue's next drawing for the present).
+#[derive(Default)]
+struct Signals(Mutex<u64>);
+
+impl Signals {
+    /// Sends the next value's signal with `signal`; that value if it was sent.
+    fn signal(&self, signal: impl FnOnce(u64) -> windows::core::Result<()>) -> windows::core::Result<u64> {
+        let mut sent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let value = *sent + 1;
+        signal(value)?;
+        *sent = value;
+        Ok(value)
+    }
+
+    /// The last value whose signal was sent (0: none yet).
+    fn sent(&self) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_value_whose_signal_failed_is_never_waited_for() {
+    use windows::Win32::Foundation::E_FAIL;
+    let signals = Signals::default();
+    assert_eq!(signals.signal(|_| Ok(())).ok(), Some(1));
+    assert!(signals.signal(|_| Err(E_FAIL.into())).is_err());
+    // A wait now is for 1, which was signalled.
+    assert_eq!(signals.sent(), 1);
+    // The next signal sends 2 again: a list whose present was to signal it
+    // is free once that has run.
+    assert_eq!(signals.signal(|_| Ok(())).ok(), Some(2));
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded; the event is a handle.
@@ -106,9 +144,9 @@ pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
                     Ok(PresentQueue {
                         queue,
                         behind,
-                        behind_sent: AtomicU64::new(0),
+                        behind_sent: Signals::default(),
                         after,
-                        after_sent: AtomicU64::new(0),
+                        after_sent: Signals::default(),
                         idle,
                         idle_sent: AtomicU64::new(0),
                         event: event.0 as usize,
@@ -142,34 +180,42 @@ impl PresentQueue {
 
     /// What is sent to this queue next runs behind everything sent to
     /// `graphics` so far: the title's plain present behind its copy into
-    /// the swap chain's buffer.
-    pub(crate) fn behind(&self, graphics: &ID3D12CommandQueue) {
-        let value = self.behind_sent.fetch_add(1, Relaxed) + 1;
-        // SAFETY: live queues and our fence; the signal is sent before the wait.
-        unsafe {
-            let _ = graphics.Signal(&self.behind, value);
-            let _ = self.queue.Wait(&self.behind, value);
+    /// the swap chain's buffer. False if it does not (the graphics queue's
+    /// signal or this queue's wait was not sent); this queue never waits
+    /// for a value whose signal was not sent ([`Signals`]).
+    pub(crate) fn behind(&self, graphics: &ID3D12CommandQueue) -> bool {
+        let waited = self
+            .behind_sent
+            // SAFETY: a live queue and our fence.
+            .signal(|value| unsafe { graphics.Signal(&self.behind, value) })
+            // SAFETY: our queue and fence, the value's signal sent just before.
+            .and_then(|value| unsafe { self.queue.Wait(&self.behind, value) });
+        if let Err(e) = &waited {
+            tracing::warn!(error = %e, "presents: the present does not wait for the graphics queue's work");
         }
+        waited.is_ok()
     }
 
     /// Called right after each present on this queue: what waits for it
     /// ([`Self::before_copy`]) runs once the swap chain's next buffer is free.
+    /// If the signal is not sent, that waits for the presents before; the
+    /// next present's signal sends the same value again.
     pub(crate) fn presented(&self) {
-        let value = self.after_sent.fetch_add(1, Relaxed) + 1;
         // SAFETY: our queue and fence.
-        unsafe {
-            let _ = self.queue.Signal(&self.after, value);
+        if let Err(e) = self.after_sent.signal(|value| unsafe { self.queue.Signal(&self.after, value) }) {
+            tracing::warn!(error = %e, "presents: no signal behind a present; the graphics queue's next drawing waits for the presents before");
         }
     }
 
     /// What is sent to `graphics` next (the title's plain copy into the
-    /// swap chain's buffer) runs behind this queue's last present.
+    /// swap chain's buffer) runs behind this queue's last present whose
+    /// signal was sent.
     pub(crate) fn before_copy(&self, graphics: &ID3D12CommandQueue) {
-        let value = self.after_sent.load(Relaxed);
+        let value = self.after_sent.sent();
         if value != 0 {
-            // SAFETY: live queue and our fence, signalled before (or never, at 0).
-            unsafe {
-                let _ = graphics.Wait(&self.after, value);
+            // SAFETY: a live queue and our fence, the value's signal sent.
+            if let Err(e) = unsafe { graphics.Wait(&self.after, value) } {
+                tracing::warn!(error = %e, "presents: the graphics queue does not wait for the last present");
             }
         }
     }
@@ -215,7 +261,8 @@ impl PresentQueue {
     /// The title's plain present: this queue waits for the graphics queue's
     /// work so far ([`Self::behind`]), then copies `staging` into the swap
     /// chain's `buffer` (both in the present state before and after). Call
-    /// right before the present.
+    /// right before the present. False if it was not copied: also when the
+    /// wait was not sent, as `staging` may not be drawn yet.
     pub(crate) fn copy_to_back(
         &self,
         device: &ID3D12Device,
@@ -223,9 +270,11 @@ impl PresentQueue {
         buffer: &ID3D12Resource,
         staging: &ID3D12Resource,
     ) -> bool {
-        self.behind(graphics);
+        if !self.behind(graphics) {
+            return false;
+        }
         // The value `presented` signals behind this present.
-        let value = self.after_sent.load(Relaxed) + 1;
+        let value = self.after_sent.sent() + 1;
         // SAFETY: our fence.
         let done = unsafe { self.after.GetCompletedValue() };
         let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());

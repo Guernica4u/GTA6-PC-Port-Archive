@@ -1682,7 +1682,9 @@ impl Presenting {
                 Some((buffer, staging)) => {
                     own.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
                 }
-                None => own.behind(host.graphics_queue()),
+                None => {
+                    own.behind(host.graphics_queue());
+                }
             }
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
