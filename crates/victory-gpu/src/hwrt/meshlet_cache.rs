@@ -254,8 +254,8 @@ impl<T> MeshletCache<T> {
     pub(super) fn upload_admission(&self) -> (bool, bool) {
         // Packing can start before recency accounting becomes necessary.
         // On the production 512 MiB cache, preserve dedicated cold uploads
-        // through 64 MiB, then amortize medium committed allocations.
-        (self.small_started, self.bytes >= self.track_at/4)
+        // through 32 MiB, then amortize medium committed allocations earlier.
+        (self.small_started, self.bytes >= self.track_at/8)
     }
 
     #[inline(always)]
@@ -581,14 +581,14 @@ mod tests {
     #[test]
     fn hwrt_meshlet_cache_medium_packing_threshold_is_independent_of_tracking() {
         let mut c=MeshletCache::new_packed(true,512<<20);
-        for i in 0..1024u64 {
+        for i in 0..512u64 {
             assert_eq!(c.upload_admission(),(false,false));
             c.insert_packed((i*256,3,false),i,None,64<<10);
         }
-        assert_eq!(c.stats().bytes,64<<20);
+        assert_eq!(c.stats().bytes,32<<20);
         assert_eq!(c.upload_admission(),(false,true));
         assert!(!c.tracking);
-        c.invalidate(&Spans::One((0,1024*256)));
+        c.invalidate(&Spans::One((0,512*256)));
         assert_eq!(c.stats().bytes,0);
         assert_eq!(c.upload_admission(),(false,false));
     }
