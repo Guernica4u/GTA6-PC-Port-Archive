@@ -543,7 +543,7 @@ fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let count = threads_count();
         for i in 0..count {
-            let _ = std::thread::Builder::new().name(format!("victory-prep-{i}")).spawn(worker_loop);
+            let _ = crate::gpu_debug_names::spawn(format!("victory-prep-{i}"), worker_loop);
         }
         tracing::info!(
             threads = count,

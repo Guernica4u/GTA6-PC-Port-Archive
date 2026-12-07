@@ -408,7 +408,7 @@ fn guard_start() {
             return;
         }
         CRASH_EVENT.store(event as usize, Ordering::Release);
-        let spawned = std::thread::Builder::new().name("victory-pipeline-watch".into()).spawn(watch);
+        let spawned = crate::gpu_debug_names::spawn("victory-pipeline-watch", watch);
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
             return;
@@ -1348,43 +1348,41 @@ fn workers() -> bool {
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new()
-        .name(format!("victory-pipelines-{slot}"))
-        .spawn(move || {
-            WORKER_SLOT.set(slot);
-            // Below the title's own threads (loading, recording),
-            // and the streaming one, which is below normal itself
-            // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-            // (Upstream `e168b47` raises the workers to normal while the title
-            // is held at its menu; we have no such hold signal, so no raise.)
-            let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+    let spawned = crate::gpu_debug_names::spawn(format!("victory-pipelines-{slot}"), move || {
+        WORKER_SLOT.set(slot);
+        // Below the title's own threads (loading, recording),
+        // and the streaming one, which is below normal itself
+        // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+        // (Upstream `e168b47` raises the workers to normal while the title
+        // is held at its menu; we have no such hold signal, so no raise.)
+        let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            let _ = SetThreadPriority(GetCurrentThread(), priority);
+        }
+        loop {
+            let p = next(screens_only);
+            {
+                // (If the compiler crashes in here this thread never
+                // returns: `lost` does what follows for it.)
+                let _compile = Compile::begin(slot, &p, screens_only);
+                p.make();
             }
-            loop {
-                let p = next(screens_only);
-                {
-                    // (If the compiler crashes in here this thread never
-                    // returns: `lost` does what follows for it.)
-                    let _compile = Compile::begin(slot, &p, screens_only);
-                    p.make();
-                }
-                if p.was_slow.swap(false, Ordering::AcqRel) {
-                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now = queue.slow_now.saturating_sub(1);
-                    AVAILABLE.notify_all();
-                }
-                TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
-                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                    drained();
-                } else {
-                    super::library::save(false);
-                }
+            if p.was_slow.swap(false, Ordering::AcqRel) {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                queue.slow_now = queue.slow_now.saturating_sub(1);
+                AVAILABLE.notify_all();
             }
-        });
+            TOTAL_DONE.fetch_add(1, Ordering::Relaxed);
+            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                drained();
+            } else {
+                super::library::save(false);
+            }
+        }
+    });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "no pipeline worker");
         false

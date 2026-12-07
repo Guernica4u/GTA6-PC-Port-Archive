@@ -131,15 +131,13 @@ pub(super) fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     let to = on.then(|| {
         TO.get_or_init(|| {
             let (to, from) = std::sync::mpsc::channel::<Lines>();
-            std::thread::Builder::new()
-                .name("victory-meter".into())
-                .spawn(move || {
-                    for lines in from {
-                        lines();
-                    }
-                })
-                .ok()
-                .map(|_| Mutex::new(to))
+            crate::gpu_debug_names::spawn("victory-meter", move || {
+                for lines in from {
+                    lines();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(to))
         })
         .as_ref()
     });
@@ -670,20 +668,18 @@ fn ensure_window_title(hwnd: HWND) {
     static SETTER: std::sync::Once = std::sync::Once::new();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as usize);
     SETTER.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("victory-caption".into())
-            .spawn(|| {
-                loop {
-                    let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    match next {
-                        // SAFETY: a window handle and a static NUL-terminated caption.
-                        Some(hwnd) => unsafe {
-                            let _ = SetWindowTextW(HWND(hwnd as *mut _), w!("Revictory"));
-                        },
-                        None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                    }
+        let _ = crate::gpu_debug_names::spawn("victory-caption", || {
+            loop {
+                let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match next {
+                    // SAFETY: a window handle and a static NUL-terminated caption.
+                    Some(hwnd) => unsafe {
+                        let _ = SetWindowTextW(HWND(hwnd as *mut _), w!("Revictory"));
+                    },
+                    None => std::thread::sleep(std::time::Duration::from_millis(100)),
                 }
-            });
+            }
+        });
     });
 }
 
@@ -1398,6 +1394,12 @@ impl Host {
             // exactly as Windows made it.
             crate::hdr::apply_swap_chain(&swap_chain, format);
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            crate::gpu_debug_names::name(&swap_chain, "victory:swap-chain");
+            for index in 0..BUFFERS {
+                if let Ok(back) = swap_chain.GetBuffer::<ID3D12Resource>(index) {
+                    crate::gpu_debug_names::name(&back, &format!("victory:backbuffer-{index}"));
+                }
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");

@@ -117,6 +117,10 @@ impl Pool {
             return None;
         }
         let heap = heap?;
+        crate::gpu_debug_names::name(
+            &heap,
+            &crate::gpu_debug_names::label("heap", &format!("card buffers {BLOCK:#x}")),
+        );
         if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped_at(device, caller)) {
             tracing::warn!(error = %e, "heap for small buffers could not be made resident; committed ones are made");
             return None;

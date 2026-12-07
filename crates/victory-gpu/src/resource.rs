@@ -520,7 +520,7 @@ fn twin_texture(
     };
     let _ = crate::host::resident(&host.device, &texture);
     crate::host::name(&texture, || {
-        format!("depth twin {}x{} f{}", d.width, d.height, d.format)
+        format!("victory:texture depth-twin {}x{} f{}", d.width, d.height, d.format)
     });
     static TWIN_SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if crate::ledger::on() {
@@ -587,7 +587,7 @@ fn twin_texture(
         texture.map(|texture| {
             let _ = crate::host::resident(&host.device, &texture);
             crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+                format!("victory:texture depth-plane-twin {}x{} f{}", d.width, d.height, d.format)
             });
             if crate::ledger::on() {
                 crate::ledger::note(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), || {
@@ -4281,7 +4281,7 @@ fn host_texture_as(
         }
     {
         crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            format!("victory:texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, false, None));
     }
@@ -4394,7 +4394,7 @@ fn host_texture_as(
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            format!("victory:texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
         // Targets, depth and what shaders write: the last the system moves
         // out of the card's memory (`VICTORY_VRAM_PRIORITY`).

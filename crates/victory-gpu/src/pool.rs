@@ -1226,6 +1226,12 @@ fn make_texture_block(
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, size_mb = size >> 20, "no block of texture memory");
     }
+    if let Some(h) = &heap {
+        crate::gpu_debug_names::name(
+            h,
+            &crate::gpu_debug_names::label("heap", &format!("textures {size:#x}")),
+        );
+    }
     if let Some(h) = &heap
         && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
     {

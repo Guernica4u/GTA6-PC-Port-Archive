@@ -339,7 +339,11 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
             };
             for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                crate::gpu_debug_names::spawn(
+                    format!("victory-upload-ahead-{n}"),
+                    move || worker.work(),
+                )
+                .ok()?;
             }
             Some(Queue(queue))
         })

@@ -254,6 +254,10 @@ fn create_slab_heap(
         return None;
     }
     let heap = heap?;
+    crate::gpu_debug_names::name(
+        &heap,
+        &crate::gpu_debug_names::label("heap", &format!("shared buffers {block_bytes:#x}")),
+    );
     if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped_at(device, caller)) {
         tracing::warn!(error = %e, size_mb = block_bytes >> 20, "shared buffer pool heap could not be made resident");
         return None;

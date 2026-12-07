@@ -704,6 +704,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    victory_gpu::set_thread_name("victory XMA decoder");
                     // Windows' class for sound threads, like LARP's XMA
                     // decoder (LARP #654); reverted on exit.
                     let _class = crate::audio_class::join();

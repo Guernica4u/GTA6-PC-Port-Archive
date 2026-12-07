@@ -232,6 +232,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                 std::thread::Builder::new()
                     .name(format!("victory-dsp-{i}"))
                     .spawn(move || {
+                        victory_gpu::set_thread_name(&format!("victory-dsp-{i}"));
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                         };

@@ -259,6 +259,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                 std::thread::Builder::new()
                     .name(format!("victory-apu-{i}"))
                     .spawn(move || {
+                        victory_gpu::set_thread_name(&format!("victory-apu-{i}"));
                         raise_priority();
                         // Windows' class for sound threads on top, when the
                         // host has it (`audio_class`); reverted on exit.

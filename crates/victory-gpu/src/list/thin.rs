@@ -237,7 +237,10 @@ fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
             .unwrap_or(default)
             .clamp(1, 32);
         for i in 0..threads {
-            if let Err(e) = std::thread::Builder::new().name(format!("victory-ahead-{i}")).spawn(ahead_worker) {
+            if let Err(e) = crate::gpu_debug_names::spawn(
+                format!("victory-ahead-{i}"),
+                ahead_worker,
+            ) {
                 tracing::warn!(%e, "a thread reading lists ahead was not made");
             }
         }
@@ -1378,7 +1381,7 @@ fn start() {
                 crate::host::flush_retired_local();
             }
         };
-        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
+        if let Err(e) = crate::gpu_debug_names::spawn(format!("victory-list-{i}"), worker) {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }

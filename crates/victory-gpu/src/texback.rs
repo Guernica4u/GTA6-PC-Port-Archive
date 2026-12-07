@@ -573,7 +573,7 @@ pub(crate) fn land(back: &Back) {
     let n = ASIDE.fetch_add(1, Ordering::Relaxed) + 1;
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-texback".into()).spawn(lander);
+        let _ = crate::gpu_debug_names::spawn("victory-texback", lander);
     });
     if n == 1 || n.is_power_of_two() {
         tracing::info!(

@@ -64,6 +64,8 @@ mod book;
 #[cfg(windows)]
 pub mod hdr;
 #[cfg(windows)]
+mod gpu_debug_names;
+#[cfg(windows)]
 mod host;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
 /// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
@@ -161,6 +163,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use cores::{title_named_processors, title_names_processors};
+#[cfg(windows)]
+pub use gpu_debug_names::set_thread_name;
 #[cfg(windows)]
 pub use host::on_failure;
 

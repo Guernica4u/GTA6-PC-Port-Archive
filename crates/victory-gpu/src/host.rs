@@ -411,6 +411,10 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
+            crate::gpu_debug_names::name(&queue, "victory:queue map-aside");
+            crate::gpu_debug_names::name(&list, "victory:list map-aside");
+            crate::gpu_debug_names::name(&from, "victory:map-aside upload");
+            crate::gpu_debug_names::name(&to, "victory:map-aside readback");
             *aside = Some(Aside {
                 queue,
                 list: list.cast()?,
@@ -971,15 +975,13 @@ pub(crate) fn later(job: impl FnOnce() + Send + 'static) {
     }
     let sender = QUEUE.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("victory-later".into())
-            .spawn(move || {
-                while let Ok(job) = receive.recv() {
-                    job();
-                }
-            })
-            .ok()
-            .map(|_| send)
+        crate::gpu_debug_names::spawn("victory-later", move || {
+            while let Ok(job) = receive.recv() {
+                job();
+            }
+        })
+        .ok()
+        .map(|_| send)
     });
     match sender {
         Some(sender) => {
@@ -1555,6 +1557,12 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        crate::gpu_debug_names::name(&queue, "victory:queue graphics");
+        crate::gpu_debug_names::name(&compute_queue, "victory:queue compute");
+        crate::gpu_debug_names::name(&fence, "victory:fence graphics");
+        crate::gpu_debug_names::name(&compute_fence, "victory:fence compute");
+        crate::gpu_debug_names::name(&rtvs, "victory:descriptor-heap rtv");
+        crate::gpu_debug_names::name(&dsvs, "victory:descriptor-heap dsv");
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -2645,9 +2653,10 @@ fn timing() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
 }
 
-/// Names a host object for the device-removed report, which names the
-/// allocations a page fault hit (only with device-removed data on), or for
-/// the frame recorder (`VICTORY_RECORD`).
+/// Names a host object for the profilers (`VICTORY_DEBUG_NAMES`, on by
+/// default: `crate::gpu_debug_names`), and for the device-removed report,
+/// which names the allocations a page fault hit (only with device-removed
+/// data on), or for the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::book::on()
@@ -2661,23 +2670,29 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 }
 
 fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
+    let names = crate::gpu_debug_names::on();
     #[cfg(feature = "diagnostics")]
-    if crate::replay::record::on() {
-        let text = text();
-        crate::replay::record::name(object, &text);
-        if dred_any()
-            && let Ok(object) = object.cast::<ID3D12Object>()
-        {
-            // SAFETY: a plain call on a live object.
-            let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text)) };
-        }
+    let replay = crate::replay::record::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let replay = false;
+    let dred = dred_any();
+    if !names && !replay && !dred {
         return;
     }
-    if dred_any()
+    let text = text();
+    if names {
+        crate::gpu_debug_names::name(object, &text);
+    }
+    #[cfg(feature = "diagnostics")]
+    if replay {
+        crate::replay::record::name(object, &text);
+    }
+    if !names
+        && dred
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
-        let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+        let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text)) };
     }
 }
 
@@ -4662,7 +4677,7 @@ fn late_helper() {
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = crate::gpu_debug_names::spawn("victory-late-wait", late_helper) {
             tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
         }
         tracing::info!(
@@ -4672,7 +4687,7 @@ fn late_threads() {
         );
         if relay() {
             // Without it nothing would ever land.
-            if let Err(e) = std::thread::Builder::new().name("victory-relay".into()).spawn(relay_worker) {
+            if let Err(e) = crate::gpu_debug_names::spawn("victory-relay", relay_worker) {
                 fail(format_args!("no thread to land submissions sent ahead (VICTORY_RELAY=1): {e}"));
             }
             tracing::info!(
@@ -5664,6 +5679,9 @@ impl Host {
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
+                static NUMBER: AtomicU32 = AtomicU32::new(0);
+                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                crate::gpu_debug_names::name(&list, &format!("victory:prelude-{number}"));
                 Ok((allocator, list))
             })()
         };
@@ -5689,6 +5707,12 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            // Every list gets a number and a name: the device-removed report
+            // finds a list's notes by the number its name ends in, and PIX,
+            // Nsight and RenderDoc show the name.
+            static NUMBER: AtomicU32 = AtomicU32::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            crate::gpu_debug_names::name(&list, &format!("victory host list {number}"));
             let prelude = OnceLock::new();
             let alive = Counted::new();
             if !lazy_prelude() && !preludes::on() {
@@ -5705,9 +5729,6 @@ impl Host {
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
-                static NUMBER: AtomicU32 = AtomicU32::new(0);
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                name(&list, || format!("victory host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
                     all.retain(|_, l| l.0.strong_count() > 0);
@@ -5778,7 +5799,9 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
+            if let Err(e) = crate::gpu_debug_names::spawn("victory-card-clock", move || {
+                card_clock_watch(clock)
+            }) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
         });
@@ -6290,11 +6313,13 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
+                crate::gpu_debug_names::name(&list, "victory:list relay-fetch");
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
                     Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
                 })?;
+                crate::gpu_debug_names::name(&queue, "victory:queue relay-fetch");
                 Ok(((allocator, list), queue))
             })()
         });
@@ -11065,6 +11090,10 @@ impl Host {
             return None;
         }
         let heap = heap?;
+        crate::gpu_debug_names::name(
+            &heap,
+            &crate::gpu_debug_names::label("heap", &format!("reserved tiles {size:#x}")),
+        );
         if let Err(e) = resident(&self.device, &heap) {
             tracing::warn!(error = %e, size, "reserved arena tile heap not resident");
             return None;
@@ -11099,6 +11128,8 @@ impl Host {
                             ..Default::default()
                         })?;
                         let f: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                        crate::gpu_debug_names::name(&q, "victory:queue tile-mapping");
+                        crate::gpu_debug_names::name(&f, "victory:fence tile-mapping");
                         Ok((q, f, 0))
                     })()
                 };
@@ -11303,17 +11334,15 @@ pub(crate) fn transition(
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("victory-window".into())
-        .spawn(move || {
-            let made = make_window(width, height);
-            let ok = made.is_ok();
-            let _ = sender.send(made.map(|h| h.0 as usize));
-            if ok {
-                pump();
-            }
-        })
-        .map_err(|_| windows::core::Error::empty())?;
+    crate::gpu_debug_names::spawn("victory-window", move || {
+        let made = make_window(width, height);
+        let ok = made.is_ok();
+        let _ = sender.send(made.map(|h| h.0 as usize));
+        if ok {
+            pump();
+        }
+    })
+    .map_err(|_| windows::core::Error::empty())?;
     let hwnd = receiver
         .recv()
         .map_err(|_| windows::core::Error::empty())??;

@@ -54,7 +54,7 @@ pub(super) fn on() -> bool {
             tracing::info!("VICTORY_SEND_STAGE=1 does nothing: submissions are not sent ahead (VICTORY_LATE_WAIT, VICTORY_RELAY)");
             return false;
         }
-        match std::thread::Builder::new().name("victory-send".into()).spawn(worker) {
+        match crate::gpu_debug_names::spawn("victory-send", worker) {
             Ok(_) => {
                 tracing::info!(
                     "the end of each submission (the wait for the heaps' records, the lists sent, the landed lists reset) is done by a thread of its own (VICTORY_SEND_STAGE=1)"

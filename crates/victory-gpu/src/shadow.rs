@@ -751,6 +751,7 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool, bool)> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("victory:shadow-window {size:#x}"));
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some((buffer, false, false))
 }
@@ -1041,6 +1042,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let made = take_mapped_card_buffer(host, size, true);
+    if let Some((buffer, _)) = &made {
+        crate::host::name(buffer, || format!("victory:shadow-window {size:#x} (mapped)"));
+    }
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
