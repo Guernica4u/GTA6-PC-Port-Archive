@@ -186,7 +186,7 @@
         "look.text.medium": "Orta",
         "look.text.small": "Küçük",
         "look.text.xlarge": "Çok büyük",
-        "look.title": "LARP AYARLAR",
+        "look.title": "LARPCITY AYARLAR",
         "menu.choice.1_level_down": "1 seviye düşük",
         "menu.choice.2_levels_down": "2 seviye düşük",
         "menu.choice.auto": "oto",
@@ -523,6 +523,6 @@
         "storage.saves_warning": "Sonraki açılışta. Kayıtlar KOPYALANMAZ: önce yeni klasöre kopyala, yoksa oyun boş başlar. Eski kayıtlar: {0}. Sıfırlama eskileri geri getirir.",
         "storage.subtitle": "Shader önbelleği ve kayıt klasörleri (settings.ini dosyasına kaydedilir).",
         "storage.tag.explorer": "Enter: Gezgin",
-        "storage.tag.twice": "Enter tuşuna iki kez bas"
+        "storage.tag.twice": "İki kez Enter"
     }
 }

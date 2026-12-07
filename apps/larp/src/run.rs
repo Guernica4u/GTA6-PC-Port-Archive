@@ -315,27 +315,35 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path, saves: &Path) -> Resu
             PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
             PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
         };
-        match cache_dir_at(&dir) {
-            Ok(dir) if larp_core::config::folders_overlap(&dir, saves) => {
-                tracing::warn!(
-                    "pipeline cache: {} (from {by}) is the saves folder or overlaps it ({}); the cache's pipelines folder is used",
-                    dir.display(),
-                    saves.display()
-                );
+        if larp_core::config::folders_overlap(&dir, saves) {
+            tracing::warn!(
+                "pipeline cache: {} (from {by}) is the saves folder or overlaps it ({}); the cache's pipelines folder is used",
+                dir.display(),
+                saves.display()
+            );
+        } else {
+            match cache_dir_at(&dir) {
+                Ok(dir) if larp_core::config::folders_overlap(&dir, saves) => {
+                    tracing::warn!(
+                        "pipeline cache: {} (from {by}) is the saves folder or overlaps it ({}); the cache's pipelines folder is used",
+                        dir.display(),
+                        saves.display()
+                    );
+                }
+                Ok(dir) => {
+                    let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
+                    println!(
+                        "pipelines      kept in {} (from {by}){}",
+                        dir.display(),
+                        if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
+                    );
+                    return Ok(dir);
+                }
+                Err(e) => tracing::warn!(
+                    "pipeline cache: {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used",
+                    dir.display()
+                ),
             }
-            Ok(dir) => {
-                let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
-                println!(
-                    "pipelines      kept in {} (from {by}){}",
-                    dir.display(),
-                    if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
-                );
-                return Ok(dir);
-            }
-            Err(e) => tracing::warn!(
-                "pipeline cache: {} (from {by}) cannot be used ({e:#}); the cache's pipelines folder is used",
-                dir.display()
-            ),
         }
     }
     let fallback = cfg.cache_subdir("pipelines")?;
@@ -473,6 +481,28 @@ fn saves_dir(
     let Some(dir) = plan.chosen.as_ref() else {
         return Ok(None);
     };
+    let reserved = [
+        ("the cache", cfg.cache_dir.as_path()),
+        ("the pipelines folder", pipelines),
+        ("the title's storage", storage),
+        ("the game folder", game),
+    ];
+    let overlap_error = |candidate: &Path| {
+        reserved
+            .iter()
+            .find(|(_, other)| folders_overlap(candidate, other))
+            .map(|(what, other)| {
+                anyhow::anyhow!(
+                    "the saves folder {} (from {}) overlaps {what} ({}); choose a folder of its own, or the saves could be deleted with it",
+                    candidate.display(),
+                    plan.by,
+                    other.display()
+                )
+            })
+    };
+    if let Some(err) = overlap_error(dir) {
+        return Err(err);
+    }
     let made = match saves_dir_at(dir) {
         Ok(dir) => dir,
         Err(e) => anyhow::bail!(
@@ -481,22 +511,8 @@ fn saves_dir(
             plan.by
         ),
     };
-    let reserved = [
-        ("the cache", cfg.cache_dir.as_path()),
-        ("the pipelines folder", pipelines),
-        ("the title's storage", storage),
-        ("the game folder", game),
-    ];
-    if let Some((what, other)) = reserved
-        .iter()
-        .find(|(_, other)| folders_overlap(&made, other))
-    {
-        anyhow::bail!(
-            "the saves folder {} (from {}) overlaps {what} ({}); choose a folder of its own, or the saves could be deleted with it",
-            made.display(),
-            plan.by,
-            other.display()
-        );
+    if let Some(err) = overlap_error(&made) {
+        return Err(err);
     }
     println!("saves          kept in {} (from {})", made.display(), plan.by);
     warn_if_new_saves_folder_is_empty(&made, &plan.default);
@@ -563,6 +579,29 @@ mod saves_dir_tests {
         let plan: SavesPlan = saves_plan(&cfg(&root), 1).expect("no file is no override");
         assert!(plan.chosen.is_none());
         assert_eq!(plan.folder, root.join("data").join("00000001").join("saves"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_overlapping_nonexistent_saves_folder_is_refused_without_creating_it() {
+        let root = scratch("overlap-no-create");
+        let c = cfg(&root);
+        std::fs::create_dir_all(&c.cache_dir).unwrap();
+        let pipelines = c.cache_dir.join("pipelines");
+        let storage = c.data_dir.join("00000001").join("storage");
+        let game = root.join("game");
+        let chosen = c.cache_dir.join("bad-saves");
+        let plan = SavesPlan {
+            chosen: Some(chosen.clone()),
+            by: "LARP_SAVES_DIR".to_owned(),
+            folder: chosen.clone(),
+            default: root.join("data").join("00000001").join("saves"),
+        };
+        let err = super::saves_dir(&plan, &storage, &pipelines, &c, &game)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlaps"), "{err}");
+        assert!(!chosen.exists(), "overlapping saves folder must not be created on disk");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -810,14 +849,72 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Released on every path out of `hold`, including a panicking `f`:
+        // otherwise a panic inside a DLL load leaves the count at 1 and the
+        // owner at a dead thread, and every later `hold` waits forever.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A panicking closure inside `hold` must not leak the lock: later
+    /// `hold`s from other threads must still get in (pre-fix they hang,
+    /// because the owner stays `Some(dead thread)` and the count at 1).
+    #[test]
+    fn hold_releases_the_lock_when_the_closure_panics() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            // Keep the panic message out of the test log.
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+            })
+            .join()
+            .expect("the worker thread itself must not panic");
+            std::panic::set_hook(hook);
+            result
+        };
+        assert!(panicked.is_err(), "the panic must propagate out of hold");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                lock.hold(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx.send(());
+            })
+        };
+        // Fail rather than hang if the lock leaked.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hold() deadlocked after a panicking load"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = worker.join();
     }
 }
 
@@ -967,11 +1064,8 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();

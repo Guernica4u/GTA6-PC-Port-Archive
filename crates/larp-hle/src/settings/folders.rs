@@ -111,22 +111,16 @@ pub struct StoragePlaces {
     pub default_saves: PathBuf,
 }
 
-static PLACES: Mutex<StoragePlaces> = Mutex::new(StoragePlaces {
-    cache_root: PathBuf::new(),
-    pipelines: PathBuf::new(),
-    storage: PathBuf::new(),
-    game: PathBuf::new(),
-    default_saves: PathBuf::new(),
-});
+static PLACES: Mutex<Option<StoragePlaces>> = Mutex::new(None);
 
 /// Remember where this run keeps its cache, pipelines, storage and game, for
 /// the Storage tab's checks.
 pub fn remember_storage_places(places: StoragePlaces) {
-    *PLACES.lock().unwrap_or_else(|e| e.into_inner()) = places;
+    *PLACES.lock().unwrap_or_else(|e| e.into_inner()) = Some(places);
 }
 
 fn places() -> StoragePlaces {
-    PLACES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    PLACES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
 /// Why `dir` cannot be the folder of `kind`, if it overlaps a folder it
@@ -192,6 +186,12 @@ pub(super) fn validate(kind: Kind, dir: &Path) -> Result<PathBuf, String> {
             "a folder with ; or # in its path cannot be saved in settings.ini (set {} instead)",
             kind.env()
         ));
+    }
+    if kind == Kind::Saves {
+        larp_core::config::check_saves_path(dir).map_err(|e| format!("{e:#}"))?;
+    }
+    if let Some(why) = overlap_reason(kind, dir) {
+        return Err(why);
     }
     let made = match kind {
         Kind::Cache => larp_core::config::cache_dir_at(dir),
@@ -513,9 +513,9 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_not_there_is_not_opened() {
+        let before = EXPLORER_REPORTS.load(std::sync::atomic::Ordering::SeqCst);
         let started = open_in_explorer(Path::new(r"Z:\no\such\folder"));
         assert!(started.is_ok(), "{started:?}");
-        let before = EXPLORER_REPORTS.load(std::sync::atomic::Ordering::SeqCst);
         let mut reported = false;
         for _ in 0..100 {
             if EXPLORER_REPORTS.load(std::sync::atomic::Ordering::SeqCst) > before {
@@ -544,5 +544,23 @@ mod tests {
         assert_eq!(take_picked(), Some((Kind::Saves, Ok(Some(PathBuf::from("X"))))));
         assert_eq!(take_picked(), None);
         assert!(matches!(*pick_state(), Pick::Idle));
+    }
+
+    #[test]
+    fn validate_refuses_overlapping_saves_folder_before_creating_it() {
+        let root = std::env::temp_dir().join(format!("larp-folders-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        remember_storage_places(StoragePlaces {
+            cache_root: cache.clone(),
+            ..Default::default()
+        });
+        let candidate = cache.join("nested-saves");
+        let err = validate(Kind::Saves, &candidate).unwrap_err();
+        remember_storage_places(StoragePlaces::default());
+        assert!(err.contains("overlaps"), "{err}");
+        assert!(!candidate.exists(), "overlapping folder must not be created on disk");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1106,7 +1106,7 @@ fn show_storage(s: &State) {
                 } else {
                     folders::shorten(wanted_text.as_deref().unwrap_or("default"), value_width)
                 },
-                source.label(),
+                if fixed { larp_core::i18n::text("menu.when.env") } else { source.label() },
                 if fixed { Tone::Fixed } else { Tone::Later },
             ),
             StorageRow::InUse(_) => (
@@ -1118,7 +1118,7 @@ fn show_storage(s: &State) {
             StorageRow::Reset(_) => (
                 larp_core::i18n::text("storage.reset").to_owned(),
                 String::new(),
-                if fixed { "env variable" } else { "next start" },
+                if fixed { larp_core::i18n::text("menu.when.env") } else { larp_core::i18n::text("menu.when.start") },
                 if fixed { Tone::Fixed } else { Tone::Later },
             ),
             StorageRow::Restart => (
