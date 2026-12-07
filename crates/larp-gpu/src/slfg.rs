@@ -1058,6 +1058,34 @@ fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32
     (changed, desired_hudless, desired_ui)
 }
 
+/// Calls `try_set(on, generated, recomp)`. If `on && recomp` fails, retries
+/// once with `recomp = false` and records `ui_recomp_rejected = true` only when
+/// disabling recomposition actually makes the call succeed — avoiding false
+/// rejection when a higher `generated` count is what `slDLSSGSetOptions` rejected.
+fn try_set_with_recomp_fallback(
+    on: bool,
+    generated: u32,
+    recomp: bool,
+    ui_recomp_rejected: &mut bool,
+    mut try_set: impl FnMut(bool, u32, bool) -> i32,
+) -> (i32, bool) {
+    let ok = |code: i32| code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
+    let code = try_set(on, generated, recomp);
+    if on && recomp && !ok(code) {
+        let retry = try_set(on, generated, false);
+        if ok(retry) {
+            tracing::warn!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: slDLSSGSetOptions rejected UI recomposition; continuing with UI alpha tagging alone"
+            );
+            *ui_recomp_rejected = true;
+            return (retry, false);
+        }
+    }
+    (code, recomp)
+}
+
 fn switch(
     functions: &Functions,
     state: &mut State,
@@ -1128,18 +1156,8 @@ fn switch(
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
-    let mut recomp = use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
-    let mut code = try_set(on, generated, recomp);
-    if on && recomp && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
-        tracing::warn!(
-            code,
-            result = abi::result_name(code),
-            "Streamline: slDLSSGSetOptions rejected UI recomposition; retrying with UI alpha tagging alone"
-        );
-        state.ui_recomp_rejected = true;
-        recomp = false;
-        code = try_set(on, generated, false);
-    }
+    let want_recomp = on && use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
+    let (code, recomp) = try_set_with_recomp_fallback(on, generated, want_recomp, &mut state.ui_recomp_rejected, try_set);
     tracing::info!(
         on,
         times = if on { generated + 1 } else { 1 },
@@ -1182,10 +1200,13 @@ fn switch(
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback, recomp);
+            let want_recomp = use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
+            let (code, recomp) =
+                try_set_with_recomp_fallback(true, fallback, want_recomp, &mut state.ui_recomp_rejected, try_set);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
+                ui_recomposition = recomp,
                 code,
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
@@ -1372,5 +1393,34 @@ mod tests {
         // Turning off keeps formats until resize/re-enable.
         assert_eq!(options_need_update(k(true, 1, 28, 28), k(false, 0, 28, 28)), (true, 28, 28));
         assert_eq!(options_need_update(k(false, 0, 28, 28), k(false, 0, 0, 0)), (false, 28, 28));
+    }
+
+    #[test]
+    fn recomp_fallback_only_marks_rejected_when_disabling_recomp_fixes_the_error() {
+        // Case 1: card rejects generated=3 regardless of recomp; recomp must NOT be marked rejected
+        // so the subsequent step-down to generated=1 keeps UI recomposition enabled.
+        let mut rejected = false;
+        let (code, recomp) = try_set_with_recomp_fallback(true, 3, true, &mut rejected, |_, count, _| {
+            if count > 1 { 1 } else { abi::RESULT_OK }
+        });
+        assert_ne!(code, abi::RESULT_OK);
+        assert!(recomp);
+        assert!(!rejected);
+
+        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, count, _| {
+            if count > 1 { 1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(code, abi::RESULT_OK);
+        assert!(recomp);
+        assert!(!rejected);
+
+        // Case 2: card genuinely rejects recomp=true but accepts recomp=false at the same generated count.
+        let mut rejected = false;
+        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, _, r| {
+            if r { 1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(code, abi::RESULT_OK);
+        assert!(!recomp);
+        assert!(rejected);
     }
 }

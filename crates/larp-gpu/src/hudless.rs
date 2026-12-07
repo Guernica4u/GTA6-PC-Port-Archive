@@ -122,11 +122,20 @@ fn in_flight_window(streamline_live: bool, sl_buffers: u32) -> usize {
     if streamline_live { (sl_buffers as usize).clamp(2, 8) } else { 1 }
 }
 
-/// Ring slot count: always at least `in_flight + 1` (minimum 4) so at least one
-/// slot has aged past every in-flight present even while the next frame records.
+/// Ring slot count for present-time allocations (`plane_copy`, `ui_target`):
+/// always at least `in_flight + 1` (minimum 4) so at least one slot has aged
+/// past every in-flight present.
 #[inline]
 fn ring_len(in_flight: usize) -> usize {
     (in_flight + 1).max(4)
+}
+
+/// Ring slot count for draw-time allocations (`before_target_draw`), which run
+/// ahead of `Present`: one extra slot beyond [`ring_len`] so a title pipelining
+/// an extra command list ahead of the current present never hits `HUD_BUSY`.
+#[inline]
+fn async_ring_len(in_flight: usize) -> usize {
+    (in_flight + 2).max(4)
 }
 
 /// Picks the first ring slot starting at `start` that is neither externally
@@ -387,7 +396,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     };
     let size = [desc.Width as u32, desc.Height];
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
-    let count = ring_len(in_flight);
+    let count = async_ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
     let mut slot = lock(&HUD_TEXTURES);
     let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
@@ -535,5 +544,30 @@ mod tests {
         // Ring replacement starts with zeroed `last_presented`: slot 0 is immediately usable.
         let replaced = vec![0u64; 5];
         assert_eq!(pick_ring_slot(&replaced, 0, 12, 4, |_| false), Some(0));
+    }
+
+    #[test]
+    fn async_ring_handles_cpu_pipelined_recording_ahead_of_present() {
+        for buffers in [4u32, 8u32] {
+            let in_flight = in_flight_window(true, buffers);
+            let len = async_ring_len(in_flight);
+            assert_eq!(len, buffers as usize + 2);
+            let mut last_presented = vec![0u64; len];
+            // Fill `in_flight` most recent presents (seq 1..=in_flight).
+            for s in 1..=in_flight {
+                last_presented[s - 1] = s as u64;
+            }
+            // Frame N+1 is recorded into slot `in_flight` (still pending/submitted),
+            // and frame N+2 records before frame N+1 presents (`PRESENT_SEQ` still `in_flight`).
+            let pending_slot = in_flight;
+            let pick = pick_ring_slot(
+                &last_presented,
+                pending_slot + 1,
+                in_flight as u64,
+                in_flight,
+                |idx| idx == pending_slot,
+            );
+            assert_eq!(pick, Some(in_flight + 1));
+        }
     }
 }
