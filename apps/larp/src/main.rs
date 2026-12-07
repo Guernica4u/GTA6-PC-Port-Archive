@@ -170,6 +170,9 @@ enum Command {
         /// The game folder, in place of `LARP_GAME_DIR`.
         #[arg(long, value_name = "DIR")]
         game_dir: Option<PathBuf>,
+        /// Create missing cache, data, logs and pipeline-cache folders.
+        #[arg(long)]
+        fix: bool,
         /// Print the checks as JSON.
         #[arg(long)]
         json: bool,
@@ -295,8 +298,12 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Doctor { game_dir, json } => {
-            let code = doctor::run(game_dir, json)?;
+        Command::Doctor {
+            game_dir,
+            fix,
+            json,
+        } => {
+            let code = doctor::run(game_dir, json, fix)?;
             if code != 0 {
                 std::process::exit(code);
             }

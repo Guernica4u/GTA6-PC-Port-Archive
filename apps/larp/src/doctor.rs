@@ -1,7 +1,9 @@
-//! `larp doctor`: checks the local runtime layout, the cache/data folders,
-//! the game folder and the settings files, and prints PASS/WARN/FAIL with a
-//! one-line fix. Read-only: no user file is changed. The only write is an
-//! empty probe file, removed at once, to see whether a folder is writable.
+//! `larp doctor`: checks the local runtime layout, the cache/data/logs
+//! folders, the game folder and the settings files, and prints PASS/WARN/FAIL
+//! with a one-line fix. Without `--fix` no user file is changed: the only
+//! write is an empty probe file, removed at once, to see whether a folder is
+//! writable. `--fix` creates missing cache, data, logs and pipeline-cache
+//! folders under the same policy; it never overwrites a file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -70,9 +72,23 @@ impl Check {
     }
 }
 
+/// A repair `--fix` made, in the order it was made.
+#[derive(Debug, Clone)]
+pub(crate) struct Action {
+    pub check: &'static str,
+    pub action: String,
+}
+
+impl Action {
+    pub fn line(&self) -> String {
+        format!("FIXED {}: {}", self.check, self.action)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     pub checks: Vec<Check>,
+    pub actions: Vec<Action>,
 }
 
 impl Report {
@@ -105,9 +121,17 @@ impl Report {
                 println!("      fix: {fix}");
             }
         }
+        for action in &self.actions {
+            println!("{}", action.line());
+        }
+        if !self.actions.is_empty() {
+            println!();
+        }
         let (pass, warn, fail) = self.counts();
-        println!();
-        println!("{pass} passed, {warn} warnings, {fail} failed");
+        println!(
+            "{pass} passed, {warn} warnings, {fail} failed, {} fixed",
+            self.actions.len()
+        );
     }
 
     pub fn json(&self) -> String {
@@ -128,10 +152,23 @@ impl Report {
                 )
             })
             .collect();
+        let actions: Vec<String> = self
+            .actions
+            .iter()
+            .map(|a| {
+                format!(
+                    "{{\"check\":\"{}\",\"action\":\"{}\"}}",
+                    json_escape(a.check),
+                    json_escape(&a.action)
+                )
+            })
+            .collect();
         let (pass, warn, fail) = self.counts();
         format!(
-            "{{\"ok\":{},\"pass\":{pass},\"warn\":{warn},\"fail\":{fail},\"checks\":[{}]}}",
+            "{{\"ok\":{},\"pass\":{pass},\"warn\":{warn},\"fail\":{fail},\"fixed\":{},\"actions\":[{}],\"checks\":[{}]}}",
             !self.failed(),
+            self.actions.len(),
+            actions.join(","),
             checks.join(",")
         )
     }
@@ -163,6 +200,7 @@ pub(crate) struct Layout {
     pub game_from_cli: bool,
     pub cache_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
     pub cache_from_env: bool,
     pub data_from_env: bool,
     pub controls_env: Option<PathBuf>,
@@ -198,6 +236,7 @@ impl Layout {
                 "0" | "off" | "none"
             )
         });
+        let logs_dir = root.join("logs");
         Layout {
             exe,
             bin,
@@ -206,6 +245,7 @@ impl Layout {
             game_from_cli,
             cache_dir: cfg.cache_dir,
             data_dir: cfg.data_dir,
+            logs_dir,
             cache_from_env: std::env::var_os("LARP_CACHE_DIR").is_some_and(|v| !v.is_empty()),
             data_from_env: std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty()),
             controls_env: env_path("LARP_CONTROLS_INI"),
@@ -218,11 +258,18 @@ impl Layout {
     }
 }
 
-pub fn run(game_dir: Option<PathBuf>, json: bool) -> Result<i32> {
+pub fn run(game_dir: Option<PathBuf>, json: bool, fix: bool) -> Result<i32> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let cfg = larp_core::Config::load()?;
     let layout = Layout::new(exe, game_dir, cfg);
-    let report = inspect(&layout);
+    let mut report = inspect(&layout);
+    if fix {
+        let actions = apply_fixes(&layout);
+        if !actions.is_empty() {
+            report = inspect(&layout);
+        }
+        report.actions = actions;
+    }
     if json {
         println!("{}", report.json());
     } else {
@@ -241,6 +288,7 @@ fn inspect(layout: &Layout) -> Report {
     report.push(check_sdl(layout));
     report.push(check_cache(layout));
     report.push(check_data(layout));
+    report.push(check_logs(layout));
     report.push(check_separate(layout));
 
     let (settings_checks, pipeline_setting) = check_settings_files(layout);
@@ -515,6 +563,30 @@ fn check_data(layout: &Layout) -> Check {
     )
 }
 
+fn check_logs(layout: &Layout) -> Check {
+    let dir = &layout.logs_dir;
+    let mut problems = Vec::new();
+    if let Err(e) = larp_core::ensure_outside_repo(dir) {
+        problems.push(e.to_string());
+    }
+    let mut note = String::new();
+    match probe_writable(dir) {
+        Writable::Yes => {}
+        Writable::NotYet => note = " (not created yet; its parent is writable)".to_owned(),
+        Writable::No(e) => problems.push(format!("not writable: {e}")),
+    }
+    let detail = format!("{}{note}", dir.display());
+    if problems.is_empty() {
+        Check::pass("logs directory", detail)
+    } else {
+        Check::fail(
+            "logs directory",
+            format!("{detail}: {}", problems.join("; ")),
+            "Keep logs\\ in the Larp root beside bin\\; choose a writable Larp folder.",
+        )
+    }
+}
+
 fn check_data_folder(
     name: &'static str,
     dir: &Path,
@@ -626,6 +698,66 @@ fn check_pipeline(layout: &Layout, setting: Option<&str>) -> Check {
             "Point it at a writable folder, or remove it to use <cache>\\pipelines.",
         ),
     }
+}
+
+/// The pipeline folder asked for, from `LARP_PIPELINE_CACHE_DIR` or the
+/// title's `settings.ini`, if any.
+fn pipeline_target(layout: &Layout) -> Option<(PathBuf, larp_core::config::PipelinesFrom)> {
+    let setting = settings_files(layout).iter().find_map(|path| {
+        let bytes = fs::read(path).ok()?;
+        last_value(&ini_entries(&decode_text(&bytes)), "pipeline_cache_dir").map(str::to_owned)
+    });
+    let env = layout.pipeline_env.as_ref().map(|p| p.as_os_str());
+    larp_core::config::pipelines_override(env, setting.as_deref())
+}
+
+fn cache_data_overlap(layout: &Layout) -> bool {
+    let cache = &layout.cache_dir;
+    let data = &layout.data_dir;
+    same_path(cache, data) || below(cache, data) || below(data, cache)
+}
+
+/// Creates the folders `--fix` may repair: cache, data, logs and the
+/// pipeline cache named by the environment or `settings.ini`. A missing
+/// folder is made only when the nearest existing parent is writable and
+/// `ensure_outside_repo` accepts it; cache and data are left alone when they
+/// overlap, because that cannot be fixed by creating one of them.
+fn apply_fixes(layout: &Layout) -> Vec<Action> {
+    let overlap = cache_data_overlap(layout);
+    let mut targets = vec![
+        ("cache directory", layout.cache_dir.clone(), !overlap),
+        ("data directory", layout.data_dir.clone(), !overlap),
+        ("logs directory", layout.logs_dir.clone(), true),
+    ];
+    match pipeline_target(layout) {
+        Some((dir, _)) => targets.push(("pipeline cache", dir, true)),
+        // The default lives under the cache: make it only when the cache and
+        // data folders themselves are a layout `--fix` may repair.
+        None => targets.push((
+            "pipeline cache",
+            layout.cache_dir.join("pipelines"),
+            !overlap,
+        )),
+    }
+    let mut actions = Vec::new();
+    for (check, dir, allowed) in targets {
+        if !allowed || dir.exists() {
+            continue;
+        }
+        if larp_core::ensure_outside_repo(&dir).is_err() {
+            continue;
+        }
+        if matches!(probe_writable(&dir), Writable::No(_)) {
+            continue;
+        }
+        if fs::create_dir_all(&dir).is_ok() {
+            actions.push(Action {
+                check,
+                action: format!("created {}", dir.display()),
+            });
+        }
+    }
+    actions
 }
 
 fn check_game(layout: &Layout, report: &mut Report) {
@@ -1080,6 +1212,7 @@ mod tests {
             game_from_cli: false,
             cache_dir: root.join("cache"),
             data_dir: root.join("data"),
+            logs_dir: root.join("logs"),
             cache_from_env: false,
             data_from_env: false,
             controls_env: None,
@@ -1170,6 +1303,7 @@ mod tests {
             "SDL3.dll",
             "cache directory",
             "data directory",
+            "logs directory",
             "cache/data separation",
             "pipeline cache",
             "game directory",
@@ -1316,6 +1450,10 @@ mod tests {
                 "a \"quote\" \\ path\nand a tab\t",
                 "do \"it\"",
             )],
+            actions: vec![Action {
+                check: "logs directory",
+                action: "created D:\\Larp\\logs".to_owned(),
+            }],
         };
         let json = report.json();
         assert!(!json.contains('\n'), "{json}");
@@ -1324,6 +1462,13 @@ mod tests {
         assert!(json.contains("\\\\ path"), "{json}");
         assert!(json.contains("\\n"), "{json}");
         assert!(json.contains("\"fix\":\"do \\\"it\\\"\""), "{json}");
+        assert!(json.contains("\"fixed\":1"), "{json}");
+        assert!(
+            json.contains(
+                "\"actions\":[{\"check\":\"logs directory\",\"action\":\"created D:\\\\Larp\\\\logs\"}]"
+            ),
+            "{json}"
+        );
     }
 
     #[test]
@@ -1335,5 +1480,203 @@ mod tests {
         assert_eq!(last_value(&entries, "upscaler"), Some("fsr"));
         assert_eq!(last_value(&entries, "stream_budget"), Some("2500"));
         assert_eq!(last_value(&entries, "pipeline_cache_dir"), None);
+    }
+
+    #[test]
+    fn fix_creates_missing_cache_data_logs_and_pipeline_folders() {
+        let root = scratch("fix-dirs");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        let mut layout = layout(&root, &exe);
+        let pipes = root.join("pipelines");
+        layout.pipeline_env = Some(pipes.clone());
+        let before = inspect(&layout);
+        assert_eq!(find(&before, "pipeline cache").level, Level::Warn);
+
+        let actions = apply_fixes(&layout);
+        assert_eq!(actions.len(), 4, "{actions:?}");
+        for dir in [
+            &layout.cache_dir,
+            &layout.data_dir,
+            &layout.logs_dir,
+            &pipes,
+        ] {
+            assert!(dir.is_dir(), "{} was not created", dir.display());
+        }
+        let report = inspect(&layout);
+        assert_eq!(find(&report, "logs directory").level, Level::Pass);
+        assert_eq!(find(&report, "pipeline cache").level, Level::Pass);
+        assert!(report.failed(), "the unrepairable packaging checks remain");
+        assert_eq!(report.exit_code(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_creates_the_default_pipeline_folder_under_the_cache() {
+        let root = scratch("fix-default-pipeline");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        let layout = layout(&root, &exe);
+        let pipelines = layout.cache_dir.join("pipelines");
+        assert!(!pipelines.exists());
+        let actions = apply_fixes(&layout);
+        assert!(
+            pipelines.is_dir(),
+            "{} was not created",
+            pipelines.display()
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.check == "pipeline cache" && a.action.contains("pipelines")),
+            "{actions:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_can_clear_the_fails_of_a_complete_layout() {
+        let root = scratch("fix-pass");
+        let mut layout = complete_runtime(&root);
+        fs::remove_dir_all(&layout.cache_dir).expect("remove the cache folder");
+        layout.pipeline_env = Some(root.join("extra-pipelines"));
+        let actions = apply_fixes(&layout);
+        for check in ["cache directory", "logs directory", "pipeline cache"] {
+            assert!(
+                actions.iter().any(|a| a.check == check),
+                "{check}: {actions:?}"
+            );
+        }
+        let mut report = inspect(&layout);
+        report.actions = actions;
+        assert!(!report.failed(), "{report:?}");
+        assert_eq!(report.exit_code(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_refuses_paths_inside_a_larp_root_tree() {
+        let root = scratch("fix-repo");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        let source = root.join("source");
+        fs::create_dir_all(&source).expect("source");
+        touch(&source.join(".larp-root"), b"");
+        let mut layout = layout(&root, &exe);
+        layout.cache_dir = source.join("cache");
+        layout.data_dir = source.join("data");
+        layout.logs_dir = source.join("logs");
+        layout.pipeline_env = Some(source.join("pipelines"));
+
+        let actions = apply_fixes(&layout);
+        assert!(actions.is_empty(), "{actions:?}");
+        for dir in [
+            &layout.cache_dir,
+            &layout.data_dir,
+            &layout.logs_dir,
+            layout.pipeline_env.as_ref().expect("pipeline env"),
+        ] {
+            assert!(!dir.exists(), "{} must not be created", dir.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_refuses_nested_cache_and_data() {
+        let root = scratch("fix-nested");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        let mut layout = layout(&root, &exe);
+        layout.cache_dir = root.join("cache");
+        layout.data_dir = root.join("cache").join("data");
+
+        let actions = apply_fixes(&layout);
+        assert!(!layout.cache_dir.exists(), "cache must not be created");
+        assert!(!layout.data_dir.exists(), "nested data must not be created");
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.check != "cache directory" && a.check != "data directory"),
+            "{actions:?}"
+        );
+        assert!(layout.logs_dir.is_dir(), "unrelated logs may still be made");
+        let report = inspect(&layout);
+        assert_eq!(find(&report, "cache/data separation").level, Level::Fail);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_never_overwrites_existing_files() {
+        let root = scratch("fix-keep");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        let mut layout = layout(&root, &exe);
+        let pipes = root.join("pipelines");
+        for dir in [
+            &layout.cache_dir,
+            &layout.data_dir,
+            &layout.logs_dir,
+            &pipes,
+        ] {
+            fs::create_dir_all(dir).expect("an existing folder");
+        }
+        layout.pipeline_env = Some(pipes);
+        let marker = layout.cache_dir.join("keep.txt");
+        touch(&marker, b"keep");
+
+        let actions = apply_fixes(&layout);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(fs::read(&marker).expect("the marker"), b"keep");
+
+        // A file where a folder is expected is left alone too.
+        let file = root.join("not-a-folder");
+        touch(&file, b"still here");
+        layout.logs_dir = file.clone();
+        let actions = apply_fixes(&layout);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(fs::read(&file).expect("the file"), b"still here");
+        assert_eq!(find(&inspect(&layout), "logs directory").level, Level::Fail);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_reports_unrepairable_items_with_instructions() {
+        let root = scratch("fix-unrepairable");
+        let exe = root.join("bin").join("larp.exe");
+        touch(&exe, b"MZ");
+        for dir in [
+            root.join("cache"),
+            root.join("cache").join("pipelines"),
+            root.join("data"),
+            root.join("logs"),
+        ] {
+            fs::create_dir_all(dir).expect("a folder");
+        }
+        let game = root.join("game");
+        fs::create_dir_all(&game).expect("game");
+        let mut layout = layout(&root, &exe);
+        layout.game_dir = Some(game);
+
+        let report = inspect(&layout);
+        let actions = apply_fixes(&layout);
+        assert!(actions.is_empty(), "{actions:?}");
+        for (name, instruction) in [
+            ("shader-replace", "FULL release"),
+            ("D3D12Core.dll", "D3D12Core.dll"),
+            ("DLSS", "dlss\\"),
+            ("FSR", "fsr\\"),
+            ("SDL3.dll", "SDL3.dll"),
+            ("game executable", "game_scarlett_master.exe"),
+            ("ttdb_graphics.ttpf", "ttdb_graphics.ttpf"),
+            (".rpf archives", "appdata0.rpf"),
+        ] {
+            let check = find(&report, name);
+            let fix = check
+                .fix
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no fix"));
+            assert!(fix.contains(instruction), "{name}: {fix}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
