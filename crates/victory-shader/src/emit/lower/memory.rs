@@ -879,6 +879,13 @@ impl<'a> Lower<'a> {
         super::super::shader_opt() & super::super::bitcode::opt::WIDE != 0
     }
 
+    /// Whether wide multi-dword raw buffer loads should be emitted for this shader.
+    /// High-VGPR pixel shaders (`>= 128` console VGPRs) keep 1-dword loads so multi-dword
+    /// tuples do not inflate live VGPR pressure across blocks and push spills.
+    pub(super) fn use_wide_loads(&self) -> bool {
+        Self::wide_loads() && (self.x.native.stage != HwStage::Ps || self.x.native.vgprs < 128)
+    }
+
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
     /// read in the current block by one call for every four of them
     /// ([`Self::wide_loads`]). They are the dwords of ONE console load,
@@ -1012,7 +1019,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = self.use_wide_loads();
             if wide {
                 let dwords = self.raw_dwords(h, addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
@@ -1083,7 +1090,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if self.use_wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }

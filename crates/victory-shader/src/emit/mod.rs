@@ -464,6 +464,23 @@ fn store_floor_given() {
     STORE_FLOOR_SITES.set(STORE_FLOOR_SITES.get() + 1);
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<T>(opt: u32, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_SHADER_OPT.with(|c| c.replace(Some(opt))));
+    f()
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -486,6 +503,10 @@ fn store_floor_given() {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_OPT.with(|c| c.get()) {
+        return v;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }

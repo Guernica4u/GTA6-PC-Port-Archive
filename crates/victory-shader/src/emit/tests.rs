@@ -32,7 +32,9 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("victory-interp-{}-{id}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -1943,6 +1945,106 @@ mod tests {
         if !ran {
             assert!(std::env::var_os("VICTORY_REQUIRE_GPU_TEST").is_none(), "No device executed the masked mesh draw");
             eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high_vgpr_ps_skips_wide_raw_buffer_loads() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the SRV)
+            0xF428_0404,
+            0xFA00_0008, // s_buffer_load_dwordx4 s[16:19], s[8:11], 0x8
+        ];
+        for k in 0..4u32 {
+            words.push(0x7E00_0200 | ((k + 1) << 17) | (16 + k)); // v_mov_b32 v<k+1>, s<16+k>
+        }
+        words.extend_from_slice(&[0xF800_180F, 0x0403_0201, 0xBF81_0000]); // exp mrt0, v1..v4 done vm; s_endpgm
+        let isg1 = super::container::signature(&[], true);
+        let osg1 = super::container::signature(
+            &[SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }],
+            false,
+        );
+        let bytes = crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
+        let c = super::Container::parse(&bytes).unwrap();
+        let compile = |vgprs: u16| {
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs,
+                layout: vec![
+                    crate::RootParam {
+                        root: crate::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::RootParam {
+                        root: crate::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::UsedResource {
+                    kind: crate::ResourceType::Srv,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let mut hs = super::with_shader_opt(super::bitcode::opt::ALL, || {
+                super::emit(&c, &native, &p, &st, &io, &res).unwrap()
+            });
+            if let Some(mut v) = super::validator::Validator::default_path()
+                .and_then(|vp| super::validator::Validator::load(Some(&vp)).ok())
+            {
+                v.validate(&mut hs.dxil).unwrap();
+            }
+            dump_dxil(&hs.dxil)
+        };
+
+        if let (Some(lo), Some(hi)) = (compile(64), compile(128)) {
+            let count_mask = |ll: &str, m: u8| {
+                ll.lines()
+                    .filter(|l| l.contains("@dx.op.rawBufferLoad") && l.contains(&format!(", i8 {m}, i32")))
+                    .count()
+            };
+            assert!(count_mask(&lo, 15) >= 1, "low-VGPR PS should keep wide rawBufferLoad:\n{lo}");
+            assert_eq!(count_mask(&hi, 15), 0, "high-VGPR PS (>=128) must skip wide rawBufferLoad:\n{hi}");
+            assert!(count_mask(&hi, 1) >= 4, "high-VGPR PS should split to scalar rawBufferLoads:\n{hi}");
         }
     }
 

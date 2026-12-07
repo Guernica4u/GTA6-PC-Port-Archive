@@ -2021,3 +2021,76 @@ fn sink_rejects_pressure_expansion_and_over_cap_subtrees() {
         m.write();
     }
 }
+
+#[test]
+fn trim_raw_loads_shrinks_masks_shifts_offsets_and_splits_holes() {
+    let mut m = Module::default();
+    let (i1t, i8t, i32t, f32t, void) = (m.int(1), m.int(8), m.int(32), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let ch_ty = m.func_ty(hty, vec![i32t, i32t, i1t, i1t]);
+    let ch_fn = m.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadNone), false);
+    let ann_ty = m.func_ty(hty, vec![i32t, hty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let raw_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i8t, i32t]);
+    let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+    let in_ty = m.func_ty(i32t, vec![i32t]);
+    let in_fn = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
+    let w_ty = m.func_ty(void, vec![f32t, f32t]);
+    let writes = m.function("dx.op.bufferStore.f32", w_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let b = m.new_block();
+    let (k0, k11, k16, k32, k139, k216, k218, m15, iu, bf) = (
+        m.i32(0), m.i32(11), m.i32(16), m.i32(32), m.i32(139), m.i32(216), m.i32(218), m.i8(15),
+        m.undef(i32t), m.bool(false),
+    );
+    let dyn_off = m.call(b, in_fn, vec![k0]);
+    let props = m.aggregate(props_ty, &[k11, k0]);
+    let ch = m.call(b, ch_fn, vec![k218, k0, bf, bf]);
+    let h = m.call(b, ann_fn, vec![k216, ch, props]);
+
+    // 1) Trailing trim: uses only lanes {0, 1} -> mask=3.
+    let r_trail = m.call(b, raw_fn, vec![k139, h, k0, iu, m15, k16]);
+    let t0 = m.extract(b, r_trail, 0);
+    let t1 = m.extract(b, r_trail, 1);
+    m.call(b, writes, vec![t0, t1]);
+
+    // 2) Leading gap shift: uses only lanes {2, 3} -> byte=32+8=40, mask=3, align=8.
+    let r_shift = m.call(b, raw_fn, vec![k139, h, k32, iu, m15, k16]);
+    let s2 = m.extract(b, r_shift, 2);
+    let s3 = m.extract(b, r_shift, 3);
+    m.call(b, writes, vec![s2, s3]);
+
+    // 3) Hole split on dynamic offset: uses lanes {0, 2} -> two mask=1 loads at dyn_off and dyn_off+8.
+    let r_hole = m.call(b, raw_fn, vec![k139, h, dyn_off, iu, m15, k16]);
+    let h0 = m.extract(b, r_hole, 0);
+    let h2 = m.extract(b, r_hole, 2);
+    m.call(b, writes, vec![h0, h2]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(DEAD | FOLD);
+    let loads: Vec<(Option<u64>, u64, Option<u64>)> = m.blocks[b]
+        .body
+        .iter()
+        .filter_map(|&id| match &m.insts[id as usize].op {
+            Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => Some((
+                m.int_k(args[2]).map(|(_, k)| k),
+                m.int_k(args[4]).unwrap().1,
+                m.int_k(args[5]).map(|(_, k)| k),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loads.len(), 4, "hole load should split into 2 single loads: {loads:?}");
+    assert_eq!(loads[0], (Some(0), 3, Some(16)));
+    assert_eq!(loads[1], (Some(40), 3, Some(8)));
+    assert_eq!(loads[2].1, 1);
+    assert_eq!(loads[3].1, 1);
+    assert_eq!(loads[3].2, Some(8));
+    m.write();
+}

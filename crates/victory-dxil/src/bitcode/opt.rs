@@ -369,8 +369,10 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            self.trim_raw_loads();
             if passes & FOLD != 0 && self.simplify_cfg() {
                 self.drop_dead();
+                self.trim_raw_loads();
             }
         }
         if passes & SINK != 0 {
@@ -2995,6 +2997,8 @@ impl Module {
                     }
                 }
                 match (code, &args[1..]) {
+                    // `FMin(a, a) -> a` and `FMax(a, a) -> a` (ops 35, 36).
+                    (35 | 36, &[a, b]) if a == b => Some(a),
                     // `Saturate(Saturate(x)) -> Saturate(x)` (op 7).
                     (7, &[x]) => {
                         if let V::Inst(xi) = x
@@ -3869,6 +3873,235 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    fn is_raw_buffer_handle(&self, h: V) -> bool {
+        let V::Inst(a) = h else {
+            return false;
+        };
+        let Op::Call(f, args) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        fields
+            .first()
+            .and_then(|&c| match self.consts[c as usize].1 {
+                Const::Int(kind) => Some((kind & 0xFF) == 11),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Shrinks live `dx.op.rawBufferLoad.*` component masks after [`drop_dead`]
+    /// and splits sparse/shifted 32-bit RawBuffer loads so unused components
+    /// do not reserve contiguous VGPRs or trigger wasted fetches.
+    fn trim_raw_loads(&mut self) {
+        let reached = self.reached();
+        let n_insts = self.insts.len();
+        let mut used_lanes = vec![0u8; n_insts];
+        let mut bad_use = vec![false; n_insts];
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op {
+                    if lane < 4 {
+                        used_lanes[src as usize] |= 1u8 << lane;
+                    } else {
+                        bad_use[src as usize] = true;
+                    }
+                } else {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(src) = v {
+                            bad_use[src as usize] = true;
+                        }
+                    });
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                bad_use[src as usize] = true;
+            }
+        }
+
+        let mut extract_remap: HashMap<(u32, u32), (V, u32)> = HashMap::new();
+        let mut any_remap = false;
+
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+
+            for i in body {
+                let parsed = if let Op::Call(f, ref args) = self.insts[i as usize].op
+                    && args.len() == 6
+                    && !bad_use[i as usize]
+                    && self.int_k(args[0]) == Some((32, 139))
+                {
+                    let fname = self.funcs[f as usize].name.as_str();
+                    if fname.starts_with("dx.op.rawBufferLoad.") {
+                        self.int_k(args[4]).map(|(_, m)| {
+                            (
+                                f,
+                                fname == "dx.op.rawBufferLoad.f32"
+                                    || fname == "dx.op.rawBufferLoad.i32",
+                                (m & 0xF) as u8,
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some((f, is_32, orig_mask)) = parsed else {
+                    new_body.push(i);
+                    continue;
+                };
+                let used = used_lanes[i as usize] & orig_mask;
+                if used == 0 || used == orig_mask {
+                    new_body.push(i);
+                    continue;
+                }
+
+                let (handle, base_off, elem_off, align_v) = {
+                    let Op::Call(_, ref args) = self.insts[i as usize].op else {
+                        unreachable!()
+                    };
+                    (args[1], args[2], args[3], args[5])
+                };
+                let undef_elem = matches!(
+                    elem_off,
+                    V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                );
+                let can_shift = is_32 && undef_elem && self.is_raw_buffer_handle(handle);
+
+                if !can_shift {
+                    let max_lane = 7 - used.leading_zeros();
+                    let new_mask = (1u8 << (max_lane + 1)) - 1;
+                    if new_mask < orig_mask {
+                        let m_val = self.i8(new_mask);
+                        if let Op::Call(_, ref mut args) = self.insts[i as usize].op {
+                            args[4] = m_val;
+                        }
+                    }
+                    new_body.push(i);
+                    continue;
+                }
+
+                // Decompose `used` bits in 0..4 into maximal contiguous runs `(start, len)`.
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut lane = 0u32;
+                while lane < 4 {
+                    if (used >> lane) & 1 != 0 {
+                        let start = lane;
+                        while lane < 4 && ((used >> lane) & 1 != 0) {
+                            lane += 1;
+                        }
+                        runs.push((start, lane - start));
+                    } else {
+                        lane += 1;
+                    }
+                }
+
+                let base_k = self.int_k(base_off).filter(|&(bits, _)| bits == 32).map(|(_, k)| k as u32);
+                let orig_align = self.int_k(align_v).map(|(_, a)| a as u32);
+                let orig_flags = self.insts[i as usize].flags;
+                let orig_ty = self.insts[i as usize].ty;
+                let orig_precise = self.insts[i as usize].precise;
+                let op_k = self.i32(139);
+                let is_pure = self.pure_reads.contains(&i);
+
+                for (idx, &(start, len)) in runs.iter().enumerate() {
+                    let off_v = if start == 0 {
+                        base_off
+                    } else if let Some(bk) = base_k {
+                        self.i32(bk.wrapping_add(4 * start))
+                    } else {
+                        let delta_v = self.i32(4 * start);
+                        let add_id = self.insts.len() as u32;
+                        let i32t = self.int(32);
+                        self.insts.push(super::Inst {
+                            ty: i32t,
+                            flags: 0,
+                            op: Op::Bin(Bin::Add, base_off, delta_v),
+                            precise: false,
+                        });
+                        new_body.push(add_id);
+                        V::Inst(add_id)
+                    };
+                    let mask_v = self.i8((1u8 << len) - 1);
+                    let al_v = match orig_align {
+                        Some(al) if start > 0 && al > 4 => {
+                            let new_al = if start % 2 == 1 { 4 } else { al.min(8) };
+                            if new_al == al {
+                                align_v
+                            } else {
+                                self.i32(new_al)
+                            }
+                        }
+                        _ => align_v,
+                    };
+                    let call_id = if idx == 0 {
+                        if let Op::Call(_, ref mut args) = self.insts[i as usize].op {
+                            args[2] = off_v;
+                            args[4] = mask_v;
+                            args[5] = al_v;
+                        }
+                        new_body.push(i);
+                        i
+                    } else {
+                        let new_id = self.insts.len() as u32;
+                        self.insts.push(super::Inst {
+                            ty: orig_ty,
+                            flags: orig_flags,
+                            op: Op::Call(f, vec![op_k, handle, off_v, elem_off, mask_v, al_v]),
+                            precise: orig_precise,
+                        });
+                        if is_pure {
+                            self.pure_reads.insert(new_id);
+                        }
+                        new_body.push(new_id);
+                        new_id
+                    };
+                    if start > 0 || idx > 0 {
+                        any_remap = true;
+                        for k in 0..len {
+                            extract_remap.insert((i, start + k), (V::Inst(call_id), k));
+                        }
+                    }
+                }
+            }
+
+            self.blocks[b].body = new_body;
+        }
+
+        if any_remap {
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in &blk.body {
+                    if let Op::Extract(V::Inst(src), k) = self.insts[id as usize].op
+                        && let Some(&(new_src, new_k)) = extract_remap.get(&(src, k))
+                    {
+                        self.insts[id as usize].op = Op::Extract(new_src, new_k);
+                    }
+                }
+            }
+        }
     }
 
     fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {

@@ -2068,7 +2068,7 @@ impl<'a> Lower<'a> {
         if sub.is_none()
             && n > 1
             && let Some(h) = h
-            && super::shader_opt() & victory_dxil::bitcode::opt::WIDE != 0
+            && self.use_wide_loads()
         {
             for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
