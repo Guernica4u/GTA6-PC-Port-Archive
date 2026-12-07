@@ -488,6 +488,30 @@ impl<'a> IrIndex<'a> {
 
     /// Finds the innermost natural loop containing `target_block`.
     fn innermost_loop_containing(&self, target_block: usize) -> Option<(usize, HashSet<usize>)> {
+        if self.rpo.get(target_block).copied().unwrap_or(usize::MAX)==usize::MAX {
+            return None;
+        }
+        let mut best:Option<(usize,HashSet<usize>)>=None;
+        // Only ancestors in the immediate-dominator chain can dominate
+        // the target. Preserve the old ascending-header tie break.
+        let mut h=target_block;
+        loop {
+            if let Some(body)=self.natural_loop(h)
+                && body.contains(&target_block)
+                && best.as_ref().is_none_or(|(prev_h,prev)|
+                    body.len()<prev.len() || (body.len()==prev.len() && h<*prev_h))
+            {
+                best=Some((h,body));
+            }
+            let next=self.idom[h];
+            if next==h || next==usize::MAX {break;}
+            h=next;
+        }
+        best
+    }
+
+    #[cfg(test)]
+    fn innermost_loop_containing_original(&self, target_block: usize) -> Option<(usize, HashSet<usize>)> {
         let mut best: Option<(usize, HashSet<usize>)> = None;
         for h in 0..self.p.blocks.len() {
             if !self.dominates(h, target_block) {
@@ -8206,6 +8230,57 @@ impl<'a> Lower<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loop_fixture(n:usize,back_edge:bool)->Program {
+        let mut words=vec![0xBE84_0380u32];
+        for _ in 0..n {
+            words.extend([0xBF84_0001,0xBE84_0380]);
+        }
+        if back_edge {
+            let delta=-(2*n as i32+1);
+            words.push(0xBF84_0000|(delta as u32&0xffff));
+        }
+        words.push(0xBF81_0000);
+        let code:Vec<_>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
+        crate::ir::build(&code,false,8).unwrap()
+    }
+
+    #[test]
+    fn dominator_chain_matches_full_header_scan() {
+        for n in [1,2,8,64,256] {
+            for back_edge in [false,true] {
+                let p=loop_fixture(n,back_edge);
+                let ir=IrIndex::build(&p);
+                for b in 0..p.blocks.len() {
+                    assert_eq!(ir.innermost_loop_containing(b),ir.innermost_loop_containing_original(b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired shader analysis benchmark"]
+    fn dominator_chain_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [8,64,256] {
+            for back_edge in [false,true] {
+                let p=loop_fixture(n,back_edge);
+                let ir=IrIndex::build(&p);
+                let b=p.blocks.len()/2;
+                assert_eq!(ir.innermost_loop_containing(b),ir.innermost_loop_containing_original(b));
+                for block in 0..8 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let start=Instant::now();
+                        for _ in 0..256 {
+                            let b=black_box(b);
+                            black_box(if new {ir.innermost_loop_containing(b)} else {ir.innermost_loop_containing_original(b)});
+                        }
+                        println!("shader_dominator,{n},{back_edge},{block},{new},{}",start.elapsed().as_nanos());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn expand_ptr_vals_ignores_implicit_old_dst_on_v_mov_overwrite() {
