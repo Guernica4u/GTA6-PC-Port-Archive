@@ -1,0 +1,66 @@
+From e742cd6515352f5e4ccc95ebc255e601d98bb8f2 Mon Sep 17 00:00:00 2001
+From: Anonymous <anonymous@example.invalid>
+Date: Thu, 3 Dec 2026 01:00:00 +0000
+Subject: [PATCH 2/3] ntdll: Take the queue lock before looking at the entry in
+ RtlWaitOnAddress().
+
+RtlWakeAddressSingle() and RtlWakeAddressAll() clear entry->addr and then
+go on reading the entry (entry->tid, and entry->entry.next inside
+list_remove()). The entry lives on the waiter's stack. A waiter whose
+timeout expires at that moment sees entry.addr == NULL without taking the
+queue lock, returns, and its stack frame is reused while the waker is
+still unlinking: the waker then stores a word of the reused stack into
+its neighbour's next pointer (or into the queue head), and may alert a
+thread id read from it.
+
+The waiter now always takes the queue lock before it tests entry.addr, so
+it cannot leave while a waker that found its entry still holds the lock.
+
+Seen in the recompiled game as an access violation in
+RtlWakeAddressAll() walking a queue whose head pointed into a live frame
+of the waking thread itself (rare: the first such crash came after about
+85 runs of the game). Reproduced outside the game by a small
+Windows test (pairs of threads, waiter with a 100 us timeout, waker
+pinned to the same core): 3 crashes in 3 runs, after 10 to 33 s, with
+the stock ntdll.dll; no crash in 3 runs of 100 s with the equivalent
+one-byte change of the stock binary, nor in 3 runs of 100 s (about 12
+million waits and 3.7 to 3.9 million expired timeouts each) with ntdll.dll built from
+this patch. The game ran on the one-byte equivalent afterwards (first
+three runs of 540 s: no crash, frame rate in the usual range).
+
+Always on (no switch). Only ntdll.dll (the PE side) changes.
+
+Base: ValveSoftware/wine e60892cc2398b0a83c332a2078c7b85e47bdb42b
+(Proton tag proton-11.0-2e, UMU-Proton-11.0-2e). Not checked against
+upstream Wine master.
+---
+ dlls/ntdll/sync.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 18e61e4..3dab302 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -909,14 +909,15 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ 
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
+ 
+-    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
++    /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll().
++     * Only look at entry.addr under the queue lock: a waker clears it while it holds the lock and
++     * then still reads the entry (its tid, and its links in list_remove()), and the entry lives in
++     * this stack frame. Returning on a timeout without the lock lets the frame be reused under the
++     * waker, which then links a word of the reused stack into the queue. */
++    spin_lock( &queue->lock );
+     if (entry.addr)
+-    {
+-        spin_lock( &queue->lock );
+-        if (entry.addr)
+-            list_remove( &entry.entry );
+-        spin_unlock( &queue->lock );
+-    }
++        list_remove( &entry.entry );
++    spin_unlock( &queue->lock );
+ 
+     TRACE("returning %#lx\n", ret);
+ 

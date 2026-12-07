@@ -53,6 +53,9 @@
     into `D3D12\` next to `victory.exe` (`victory.exe` delay-loads `d3d12.dll` via
     `/DELAYLOAD:d3d12.dll` so Windows 10 uses the local SDK while Windows 11 keeps using
     the OS in-box runtime).
+  - **Linux (not supported):** notes, a launcher script and vkd3d-proton/Wine patches
+    for running under Proton on an NVIDIA card, measured on one machine, are in
+    [`scripts/linux/README.md`](scripts/linux/README.md).
 - **GPU:** Direct3D 12 with **Shader Model 6.6** and **Mesh Shaders**:
   - **AMD (Primary):** Radeon RX 9070 XT / RDNA 3 & 4 (16 GB recommended; built-in
     **8–12 GB VRAM tier scaling**, and GPUs with **≤ 8 GB VRAM automatically default

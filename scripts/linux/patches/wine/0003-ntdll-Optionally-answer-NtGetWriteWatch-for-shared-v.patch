@@ -1,0 +1,278 @@
+From f7a668f079e1abbb48004d532b2a3657b1cdb6f7 Mon Sep 17 00:00:00 2001
+From: Anonymous <anonymous@example.invalid>
+Date: Wed, 2 Dec 2026 14:00:00 +0000
+Subject: [PATCH 3/3] ntdll: Optionally answer NtGetWriteWatch() for shared
+ views of sections (experimental).
+
+What: with WINE_VIEW_WRITE_WATCH=1 (and kernel write watches in use, that
+is userfaultfd and PAGEMAP_SCAN available), NtGetWriteWatch() accepts a
+private flag, WINE_WRITE_WATCH_FLAG_VIEW (0x80000000), for the current
+process only. The range must be covered by writable shared views of
+sections (no file or image views, no copy-on-write). Each view is
+registered whole with the userfaultfd at the first asking, without
+write protection, so every page reads as written until an asking with
+WRITE_WATCH_FLAG_RESET protects it; after that PAGEMAP_SCAN reports the
+pages written since. A view mapped again over the old one loses the
+registration: PM_SCAN_CHECK_WPASYNC makes the scan fail, the view is
+registered again and all its pages read as written once more. The reset
+uses UFFDIO_WRITEPROTECT on the regions found written, not
+PM_SCAN_WP_MATCHING (see the comment in view_watch_protect()). Without
+the variable or the flag nothing changes.
+
+Why: the recompiled game keeps the guest memory in shared section views
+and protects pages to learn which ones the title wrote. Stock Wine only
+answers write watches for MEM_WRITE_WATCH allocations. This patch let a
+caller ask the kernel instead of taking a page fault per written page.
+
+Measured (RTX 4090, Linux, runs of 540 s from a new game): correct (0
+missed write over 509 checked report lines, every page reported clean
+compared equal to its copy) and cheap (7.1, 5.2 and 6.6 ms of calls per
+frame in three scenes). But the game-side use built on it lost 11 to 12 %
+of frame rate (views the kernel could not follow were reported written
+at every asking, so the copies doubled), and it was not kept.
+
+Not used by any launcher; no caller in the game's code upstream. Kept as
+a reference for anyone who needs dirty-page tracking on shared views
+under Wine. Off by default.
+
+Base: ValveSoftware/wine e60892cc2398b0a83c332a2078c7b85e47bdb42b
+(Proton tag proton-11.0-2e). Independent of the two previous patches
+(only dlls/ntdll/unix/virtual.c changes). Code identical to the build
+that was measured; one comment reworded.
+---
+ dlls/ntdll/unix/virtual.c | 180 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 178 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d5b9341..9ef48b8 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -270,6 +270,7 @@ struct file_view
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
+ #define VPROT_NATIVE           0x1000
++#define VPROT_VIEW_WATCH       0x4000  /* view of a section whose writes the kernel watches (WINE_VIEW_WRITE_WATCH) */
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -358,6 +359,10 @@ static BYTE *pages_vprot;
+ #endif
+ 
+ static int use_kernel_writewatch;
++/* WINE_VIEW_WRITE_WATCH=1: NtGetWriteWatch with WINE_WRITE_WATCH_FLAG_VIEW answers for shared views of
++ * sections too (a userfaultfd write-protect registration made at the first asking, PAGEMAP_SCAN after). */
++static int view_write_watch;
++#define WINE_WRITE_WATCH_FLAG_VIEW 0x80000000
+ #ifdef USE_UFFD_WRITEWATCH
+ static int uffd_fd, pagemap_fd;
+ #endif
+@@ -546,6 +551,7 @@ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, UL
+         addr = next_addr;
+     }
+ }
++
+ #else
+ static void kernel_writewatch_init(void)
+ {
+@@ -3909,6 +3915,11 @@ void virtual_init(void)
+ #endif
+ 
+     kernel_writewatch_init();
++    if (use_kernel_writewatch && (preload = getenv( "WINE_VIEW_WRITE_WATCH" )) && !strcmp( preload, "1" ))
++    {
++        view_write_watch = 1;
++        TRACE( "Write watches on views of sections.\n" );
++    }
+ 
+     if (preload_info && *preload_info)
+         for (i = 0; (*preload_info)[i].size; i++)
+@@ -7078,6 +7089,163 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+ }
+ 
+ 
++#ifdef USE_UFFD_WRITEWATCH
++/* Write watches on views of sections (WINE_VIEW_WRITE_WATCH=1). A view is registered whole with the
++ * userfaultfd, without write-protecting it: every page reads as written until an asking with reset
++ * protects it. Each view keeps its own state (one per page table entry): a write through another view
++ * of the same pages is seen there, not here. A view mapped again over it (MAP_FIXED) loses the
++ * registration: PM_SCAN_CHECK_WPASYNC makes the scan fail then, and the view is registered again
++ * (all its pages read as written once more). virtual_mutex held by the callers. */
++static BOOL is_view_watchable( const struct file_view *view )
++{
++    if (is_view_valloc( view )) return FALSE;
++    if (view->protect & (SEC_FILE | SEC_IMAGE | VPROT_SYSTEM | VPROT_FREE_PLACEHOLDER | VPROT_WRITECOPY)) return FALSE;
++    return (view->protect & VPROT_WRITE) != 0;  /* MAP_SHARED, map_file_into_view */
++}
++
++static NTSTATUS view_watch_register( struct file_view *view )
++{
++    struct uffdio_register uffdio_register;
++
++    uffdio_register.range.start = (UINT_PTR)ROUND_ADDR( view->base, host_page_mask );
++    uffdio_register.range.len = ROUND_SIZE( view->base, view->size, host_page_mask );
++    uffdio_register.mode = UFFDIO_REGISTER_MODE_WP;
++    if (ioctl( uffd_fd, UFFDIO_REGISTER, &uffdio_register ) == -1)
++    {
++        WARN( "UFFDIO_REGISTER %p-%p failed, %s.\n", view->base, (char *)view->base + view->size, strerror(errno) );
++        view->protect &= ~VPROT_VIEW_WATCH;
++        return STATUS_NOT_SUPPORTED;
++    }
++    view->protect |= VPROT_VIEW_WATCH;
++    return STATUS_SUCCESS;
++}
++
++/* the views of [base, base + size), one after another with no gap, each watchable and registered */
++static NTSTATUS view_watch_range( char *base, SIZE_T size, BOOL again )
++{
++    char *addr = base, *end = base + size;
++    struct file_view *view;
++    NTSTATUS status;
++
++    while (addr < end)
++    {
++        if (!(view = find_view( addr, 0 ))) return STATUS_NOT_MAPPED_VIEW;
++        if (!is_view_watchable( view )) return STATUS_NOT_SUPPORTED;
++        if ((again || !(view->protect & VPROT_VIEW_WATCH)) && (status = view_watch_register( view ))) return status;
++        addr = (char *)view->base + view->size;
++    }
++    return STATUS_SUCCESS;
++}
++
++/* the written pages of [start, end) write-protected again, a write since the scan included: what the caller
++ * takes after this has it, and what is written after faults (UFFDIO_WRITEPROTECT changes the protection and
++ * flushes the TLB as mprotect does). Not PM_SCAN_WP_MATCHING: on Linux 7.3 a write made while it runs can be
++ * lost for good, the page left write-protected and clean with the bytes in (a test with 4 writers: some
++ * 400 of 7.5 million writes in 3 s with 4 writers; none of 90 million this way). */
++static NTSTATUS view_watch_protect( const struct page_region *rgn, int count )
++{
++    struct uffdio_writeprotect wp;
++    int i;
++
++    for (i = 0; i < count; i++)
++    {
++        wp.range.start = rgn[i].start;
++        wp.range.len = rgn[i].end - rgn[i].start;
++        wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
++        if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) == -1)
++        {
++            WARN( "UFFDIO_WRITEPROTECT %p-%p failed, %s.\n", (void *)(ULONG_PTR)rgn[i].start,
++                  (void *)(ULONG_PTR)rgn[i].end, strerror(errno) );
++            return STATUS_UNSUCCESSFUL;
++        }
++    }
++    return STATUS_SUCCESS;
++}
++
++/* as kernel_get_write_watches, but a status: STATUS_UNSUCCESSFUL where part of the range is not registered */
++static NTSTATUS view_watch_scan( char *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
++{
++    struct pm_scan_arg arg = { 0 };
++    struct page_region rgns[256];
++    SIZE_T buffer_len = *count;
++    char *addr, *next_addr;
++    int rgn_count, i;
++    size_t end, granularity = host_page_size / page_size;
++
++    end = (size_t)(base + size);
++    size = ROUND_SIZE( base, size, host_page_mask );
++    addr = (char *)ROUND_ADDR( base, host_page_mask );
++
++    arg.size = sizeof(arg);
++    arg.vec = (ULONG_PTR)rgns;
++    arg.vec_len = ARRAY_SIZE(rgns);
++    arg.flags = PM_SCAN_CHECK_WPASYNC;
++    arg.category_mask = PAGE_IS_WRITTEN;
++    arg.return_mask = PAGE_IS_WRITTEN;
++
++    *count = 0;
++    while (1)
++    {
++        arg.start = (UINT_PTR)addr;
++        arg.end = arg.start + size;
++        arg.max_pages = (buffer_len + granularity - 1) / granularity;
++
++        if ((rgn_count = ioctl( pagemap_fd, PAGEMAP_SCAN, &arg )) < 0)
++        {
++            WARN( "PAGEMAP_SCAN %p-%p failed, %s.\n", base, (char *)end, strerror(errno) );
++            *count = 0;
++            return STATUS_UNSUCCESSFUL;
++        }
++        if (!rgn_count) break;
++        /* (max_pages: the regions hold no more pages than the buffer) */
++        if (reset && view_watch_protect( rgns, rgn_count ))
++        {
++            *count = 0;
++            return STATUS_UNSUCCESSFUL;
++        }
++
++        for (i = 0; i < rgn_count; ++i)
++        {
++            size_t c_addr = max( rgns[i].start, (size_t)base );
++
++            rgns[i].end = min( rgns[i].end, end );
++            while (buffer_len && c_addr < rgns[i].end)
++            {
++                buffer[(*count)++] = (void *)c_addr;
++                --buffer_len;
++                c_addr += page_size;
++            }
++            if (!buffer_len) break;
++        }
++        if (!buffer_len || rgn_count < arg.vec_len) break;
++        next_addr = (char *)(ULONG_PTR)arg.walk_end;
++        if (next_addr <= addr || (size_t)(next_addr - addr) >= size) break;
++        size -= next_addr - addr;
++        addr = next_addr;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS get_view_write_watches( char *base, SIZE_T size, void **addresses, ULONG_PTR *count, BOOL reset )
++{
++    ULONG_PTR len = *count;
++    NTSTATUS status;
++
++    if ((status = view_watch_range( base, size, FALSE ))) return status;
++    if (!(status = view_watch_scan( base, size, addresses, count, reset ))) return status;
++    /* registration lost (mapped over): registered again, every page reads as written */
++    *count = len;
++    if ((status = view_watch_range( base, size, TRUE ))) return status;
++    return view_watch_scan( base, size, addresses, count, reset );
++}
++#else
++static NTSTATUS get_view_write_watches( char *base, SIZE_T size, void **addresses, ULONG_PTR *count, BOOL reset )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++#endif
++
++
+ /***********************************************************************
+  *             NtGetWriteWatch   (NTDLL.@)
+  *             ZwGetWriteWatch   (NTDLL.@)
+@@ -7093,7 +7261,8 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+ 
+     if (!count || !granularity) return STATUS_ACCESS_VIOLATION;
+     if (!*count || !size) return STATUS_INVALID_PARAMETER;
+-    if (flags & ~WRITE_WATCH_FLAG_RESET) return STATUS_INVALID_PARAMETER;
++    if (flags & ~(WRITE_WATCH_FLAG_RESET | (view_write_watch ? WINE_WRITE_WATCH_FLAG_VIEW : 0)))
++        return STATUS_INVALID_PARAMETER;
+ 
+     if (!addresses) return STATUS_ACCESS_VIOLATION;
+ 
+@@ -7102,7 +7271,14 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+-    if (is_write_watch_range( base, size ))
++    if (flags & WINE_WRITE_WATCH_FLAG_VIEW)
++    {
++        /* views of sections alone (WINE_VIEW_WRITE_WATCH) */
++        if (process != NtCurrentProcess()) status = STATUS_INVALID_PARAMETER;
++        else status = get_view_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
++        if (!status) *granularity = page_size;
++    }
++    else if (is_write_watch_range( base, size ))
+     {
+         ULONG_PTR pos = 0;
+         char *addr = base;

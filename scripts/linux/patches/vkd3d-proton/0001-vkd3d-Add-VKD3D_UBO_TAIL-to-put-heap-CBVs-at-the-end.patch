@@ -1,0 +1,183 @@
+From 154c1695fb2a83c5be070e8a8cbbd046b6e0c378 Mon Sep 17 00:00:00 2001
+From: Anonymous <anonymous@example.invalid>
+Date: Wed, 2 Dec 2026 06:00:00 +0000
+Subject: [PATCH 1/2] vkd3d: Add VKD3D_UBO_TAIL to put heap CBVs at the end of
+ a descriptor slot (NVIDIA)
+
+What: on the VK_EXT_descriptor_heap path that vkd3d-proton takes on
+NVIDIA (packed_raw_buffer_offset 0, UAV counter embedded at byte 24 of a
+32-byte CBV/SRV/UAV slot), a constant buffer view and a texture or typed
+buffer view all start at byte 0 of the slot. With VKD3D_UBO_TAIL=1 the
+UBO descriptor (8 bytes on this driver) is written at byte
+cbv_srv_uav_size - 8 instead, and the UBO mappings of descriptor tables
+and of the SM 6.6 heap read it there. The offset goes into the shader
+interface key, so pipeline caches made with and without it do not mix.
+An INFO line at device creation says where UBO descriptors are.
+
+Why: a shader of the recompiled game reads constants from a heap slot
+that holds a typed buffer view. At byte 0 the first 8 bytes of that view
+are taken for a buffer address and the GPU faults (Xid 31, GCC
+FAULT_PDE, always the same address). Image and texel buffer descriptors
+leave the last 8 bytes of the slot zero, so with this change the same
+read finds a null handle and returns zeros. The reading shader was not
+identified: this is a workaround, not a root-cause fix.
+
+Measured (RTX 4090, Linux, UMU-Proton 11.0-2e, runs of 540 s from a new
+game): a launcher setting that made the fault reliable faulted in 15 of
+15 runs; with VKD3D_UBO_TAIL=1, 0 GPU faults in 11 runs, same picture;
+VKD3D_UBO_TAIL=0 with the same build and warm caches faulted again at
+the same address.
+
+Off by default: without the variable the descriptors are where 71cae091b
+puts them (only the pipeline cache key differs). Out of spec where
+bufferDescriptorAlignment is larger than 8 (NVIDIA reports 32 to vkd3d).
+
+Base: vkd3d-proton 71cae091b (vkd3d-shader: Remove the legacy
+structurizer entirely). Code identical to the build that was measured;
+only comments and the INFO text were reworded.
+---
+ libs/vkd3d/device.c        |  1 +
+ libs/vkd3d/resource.c      |  2 +-
+ libs/vkd3d/state.c         | 45 +++++++++++++++++++++++++++++++++-----
+ libs/vkd3d/vkd3d_private.h |  5 +++++
+ 4 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 08b9e266..7ae5a863 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -10348,6 +10348,7 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.supports_universal_byte_address_ssbo);
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.supports_universal_structured_ssbo);
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.uav_counter_embedded_offset);
++        key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.ubo_offset);
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.min_ssbo_alignment);
+ 
+         /* We only get to know this very late after we've checked quirk override files and workaround setup. */
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 39e4b0b6..2d5cecf3 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -6076,7 +6076,7 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
+ 
+     memset(stack_payload, 0, device->bindless_state.cbv_srv_uav_size);
+ 
+-    desc_range.address = stack_payload + device->bindless_state.packed_raw_buffer_offset;
++    desc_range.address = stack_payload + device->bindless_state.heap.ubo_offset;
+     desc_range.size = device->bindless_state.heap.ubo_size;
+     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e22..7f53e5b3 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -928,7 +928,7 @@ static HRESULT d3d12_root_signature_init_root_descriptor_tables(struct d3d12_roo
+ 
+             vkd3d_array_reserve((void **) &root_signature->heap.mappings,
+                     &root_signature->heap.mappings_size,
+-                    root_signature->heap.mappings_count + 3,
++                    root_signature->heap.mappings_count + 4,
+                     sizeof(*root_signature->heap.mappings));
+ 
+             source = local_root_signature ?
+@@ -1000,8 +1000,7 @@ static HRESULT d3d12_root_signature_init_root_descriptor_tables(struct d3d12_roo
+             /* Raw buffer mappings */
+             vk_mapping = &root_signature->heap.mappings[root_signature->heap.mappings_count++];
+             *vk_mapping = root_signature->heap.mappings[root_signature->heap.mappings_count - 2];
+-            vk_mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT |
+-                    VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT |
++            vk_mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT |
+                     VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT |
+                     VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT;
+ 
+@@ -1009,6 +1008,16 @@ static HRESULT d3d12_root_signature_init_root_descriptor_tables(struct d3d12_roo
+                 vk_mapping->sourceData.shaderRecordIndex.heapOffset += bindless_state->packed_raw_buffer_offset;
+             else
+                 vk_mapping->sourceData.pushIndex.heapOffset += bindless_state->packed_raw_buffer_offset;
++
++            /* UBO mappings, at heap.ubo_offset (VKD3D_UBO_TAIL) */
++            vk_mapping = &root_signature->heap.mappings[root_signature->heap.mappings_count++];
++            *vk_mapping = root_signature->heap.mappings[root_signature->heap.mappings_count - 3];
++            vk_mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
++
++            if (local_root_signature)
++                vk_mapping->sourceData.shaderRecordIndex.heapOffset += bindless_state->heap.ubo_offset;
++            else
++                vk_mapping->sourceData.pushIndex.heapOffset += bindless_state->heap.ubo_offset;
+         }
+ 
+         for (j = 0; j < range_count; ++j)
+@@ -1695,7 +1704,7 @@ static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signa
+     VkDescriptorSetAndBindingMappingEXT *mapping;
+ 
+     if (!vkd3d_array_reserve((void**)&root_signature->heap.mappings, &root_signature->heap.mappings_size,
+-            root_signature->heap.mappings_count + 8, sizeof(*root_signature->heap.mappings)))
++            root_signature->heap.mappings_count + 9, sizeof(*root_signature->heap.mappings)))
+         return E_OUTOFMEMORY;
+ 
+     /* SM 6.6 image heap mapping. */
+@@ -1720,8 +1729,7 @@ static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signa
+         mapping = &root_signature->heap.mappings[root_signature->heap.mappings_count++];
+         memset(mapping, 0, sizeof(*mapping));
+         mapping->sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+-        mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT |
+-                VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT |
++        mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT |
+                 VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT |
+                 VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT;
+         mapping->source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+@@ -1735,6 +1743,16 @@ static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signa
+                 root_signature->device->bindless_state.cbv_srv_uav_size;
+     }
+ 
++    /* SM 6.6 UBO heap mapping, at heap.ubo_offset (VKD3D_UBO_TAIL) */
++    {
++        mapping = &root_signature->heap.mappings[root_signature->heap.mappings_count++];
++        *mapping = root_signature->heap.mappings[root_signature->heap.mappings_count - 2];
++        mapping->resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
++        mapping->sourceData.constantOffset.heapOffset =
++                root_signature->device->bindless_state.heap.redzone_size +
++                root_signature->device->bindless_state.heap.ubo_offset;
++    }
++
+     /* SM 6.6 sampler heap mapping */
+     {
+         mapping = &root_signature->heap.mappings[root_signature->heap.mappings_count++];
+@@ -8119,6 +8137,21 @@ static HRESULT vkd3d_bindless_state_init_heap(struct vkd3d_bindless_state *bindl
+         }
+     }
+ 
++    bindless_state->heap.ubo_offset = bindless_state->packed_raw_buffer_offset;
++    if (bindless_state->packed_raw_buffer_offset == 0 && bindless_state->heap.uav_counter_embedded_offset)
++    {
++        char ubo_tail[8];
++        if (vkd3d_get_env_var("VKD3D_UBO_TAIL", ubo_tail, sizeof(ubo_tail)) && ubo_tail[0] == '1' &&
++                bindless_state->heap.ubo_size <= sizeof(VkDeviceAddress))
++        {
++            /* Out of spec where bufferDescriptorAlignment is larger than 8 (NV reports 32 to vkd3d). */
++            bindless_state->heap.ubo_offset = bindless_state->cbv_srv_uav_size - sizeof(VkDeviceAddress);
++        }
++    }
++    INFO("VKD3D_UBO_TAIL: UBO descriptors at byte %u of a slot (ubo size %u, buffer alignment %u).\n",
++            bindless_state->heap.ubo_offset, bindless_state->heap.ubo_size,
++            (unsigned int)device->device_info.descriptor_heap_properties.bufferDescriptorAlignment);
++
+     bindless_state->flags |= VKD3D_BINDLESS_MUTABLE_EMBEDDED | VKD3D_BINDLESS_HEAP | VKD3D_BINDLESS_RAW_SSBO |
+             VKD3D_RAW_VA_ROOT_DESCRIPTOR_SRV_UAV | VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV;
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 26b09c18..021019b8 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -4639,6 +4639,11 @@ struct vkd3d_bindless_state
+          * and we can slide a UAV counter at top 8 bytes for profit. */
+         unsigned int uav_counter_embedded_offset;
+ 
++        /* Where the UBO descriptor lies in a slot: packed_raw_buffer_offset by default.
++         * VKD3D_UBO_TAIL=1 on the NV path: the last bytes of the slot, which image and
++         * texel buffer descriptors leave zero, so a CBV read of such a slot reads a null handle. */
++        unsigned int ubo_offset;
++
+         bool supports_universal_structured_ssbo;
+         bool supports_universal_byte_address_ssbo;
+         unsigned int min_ssbo_alignment;

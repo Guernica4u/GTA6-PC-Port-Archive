@@ -1,0 +1,276 @@
+From 8a6cd1478f354e02f877702ff8cba27cb1a6030a Mon Sep 17 00:00:00 2001
+From: Anonymous <anonymous@example.invalid>
+Date: Thu, 3 Dec 2026 06:00:00 +0000
+Subject: [PATCH 2/2] vkd3d: Add VKD3D_STAGGER_DEPTH to keep more than one
+ staggered group in flight
+
+What: when vkd3d-proton staggers the submissions of a queue ("Enabling
+staggered submissions": a DIRECT queue and a COPY or COMPUTE queue
+active on the same Vulkan queue), the submission thread waits for the
+previous group to complete before it submits the next one, so the GPU
+has at most one group of that queue queued. With VKD3D_STAGGER_DEPTH=D
+(clamped to 1..8) it waits instead for the group submitted D groups
+earlier: same queue, same order on the GPU, but D groups in flight.
+
+When the variable is set (even to 1), an INFO line is printed at the
+first queue creation, and every 10 s, for each queue that staggered,
+one INFO line with what the staggering did: executes and groups (and
+how many were staggered), groups submitted when the previous group of
+the queue had already completed (a GPU gap if the submission is
+staggered), number of waits and time waited. Use VKD3D_DEBUG=info.
+
+Why: on the recompiled game (one DIRECT queue plus copy work mapped to
+the same Vulkan queue), the per-group wait left the GPU idle between
+groups: the gaps were measured inside the frame.
+
+Measured (RTX 4090, Linux, UMU-Proton 11.0-2e, runs of 540 s from a new
+game, two A/B pairs, D = 3 against the same build without the variable):
+GPU gaps indoors 4.9-5.0 ms per frame down to 2.9-3.1; indoors +2.4 and
++2.2 fps (30.4 to 32.6-32.9); first 240 s +1.2 and +1.0 fps; no loss on
+average in the GPU-bound scenes; same picture. An earlier series of
+three runs gave the same indoor gain and no gain where the GPU is the
+limit.
+
+Off by default: without the variable the submission path behaves as in
+the parent commit (depth 1, no statistics). VKD3D_STAGGER_DEPTH=1 gives
+the same wait as before plus the statistics.
+
+Base: vkd3d-proton 71cae091b. Measured on top of the VKD3D_UBO_TAIL
+change (previous patch); it also applies on 71cae091b alone. Code
+identical to the build that was measured; only comments and the INFO
+prefixes were reworded.
+---
+ libs/vkd3d/command.c       | 130 +++++++++++++++++++++++++++++++++++--
+ libs/vkd3d/vkd3d_private.h |  17 +++++
+ 2 files changed, 143 insertions(+), 4 deletions(-)
+
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c4..b6da60ae 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -24,6 +24,7 @@
+ #include "vkd3d_swapchain_factory.h"
+ #include "vkd3d_descriptor_debug.h"
+ #include "vkd3d_timestamp_profiler.h"
++#include <time.h> /* wall-clock seconds in the VKD3D_STAGGER_DEPTH statistics */
+ #ifdef VKD3D_ENABLE_RENDERDOC
+ #include "vkd3d_renderdoc.h"
+ #endif
+@@ -25575,7 +25576,8 @@ static VkResult d3d12_command_queue_submit_split_locked(struct d3d12_device *dev
+ 	return VK_SUCCESS;
+ }
+ 
+-static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_queue *command_queue)
++static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_queue *command_queue,
++        const uint64_t *value)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
+     VkSemaphoreWaitInfo wait_info;
+@@ -25585,12 +25587,74 @@ static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_q
+     wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+     wait_info.semaphoreCount = 1;
+     wait_info.pSemaphores = &command_queue->vkd3d_queue->submission_timeline;
+-    wait_info.pValues = &command_queue->last_submission_timeline_value;
++    wait_info.pValues = value;
+ 
+     if ((vr = VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &wait_info, UINT64_MAX))))
+         ERR("Failed to wait for semaphore, vr %d.\n", vr);
+ }
+ 
++/* VKD3D_STAGGER_DEPTH, read once per process.
++ * Unset: depth 1 (upstream's "one command buffer in flight") and no statistics.
++ * Set to D (clamped to 1..VKD3D_STAGGER_DEPTH_MAX): while a queue staggers its
++ * submissions, the submission thread waits for the group submitted D groups
++ * before the one it just submitted, not for the previous one, so the GPU keeps
++ * D groups queued. Set (even to 1): one INFO line per staggering queue every
++ * 10 s with what the staggering did (see d3d12_command_queue_stagger_report). */
++static pthread_once_t vkd3d_stagger_once = PTHREAD_ONCE_INIT;
++static unsigned int vkd3d_stagger_depth = 1;
++static bool vkd3d_stagger_stats;
++
++static void vkd3d_stagger_init_once(void)
++{
++    char value[16];
++    long depth;
++
++    if (!vkd3d_get_env_var("VKD3D_STAGGER_DEPTH", value, sizeof(value)) || !value[0])
++        return;
++
++    depth = strtol(value, NULL, 10);
++    if (depth < 1)
++        depth = 1;
++    if (depth > (long)VKD3D_STAGGER_DEPTH_MAX)
++        depth = VKD3D_STAGGER_DEPTH_MAX;
++
++    vkd3d_stagger_depth = depth;
++    vkd3d_stagger_stats = true;
++    INFO("VKD3D_STAGGER_DEPTH=%u: staggered submissions keep %u group(s) in flight; statistics every 10 s.\n",
++            vkd3d_stagger_depth, vkd3d_stagger_depth);
++}
++
++static void d3d12_command_queue_stagger_report(struct d3d12_command_queue *command_queue)
++{
++    struct d3d12_command_queue *q = command_queue;
++    uint64_t now = vkd3d_get_current_time_ns();
++
++    if (!q->stagger_stats.window_start_ns)
++    {
++        q->stagger_stats.window_start_ns = now;
++        return;
++    }
++
++    if (now - q->stagger_stats.window_start_ns < 10000000000ull)
++        return;
++
++    if (q->stagger_stats.staggered_groups)
++    {
++        INFO("stagger: at %lld queue %p type %u family %u depth %u, last %.1f s: %"PRIu64" executes (%"PRIu64" staggered), "
++                "%"PRIu64" groups (%"PRIu64" staggered), submitted to a finished previous group: %"PRIu64" first of an execute, "
++                "%"PRIu64" inside one; %"PRIu64" waits, %.1f ms waited.\n",
++                (long long)time(NULL), q, q->desc.Type, q->vkd3d_queue->vk_family_index, q->stagger_depth,
++                (double)(now - q->stagger_stats.window_start_ns) / 1e9,
++                q->stagger_stats.executes, q->stagger_stats.staggered_executes,
++                q->stagger_stats.groups, q->stagger_stats.staggered_groups,
++                q->stagger_stats.starved_first, q->stagger_stats.starved_inner,
++                q->stagger_stats.waits, (double)q->stagger_stats.wait_ns / 1e6);
++    }
++
++    memset(&q->stagger_stats, 0, sizeof(q->stagger_stats));
++    q->stagger_stats.window_start_ns = now;
++}
++
+ static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command_queue *command_queue)
+ {
+     uint64_t current_time_ns, queue_submit_time_ns;
+@@ -25672,6 +25736,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+     VkSemaphoreSubmitInfo *binary_semaphore_info;
+     bool stagger_submissions, is_first, is_last;
+     VkSemaphoreSubmitInfo wait_semaphore_info;
++    uint64_t stagger_wait_value, stagger_t0;
+     uint32_t cmd_index, cmd_count, total_cost;
+     struct vkd3d_fence_wait_info fence_info;
+     VkSubmitInfo2 submit_desc[2], *submit;
+@@ -25690,6 +25755,13 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+ 
+     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
+ 
++    if (command_queue->stagger_stats_on)
++    {
++        command_queue->stagger_stats.executes++;
++        if (stagger_submissions)
++            command_queue->stagger_stats.staggered_executes++;
++    }
++
+     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
+     {
+         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
+@@ -25894,6 +25966,29 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+          * in a submit is not a fallback submit. */
+         assert(!is_last || command_queue->serializing_semaphore || !fallback);
+ 
++        /* VKD3D_STAGGER_DEPTH statistics. A group submitted when this queue's previous group has already
++         * completed found the GPU without work from this queue: a gap if it is staggered. */
++        if (command_queue->stagger_stats_on)
++        {
++            command_queue->stagger_stats.groups++;
++            if (stagger_submissions)
++            {
++                uint64_t completed = 0;
++
++                command_queue->stagger_stats.staggered_groups++;
++                if (command_queue->last_submission_timeline_value &&
++                        VK_CALL(vkGetSemaphoreCounterValue(command_queue->device->vk_device,
++                                vkd3d_queue->submission_timeline, &completed)) == VK_SUCCESS &&
++                        completed >= command_queue->last_submission_timeline_value)
++                {
++                    if (is_first)
++                        command_queue->stagger_stats.starved_first++;
++                    else
++                        command_queue->stagger_stats.starved_inner++;
++                }
++            }
++        }
++
+         if (fallback)
+         {
+             VkQueue vk_fallback_queue;
+@@ -25934,8 +26029,28 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+ 
+             /* Wait for previous submission from the current virtual queue to complete.
+              * This essentially allows one command buffer in flight in order to reduce
+-             * GPU idle time, as well as delays when processing pending signals. */
+-            d3d12_command_queue_wait_staggered_submission(command_queue);
++             * GPU idle time, as well as delays when processing pending signals.
++             * With VKD3D_STAGGER_DEPTH=D > 1, wait for the group submitted D groups
++             * before this one instead (0 while fewer than D were submitted: no wait). */
++            if (command_queue->stagger_depth > 1)
++            {
++                unsigned int slot = command_queue->stagger_ring_pos;
++
++                stagger_wait_value = command_queue->stagger_ring[slot];
++                command_queue->stagger_ring[slot] = signal_semaphore_infos[0].value;
++                command_queue->stagger_ring_pos = (slot + 1) % command_queue->stagger_depth;
++            }
++            else
++                stagger_wait_value = command_queue->last_submission_timeline_value;
++
++            stagger_t0 = command_queue->stagger_stats_on ? vkd3d_get_current_time_ns() : 0;
++            if (stagger_wait_value)
++                d3d12_command_queue_wait_staggered_submission(command_queue, &stagger_wait_value);
++            if (command_queue->stagger_stats_on)
++            {
++                command_queue->stagger_stats.waits++;
++                command_queue->stagger_stats.wait_ns += vkd3d_get_current_time_ns() - stagger_t0;
++            }
+ 
+             if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
+             {
+@@ -25952,6 +26067,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+ 
+     vkd3d_queue_timeline_trace_end_execute_overhead(&command_queue->device->queue_timeline_trace, exec->timeline_cookie);
+ 
++    if (command_queue->stagger_stats_on)
++        d3d12_command_queue_stagger_report(command_queue);
++
+ #ifdef VKD3D_ENABLE_RENDERDOC
+     if (debug_capture)
+         vkd3d_renderdoc_command_queue_end_capture(command_queue);
+@@ -26718,6 +26836,10 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
+ 
+     queue->vkd3d_queue = d3d12_device_allocate_vkd3d_queue(family_info, queue);
+     queue->out_of_band_queue_type = VK_OUT_OF_BAND_QUEUE_TYPE_MAX_ENUM_NV;
++
++    pthread_once(&vkd3d_stagger_once, vkd3d_stagger_init_once);
++    queue->stagger_depth = vkd3d_stagger_depth;
++    queue->stagger_stats_on = vkd3d_stagger_stats;
+     queue->submissions = NULL;
+     queue->submissions_count = 0;
+     queue->submissions_size = 0;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 021019b8..e2f5d3ee 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3944,6 +3944,23 @@ struct d3d12_command_queue
+     UINT64 last_submission_time_ns;
+     bool stagger_submissions;
+ 
++    /* VKD3D_STAGGER_DEPTH=D keeps D groups in flight while
++     * submissions are staggered (1, the default, is upstream's behaviour).
++     * stagger_ring holds the timeline values of the last D groups. */
++#define VKD3D_STAGGER_DEPTH_MAX 8u
++    unsigned int stagger_depth;
++    bool stagger_stats_on;
++    unsigned int stagger_ring_pos;
++    uint64_t stagger_ring[VKD3D_STAGGER_DEPTH_MAX];
++    struct
++    {
++        uint64_t window_start_ns;
++        uint64_t executes, staggered_executes;
++        uint64_t groups, staggered_groups;
++        uint64_t starved_first, starved_inner;
++        uint64_t waits, wait_ns;
++    } stagger_stats;
++
+     struct vkd3d_fence_worker fence_worker;
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
