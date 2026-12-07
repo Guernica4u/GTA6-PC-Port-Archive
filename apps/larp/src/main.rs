@@ -286,17 +286,31 @@ fn main() -> Result<()> {
             // environment), the advisor, the mods, or the title. Budgets
             // and a console given on the command line are kept; the plan
             // carries the values in effect either way.
+            //
+            // The crash marker from an unclean previous run is read and
+            // consumed here, before the title: it forces Safe Mode once for
+            // this exact executable. A marker from another build, or a
+            // truncated/corrupt one, is cleared and does not.
+            let cache_dir = larp_core::Config::load()?.cache_dir;
+            let marker = execute
+                .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
+                .flatten();
+            let previous_crash = marker
+                .as_ref()
+                .is_some_and(safe_mode::CrashMarker::take_previous);
             let (env_safe, env_strict) = safe_mode::from_env();
-            let safe_requested = safe || safe_strict || env_safe || env_strict;
+            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
             let strict_requested = safe_strict || env_strict;
             let (console, stream_budget, card_budget) = if safe_requested {
-                let cache_dir = larp_core::Config::load()?.cache_dir;
-                let plan = safe_mode::plan(
+                let mut plan = safe_mode::plan(
                     safe_requested,
                     strict_requested,
                     &cache_dir,
                     safe_mode::Given { console, stream_budget, card_budget },
                 );
+                if previous_crash {
+                    plan = plan.from_previous_crash();
+                }
                 safe_mode::apply(&plan);
                 (plan.console, plan.stream_budget, plan.card_budget)
             } else {
@@ -334,7 +348,13 @@ fn main() -> Result<()> {
                 );
                 mods::load_all(host);
             }
-            run::run(
+            // Armed only for an executing run; `run` returning (Ok or Err)
+            // is a clean exit, so the marker goes. A killed process leaves
+            // it for the next start.
+            if let Some(marker) = &marker {
+                marker.arm();
+            }
+            let result = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -343,7 +363,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

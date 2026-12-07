@@ -45,6 +45,8 @@ When the command line does not give them, Safe Mode also uses a **2000 MB** stre
 
 The first Safe Mode start compiles pipelines again, because its cache starts empty. Later Safe Mode starts reuse it.
 
+`larp run` also remembers an unclean end across starts. Before it starts the title it writes `<cache>\safe-mode.marker` with the title executable's path, size and modification time, and removes it when the run returns. If the process is killed, the next start of that same executable runs Safe Mode once and says so in the banner (`the previous run ... ended without a clean exit`). A rebuilt or updated title has a different identity, so an old marker is cleared and the launch is normal. The write is atomic (a temporary file in the same folder, synced, then renamed over the marker), and a truncated or corrupt marker is treated as absent and cleared, never as a crash.
+
 ### How to run it
 
 - In a shell, from the `Larp` folder:
