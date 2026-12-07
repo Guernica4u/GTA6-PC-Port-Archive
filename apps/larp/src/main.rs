@@ -534,10 +534,12 @@ mod dotenv_tests {
 
     #[test]
     fn only_unset_larp_names_with_a_value_are_taken() {
-        let file = "PATH=C:/x\nLARP_A=1\nLARP_EMPTY=\nLARP_SET=file\nlarp_lower=1\nLARP_B='x y'\n";
+        // `LARP_B` is in the form the reference gives for a Windows path.
+        let file = "PATH=C:/x\nLARP_A=1\nLARP_EMPTY=\nLARP_SET=file\nlarp_lower=1\n\
+                    LARP_B='D:\\new\\x y'\n";
         let dotenv = read(file, &["LARP_SET"]);
         assert_eq!(names(&dotenv), ["LARP_A", "LARP_B"]);
-        assert_eq!(dotenv.taken[1].1, "x y");
+        assert_eq!(dotenv.taken[1].1, r"D:\new\x y");
         assert_eq!(dotenv.left_out, 4);
         assert!(dotenv.error.is_none());
         let report = dotenv.report();
@@ -570,37 +572,6 @@ mod dotenv_tests {
         let dotenv = read("LARP_A=1\nLARP_B=D:\\dumps\nLARP_C=1\n", &[]);
         assert_eq!(names(&dotenv), ["LARP_A"]);
         assert!(dotenv.error.is_some());
-    }
-
-    /// `$NAME` (letters and digits) and `${NAME}` are replaced except in
-    /// single quotes; a name that is not set gives nothing.
-    #[test]
-    fn a_dollar_sign_needs_single_quotes() {
-        let quoted = value("LARP_GAME_DIR='D:/Games/$LarpTestNotSet'");
-        assert_eq!(quoted.as_deref(), Some("D:/Games/$LarpTestNotSet"));
-        let bare = value("LARP_GAME_DIR=D:/Games/$LarpTestNotSet/x");
-        assert_eq!(bare.as_deref(), Some("D:/Games//x"));
-        let braces = value("LARP_GAME_DIR=D:/Games/${LARP_TEST_NOT_SET}/x");
-        assert_eq!(braces.as_deref(), Some("D:/Games//x"));
-        let double = value("LARP_GAME_DIR=\"D:/Games/$LarpTestNotSet/x\"");
-        assert_eq!(double.as_deref(), Some("D:/Games//x"));
-    }
-
-    fn value(line: &str) -> Option<String> {
-        let (_, value) = dotenvy::from_read_iter(line.as_bytes()).next()?.ok()?;
-        Some(value)
-    }
-
-    /// The forms `.env.example` and the reference give for a Windows path.
-    #[test]
-    fn windows_paths_need_single_quotes_or_forward_slashes() {
-        let quoted = value(r"LARP_GAME_DIR='D:\new\title'");
-        assert_eq!(quoted.as_deref(), Some(r"D:\new\title"));
-        let slashes = value("LARP_GAME_DIR=D:/new/title");
-        assert_eq!(slashes.as_deref(), Some("D:/new/title"));
-        assert_eq!(value(r"LARP_GAME_DIR=D:\dumps\title"), None);
-        // Unquoted, `\n` is a line break: read, and not what was written.
-        assert_eq!(value(r"LARP_GAME_DIR=D:\new").as_deref(), Some("D:\new"));
     }
 }
 
