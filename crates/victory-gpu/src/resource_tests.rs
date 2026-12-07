@@ -1757,6 +1757,62 @@ fn a_placed_texture_is_kept_from_the_level_viewed() {
     assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
 }
 
+/// A placed texture found before is found again under a shared lock, in
+/// front of the shard's own, when `VICTORY_PLACED_SHARED` is on; with it off
+/// nothing goes in front and the shard's lock answers, as before (after
+/// readmet3xt-lab/foxhound #546).
+#[cfg(windows)]
+#[test]
+fn placed_textures_are_found_again_under_shared_locks_when_asked() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    // SAFETY: a reservation of our own that stays; no byte of it is read (no
+    // host copy is asked for).
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 4 << 16, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+    assert_ne!(base, 0);
+    let at = |i: u64| base + (i << 16);
+    // A 16x16 2D texture of one level.
+    let desc = [3u32, 0, 0, 0, 16, 0, 16, 0x1_0001, 28, 1, 0, 0, 0, 0];
+    let key = placed_key(&desc);
+    assert_eq!(placed_found(at(0), &key), None, "nothing made yet");
+    PLACED_SHARED_TEST.set(Some(true));
+    let one = texture_at(at(0), &desc).unwrap();
+    assert_eq!(placed_found(at(0), &key), Some(one), "made: put in front");
+    // The filler words of a description are no part of a texture: a lookup
+    // with others is answered by the table in front.
+    if std::env::var_os("VICTORY_PLACED_FILLER").is_none_or(|v| v != "1") {
+        let mut filled = desc;
+        (filled[1], filled[13]) = (7, !7);
+        let hits = PLACED_FOUND_HITS.load(Relaxed);
+        assert_eq!(texture_at(at(0), &filled), Some(one), "the filler is no part of a texture");
+        assert!(PLACED_FOUND_HITS.load(Relaxed) > hits, "answered from a table in front");
+    }
+    // A thread that has not asked before finds it in a table in front, not
+    // through the shard's lock.
+    let (address, known, hits) = (at(0), one as usize, PLACED_FOUND_HITS.load(Relaxed));
+    std::thread::spawn(move || {
+        PLACED_SHARED_TEST.set(Some(true));
+        assert_eq!(texture_at(address, &desc).map(|r| r as usize), Some(known));
+    })
+    .join()
+    .unwrap();
+    assert!(PLACED_FOUND_HITS.load(Relaxed) > hits, "the first ask of a thread took a table in front");
+    // Off: a texture found under the shard's lock goes into no table in
+    // front, and the shard's lock answers as before.
+    PLACED_SHARED_TEST.set(Some(false));
+    let two = texture_at(at(1), &desc).unwrap();
+    assert_eq!(placed_found(at(1), &key), None, "off: nothing goes in front");
+    let (address, known, hits) = (at(1), two as usize, PLACED_FOUND_HITS.load(Relaxed));
+    std::thread::spawn(move || {
+        PLACED_SHARED_TEST.set(Some(false));
+        assert_eq!(texture_at(address, &desc).map(|r| r as usize), Some(known));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(PLACED_FOUND_HITS.load(Relaxed), hits, "off: no table in front was asked");
+    PLACED_SHARED_TEST.set(None);
+}
+
 /// A view's texture takes a copy into the texture under it only where
 /// the two are laid out alike: the same size and layers, blocks of the
 /// same size, and no more levels than the written one

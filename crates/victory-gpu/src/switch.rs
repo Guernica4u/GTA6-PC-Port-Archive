@@ -42,6 +42,33 @@ macro_rules! toggled {
     }};
 }
 
+/// A switch that is off unless its variable is `1` (diagnostics builds:
+/// `VICTORY_AB` can name it, and it is on and off while the title runs): for
+/// a port whose being on is a performance claim until an A/B has shown it.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! asked {
+    ($name:literal) => {{
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(std::env::var_os($name).is_some_and(|v| v == "1")),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v == "1"))
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

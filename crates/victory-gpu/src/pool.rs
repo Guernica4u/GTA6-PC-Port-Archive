@@ -25,6 +25,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+/// Small upload buffers placed in blocks made once
+/// (`VICTORY_SMALL_BUFFER_POOL`): after readmet3xt-lab/foxhound #547.
+pub(crate) mod small;
+
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
@@ -105,6 +109,15 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// they are dropped after the pool's lock is released, so letting their
 /// memory go (driver and host work) does not run under that lock.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // Blocks of small upload buffers (after readmet3xt-lab/foxhound #547):
+    // their empties go by the room too.
+    small::room(if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        1
+    } else {
+        small::KEPT
+    });
     // Under the commit lines (`crate::commit`): the card's memory counts
     // against the PC's commit as well, so empty blocks go whatever room the
     // card has. Under the low line two blocks of textures stay (instead of

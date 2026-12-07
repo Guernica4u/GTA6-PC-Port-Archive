@@ -3,6 +3,12 @@
 //! Heaps and resources are host memory and a resource's GPU address is its
 //! CPU address, as on the console; textures also get a host copy, and
 //! buffers a host copy when a draw reads them (`shadow`).
+//!
+//! A placed texture found before is found again under a shared lock first
+//! (`VICTORY_PLACED_SHARED=1`; off until an A/B has shown it, one log line
+//! when it is on): after readmet3xt-lab/foxhound #546, which took it from
+//! ProjectLeonida/mandy 3472e6e6a (NotRexed). The tables in front are
+//! `PLACED_FOUND`; the shards' one lock each stay the fallback.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -4896,6 +4902,9 @@ pub(crate) extern "system" fn create_at_address(
 /// translating threads' wall time (profile of play-20261127-152416, the
 /// spike of 21:28:49-54). All the descriptions at one address are in one
 /// shard.
+///
+/// A lookup tries the tables in front first, under a shared lock
+/// ([`placed_shared`], `VICTORY_PLACED_SHARED`); only a miss comes here.
 #[cfg(windows)]
 static PLACED_TEXTURES: [std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =
     [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
@@ -4911,6 +4920,108 @@ fn placed_shard(address: u64) -> usize {
     } else {
         0
     }
+}
+
+/// `VICTORY_PLACED_SHARED` (off unless `1`; `VICTORY_AB` can name it): a
+/// placed texture found before ([`texture_at`]) is found again in one of
+/// [`PLACED_FOUND_COUNT`] tables read under a shared lock, in front of the
+/// shard's own lock ([`PLACED_TEXTURES`]): a thread's first look at a texture
+/// no longer takes an exclusive lock, which every translating thread of the
+/// area waits on. After readmet3xt-lab/foxhound #546, which took it from
+/// ProjectLeonida/mandy 3472e6e6a (NotRexed), `LEONIDA_PLACED_SHARDS`.
+///
+/// The tables in front hold what [`PLACED_TEXTURES`] holds, by [`placed_key`]
+/// (the filler words left out), and never let go of it: a placed texture's
+/// resource is kept for the run, so an entry in front never goes stale. The
+/// big table's lock is never taken under one of theirs.
+#[cfg(windows)]
+fn placed_shared() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLACED_SHARED_TEST.get() {
+        return on;
+    }
+    let on = crate::asked!("VICTORY_PLACED_SHARED");
+    if on {
+        static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if SAID.set(()).is_ok() {
+            tracing::info!("placed textures are looked up in shared-lock tables first (VICTORY_PLACED_SHARED)");
+        }
+    }
+    on
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's own setting of [`placed_shared`] on its thread.
+    static PLACED_SHARED_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The tables in front of [`PLACED_TEXTURES`] ([`placed_shared`]).
+#[cfg(windows)]
+const PLACED_FOUND_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<
+    (u64, [u32; 14]),
+    usize,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_FOUND_COUNT).map(|_| Default::default()).collect());
+
+/// The table of [`PLACED_FOUND`] for a placed texture: the address and some
+/// words of its description mixed, the top bits picking the table.
+#[cfg(windows)]
+fn placed_found_table(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    let mixed = (address ^ (u64::from(key[2]) << 40) ^ (u64::from(key[3]) << 20) ^ u64::from(key[8]))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_FOUND_COUNT]
+}
+
+/// The placed texture found before for `address` and `key`, under a shared
+/// lock ([`placed_shared`]).
+#[cfg(windows)]
+fn placed_found(address: u64, key: &[u32; 14]) -> Option<This> {
+    let found = placed_found_table(address, key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(address, *key))
+        .map(|&r| r as This);
+    #[cfg(test)]
+    if found.is_some() {
+        PLACED_FOUND_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    found
+}
+
+/// Puts what was found or made through a shard's lock in front ([`placed_shared`]).
+#[cfg(windows)]
+fn placed_found_put(address: u64, key: &[u32; 14], found: This) {
+    placed_found_table(address, key)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((address, *key), found as usize);
+}
+
+/// [`placed_found`] answered from a table in front: a test's proof that the
+/// lookup took the shared lock and not the shard's.
+#[cfg(all(windows, test))]
+static PLACED_FOUND_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a placed texture is kept by ([`PLACED_TEXTURES`] and
+/// [`PLACED_FOUND`]): its description without the filler words, which the
+/// title leaves as its stack held them.
+#[cfg(windows)]
+fn placed_key(desc: &[u32; 14]) -> [u32; 14] {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut key = *desc;
+    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        key[1] = 0;
+        key[13] = 0;
+    }
+    key
 }
 
 /// The placed textures asked for with filler words set, as asked
@@ -5123,10 +5234,11 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Asked by this thread before: the resource is kept for the run, so the
     // answer stays. Every table entry of a placed texture a draw reads comes
-    // here, from every translating thread, through the one lock of the map
-    // and the one of the filler's (`VICTORY_PLACED_QUICK`, on; `0`: always
+    // here, from every translating thread, through the shard's one lock and
+    // the one of the filler's (`VICTORY_PLACED_QUICK`, on; `0`: always
     // through them): 2 % of their time in a profile while driving, most of
-    // it waiting for each other.
+    // it waiting for each other. A first ask (or any, with the quick cache
+    // off) tries the shared-lock tables in front first (`placed_shared`).
     type Asked = Option<(u64, [u32; 14], usize)>;
     thread_local! {
         static ASKED: std::cell::RefCell<Vec<Asked>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -5145,7 +5257,27 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     {
         return Some(found.2 as This);
     }
+    // Found before by any thread: found again under a shared lock
+    // (`placed_shared`), in front of the shard's own.
+    let shared = placed_shared();
+    if shared
+        && let Some(found) = placed_found(address, &placed_key(desc))
+    {
+        if quick {
+            ASKED.with(|a| {
+                let mut a = a.borrow_mut();
+                if a.is_empty() {
+                    a.resize(ASKED_MOST, None);
+                }
+                a[at] = Some((address, *desc, found as usize));
+            });
+        }
+        return Some(found);
+    }
     let found = texture_at_locked(address, desc)?;
+    if shared {
+        placed_found_put(address, &placed_key(desc), found);
+    }
     if quick {
         ASKED.with(|a| {
             let mut a = a.borrow_mut();
@@ -5158,22 +5290,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(found)
 }
 
-/// [`texture_at`] through the maps.
+/// [`texture_at`] through the maps. The key is [`placed_key`]: the filler
+/// words of a description (words 1 and 13) are not part of what a texture is
+/// (`VICTORY_PLACED_FILLER=1`: kept, as before).
 #[cfg(windows)]
 fn texture_at_locked(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let raw = *desc;
-    let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    let key = placed_key(desc);
     let desc = &key;
     let shard = placed_shard(address);
     let mut map = crate::list::thin::locked(&PLACED_TEXTURES[shard], crate::list::thin::Cost::Placed);

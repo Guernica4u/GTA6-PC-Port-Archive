@@ -1675,6 +1675,11 @@ impl Host {
         let caller = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        // A small one is placed in a block made once (`VICTORY_SMALL_BUFFER_POOL`,
+        // after readmet3xt-lab/foxhound #547).
+        if let Some(placed) = crate::pool::small::upload(&self.device, size) {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
