@@ -202,6 +202,16 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
+        // F5 toggles live DXR 1.1 hardware ray tracing when armed (`VICTORY_HW_RT=1`/`standby`).
+        if vk == VK_F5 && !super::picker::is_open() && !super::ui::wants_keyboard() && crate::hwrt::ready() {
+            if key_down && !repeat {
+                let m = mods();
+                if !m.alt && !m.ctrl && !m.shift {
+                    let _ = crate::hwrt::toggle_live();
+                }
+            }
+            return Some(0);
+        }
         if !super::overlay_active() {
             return None;
         }
@@ -342,7 +352,7 @@ pub(crate) fn menu_changed(open: bool) {
 /// [`message`] (no window procedure of ours in front of the title's): F1,
 /// F3 and Esc, and with the menu open the cursor and the left button.
 pub(crate) fn poll() {
-    static DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    static DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
     static AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     if SEEN.load(Relaxed) || !super::enabled() {
         return;
@@ -351,7 +361,7 @@ pub(crate) fn poll() {
     let Some(hwnd) = foreground else {
         return;
     };
-    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON].into_iter().enumerate() {
+    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON, VK_F5].into_iter().enumerate() {
         // SAFETY: a plain query.
         let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
         if DOWN[i].swap(down, Relaxed) == down {
@@ -368,6 +378,12 @@ pub(crate) fn poll() {
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
                 push(Raw::Button { at, button: 0, pressed: down }, mods_async());
+            }
+            (4, true) if !super::picker::is_open() && !super::ui::wants_keyboard() => {
+                let m = mods_async();
+                if !m.alt && !m.ctrl && !m.shift {
+                    let _ = crate::hwrt::toggle_live();
+                }
             }
             _ => {}
         }

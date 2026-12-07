@@ -984,6 +984,22 @@ pub(crate) fn refresh_tlas_views(
     }
 }
 
+/// Points every view heap's tracked TLAS slots at their current host TLAS
+/// (live when hardware RT is enabled, or `empty_tlas` when paused live).
+#[cfg(windows)]
+pub(crate) fn refresh_all_tlas_views() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.refresh_all_tlas();
+        }
+    }
+}
+
 /// For the frame recording: what the record at `handle` views, in short.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn view_text(handle: u64) -> String {
@@ -2350,6 +2366,7 @@ const GENERATION_CHUNKS: usize = 4096;
 /// Entry `i`'s generation as last published, if it has a cell.
 /// Whether the record of `i` and `generation` still names a view: whether
 /// [`view_at`] finds one, without making it.
+#[inline]
 pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
         0 => generation_of(i) == Some(generation),
@@ -2357,6 +2374,56 @@ pub(crate) fn record_live(i: u32, generation: u32) -> bool {
         // (Shapes are append-only and never taken out.)
         PLACED => shape_number(i, generation) < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
         _ => false,
+    }
+}
+
+/// Zero-clone variant of [`view_at`]: borrows `&View` directly from this
+/// thread's [`KEPT`] cache on non-evictable hits instead of cloning the
+/// 128-byte [`View`] enum.
+pub(crate) fn view_at_with<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let key = u64::from(i) << 32 | u64::from(generation);
+            let mut f = Some(f);
+            let hit = KEPT
+                .try_with(|kept| {
+                    let kept = kept.try_borrow().ok()?;
+                    match &kept.0[kept_slot::<KEPT_VIEWS>(key)] {
+                        Some((k, view))
+                            if *k == key
+                                && !view.is_evictable()
+                                && generation_of(i) == Some(generation) =>
+                        {
+                            f.take().map(|f| f(view))
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten();
+            if hit.is_some() {
+                return hit;
+            }
+            let view = views_read().lookup_entry(i, generation, crate::frame::current())?;
+            if !view.is_evictable() {
+                keep_view(key, &view);
+            }
+            f.take().map(|f| f(&view))
+        }
+        CONSTANT => Some(f(&constant_of(i, generation))),
+        PLACED => {
+            let n = shape_number(i, generation);
+            let shape = match kept_shape(n) {
+                Some(shape) => shape,
+                None => {
+                    let shape = *views_read().shapes.get(n)?;
+                    keep_shape(n, shape);
+                    shape
+                }
+            };
+            Some(f(&placed_view(i, generation, shape)))
+        }
+        _ => None,
     }
 }
 

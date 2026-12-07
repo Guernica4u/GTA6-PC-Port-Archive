@@ -273,7 +273,11 @@ pub fn hw_rt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "standby"))
+    })
 }
 
 #[cfg(test)]

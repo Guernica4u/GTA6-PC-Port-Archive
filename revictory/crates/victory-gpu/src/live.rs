@@ -111,6 +111,26 @@ fn env_f32(name: &str) -> Option<f32> {
     std::env::var(name).ok()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
+/// Hardware DXR 1.1 ray tracing (`VICTORY_HW_RT=1`, or `standby` to start
+/// paused with live toggling armed). Toggles live in-game between DXR 1.1
+/// ray tracing and the ambient/reflection stand-in (`crate::hwrt::apply_live`).
+pub(crate) static HW_RT: LiveBool = LiveBool::new("VICTORY_HW_RT", hw_rt_at_start);
+
+#[cfg(windows)]
+fn hw_rt_at_start() -> bool {
+    crate::hwrt::live_at_start()
+}
+
+#[cfg(not(windows))]
+fn hw_rt_at_start() -> bool {
+    false
+}
+
+fn hw_rt_changed() {
+    #[cfg(windows)]
+    crate::hwrt::apply_live();
+}
+
 /// The stand-in's level for the indirect light (`crate::ambient`): the
 /// estimate's share or the constant, whichever `VICTORY_AMBIENT` set.
 pub(crate) static AMBIENT_LEVEL: LiveF32 = LiveF32::new("VICTORY_AMBIENT", ambient_at_start);
@@ -344,14 +364,14 @@ pub(crate) static OCCLUSION_FAR: LiveBool =
 pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
     LiveBool::new("VICTORY_SNAPSHOT_UAV_TABLES", || std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"));
 /// A big list translated by several threads (`crate::list::thin`
-/// `Recording::split`; `VICTORY_THIN_SPLIT=1`; off by default): with
-/// [`crate::list::thin`]'s `SPLIT_MIN` or more pieces of a direct list queued
-/// behind its translating thread, another thread takes the later ones into a
-/// list of ours of its own, begun with what the title set where they begin
-/// (followed from the words, `crate::draw::checkpoint`). Its host lists run
-/// right after the first part's, in recording order.
+/// `Recording::split`; `VICTORY_THIN_SPLIT`; on by default unless `0`): with
+/// [`crate::list::thin`]'s `SPLIT_MIN` or more pieces of a direct or compute
+/// list queued behind its translating thread, another thread takes the later
+/// ones into a list of ours of its own, begun with what the title set where
+/// they begin (followed from the words, `crate::draw::checkpoint`). Its host
+/// lists run right after the first part's, in recording order.
 pub(crate) static THIN_SPLIT: LiveBool =
-    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"));
+    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_none_or(|v| v != "0"));
 /// What the title set, followed from a list's words, compared with the
 /// translating thread's state where each piece begins: the evidence that
 /// [`THIN_SPLIT`] begins its parts right (`VICTORY_THIN_SPLIT_CHECK=1`; off
@@ -936,6 +956,13 @@ const fn number(value: &'static LiveF32, min: f32, max: f32, decimals: usize, un
 pub(crate) fn entries() -> &'static [Entry] {
     static ENTRIES: &[Entry] = &[
         Entry {
+            group: "Ray tracing",
+            label: "Hardware ray tracing",
+            description: "DXR 1.1 hardware ray tracing (GI, reflections, RT shadows). Switches live between real DXR 1.1 ray tracing and the no-RT ambient/reflection stand-in on the next frame (F5). Requires starting with Ray Tracing enabled in the launcher (or VICTORY_HW_RT=standby).",
+            kind: Kind::Bool(&HW_RT),
+            apply: Some(hw_rt_changed),
+        },
+        Entry {
             group: "Lighting",
             label: "Indirect light",
             description: "The stand-in for the traced indirect light: the estimate's share, or the constant. 0 leaves the title's own output. F6 / F7 step it.",
@@ -1134,7 +1161,7 @@ pub(crate) fn entries() -> &'static [Entry] {
         Entry {
             group: "Pipelines",
             label: "Thin: split the big list across threads",
-            description: "Experimental: when a direct list has 8 or more pieces waiting behind its translating thread, another thread takes the later half, starting from the state the game set (followed from its words), into a host list of its own that runs right after the first; a later part can split again, up to 4 parts (VICTORY_THIN_SPLIT_PARTS). Lowers the 'thin' wait on lists of thousands of draws. Watch for flicker or wrong textures.",
+            description: "On by default: when a direct or compute list has 8 or more pieces waiting behind its translating thread, spare threads take balanced slices of the tail (starting from the state followed from its words) into host lists that run in recording order, up to VICTORY_THIN_SPLIT_PARTS (default 8). Lowers the 'thin' wait on mega-lists; set VICTORY_THIN_SPLIT=0 to disable.",
             kind: Kind::Bool(&THIN_SPLIT),
             apply: None,
         },

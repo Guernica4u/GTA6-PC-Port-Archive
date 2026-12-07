@@ -4779,8 +4779,8 @@ pub(crate) fn let_go_idle() {
             window_victims(&entries, keep)
         };
         if !victims.is_empty() {
-            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+            COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
         }
         let mut gone = Vec::with_capacity(victims.len());
         for i in victims {
@@ -7710,8 +7710,11 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 static SCOPES: [AtomicU64; SCOPE_COUNT] = [const { AtomicU64::new(0) }; SCOPE_COUNT];
 const SCOPE_COUNT: usize = 4096;
 const SCOPE_SHIFT: u32 = 24;
-/// Changes counted in [`SCOPES`], for [`copies_changed`].
-static SCOPED_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped (with `SeqCst`, *after* `SCOPES`/`BUFFERS_CHANGED`/
+/// `LOOSE_GONE`) whenever any buffer or loose-window mapping changes. While this
+/// stays unchanged, [`find`], [`find_any`], and [`copies_stamp`] are guaranteed
+/// to return the same answer for every `(address, len)`.
+static COPIES_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn scoped_on() -> bool {
     crate::toggled!("VICTORY_FOUND_SCOPED")
@@ -7731,12 +7734,12 @@ fn changed(start: u64, end: u64) {
             for s in range {
                 SCOPES[s as usize % SCOPE_COUNT].fetch_add(1, Ordering::SeqCst);
             }
-            SCOPED_CHANGES.fetch_add(1, Ordering::SeqCst);
         }
         None => {
             BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
         }
     }
+    COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 /// The counts an ask of `[address, address + len)` is answered at: the one
@@ -7760,20 +7763,14 @@ fn stamp(address: u64, len: u64) -> Option<(u64, u64)> {
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// How often a window went into [`LOOSE`] or out of it (counted under its
-/// lock, before the change, as [`BUFFERS_CHANGED`] is).
-static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(0);
-
 /// A count that moves whenever the tables copies are found in change
-/// ([`BUFFERS`], [`LOOSE`]): while it stays the same, [`find`] and
-/// [`find_any`] give for an ask the copy they gave before. Read before the
-/// lookup whose answer is kept with it (`draw.rs` memos): a change under
-/// way then shows as a count that moved since.
+/// ([`BUFFERS`], [`LOOSE`]): while it stays the same, [`find`], [`find_any`],
+/// and [`copies_stamp`] give for an ask the answer they gave before. Read
+/// before the lookup whose answer is kept with it (`draw.rs` memos,
+/// `MirrorCache`): a change under way then shows as a count that moved since.
+#[inline]
 pub(crate) fn copies_changed() -> u64 {
-    BUFFERS_CHANGED
-        .load(Ordering::SeqCst)
-        .wrapping_add(LOOSE_CHANGED.load(Ordering::SeqCst))
-        .wrapping_add(SCOPED_CHANGES.load(Ordering::SeqCst))
+    COPIES_EPOCH.load(Ordering::SeqCst)
 }
 
 /// Answers a thread remembers.
@@ -8187,8 +8184,8 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .collect();
         let keys: Vec<(u64, u64)> = hit.into_iter().flat_map(|shadow| keys_of(&map, shadow)).collect();
         if !keys.is_empty() {
-            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+            COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
         }
         let mut seen = std::collections::HashSet::new();
         for key in keys {
@@ -8985,8 +8982,8 @@ fn let_go_superseded(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, le
         gone.extend(removed);
     }
     if !gone.is_empty() {
-        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+        COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     gone
 }
@@ -9094,7 +9091,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
             && let Some(shadow) = map.get(&(start, longer)).cloned()
         {
             note(&shadow);
-            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
             map.insert((start, len), shadow.clone());
             WINDOW_REUSED[0].fetch_add(1, Ordering::Relaxed);
             WINDOW_REUSED[1].fetch_add(len, Ordering::Relaxed);
@@ -9185,7 +9182,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
             return Some(existing.clone());
         }
         note(&made);
-        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
         LONGEST_WINDOW.fetch_max(len, Ordering::Relaxed);
         map.insert((start, len), made.clone());
         // The shorter windows from this start that nothing holds: every ask

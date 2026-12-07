@@ -454,8 +454,14 @@ pub(super) struct MirrorCache {
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) start: usize,
     pub(super) step: usize,
-    /// Record â†’ (place, whether a twin was made, the stamp, what it keeps, cached buffer metadata, cached View).
-    pub(super) made: std::collections::HashMap<u64, (u32, bool, (u64, u64, u64), Kept, BufferMeta, View), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Record -> (place, whether a twin was made, scoped copies stamp,
+    /// last verified global `copies_changed()` epoch, what it keeps, cached
+    /// buffer metadata, cached View).
+    pub(super) made: std::collections::HashMap<
+        u64,
+        (u32, bool, (u64, u64, u64), std::cell::Cell<u64>, Kept, BufferMeta, View),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// The frame it was last begun anew in.
     pub(super) begun: u64,
     /// [`MIRROR_ROUND`] when it was begun anew.
@@ -624,9 +630,6 @@ pub(super) fn made_view_with(
     let Some((address, len)) = mirror_cache_on().then_some(range).flatten() else {
         return make_staged(keep);
     };
-    let Some(stamp) = crate::shadow::copies_stamp(address, len.max(1)) else {
-        return make_staged(keep);
-    };
     let Some(host) = host() else { return MadeIn::None };
     let copy = |from: D3D12_CPU_DESCRIPTOR_HANDLE, to: D3D12_CPU_DESCRIPTOR_HANDLE| {
         // SAFETY: a slot of a heap the card does not see, and one of ours.
@@ -647,17 +650,39 @@ pub(super) fn made_view_with(
             cache.begun = crate::frame::current();
             cache.begin_anew();
         }
-        if let Some((place, twinned, made_at, kept, _, _)) = cache.made.get(&key)
-            && *made_at == stamp
-        {
-            copy(cache.slot(*place), dst);
-            if *twinned && let Some(dst_twin) = dst_twin {
-                copy(cache.slot(*place + 1), dst_twin);
+        let epoch = crate::shadow::copies_changed();
+        let mut computed_stamp: Option<(u64, u64, u64)> = None;
+        if let Some((place, twinned, made_at, verified_epoch, kept, _, _)) = cache.made.get(&key) {
+            let valid = if verified_epoch.get() == epoch {
+                true
+            } else if let Some(s) = crate::shadow::copies_stamp(address, len.max(1)) {
+                computed_stamp = Some(s);
+                if s == *made_at {
+                    verified_epoch.set(epoch);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                return make_staged(keep);
+            };
+            if valid {
+                copy(cache.slot(*place), dst);
+                if *twinned && let Some(dst_twin) = dst_twin {
+                    copy(cache.slot(*place + 1), dst_twin);
+                }
+                bump(&MIRROR_HITS, 4);
+                keep(KeepIt::Lent(kept.as_ref()));
+                return MadeIn::Direct { twinned: *twinned };
             }
-            bump(&MIRROR_HITS, 4);
-            keep(KeepIt::Lent(kept.as_ref()));
-            return MadeIn::Direct { twinned: *twinned };
         }
+        let stamp = match computed_stamp {
+            Some(s) => s,
+            None => match crate::shadow::copies_stamp(address, len.max(1)) {
+                Some(s) => s,
+                None => return make_staged(keep),
+            },
+        };
         // Full, or old: begun anew (what it kept goes with it, let go on the
         // thread of things let go later).
         let frame = crate::frame::current();
@@ -676,8 +701,12 @@ pub(super) fn made_view_with(
             copy(cache.slot(place + 1), dst_twin);
         }
         // (The cache keeps the reference made; the slot is lent it.)
-        let entry = cache.made.entry(key).insert_entry((place, twinned, stamp, kept, meta, view.clone())).into_mut();
-        keep(KeepIt::Lent(entry.3.as_ref()));
+        let entry = cache
+            .made
+            .entry(key)
+            .insert_entry((place, twinned, stamp, std::cell::Cell::new(epoch), kept, meta, view.clone()))
+            .into_mut();
+        keep(KeepIt::Lent(entry.4.as_ref()));
         MadeIn::Direct { twinned }
     })
 }

@@ -2873,6 +2873,14 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             ui.spacing_mut().item_spacing.y = 3.0;
             kv(ui, "Output", format!("{}×{}  ·  {} draws", stats.size.0, stats.size.1, stats.draws), TEXT);
             kv(ui, "Upscaler", active_upscaler, if dlss_active { TEAL } else { TEXT });
+            let (rt_text, rt_col) = if crate::hwrt::active() {
+                ("DXR 1.1 (Live · F5)", TEAL)
+            } else if crate::hwrt::ready() {
+                ("Paused · Stand-in (F5)", AMBER)
+            } else {
+                ("Off (Stand-in)", DIM)
+            };
+            kv(ui, "Ray tracing", rt_text, rt_col);
             if let Some(g) = stats.generation {
                 let presented = if g.measured { format!("{:.0}", g.presented_fps) } else { format!("~{:.0}", g.presented_fps) };
                 kv(ui, "Frame gen", format!("{presented} fps ({:.0} real)", g.real_fps), TEAL);
@@ -3032,6 +3040,58 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
 }
 
 fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    section_label(ui, "Ray Tracing");
+    if crate::hwrt::ready() {
+        let on = crate::hwrt::live_enabled();
+        let sub = if on {
+            ("DXR 1.1 active · Hotkey: F5", TEAL)
+        } else {
+            ("Paused · Ambient/reflection stand-in active · Hotkey: F5", AMBER)
+        };
+        entry_row_by_name(ui, state, "VICTORY_HW_RT", Some(sub), inspector);
+    } else if crate::hwrt::requested() {
+        let active = glass_row(
+            ui,
+            state,
+            "graphics.hw_rt_unsupported",
+            "Hardware ray tracing",
+            Some(("Host GPU does not support DXR 1.1", BAD)),
+            Some(("UNAVAILABLE", GLASS_WELL, DIM)),
+            false,
+            |ui| {
+                ui.label(RichText::new("Off").size(11.5).color(FAINT));
+            },
+        );
+        if active {
+            *inspector = InspectorInfo {
+                title: "Hardware Ray Tracing".to_owned(),
+                body: "DXR 1.1 (`RayQuery` + `ID3D12Device5`) is required for live hardware ray tracing.".to_owned(),
+                reset_entry: None,
+            };
+        }
+    } else {
+        let active = glass_row(
+            ui,
+            state,
+            "graphics.hw_rt_off",
+            "Hardware ray tracing",
+            Some(("Start with Ray Tracing on in the launcher (or VICTORY_HW_RT=standby) to toggle live", DIM)),
+            Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
+            false,
+            |ui| {
+                ui.label(RichText::new("Off").size(11.5).color(DIM));
+            },
+        );
+        if active {
+            *inspector = InspectorInfo {
+                title: "Hardware Ray Tracing".to_owned(),
+                body: "Enable Ray Tracing in the launcher (or set VICTORY_HW_RT=standby to start off) to arm DXR 1.1 and toggle ray tracing on/off live in-game with F5 or this menu.".to_owned(),
+                reset_entry: None,
+            };
+        }
+    }
+    ui.add_space(4.0);
+
     let settings = super::feed::title_settings();
     let Some(settings) = settings.as_ref() else {
         ui.add_space(6.0);

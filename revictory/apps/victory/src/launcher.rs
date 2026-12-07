@@ -456,6 +456,16 @@ fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u
     if c.log && job == Job::Play {
         put("VICTORY_LOG_FILE", home.join("logs").join(format!("play-{stamp}.log")).to_string_lossy().into_owned());
     }
+    if !c.ray_tracing && !env.contains_key("VICTORY_HW_RT") {
+        let has_dxr11 = {
+            let adapter = env
+                .get("VICTORY_D3D12_ADAPTER")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            dxr11_supported(adapter)
+        };
+        apply_dxr11_standby(&mut env, c, has_dxr11);
+    }
     if job != Job::Play {
         env.remove("VICTORY_SAVE_PROFILE");
         env.remove("VICTORY_OUTPUT");
@@ -853,6 +863,48 @@ fn keep(c: &Choices) -> Result<()> {
     Ok(())
 }
 
+/// Cached DXR 1.1 hardware ray-tracing capability probe per adapter name.
+pub(super) fn dxr11_supported(adapter: &str) -> bool {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    let key = adapter.trim().to_ascii_lowercase();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let supported = victory_shader::emit::host::probe_dxr11(adapter);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, supported);
+    }
+    supported
+}
+
+/// Enables DXR 1.1 hardware RT in `standby` mode when launching with Ray Tracing
+/// unchecked on a DXR 1.1 GPU, so live in-game RT toggling (`F5` / `F1 -> Graphics`)
+/// works without restarting. Respects explicit `VICTORY_HW_RT` / `VICTORY_RT_PRESET`
+/// overrides in `c.extra` and leaves non-DXR-1.1 GPUs on classic No-RT.
+fn apply_dxr11_standby(env: &mut BTreeMap<String, (String, String)>, c: &Choices, has_dxr11: bool) {
+    if !has_dxr11 || c.ray_tracing || env.contains_key("VICTORY_HW_RT") {
+        return;
+    }
+    let user_extra = choices::extra(&c.extra);
+    if user_extra.contains_key("VICTORY_HW_RT") {
+        return;
+    }
+    env.insert(
+        "VICTORY_HW_RT".to_owned(),
+        ("VICTORY_HW_RT".to_owned(), "standby".to_owned()),
+    );
+    // Drop the automatic `VICTORY_RT_PRESET=nort` from GPU optimizations so
+    // toggling RT on live in-game gets full RT shadows and far GI, while still
+    // honoring an explicit `VICTORY_RT_PRESET` typed in Extra Settings.
+    if !user_extra.contains_key("VICTORY_RT_PRESET") {
+        env.remove("VICTORY_RT_PRESET");
+    }
+}
+
 /// Cached list of all unique hardware GPUs detected via DXGI (sorted by VRAM
 /// descending, so discrete GPUs appear ahead of integrated graphics).
 pub(super) fn detected_gpus() -> &'static [victory_shader::emit::host::AdapterInfo] {
@@ -1093,5 +1145,49 @@ mod tests {
         assert!(acquire_single_instance(&name).is_none(), "second acquisition while held must fail");
         drop(first);
         assert!(acquire_single_instance(&name).is_some(), "acquisition should succeed after drop");
+    }
+
+    #[test]
+    fn dxr11_standby_injects_on_capable_gpu_and_respects_overrides() {
+        let env_from = |c: &Choices| -> BTreeMap<String, (String, String)> {
+            c.settings(false)
+                .into_iter()
+                .map(|(k, v)| (k.to_uppercase(), (k, v)))
+                .collect()
+        };
+
+        // 1. Default choices (ray_tracing=false, gpu_opt=true) on DXR 1.1 GPU -> standby + drops automatic nort.
+        let c = Choices::default();
+        let mut env = env_from(&c);
+        assert_eq!(env.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
+        apply_dxr11_standby(&mut env, &c, true);
+        assert_eq!(env.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("standby"));
+        assert!(!env.contains_key("VICTORY_RT_PRESET"));
+
+        // 2. Same choices on non-DXR-1.1 GPU -> stays on classic No-RT.
+        let mut env_no_dxr = env_from(&c);
+        apply_dxr11_standby(&mut env_no_dxr, &c, false);
+        assert!(!env_no_dxr.contains_key("VICTORY_HW_RT"));
+        assert_eq!(env_no_dxr.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
+
+        // 3. Explicit VICTORY_HW_RT=0 in extra -> respected, no standby injection.
+        let c_off = Choices { extra: "VICTORY_HW_RT=0".into(), ..Choices::default() };
+        let mut env_off = env_from(&c_off);
+        apply_dxr11_standby(&mut env_off, &c_off, true);
+        assert_eq!(env_off.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("0"));
+        assert_eq!(env_off.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
+
+        // 4. Explicit VICTORY_RT_PRESET=low in extra -> standby injected, explicit preset preserved.
+        let c_preset = Choices { extra: "VICTORY_RT_PRESET=low".into(), ..Choices::default() };
+        let mut env_preset = env_from(&c_preset);
+        apply_dxr11_standby(&mut env_preset, &c_preset, true);
+        assert_eq!(env_preset.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("standby"));
+        assert_eq!(env_preset.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("low"));
+
+        // 5. Ray Tracing checked -> keeps VICTORY_HW_RT=1 untouched.
+        let c_on = Choices { ray_tracing: true, ..Choices::default() };
+        let mut env_on = env_from(&c_on);
+        apply_dxr11_standby(&mut env_on, &c_on, true);
+        assert_eq!(env_on.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("1"));
     }
 }

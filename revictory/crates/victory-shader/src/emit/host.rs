@@ -441,6 +441,78 @@ pub fn native_fp16_supported(device: &ID3D12Device) -> bool {
     }
 }
 
+/// Whether `device` supports DXR 1.1 inline ray tracing (`RayQuery` +
+/// `ID3D12Device5`).
+pub fn dxr11_supported(device: &ID3D12Device) -> bool {
+    let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: plain feature query on a live device.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut opts5).cast(),
+                size_of_val(&opts5) as u32,
+            )
+            .is_ok()
+    };
+    ok && opts5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+        && device.cast::<ID3D12Device5>().is_ok()
+}
+
+/// Probes whether the requested hardware adapter (or the highest-VRAM hardware
+/// GPU when `adapter_name` is empty) supports DXR 1.1 hardware ray tracing.
+pub fn probe_dxr11(adapter_name: &str) -> bool {
+    let wanted = adapter_name.trim();
+    // SAFETY: read-only DXGI enumeration + temporary D3D12 device feature query.
+    unsafe {
+        let check_adapter = |adapter: &IDXGIAdapter1| -> bool {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return false;
+            }
+            device.as_ref().is_some_and(dxr11_supported)
+        };
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        if !wanted.is_empty() {
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software(&desc) {
+                    continue;
+                }
+                let info = info_from_desc(&desc);
+                if adapter_matches(wanted, index, &info.name) {
+                    return check_adapter(&adapter);
+                }
+            }
+            return false;
+        }
+        let mut best: Option<(usize, IDXGIAdapter1)> = None;
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if software(&desc) {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory;
+            if best.as_ref().is_none_or(|(best_vram, _)| vram > *best_vram) {
+                best = Some((vram, adapter));
+            }
+        }
+        best.is_some_and(|(_, adapter)| check_adapter(&adapter))
+    }
+}
+
 /// Whether `device` is an NVIDIA adapter (`VendorId == 0x10de`).
 pub fn is_nvidia(device: &ID3D12Device) -> bool {
     adapter_desc(device).is_ok_and(|desc| desc.VendorId == VENDOR_NVIDIA)

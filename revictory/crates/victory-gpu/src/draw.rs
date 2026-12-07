@@ -6089,23 +6089,43 @@ impl State {
         // the view made each time). Most entries of most draws (105,925 of
         // 185,417 a frame, play-1127-1026), each a view looked up and copied
         // for nothing (4 % of the translating threads' time).
-        if kept
-            && kind == ResourceType::Cbv
-            && entry_quick
-            && host.made_from(index, words)
-            && let Some(size) = crate::descriptor::inline_constant_size(words)
-        {
-            crate::port_cbv::in_place(size);
-            host.tabled_in(index, false, frame);
-            return;
-        }
-        if !(kept && kind == ResourceType::Cbv)
-            && entry_quick
-            && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(*now, *buf_epoch, kind, words, stores, tested_depth)
-        {
-            host.tabled_in(index, texture, frame);
-            return;
+        let already_made = entry_quick && host.made_from(index, words);
+        if already_made {
+            if kept && kind == ResourceType::Cbv {
+                if let Some(size) = crate::descriptor::inline_constant_size(words) {
+                    crate::port_cbv::in_place(size);
+                    host.tabled_in(index, false, frame);
+                    return;
+                }
+            } else if let Some(texture) = self.entry_done(*now, *buf_epoch, kind, words, stores, tested_depth) {
+                host.tabled_in(index, texture, frame);
+                return;
+            }
+            // The host slot already matches `words`; only `entry_readable` (or
+            // non-inline CBV accounting) needs the view. Borrow `&View`
+            // directly from `view_at_with` instead of re-entering
+            // `mirror_for_table_with` -> `mirror_inner` -> `view_at` (cloning
+            // the 128-byte `View`).
+            if crate::descriptor::view_at_with(words[1], words[2], |view| {
+                if kept && kind == ResourceType::Cbv {
+                    crate::port_cbv::in_place(match *view {
+                        View::Constant(_, size) => size,
+                        _ => 0,
+                    });
+                    host.tabled_in(index, false, frame);
+                    return;
+                }
+                self.entry_readable(list, kind, handle, words, view);
+                now.epoch = list.epoch();
+                *buf_epoch = list.buffer_epoch();
+                now.copies = crate::shadow::copies_changed();
+                // Up to date by this draw: not the texture pass's to make.
+                host.tabled_in(index, crate::descriptor::host::is_texture_view(view), frame);
+            })
+            .is_some()
+            {
+                return;
+            }
         }
         // The host slot is made every time (other threads make and unmake
         // slots too); only what `readable` does is remembered.
