@@ -29,6 +29,13 @@
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
 extern "C" { extern unsigned long larp_d3d12ma_ready_on; extern volatile LONG64 larp_d3d12ma_ready_bytes; extern void* larp_d3d12ma_wake; }
+extern "C" { extern void (*larp_d3d12ma_ready_hook)(void); }
+
+// Tests only: see `larp_d3d12ma_ready_hook`.
+extern "C" void larp_d3d12ma_set_ready_hook(void (*hook)(void)) { larp_d3d12ma_ready_hook = hook; }
+
+// Tests only: the bytes of the heaps made ahead and not yet taken.
+extern "C" LONG64 larp_d3d12ma_ready_bytes_now() { return larp_d3d12ma_ready_bytes; }
 
 // LARP_TEX_PRERESERVE: new blocks take the heap made ahead (`larp_d3d12ma_ready`), and a pool that makes a block
 // wakes the thread that makes the next heap (`larp_d3d12ma_wait`).

@@ -26,6 +26,8 @@
 // the allocator's budget does not count (`larp_d3d12ma_bytes` adds them); `larp_d3d12ma_wake` is the event a pool
 // sets when it makes a block, which wakes the thread that makes heaps ahead.
 extern "C" { unsigned long larp_d3d12ma_ready_on = 0; volatile LONG64 larp_d3d12ma_ready_bytes = 0; void* larp_d3d12ma_wake = NULL; }
+// Tests only (null otherwise): called by MakeReady between making its heap and publishing it, to force an interleaving.
+extern "C" { void (*larp_d3d12ma_ready_hook)(void) = NULL; }
 
 #include <combaseapi.h>
 #include <mutex>
@@ -5863,6 +5865,8 @@ private:
     UINT64 m_ReadyHeapSize = 0;
     ULONGLONG m_ReadySince = 0;
     bool m_ReadyWanted = false;
+    // Bumped by DropReady under m_ReadyLock: a heap MakeReady made from an older epoch is not published.
+    UINT64 m_ReadyEpoch = 0;
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
     const D3D12_HEAP_FLAGS m_HeapFlags;
@@ -9140,6 +9144,7 @@ UINT32 BlockVector::MakeReady()
 {
     AcquireSRWLockShared(&m_ReadyLock);
     const bool skip = m_Ready != NULL || !m_ReadyWanted;
+    const UINT64 epoch = m_ReadyEpoch;
     ReleaseSRWLockShared(&m_ReadyLock);
     if (skip) return 0;
     D3D12_HEAP_DESC heapDesc = {};
@@ -9159,16 +9164,23 @@ UINT32 BlockVector::MakeReady()
     m_hAllocator->SetResidencyPriority(heap, m_ResidencyPriority);
     // Counted at once: the budget sees it from the moment it exists.
     InterlockedAdd64(&larp_d3d12ma_ready_bytes, (LONG64)m_PreferredBlockSize);
+    if (larp_d3d12ma_ready_hook) larp_d3d12ma_ready_hook();
     AcquireSRWLockExclusive(&m_ReadyLock);
-    ID3D12Heap* old = m_Ready;
-    m_Ready = heap;
-    m_ReadyHeapSize = m_PreferredBlockSize;
-    m_ReadySince = GetTickCount64();
-    ReleaseSRWLockExclusive(&m_ReadyLock);
-    if (old)
+    // Re-checked under the lock: a DropReady for the budget, or an idle one, between the check above
+    // and here cancels this heap, so it is not published after being let go.
+    const bool cancelled = !m_ReadyWanted || m_ReadyEpoch != epoch || m_Ready != NULL;
+    if (!cancelled)
     {
-        old->Release();
+        m_Ready = heap;
+        m_ReadyHeapSize = m_PreferredBlockSize;
+        m_ReadySince = GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    if (cancelled)
+    {
+        heap->Release();
         InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)m_PreferredBlockSize);
+        return 0;
     }
     return 1;
 }
@@ -9176,6 +9188,8 @@ UINT32 BlockVector::MakeReady()
 UINT32 BlockVector::DropReady(UINT64 idleMs)
 {
     AcquireSRWLockExclusive(&m_ReadyLock);
+    // A drop for the budget (idleMs == 0) cancels a MakeReady in flight too, so its heap is not published after.
+    if (idleMs == 0) ++m_ReadyEpoch;
     ID3D12Heap* heap = NULL;
     if (m_Ready && (idleMs == 0 || GetTickCount64() - m_ReadySince >= idleMs))
     {

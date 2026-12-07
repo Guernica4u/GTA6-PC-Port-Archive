@@ -304,3 +304,87 @@ fn spare_thread(allocator: &'static Allocator) {
         });
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering};
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::*;
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_set_ready_hook(hook: Option<unsafe extern "C" fn()>);
+        fn larp_d3d12ma_ready_bytes_now() -> i64;
+    }
+
+    static HEAPS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static WHICH: AtomicI32 = AtomicI32::new(0);
+    static HOOKED: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs where the spare thread's `MakeReady` has made its heap and not yet published it: the drop for the
+    /// card's budget lands there, as it can from the thread that watches the budget.
+    unsafe extern "C" fn drop_in_between() {
+        HOOKED.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the allocator outlives the test; the pool locks for itself.
+        unsafe { larp_d3d12ma_unready(HEAPS.load(Ordering::SeqCst), WHICH.load(Ordering::SeqCst), 0) };
+    }
+
+    /// A heap made ahead while a drop for the budget runs is not published after it (and its bytes are given
+    /// back): before the fix `MakeReady` published it anyway, keeping 64 MiB the budget had just let go.
+    #[test]
+    #[ignore = "requires D3D12 (WARP is enough)"]
+    fn drop_during_make_ready_cancels_it() {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        let adapter: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.unwrap();
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let mut heaps = std::ptr::null_mut();
+        unsafe {
+            larp_d3d12ma_prereserve(1);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).unwrap();
+        }
+        HEAPS.store(heaps, Ordering::SeqCst);
+
+        // A first texture makes its pool's first block: that pool now wants a heap made ahead.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut texture = std::ptr::null_mut();
+        let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+        unsafe {
+            larp_d3d12ma_texture(heaps, device.as_raw(), &desc, 0, 1, &mut texture, &mut bytes, &mut how, &mut saved)
+                .unwrap();
+            drop(ID3D12Resource::from_raw(texture));
+        }
+
+        unsafe { larp_d3d12ma_set_ready_hook(Some(drop_in_between)) };
+        for which in 0..3 {
+            WHICH.store(which, Ordering::SeqCst);
+            let made = unsafe { larp_d3d12ma_ready(heaps, which) };
+            assert_eq!(made, 0, "pool {which}: a heap was published after a drop for the budget");
+            assert_eq!(unsafe { larp_d3d12ma_unready(heaps, which, 0) }, 0, "pool {which}: a heap is held");
+        }
+        unsafe { larp_d3d12ma_set_ready_hook(None) };
+        assert!(HOOKED.load(Ordering::SeqCst) >= 1, "no pool made a heap ahead: the race was not reached");
+        assert_eq!(unsafe { larp_d3d12ma_ready_bytes_now() }, 0);
+
+        // With no drop in between, the heap is made and published as before.
+        let made: u32 = (0..3).map(|which| unsafe { larp_d3d12ma_ready(heaps, which) }).sum();
+        assert!(made >= 1);
+        for which in 0..3 {
+            unsafe { larp_d3d12ma_unready(heaps, which, 0) };
+        }
+        assert_eq!(unsafe { larp_d3d12ma_ready_bytes_now() }, 0);
+    }
+}
