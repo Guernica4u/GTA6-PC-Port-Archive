@@ -239,6 +239,7 @@ Useful `-More` overrides:
 | `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
 | `VICTORY_TILE_HEAP_MB = '3977'` | Series X streaming heap size in MiB (1,024-6,236; the title asks for 6,236, Series S for 3,977) - less pinned RAM on 16 GB hosts |
+| `VICTORY_SEGMENT_TIGHT = '85'` | Opt-in: react when the shared (NON_LOCAL) GPU aperture is over this percent of its budget (1–100; default off, nothing is sampled) |
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |

@@ -5445,11 +5445,20 @@ mod segment_tight {
     pub(super) fn state() -> Option<&'static Mutex<SegmentTight>> {
         static STATE: OnceLock<Option<Mutex<SegmentTight>>> = OnceLock::new();
         STATE
-            .get_or_init(|| {
-                let raw = std::env::var("VICTORY_SEGMENT_TIGHT").ok();
-                pct(raw.as_deref()).map(|pct| Mutex::new(SegmentTight::new(pct)))
-            })
+            .get_or_init(|| armed(std::env::var("VICTORY_SEGMENT_TIGHT").ok().as_deref()))
             .as_ref()
+    }
+
+    /// The state a `VICTORY_SEGMENT_TIGHT` text arms, `None` when it is off:
+    /// the one line the variable logs when it is on. Unset (or `0`) is off,
+    /// not the old default 92%.
+    fn armed(raw: Option<&str>) -> Option<Mutex<SegmentTight>> {
+        let pct = pct(raw)?;
+        tracing::info!(
+            pct,
+            "shared GPU memory (NON_LOCAL) reaction armed by VICTORY_SEGMENT_TIGHT"
+        );
+        Some(Mutex::new(SegmentTight::new(pct)))
     }
 
     /// The reaction's state: the percent it was armed at, whether the last
@@ -5521,7 +5530,23 @@ mod segment_tight {
 
     #[cfg(test)]
     mod tests {
-        use super::{SegmentTight, pct};
+        use super::{SegmentTight, armed, pct};
+
+        /// The default is off, not a percent: an unset, empty or zero text
+        /// arms nothing (no state, no clock, no adapter query), while 85 and
+        /// 92 arm exactly what they name. The old default-on 92% is gone.
+        #[test]
+        fn the_threshold_is_off_unless_the_variable_arms_it() {
+            assert!(armed(None).is_none(), "unset: off");
+            assert!(armed(Some("")).is_none(), "empty: off");
+            assert!(armed(Some("0")).is_none(), "zero: off");
+            for (raw, want) in [(Some("92"), 92), (Some(" 85 "), 85)] {
+                let Some(state) = armed(raw) else {
+                    panic!("{raw:?} arms the reaction");
+                };
+                assert_eq!(state.lock().unwrap().percent(), want, "{raw:?}");
+            }
+        }
 
         /// The reaction is strictly opt-in: unset, `0`, or anything that is
         /// not 1..=100 leaves it off; the documented 85 and 92 arm it.
