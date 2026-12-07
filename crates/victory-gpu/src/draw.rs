@@ -2015,16 +2015,16 @@ impl State {
     /// The baseline snapshots CPU-only/out-of-reach tables at recording.
     /// Never specialize a directly GPU-readable mutable table.
     fn native_raw_bindings(&self, list: &HostList, p: &HostPipeline) -> Option<Vec<(u8, u32, u32)>> {
-        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_RAW_SRV, USER_NATIVE_TEXTURE_SRV};
+        use victory_shader::emit::{RECORDS_SPACE, USER_NATIVE_TEXTURE_SRV, native_resource_root, native_raw_minimum, native_minimum_needs_null};
         const REACH: u64 = 0xE000_0000;
         let mut pending = Vec::new();
+        let mut has_minimum = false;
         let mut positions = Vec::new();
         let mut textures = Vec::new();
         let mut bindings = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
-            for u in t.host.user_data.iter().filter(|u| matches!(u.root,
-                RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))) {
+            for u in t.host.user_data.iter().filter(|u| native_resource_root(u.root)) {
                 let Root::Table(table) = *self.roots_ref(true).get(usize::from(u.slot))? else {
                     return None;
                 };
@@ -2048,7 +2048,7 @@ impl State {
                     return None;
                 }
                 let address = table.checked_add(u64::from(u.dword) * 4)?;
-                if positions.contains(&(u.slot, u.dword)) { continue; }
+                if positions.iter().any(|&(slot,word,_)| slot == u.slot && word == u.dword) { continue; }
                 let kind = t.used.iter().find(|v| v.root == RootType::Table
                     && v.slot == u.slot && v.table_offset_dwords == u.dword)?.kind;
                 if u.root == RootType::Other(USER_NATIVE_TEXTURE_SRV) {
@@ -2057,15 +2057,33 @@ impl State {
                     bindings.push((u.slot,u.dword,lease.index()));
                     textures.push(lease);
                 } else {
-                    pending.push(crate::records::native_raw_snapshot(address, kind)?);
-                    positions.push((u.slot, u.dword));
+                    let prepared = crate::records::native_raw_snapshot(address, kind)?;
+                    let mut needs_null = false;
+                    if let RootType::Other(root_kind) = u.root
+                        && let Some(minimum) = native_raw_minimum(root_kind)
+                    {
+                        has_minimum = true;
+                        needs_null = native_minimum_needs_null(prepared.len(), minimum);
+                    }
+                    pending.push(prepared);
+                    positions.push((u.slot, u.dword, needs_null));
                 }
             }
         }
         if !pending.is_empty() {
-            let first = list.prepare_native_raw(&pending)?;
-            bindings.extend(positions.into_iter().enumerate().map(|(i,(slot,word))|
-                (slot,word,first+i as u32)));
+            let first = if has_minimum && pending.len() == 1 {
+                list.prepare_native_raw_minimum_owned(pending.pop()?)?
+            } else {
+                list.prepare_native_raw(&pending)?
+            };
+            for (i,(slot,word,needs_null)) in positions.into_iter().enumerate() {
+                let index = if needs_null {
+                    crate::records::native_raw_null_index()?
+                } else {
+                    first.checked_add(i as u32)?
+                };
+                bindings.push((slot,word,index));
+            }
         }
         list.keep_native_textures(textures);
         Some(bindings)
@@ -2249,8 +2267,7 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
-                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
-                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV)) {
+                    if victory_shader::emit::native_resource_root(u.root) {
                         let Some(&(_, _, index)) = native.iter().find(|&&(slot, word, _)| slot == u.slot && word == u.dword) else {
                             return false;
                         };
@@ -6720,4 +6737,136 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual WARP native lease publication and binder timing"]
+fn dev2_minimum_lease_bind_paired() {
+    let dxc=victory_shader::emit::validator::Validator::default_path().unwrap().with_file_name("dxc.exe");
+    assert!(dxc.exists(), "DXC required for actual heap-indexed shader");
+    let dir=std::env::temp_dir().join(format!("dev2-a5-minimum-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    use crate::pipeline::host::Stage;
+    let host=crate::host::host().expect("D3D12 host");
+    let _canon=crate::records::canon();
+    let (source,ptr)=host.upload_buffer(32).unwrap();
+    unsafe {for i in 0..8 {ptr.cast::<u32>().add(i).write((i as u32+1)*17);}}
+    const N:usize=256;
+    let mut records=vec![[0u64;4];N];
+    let prepared:Vec<_>=records.iter_mut().enumerate().map(|(i,slot)|
+        crate::records::dev2_minimum_prepared(&source,slot,if i%2==0 {16}else{32})).collect();
+    let heap_desc=[1u64 | (1 << 32),1,0,0];
+    let mut heap=std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
+        &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
+    let make=|candidate:bool,offset:u32| {
+        let address=if candidate {format!("{offset}u")}else{
+            format!("({offset}+8<=length?{offset}:0xfffffff0)")
+        };
+        let index="slot";
+        let hlsl=format!(r#"
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) {{ uint slot; }};
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {{
+    ByteAddressBuffer input=ResourceDescriptorHeap[{index}];
+    uint length=0;
+    {}
+    uint at={address};
+    // match the translated native raw load: direct typed null or real SRV
+    uint2 v=input.Load2(at);
+    output.Store2(0,v);
+}}
+"#,if candidate {""}else{"input.GetDimensions(length);"});
+        let src=dir.join(format!("minimum-{candidate}-{offset}.hlsl"));
+        let dst=dir.join(format!("minimum-{candidate}-{offset}.dxil"));
+        std::fs::write(&src,hlsl).unwrap();
+        assert!(std::process::Command::new(&dxc).args(["-nologo","-T","cs_6_6","-E","main","-Fo"])
+            .arg(&dst).arg(&src).status().unwrap().success());
+        let bytes=std::fs::read(&dst).unwrap();
+        unsafe {
+            let root:ID3D12RootSignature=host.device.CreateRootSignature(0,&bytes).unwrap();
+            let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+                pRootSignature:std::mem::transmute_copy(&root),
+                CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+                ..Default::default()
+            }).unwrap();
+            HostPipeline{compute:true,mesh:false,pso,root,
+                stages:vec![Stage{shader:crate::pipeline::dev2_minimum_fixture_shader(candidate,offset),
+                    user_data:Some((0,1)),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),page_param:None}],
+                slots:0,inputs:Vec::new(),rects:false,name:"pr-range-fixture".into(),state:String::new()}
+        }
+    };
+    let pipelines:[Vec<_>;2]=[false,true].map(|candidate|[0,12,16].map(|offset|make(candidate,offset)).into());
+    for mode in [0,1,2,3] {
+        let measure=|candidate:bool| {
+            let list=host.new_list().unwrap();
+            let out=host.uav_buffer((N*256) as u64).unwrap();
+            let rb=host.read_back_buffer((N*256) as u64).unwrap();
+            let mut state=State::default();
+            state.set_heaps(&[heap]);
+            let mut expected=Vec::new();
+            let mut elapsed=0u128;
+            let mut cold=0;
+            unsafe {list.list.ResourceBarrier(&[crate::host::transition(&out,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);}
+            for i in 0..N {
+                let kind=if mode==0 {0}else{i%3};
+                let offset=[0u32,12,16][kind];
+                let idx=match mode {2=>i%2,3=>i,_=>0};
+                let len=prepared[idx].len();
+                let p=&pipelines[usize::from(candidate)][kind];
+                let begin=std::time::Instant::now();
+                let record=prepared[idx].clone();
+                let selected=if candidate {
+                    list.prepare_native_raw_minimum_owned(record)
+                } else {
+                    list.dev2_prepare_native_raw_legacy(std::slice::from_ref(&record))
+                }.unwrap();
+                let selected=if let RootType::Other(kind)=p.stages[0].translated().host.user_data[0].root
+                    && let Some(minimum)=victory_shader::emit::native_raw_minimum(kind)
+                { if victory_shader::emit::native_minimum_needs_null(len,minimum) {
+                    crate::records::native_raw_null_index().unwrap()
+                } else { selected } }
+                else { selected };
+                assert!(state.bind_native(&list,p,true,&[(2,0,selected)]));
+                let ns=begin.elapsed().as_nanos();
+                if i==0 {cold=ns;} else {elapsed+=ns;}
+                unsafe {
+                    list.list.SetComputeRootUnorderedAccessView(1,out.GetGPUVirtualAddress()+(i*256) as u64);
+                    list.list.Dispatch(1,1,1);
+                }
+                let at=if offset+8<=len {offset}else{0xfffffff0};
+                let v=if at==0xfffffff0 {[0,0]}else{[(at/4+1)*17,(at/4+2)*17]};
+                expected.push(v);
+            }
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&rb,0,&out,0,(N*256) as u64);
+            }
+            list.close();
+            let start=std::time::Instant::now();
+            host.execute(&[&list]);
+            let submit=start.elapsed().as_nanos();
+            let mut data=std::ptr::null_mut();
+            unsafe {
+                rb.Map(0,None,Some(&mut data)).unwrap();
+                for (i,v) in expected.iter().enumerate(){assert_eq!(std::slice::from_raw_parts(data.cast::<u32>().add(i*64),2),v);}
+                rb.Unmap(0,None);
+            }
+            (cold,elapsed,submit)
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..32 {
+            let (base,cand)=if pair%2==0{(measure(false),measure(true))}else{let c=measure(true);(measure(false),c)};
+            println!("DEV2_A5_MINIMUM_LEASE mode={mode} pair={pair} cold_base_ns={} cold_candidate_ns={} bind_base_ns={} bind_candidate_ns={} submit_base_ns={} submit_candidate_ns={}",base.0,cand.0,base.1,cand.1,base.2,cand.2);
+        }
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(heap,0x10)(heap);
+    let _=std::fs::remove_dir_all(dir);
 }
