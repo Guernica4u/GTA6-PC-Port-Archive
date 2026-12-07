@@ -34,6 +34,8 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
+    /// Add to a title address (wrapping) to obtain the offset in the host buffer.
+    offset_base: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -71,10 +73,8 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
-    /// the title's own bytes and nothing is copied either way. The heap,
-    /// and the bytes from the buffer's first byte to `start` (the heap
-    /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// the title's own bytes and nothing is copied either way. The heap is retained here; its bias is in the hot address fields.
+    place: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
 }
 
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
@@ -986,7 +986,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address.wrapping_add(self.offset_base)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -1004,7 +1004,8 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.offset_base = placed.bias.wrapping_sub(start);
+        shadow.place = Some(placed.heap);
         shadow
     }
 
@@ -1061,6 +1062,7 @@ impl Shadow {
             buffer,
             data,
             gpu,
+            offset_base: 0u64.wrapping_sub(start),
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
@@ -1912,12 +1914,13 @@ pub(crate) static PHASED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<Arc<Shadow>> {
     use windows::core::Interface;
     const STEP: u64 = 64 << 10;
-    let (heap, bias) = parent.place.as_ref()?;
+    let heap = parent.place.as_ref()?;
+    let bias = parent.offset(parent.start);
     if element == 0 {
         return None;
     }
     let steps =
-        (1..element).find(|k| k * STEP <= *bias && (offset - k * STEP).is_multiple_of(element))?;
+        (1..element).find(|k| k * STEP <= bias && (offset - k * STEP).is_multiple_of(element))?;
     PHASED.fetch_add(1, Ordering::Relaxed);
     let key = (parent.start, parent.len, steps, heap.as_raw() as usize);
     let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1932,7 +1935,7 @@ pub(crate) fn phase(parent: &Arc<Shadow>, element: u64, offset: u64) -> Option<A
         buffer,
         heap: heap.clone(),
         gpu: parent.gpu,
-        bias: *bias - steps * STEP,
+        bias: bias - steps * STEP,
     };
     let shadow = Arc::new(Shadow::placed(
         placed,
@@ -2062,4 +2065,24 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_register_shadow(
+    buffer: ID3D12Resource, heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+    start: u64, len: u64, bias: u64,
+) -> Arc<Shadow> {
+    use windows::core::Interface;
+    let owner = buffer.as_raw() as usize;
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let shadow = if let Some(heap) = heap {
+        crate::inplace::counted(false, len);
+        Shadow::placed(crate::inplace::Placed { buffer, heap, gpu: gpu + bias, bias }, start, len, false)
+    } else {
+        assert_eq!(bias, 0);
+        Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len)
+    };
+    let shadow = Arc::new(shadow);
+    buffers().insert((start,owner), Entry { end:start+len, shadow:Some(shadow.clone()) });
+    shadow
 }
