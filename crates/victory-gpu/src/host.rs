@@ -2422,6 +2422,14 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Exact host texture owners named by UAV/alias barriers. Keeping only
+    /// a COM pointer would not keep the texture's pooled backing piece alive.
+    barrier_first: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    barrier_second: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    barrier_copies: std::collections::HashMap<
+        usize,std::sync::Arc<crate::resource::HostTexture>,
+        std::hash::BuildHasherDefault<AddressHash>,
+    >,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6427,6 +6435,27 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    pub(crate) fn keep_barrier_copies(&self,mut copies:impl Iterator<Item=std::sync::Arc<crate::resource::HostTexture>>) {
+        let Some(first)=copies.next() else {return;};
+        let mut deferred=self.deferred();
+        for copy in std::iter::once(first).chain(copies) {
+            if let Some(held) = &deferred.barrier_first {
+                if std::sync::Arc::ptr_eq(held, &copy) { continue; }
+            } else {
+                deferred.barrier_first = Some(copy);
+                continue;
+            }
+            if let Some(held) = &deferred.barrier_second {
+                if std::sync::Arc::ptr_eq(held, &copy) { continue; }
+            } else {
+                deferred.barrier_second = Some(copy);
+                continue;
+            }
+            let key=std::sync::Arc::as_ptr(&copy) as usize;
+            deferred.barrier_copies.entry(key).or_insert(copy);
         }
     }
 
