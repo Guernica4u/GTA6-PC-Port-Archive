@@ -165,6 +165,66 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings the title submitted that wait to be translated, in the order
+/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
+/// on; `0`: in the order their words came, as before). The submitting thread
+/// stands at the first of them; a list still being recorded can wait. (Taken
+/// under [`READY`]'s lock.)
+static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings moved ahead since the last line ([`hurry`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+fn urgent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_THIN_URGENT").as_deref() != Ok("0"))
+}
+
+/// The title submitted `recording`: if it waits among [`READY`], it is
+/// translated before them.
+fn hurry(recording: &Arc<Recording>) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
+        && let Some(r) = ready.remove(at)
+    {
+        held(&URGENT).push_back(r);
+        HURRIED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Promotes unfinished recordings that are currently blocking the submission
+/// lane to the very front of [`URGENT`] (ahead of later-frame lists).
+pub(crate) fn urgent_front(recordings: &[Arc<Recording>]) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    let mut urgent = held(&URGENT);
+    let mut moved = false;
+    for rec in recordings.iter().rev() {
+        if rec.done() {
+            continue;
+        }
+        if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+            && let Some(r) = ready.remove(at)
+        {
+            urgent.push_front(r);
+            moved = true;
+        } else if let Some(at) = urgent.iter().position(|r| Arc::ptr_eq(r, rec))
+            && at > 0
+            && let Some(r) = urgent.remove(at)
+        {
+            urgent.push_front(r);
+            moved = true;
+        }
+    }
+    if moved {
+        HURRIED.fetch_add(1, Relaxed);
+        WORK.notify_all();
+    }
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -328,7 +388,12 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
-    let priority: Option<i32> = Some(-1);
+    // Run at normal priority (still below `victory-submit` ABOVE_NORMAL, but above
+    // background `dstorage`, `page residency`, and `pipeline` workers) so critical-path
+    // list translation is not preempted during heavy world streaming.
+    let priority: Option<i32> = std::env::var("VICTORY_THIN_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
     for i in 0..threads {
         let worker = move || {
             if let Some(p) = priority {
@@ -345,6 +410,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        // Submitted ones first ([`URGENT`], under the same lock).
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            break r;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
@@ -382,6 +451,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if let Some(r) = &front.recording {
+                hurry(r);
+            }
             front.recording.clone()
         })
         .collect()
@@ -397,12 +469,13 @@ pub(crate) fn line(frames: f64) {
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; submitted lists moved ahead (VICTORY_THIN_URGENT) {:.1}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        HURRIED.swap(0, Relaxed) as f64 / frames
     );
 }
 
@@ -515,13 +588,17 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+    BEGIN_QUERY begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
+    END_QUERY end_query = super::end_query, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
-    SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SYNC_CACHE sync_cache = super::sync_cache, (flags: u32, control: u32, address: u64, size: u64);
+    SYNC_WAIT sync_wait = super::sync_wait, (flags: u32, control: u32, address: u64, size: u64);
+    QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -608,12 +685,9 @@ extern "system" fn list_reset_x(
 ) -> HRESULT {
     list_reset(this, allocator, pipeline)
 }
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -985,13 +1059,14 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = quad_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1008,6 +1083,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1039,8 +1116,8 @@ const MINE: [(usize, *const ()); 50] = [
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
     (127, dispatch_mesh as *const ()),
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, list_reset_x as *const ()),
 ];
 
@@ -1052,7 +1129,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

@@ -91,7 +91,7 @@ impl Default for GraphicsState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) targets: Vec<DXGI_FORMAT>,
     pub(crate) depth: DXGI_FORMAT,
@@ -503,13 +503,25 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     pub(crate) page_param: Option<u32>,
+    /// Whether this stage uses the shader's quad sample mask variant.
+    quad: bool,
+    /// Bitset of title root slots whose user data carries `USER_VIEW_BIAS`.
+    biased: [u64; 4],
 }
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn is_biased(&self, slot: u8) -> bool {
+        (self.biased[usize::from(slot >> 6)] >> (slot & 63)) & 1 != 0
     }
 }
 
@@ -522,6 +534,10 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// `crate::waits` stage mask executed by this pipeline.
+    pub(crate) run_stages: u8,
+    /// `crate::waits` stage mask of stages in this pipeline that can store/atomic to UAVs.
+    pub(crate) uav_stages: u8,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -529,6 +545,10 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Target sample count (1 for compute or single-sample graphics).
+    pub(crate) samples: u32,
+    /// Pipeline sample mask (`u32::MAX` for compute).
+    pub(crate) sample_mask: u32,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -549,9 +569,39 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    fn stage_masks(stages: &[Stage], compute: bool) -> (u8, u8) {
+        if compute {
+            let dirty = if stages.is_empty() || stages.iter().any(|s| s.translated().writes_uav) {
+                crate::waits::COMPUTE
+            } else {
+                0
+            };
+            return (crate::waits::COMPUTE, dirty);
+        }
+        let mut run = crate::waits::DRAWS_NON_PIXEL;
+        let mut dirty = 0u8;
+        for s in stages {
+            let bit = if s.shader.stage == "pixel" {
+                run |= crate::waits::DRAWS_PIXEL;
+                crate::waits::DRAWS_PIXEL
+            } else {
+                crate::waits::DRAWS_NON_PIXEL
+            };
+            if s.translated().writes_uav {
+                dirty |= bit;
+            }
+        }
+        (run, dirty)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
-    /// state `g`, or for one compute shader.
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    /// state `g`, or for one compute shader. With `quad`, the quad sample mask
+    /// variant (`super::quad_pipeline`).
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -570,17 +620,31 @@ impl HostPipeline {
                 shaders,
             );
         }
+        if quad && compute.is_some() {
+            return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
         let mesh = find("mesh");
+        // Synthesised pixel stage for depth/stencil-only pipelines under a quad mask.
+        let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            _ => None,
+        };
+        // Each stage, visibility, and whether it uses its shader's quad-mask variant.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
+            stages.extend(
+                quad_stage
+                    .as_ref()
+                    .map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)),
+            );
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
@@ -589,10 +653,17 @@ impl HostPipeline {
                 shaders,
             );
         }
+        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+            if quad {
+                s.quad_translated()
+            } else {
+                s.translated()
+            }
+        }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
-                s.translated()?;
+            for &(s, _, stage_quad) in &stages {
+                translation(s, stage_quad)?;
             }
         }
         let host = host()?;
@@ -617,8 +688,14 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+        for &(shader, visibility, stage_quad) in &stages {
+            let t = &translation(shader, stage_quad)?.host;
+            let mut biased = [0u64; 4];
+            for u in &t.user_data {
+                if u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS) {
+                    biased[usize::from(u.slot >> 6)] |= 1u64 << (u.slot & 63);
+                }
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -626,6 +703,8 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 page_param: None,
+                quad: stage_quad,
+                biased,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -750,13 +829,13 @@ impl HostPipeline {
                 }
             };
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
+            stages
+                .get(i)
+                .and_then(|&(s, _, stage_quad)| translation(s, stage_quad))
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
                     BytecodeLength: t.host.dxil.len(),
-                },
-            )
+                })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -791,16 +870,21 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             #[cfg(feature = "diagnostics")]
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+            let (run_stages, uav_stages) = Self::stage_masks(&bound, true);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
+                run_stages,
+                uav_stages,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: 1,
+                sample_mask: u32::MAX,
                 state: String::new(),
             });
         }
@@ -822,7 +906,14 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        // Under a quad mask variant, enable all host samples and let the pixel
+        // stage's `USER_QUAD_MASK` discard enforce per-quad coverage.
+        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+        let state = if quad {
+            format!("{} quad mask", g.describe())
+        } else {
+            g.describe()
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -840,6 +931,7 @@ impl HostPipeline {
                 code(0),
                 code(1),
                 g,
+                sample_mask,
                 depth_bounds,
                 &name,
             ) {
@@ -854,16 +946,21 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             #[cfg(feature = "diagnostics")]
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+            let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
+                run_stages,
+                uav_stages,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
                 state: String::new(),
             });
         }
@@ -874,7 +971,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            let ps = stages
+                .get(1)
+                .and_then(|&(s, _, stage_quad)| translation(s, stage_quad));
             let vs = &stages[0].0.translated()?.host.dxil;
             match super::prepared::rectangle(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -895,7 +994,7 @@ impl HostPipeline {
                     }
                 }),
             BlendState: host_blend(&g.blend, &g.targets),
-            SampleMask: g.sample_mask,
+            SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
@@ -983,16 +1082,21 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
             stages: bound,
+            run_stages,
+            uav_stages,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            samples: g.samples.Count.max(1),
+            sample_mask: g.sample_mask,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1184,6 +1288,7 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    sample_mask: u32,
     depth_bounds: bool,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
@@ -1214,10 +1319,7 @@ fn mesh_pipeline(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
                 host_blend(&g.blend, &g.targets),
             ),
-            mask: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
-                g.sample_mask,
-            ),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
             targets: Sub(
@@ -1414,10 +1516,29 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+        mesh_pipeline(
+            &host.device,
+            &root,
+            code(&ms),
+            code(&ps),
+            &g,
+            g.sample_mask,
+            false,
+            &name,
+        )
+        .expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name)
-            .expect("made again");
+        mesh_pipeline(
+            &host.device,
+            &root,
+            code(&ms),
+            code(&ps),
+            &g,
+            g.sample_mask,
+            false,
+            &name,
+        )
+        .expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"

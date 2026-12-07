@@ -387,6 +387,20 @@ impl LoadedImage {
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.spawn_main_with(dlls, || {}) }
+    }
+
+    /// Like [`Self::spawn_main`], running `on_start` on the title's main thread
+    /// before any DLL attach, TLS callback, or title entry point executes.
+    ///
+    /// # Safety
+    /// Same as [`Self::spawn_main`].
+    pub unsafe fn spawn_main_with(
+        self: Arc<Self>,
+        dlls: Vec<(String, LoadedImage)>,
+        on_start: fn(),
+    ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
         }
@@ -397,6 +411,7 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                on_start();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

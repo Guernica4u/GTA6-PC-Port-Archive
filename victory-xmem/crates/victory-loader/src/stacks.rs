@@ -19,7 +19,9 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into};
+use crate::crash::{
+    MAX_FRAMES, ensure_unwind_guard_installed, locate, read_teb_stack_limits, unwind_into,
+};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -129,8 +131,21 @@ pub fn dump_stacks() {
     }
 }
 
+/// Resumes a suspended thread on every exit path (even if unwinding bails out).
+struct ResumeOnDrop(HANDLE);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was suspended by `frames_of`.
+        unsafe { ResumeThread(self.0) };
+    }
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    // Register the unwind VEH before suspending so we never take ntdll's VEH
+    // lock while a sibling thread is suspended.
+    ensure_unwind_guard_installed();
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -146,6 +161,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     if unsafe { SuspendThread(thread) } == u32::MAX {
         return (frames, (0, 0, 0));
     }
+    let _resume = ResumeOnDrop(thread);
     // SAFETY: writes `info`, whose layout and size are the system's.
     let status = unsafe {
         NtQueryInformationThread(
@@ -157,24 +173,20 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         )
     };
     if status != 0 || info.teb.is_null() {
-        // SAFETY: suspended above.
-        unsafe { ResumeThread(thread) };
         return (frames, (0, 0, 0));
     }
-    // SAFETY: the TEB of a suspended thread of this process: its NT_TIB
-    // holds the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    // SAFETY: the TEB of a suspended thread of this process; guarded in case
+    // the TEB is unreadable or holds invalid stack bounds.
+    let Some((low, high)) = (unsafe { read_teb_stack_limits(info.teb) }) else {
+        return (frames, (0, 0, 0));
+    };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // SAFETY: reads and resumes the thread suspended above; nothing until
-    // the resume allocates or takes a lock the thread could hold besides
-    // the unwinder's own.
-    unsafe {
-        if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
-        }
-        ResumeThread(thread);
+    // SAFETY: reads and unwinds the suspended thread without allocating or
+    // taking any lock besides the unwinder's own; `_resume` always resumes it.
+    if unsafe { GetThreadContext(thread, &mut context.0) } != 0 {
+        unwind_into(context.0, low, high, &mut frames);
     }
     (frames, (info.priority, info.base_priority, info.affinity))
 }

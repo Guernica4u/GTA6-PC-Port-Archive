@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{
     AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -19,16 +19,20 @@ const ROW: usize = 16;
 const ROWS: usize =
     (victory_shader::emit::RECORDS_ENTRIES + victory_shader::emit::RECORDS_SHAPES) as usize;
 const SHARDS: usize = 64;
+const PLACED_SHARDS: usize = 16;
 const AUDIT: u32 = 8192;
 const LONG: u32 = 64;
 const BUSY: u32 = 1 << 30;
 const SIDE: usize = 64 << 20;
+const UAV_SIDE: usize = 16 << 20;
 const PLACES: usize = victory_shader::emit::RECORD_PLACES as usize;
 const PLACE: usize = 16;
 const KICKS: usize = 64;
 const MOST: u64 = 64 << 10;
 
 type Shard = Mutex<HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
+type PlacedShard =
+    Mutex<HashMap<u64, Vec<u32>, std::hash::BuildHasherDefault<crate::host::AddressHash>>>;
 
 pub(crate) struct Canon {
     heap: &'static Heap,
@@ -38,7 +42,10 @@ pub(crate) struct Canon {
     refs: Box<[AtomicU32]>,
     named: Box<[AtomicU32]>,
     shards: Box<[Shard]>,
-    free: Mutex<Vec<u32>>,
+    /// Reverse index from inline `PLACED` texture base address to canonical
+    /// slots holding it, eliminating the O(SLOTS) scan in `refresh_texture`.
+    placed_by_start: Box<[PlacedShard]>,
+    free: Mutex<VecDeque<u32>>,
     next: AtomicU32,
     cursor: AtomicU32,
 }
@@ -46,7 +53,7 @@ pub(crate) struct Canon {
 unsafe impl Send for Canon {}
 unsafe impl Sync for Canon {}
 
-static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static STATS: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 static STEP: AtomicU32 = AtomicU32::new(1);
 static REST: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -74,6 +81,8 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+pub(crate) const UAV_SNAP: usize = 23;
+pub(crate) const UAV_SNAP_BYTES: usize = 24;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -127,7 +136,7 @@ pub(crate) fn canon() -> &'static Canon {
                 victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS,
                 &t.buffer,
                 t.offset,
-                (ROWS * ROW) as u64,
+                ((ROWS + 1) * ROW) as u64,
             ),
             None => tracing::error!(
                 "records: no table of the views' places; buffers read by their records read nothing"
@@ -170,12 +179,16 @@ fn shard_of(key: u64) -> usize {
     (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SHARDS
 }
 
+fn placed_shard(start: u64) -> usize {
+    (start.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize % PLACED_SHARDS
+}
+
 fn key_of(i: u32, generation: u32) -> u64 {
     u64::from(generation) << 32 | u64::from(i)
 }
 
 fn read(handle: u64) -> [u32; 4] {
-    unsafe { (handle as *const [u32; 4]).read_volatile() }
+    crate::descriptor::read_head(handle)
 }
 
 struct Table {
@@ -225,7 +238,8 @@ fn table() -> Option<&'static Table> {
     TABLE
         .get_or_init(|| {
             Table::new(
-                ROWS * ROW,
+                // And the row of the heap's copy (`heap_copy`).
+                (ROWS + 1) * ROW,
                 "where the views of title memory lie, by record",
                 "the table of the views' places",
             )
@@ -344,7 +358,7 @@ fn row(at: usize, view: Option<&View>) {
     let words = match view.map(|view| (kind(view), view)) {
         Some((Kind::Buffer, view)) => match range(view) {
             Some((start, len)) => {
-                crate::um::lazy::want(start as usize, len as usize);
+                crate::um::lazy::want(start as usize, len as usize, crate::um::lazy::Who::Record);
                 crate::um::cpu_pointer(start, len, "raw address in record");
                 [
                     start as u32,
@@ -357,6 +371,9 @@ fn row(at: usize, view: Option<&View>) {
         },
         Some((Kind::Structure, view)) => {
             let at = crate::descriptor::host::view_address(view).unwrap_or(0);
+            if at != 0 {
+                crate::um::lazy::want(at as usize, 64 << 10, crate::um::lazy::Who::Record);
+            }
             crate::um::cpu_pointer(at, 1, "acceleration structure");
             [at as u32, (at >> 32) as u32, u32::MAX, 0]
         }
@@ -466,7 +483,8 @@ impl Canon {
             refs: cells(SLOTS),
             named: cells(SLOTS),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
-            free: Mutex::new(Vec::new()),
+            placed_by_start: (0..PLACED_SHARDS).map(|_| PlacedShard::default()).collect(),
+            free: Mutex::new(VecDeque::new()),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
         }
@@ -513,7 +531,12 @@ impl Canon {
     }
 
     fn take(&self) -> u32 {
-        if let Some(slot) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(slot) = self
+            .free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        {
             return slot;
         }
         let slot = self.next.fetch_add(1, AcqRel);
@@ -552,6 +575,14 @@ impl Canon {
             }
             self.named[slot as usize].store(frame, Relaxed);
             self.keys[slot as usize].store(key, Release);
+            if let Some(start) = crate::descriptor::placed_key_start(key) {
+                self.placed_by_start[placed_shard(start)]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(start)
+                    .or_default()
+                    .push(slot);
+            }
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
             if !places().is_some_and(|p| p.insert(&self.keys, key, slot))
@@ -590,6 +621,14 @@ impl Canon {
             self.named[slot as usize].store(step(), Relaxed);
             refs.fetch_sub(1, AcqRel);
         }
+    }
+
+    /// Ends the claim `reclaim` made on a slot it frees. The count is BUSY, plus any
+    /// `hold` that read it before the claim ended, and those take themselves back:
+    /// subtracting BUSY keeps their count, where storing 0 would let their undo wrap
+    /// it to `u32::MAX` (the slot would then never be freed, nor held again).
+    fn unclaim(&self, slot: u32) {
+        self.refs[slot as usize].fetch_sub(BUSY, Release);
     }
 
     fn reclaim(&self, most: u32, rest: u32, long: u32) {
@@ -641,14 +680,25 @@ impl Canon {
                     p.remove(key, slot);
                 }
                 self.keys[slot as usize].store(0, Release);
+                if let Some(start) = crate::descriptor::placed_key_start(key) {
+                    let mut by = self.placed_by_start[placed_shard(start)]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(slots) = by.get_mut(&start) {
+                        slots.retain(|&s| s != slot);
+                        if slots.is_empty() {
+                            by.remove(&start);
+                        }
+                    }
+                }
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
             self.host.mirror(slot, self.handle(slot), false);
-            self.refs[slot as usize].store(0, Release);
+            self.unclaim(slot);
             self.free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(slot);
+                .push_back(slot);
             STATS[FREED].fetch_add(1, Relaxed);
         }
     }
@@ -724,7 +774,7 @@ pub(crate) fn describe(view: &View, i: u32, generation: u32) -> u32 {
                 && start != 0
                 && bytes != 0
             {
-                crate::um::lazy::want(start as usize, bytes as usize);
+                crate::um::lazy::want(start as usize, bytes as usize, crate::um::lazy::Who::Record);
                 if !covered(start, bytes) {
                     word |= UNCOVERED;
                 }
@@ -877,23 +927,44 @@ pub(crate) fn refresh_texture(entries: &[(u32, u32)], start: u64, remake: bool) 
         c.host.refresh_placed_at(start, remake);
         // Also cover tabled `View::Placed` slots skipped by `HostHeap::placed`
         // (`tabled_lately`): inline placed keys encode `PLACED` and `start`.
-        let limit = (c.next.load(Relaxed) as usize).min(c.keys.len());
-        for slot in 1..limit {
-            let key = c.keys[slot].load(Acquire);
+        let slots: Vec<u32> = {
+            let by = c.placed_by_start[placed_shard(start)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            by.get(&start).cloned().unwrap_or_default()
+        };
+        for slot in slots {
+            let key = c.keys[slot as usize].load(Acquire);
             if crate::descriptor::is_placed_key_at(key, start) {
-                c.host.refresh_slot(slot as u32, key, remake);
+                c.host.refresh_slot(slot, key, remake);
             }
         }
     }
 }
 
+pub(crate) fn canon_ref_count(slot: u32) -> u32 {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return 0;
+    }
+    // SAFETY: `READY` stores `&'static Canon` with `Release` once initialized.
+    let c = unsafe { &*(at as *const Canon) };
+    c.refs
+        .get(slot as usize)
+        .map_or(0, |r| r.load(Acquire) & !BUSY)
+}
+
 pub(crate) fn round(required: bool) {
     let c = canon();
+    c.host.invalidate_reused(crate::frame::current());
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
-        let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
+        let taken = crate::port_descriptors::take(start);
+        // The heap whose slots are marked: its copy on the card, if kept.
+        let copy = taken.is_some().then(|| heap_copy(start, count)).flatten();
+        let mut runs = taken.unwrap_or_default();
         if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
             let len = AUDIT.min(count - first);
@@ -907,7 +978,16 @@ pub(crate) fn round(required: bool) {
         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
             let (mut moved, mut stood) = (0u64, 0u64);
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
-                for index in first..(first + len).min(count) {
+                let end = (first + len).min(count);
+                if let Some(at) = copy
+                    && first < end
+                {
+                    let (from, bytes) = (u64::from(first) * 32, (end - first) as usize * 32);
+                    // SAFETY: the title's heap and our copy of it, both as
+                    // long as `count` records.
+                    unsafe { copy_slots((start + from) as usize, at + from as usize, bytes) };
+                }
+                for index in first..end {
                     if let Some(cell) = cells.get(index as usize) {
                         let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
                         moved += m;
@@ -929,6 +1009,153 @@ pub(crate) fn round(required: bool) {
         REST.store(rest, Relaxed);
         STEP.fetch_add(1, Relaxed);
         c.reclaim(AUDIT, rest, c.long(rest));
+    }
+}
+
+/// Copies `bytes` of view records (32-byte slots) from `from` to `to`, a
+/// slot in one 32-byte load and one 32-byte store: a record the title or
+/// the host stores whole is never taken as the head of one record beside
+/// what another carried in words 4 to 7. As fast as one copy of the run
+/// (262,144 slots in 0.135 ms against 0.141, RAM to RAM, on the Ryzen 7
+/// 7800X3D; `docs/RESEARCH-SHADERS-RDNA2-RDNA3.md`, section 4).
+///
+/// # Safety
+/// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
+pub(crate) unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    for at in (0..bytes).step_by(32) {
+        // SAFETY: the caller's; AVX is part of the build's target.
+        unsafe {
+            let slot = _mm256_loadu_si256((from + at) as *const __m256i);
+            _mm256_storeu_si256((to + at) as *mut __m256i, slot);
+        }
+    }
+}
+
+/// The card reads the records of the title's view heap whose slots are
+/// marked (`crate::port_descriptors`) in a copy of ours on the card, brought
+/// up to date in each round with the slots marked and audited, instead of in
+/// title memory, which stays in RAM while the title writes it (every view a
+/// shader takes starts with that read). It saved 12 % of the time of the
+/// title's dispatches behind a waiting barrier in one diagnostics run
+/// (`docs/ARCHITECTURE-PERF.md`, section 9). On unless
+/// `VICTORY_RECORDS_COPY=0`.
+pub(crate) fn copy_wanted() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_RECORDS_COPY").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!("records: the card reads the view heap's records in a copy on the card");
+        } else {
+            tracing::info!(
+                "records: VICTORY_RECORDS_COPY=0, the card reads the view heap's records in title memory"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The copy of the marked view heap on the card ([`copy_wanted`]).
+struct HeapCopy {
+    at: usize,
+    room: usize,
+    start: u64,
+    bytes: usize,
+}
+
+static HEAP_COPY: Mutex<Option<HeapCopy>> = Mutex::new(None);
+
+/// The title's view heap the copy holds, for [`in_copy`]: its start and its
+/// bytes (0: none).
+static COPY_OF: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the card reads the records of `[at, at + len)` in the copy on the
+/// card and not in title memory: as the shaders decide it, record by record
+/// (`records_copied` in `victory_shader::emit::lower`).
+pub(crate) fn in_copy(at: u64, len: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (start, bytes) = (COPY_OF[0].load(Relaxed), COPY_OF[1].load(Relaxed));
+    at >= start && at + len <= start + bytes
+}
+
+/// Where the copy of the heap at `start` of `count` records is: made, filled
+/// whole and told to the shaders ([`victory_shader::emit::RECORDS_COPY_ROW`])
+/// the first time. `None` if no copy is kept.
+fn heap_copy(start: u64, count: u32) -> Option<usize> {
+    if !copy_wanted() {
+        return None;
+    }
+    let bytes = count as usize * 32;
+    let mut copy = HEAP_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = copy.as_ref()
+        && c.start == start
+        && c.bytes == bytes
+    {
+        return Some(c.at);
+    }
+    let row = table()?;
+    // Records are found by 32-bit locators: title addresses less the space
+    // below them.
+    let locator = |at: u64| {
+        at.checked_sub(u64::from(victory_shader::emit::RECORDS_SPACE))
+            .and_then(|l| u32::try_from(l).ok())
+    };
+    let (from, size) = (locator(start)?, u32::try_from(bytes).ok()?);
+    locator(start + bytes as u64)?;
+    // A copy that is too small for another heap is not given back (a heap
+    // goes rarely, and a list in flight may still read it).
+    let (at, room) = match copy.take() {
+        Some(c) if c.room >= bytes => (c.at, c.room),
+        _ => match crate::um::own_records_reach(bytes) {
+            Some(at) => (at, bytes),
+            None => {
+                tracing::warn!(
+                    mb = bytes >> 20,
+                    "records: no room on the card for a copy of the view heap; records are read in title memory"
+                );
+                return None;
+            }
+        },
+    };
+    let to = locator(at as u64)?;
+    crate::um::mirror_at(at as u64, bytes as u64)?;
+    // SAFETY: the title's heap of `count` records, and our copy as long.
+    unsafe { copy_slots(start as usize, at, bytes) };
+    let words = [from, size, to, 0];
+    // SAFETY: the table's row past its entries and shapes.
+    unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile(words) };
+    tracing::info!(
+        heap = format_args!("{start:#x}"),
+        copy = format_args!("{at:#x}"),
+        mb = bytes >> 20,
+        card = crate::um::dedicated_vram(at, bytes),
+        "records: the card reads the view heap's records in a copy on the card"
+    );
+    *copy = Some(HeapCopy {
+        at,
+        room,
+        start,
+        bytes,
+    });
+    COPY_OF[1].store(0, std::sync::atomic::Ordering::Relaxed);
+    COPY_OF[0].store(start, std::sync::atomic::Ordering::Relaxed);
+    COPY_OF[1].store(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    Some(at)
+}
+
+/// The marked heap at `start` went: its records are read in title memory
+/// again.
+pub(crate) fn heap_gone(start: u64) {
+    let mut copy = HEAP_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = copy.as_mut()
+        && c.start == start
+        && let Some(row) = table()
+    {
+        // SAFETY: the table's row past its entries and shapes.
+        unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile([0; 4]) };
+        c.start = 0;
+        COPY_OF[1].store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -960,6 +1187,52 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
     loop {
         let at = side.next.load(Relaxed);
         let (from, to) = if at + bytes > SIDE {
+            (0, bytes)
+        } else {
+            (at, at + bytes)
+        };
+        if side.next.compare_exchange(at, to, AcqRel, Relaxed).is_ok() {
+            return Some(side.at + from);
+        }
+    }
+}
+
+fn uav_side() -> Option<&'static Side> {
+    static UAV_SIDE_SPACE: OnceLock<Option<Side>> = OnceLock::new();
+    UAV_SIDE_SPACE
+        .get_or_init(|| {
+            let at = crate::um::own_records_reach(UAV_SIDE)?;
+            let base = u64::from(victory_shader::emit::RECORDS_SPACE);
+            let _ = (at as u64)
+                .checked_sub(base)
+                .and_then(|l| u32::try_from(l).ok())?;
+            let _ = (at as u64 + UAV_SIDE as u64)
+                .checked_sub(base)
+                .and_then(|l| u32::try_from(l).ok())?;
+            crate::um::mirror_at(at as u64, UAV_SIDE as u64)?;
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                mb = UAV_SIDE >> 20,
+                card = crate::um::dedicated_vram(at, UAV_SIDE),
+                "records: ReBAR VRAM ring for compute UAV table snapshots"
+            );
+            Some(Side {
+                at,
+                next: AtomicUsize::new(0),
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn uav_aside(bytes: usize) -> Option<usize> {
+    let side = uav_side()?;
+    let bytes = bytes.next_multiple_of(32);
+    if bytes > UAV_SIDE / 4 {
+        return None;
+    }
+    loop {
+        let at = side.next.load(Relaxed);
+        let (from, to) = if at + bytes > UAV_SIDE {
             (0, bytes)
         } else {
             (at, at + bytes)
@@ -1003,7 +1276,7 @@ pub(crate) fn line(frames: f64) {
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.0} UAV tables snapped ({:.1} KB); {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -1020,6 +1293,8 @@ pub(crate) fn line(frames: f64) {
         s[COPIED],
         s[COPIED_BYTES] / 1024.0,
         s[LEFT],
+        s[UAV_SNAP],
+        s[UAV_SNAP_BYTES] / 1024.0,
         s[APART],
         s[UNPLANNED],
         s[UNMADE]

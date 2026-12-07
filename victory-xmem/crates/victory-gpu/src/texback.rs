@@ -30,9 +30,9 @@ use crate::object::This;
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        // The water's four compute-written kinds, and the phone camera's
-        // 960x536 linear RGBA8 photo target.
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28";
+        // The water's five compute-written kinds (including 64x64f50 flow map),
+        // and the phone camera's 960x536 linear RGBA8 photo target.
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,64x64f50,128x128f36,960x536f28";
         let list = DEFAULT.to_owned();
         let kinds: Vec<(u64, u32, u32)> = list
             .split(',')
@@ -93,7 +93,7 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 });
 
 fn pooled(size: u64) -> bool {
-    (1..=1 << 20).contains(&size)
+    (1..=4 << 20).contains(&size)
 }
 
 fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
@@ -178,6 +178,17 @@ pub(crate) fn replaced(at: usize) {
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|_, start, stop| at < stop && start < end);
+}
+
+pub(crate) fn remapped_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    invalidate(|_, start, stop| {
+        ranges
+            .iter()
+            .any(|&(at, len)| at < stop && start < at.saturating_add(len))
+    });
 }
 
 pub(crate) struct Target {
@@ -346,6 +357,86 @@ fn put(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
+    let empty_write = D3D12_RANGE { Begin: 0, End: 0 };
+    // Linear single-subresource textures (e.g. the 960x536 RGBA8 phone photo)
+    // need no CPU staging buffer or tiling pass: copy rows straight out of the
+    // readback mapping into title memory.
+    if back.layout.desc.swizzle.0 == 0
+        && back.footprints.len() == 1
+        && back.layout.slices == 1
+        && back.layout.desc.dimension != victory_formats::texture::Dimension::Tex3d
+        && let Some(mip) = back.layout.mips.first()
+    {
+        let elem = back.layout.desc.element_bytes as usize;
+        let row_bytes = mip.width as usize * elem;
+        let dst_pitch = mip.pitch as usize * elem;
+        let src_pitch = back.footprints[0].Footprint.RowPitch as usize;
+        let rows = mip.height as usize;
+        let dst_off = mip.offset as usize;
+        let src_off = back.footprints[0].Offset as usize;
+        let dst_end = if rows == 0 {
+            Some(dst_off)
+        } else {
+            (rows - 1)
+                .checked_mul(dst_pitch)
+                .and_then(|n| n.checked_add(row_bytes))
+                .and_then(|n| n.checked_add(dst_off))
+        };
+        let src_end = if rows == 0 {
+            Some(src_off)
+        } else {
+            (rows - 1)
+                .checked_mul(src_pitch)
+                .and_then(|n| n.checked_add(row_bytes))
+                .and_then(|n| n.checked_add(src_off))
+        };
+        if back.rows[0] as usize >= rows
+            && src_pitch >= row_bytes
+            && dst_pitch >= row_bytes
+            && dst_end.is_some_and(|e| e <= size)
+            && src_end.is_some_and(|e| e as u64 <= back.size)
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: our read-back buffer, written by the list that has run.
+            unsafe {
+                if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                    return;
+                }
+            }
+            // SAFETY: `src_end <= back.size`, so all copied bytes lie inside the mapping.
+            let src_base = unsafe { data.cast::<u8>().add(src_off) };
+            let dst_base = (at + dst_off) as *mut u8;
+            if rows > 0 {
+                if src_pitch == dst_pitch
+                    && let Some(total) = rows.checked_mul(dst_pitch)
+                    && dst_off + total <= size
+                    && (src_off + total) as u64 <= back.size
+                {
+                    crate::host::copy_mapped(dst_base, src_base, total, true);
+                } else {
+                    for y in 0..rows {
+                        // SAFETY: bounds checked via `src_end`/`dst_end`.
+                        let (dst_row, src_row) =
+                            unsafe { (dst_base.add(y * dst_pitch), src_base.add(y * src_pitch)) };
+                        crate::host::copy_mapped(dst_row, src_row, row_bytes, true);
+                    }
+                }
+            }
+            // SAFETY: mapped above; CPU read-only range.
+            unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
+            let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if copied == 1 || copied.is_multiple_of(128) {
+                tracing::info!(
+                    copied,
+                    bytes = size,
+                    swizzle = 0,
+                    not_tiled = UNTILED.load(Ordering::Relaxed),
+                    "texture readback landed"
+                );
+            }
+            return;
+        }
+    }
     let key = back.key();
     let kept = {
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,13 +491,13 @@ fn put(back: &Back) {
                     "a texture copied back could not be tiled; title memory keeps what it had"
                 );
             }
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            // SAFETY: mapped above; CPU read-only range.
+            unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
             return;
         }
     }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    // SAFETY: mapped above; CPU read-only range.
+    unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     if back.ticket.valid.load(Ordering::Acquire) {
         KEPT.lock()
@@ -432,6 +523,11 @@ mod tests {
     #[test]
     fn the_phone_photo_target_is_copied_back() {
         assert!(kinds().contains(&(960, 536, 28)));
+    }
+
+    #[test]
+    fn the_phone_photo_readback_buffer_is_pooled() {
+        assert!(pooled(960 * 536 * 4));
     }
 
     #[test]

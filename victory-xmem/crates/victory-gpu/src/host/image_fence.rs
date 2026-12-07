@@ -8,6 +8,20 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 use windows::core::Interface;
 
+/// Under unified memory, our RADV waits for each new private BO's immediate
+/// SDMA VM PTE map (`RADEON_FLAG_VM_UPDATE_WAIT`) before `vkAllocateMemory`
+/// returns, so waiting on the entire in-flight graphics fence before writing
+/// a shared descriptor slot is unnecessary unless `VICTORY_IMAGE_FENCE=1` is
+/// set explicitly. Outside unified memory (stock drivers), keep the guard on
+/// by default (`VICTORY_IMAGE_FENCE=0` disables it).
+fn guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_IMAGE_FENCE") {
+        Some(v) => v != "0",
+        None => !crate::um::active(),
+    })
+}
+
 static AUDIT: LazyLock<bool> = LazyLock::new(|| crate::switch::on("VICTORY_IMAGE_FENCE_AUDIT"));
 static SENT: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +48,9 @@ fn shard(raw: usize) -> &'static Mutex<HashMap<usize, u64>> {
 }
 
 pub(super) fn allocated(object: &impl Interface) {
+    if !guard() && !*AUDIT {
+        return;
+    }
     let cut = SENT.load(Acquire);
     if cut <= DONE.load(Acquire) {
         return;
@@ -78,6 +95,9 @@ fn pending(texture: &ID3D12Resource) -> Option<(&'static super::Host, u64)> {
 }
 
 pub(crate) fn before(texture: &ID3D12Resource) {
+    if !guard() {
+        return;
+    }
     let Some((host, cut)) = pending(texture) else {
         return;
     };

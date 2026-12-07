@@ -1,0 +1,125 @@
+"""Unit tests for the crash & diagnostic report."""
+
+from __future__ import annotations
+
+import datetime as dt
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+
+from victory_launcher.core.commands import HostCommand
+from victory_launcher.core.diagnostics import (
+    ISSUES_NEW_URL,
+    MAX_ISSUE_URL,
+    build_issue_url,
+    collect_report,
+    find_highlights,
+    redact,
+    report_filename,
+    tail_file,
+    write_report,
+)
+
+
+def fake_runner(cmd: HostCommand) -> tuple[int, str]:
+    argv = cmd.argv
+    if argv[0] == "uname":
+        return 0, "Linux 7.3.5 x86_64 GNU/Linux\n"
+    if argv[0] == "git" and "log" in argv:
+        return 0, "abc1234 feat: something (2026-12-07T10:00:00+00:00)\n"
+    if argv[0] == "git" and "rev-parse" in argv:
+        return 0, "main\n"
+    if argv[0] == "sh" and "journalctl" in argv[-1]:
+        return 0, "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+    if argv[0] == "vulkaninfo":
+        return 127, "vulkaninfo: not found"
+    return 0, ""
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_redact_home_and_user(self) -> None:
+        text = "/home/alice/Git/x and user alice wrote alice2 and malice"
+        out = redact(text, home="/home/alice", user="alice")
+        self.assertEqual(out, "~/Git/x and user <user> wrote alice2 and malice")
+
+    def test_tail_starts_at_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "a.log"
+            p.write_text("".join(f"line {i}\n" for i in range(1000)), encoding="utf-8")
+            out = tail_file(p, 100)
+            self.assertIn("left out", out.splitlines()[0])
+            self.assertTrue(out.splitlines()[1].startswith("line "))
+            self.assertTrue(out.endswith("line 999\n"))
+
+    def test_highlights(self) -> None:
+        lines = [
+            "normal",
+            "wine: Unhandled page fault on read access to 0000000000000010",
+            "wine: Unhandled page fault on read access to 0000000000000020",
+            "thread 'main' panicked at src/x.rs:1",
+            "VK_ERROR_DEVICE_LOST",
+        ]
+        hl = find_highlights(lines)
+        self.assertEqual(len(hl), 3)
+
+    def test_collect_report_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home" / "bob"
+            repo = home / "VIctory-xmem"
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True)
+            (repo / "run.conf").write_text(f"GAME={home}/games/dump\nVICTORY_FSR=quality\n", encoding="utf-8")
+            play = run_dir / "play-20261207-100000.log"
+            play.write_text("starting\nwine: Unhandled exception 0xc0000005\n", encoding="utf-8")
+            (run_dir / "last.log").symlink_to(play)
+            osr = Path(tmp) / "os-release"
+            osr.write_text('PRETTY_NAME="Bazzite 45"\nID=bazzite\n', encoding="utf-8")
+
+            report = collect_report(
+                repo,
+                runner=fake_runner,
+                launcher_version="0.2.0",
+                in_flatpak=True,
+                hardware_summary=[("GPU", "AMD Radeon RX 7900 XT")],
+                readiness_lines=["[ok] Build: fresh"],
+                gamescope_command="gamescope -f -- ./run.sh play",
+                live_log="=== Starting VIctory Play ===\n",
+                os_release_paths=[osr],
+                home=str(home),
+                user="bob",
+                now=dt.datetime(2026, 12, 7, 10, 0, tzinfo=dt.timezone.utc),
+            )
+            text = report.text
+            self.assertNotIn(str(home), text)
+            self.assertIn("GAME=~/games/dump", text)
+            self.assertIn("Unhandled exception", text)
+            self.assertIn("GPU reset", text)
+            self.assertIn("(exit 127)", text)
+            self.assertIn("gamescope -f", text)
+            self.assertEqual(report.summary["Distribution"], "Bazzite 45")
+            self.assertEqual(report.summary["Commit"].split()[0], "abc1234")
+            self.assertEqual(report.summary["GPU"], "AMD Radeon RX 7900 XT")
+
+            name = report_filename(dt.datetime(2026, 12, 7, 10, 0, tzinfo=dt.timezone.utc))
+            self.assertEqual(name, "xmem-diagnostic-20261207-100000.txt")
+            path = write_report(report, repo / "local" / "diagnostics", name)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+            url = build_issue_url(report, filename=name)
+            self.assertTrue(url.startswith(ISSUES_NEW_URL + "?"))
+            self.assertLessEqual(len(url), MAX_ISSUE_URL)
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            self.assertIn(name, query["body"][0])
+            self.assertIn("AMD Radeon RX 7900 XT", query["body"][0])
+
+    def test_issue_url_shrinks_to_fit(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text="", summary={"GPU": "x"}, highlights=["error: " + "y" * 390] * 60)
+        url = build_issue_url(report, filename="r.txt")
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+
+
+if __name__ == "__main__":
+    unittest.main()

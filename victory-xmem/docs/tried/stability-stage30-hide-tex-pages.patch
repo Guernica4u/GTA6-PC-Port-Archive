@@ -1,0 +1,286 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -961,6 +961,7 @@
+                 return stale;
+             }
+             if let Some((old_end, slots)) = self.by_start.remove(&at) {
++                crate::um::lazy::tex_span(at, old_end, false);
+                 // The first of them are said with both spans, to tell a
+                 // replacement from a neighbour in one launch's log.
+                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+@@ -983,7 +984,10 @@
+         }
+         self.by_start
+             .entry(start)
+-            .or_insert_with(|| (end, Default::default()))
++            .or_insert_with(|| {
++                crate::um::lazy::tex_span(start, end, true);
++                (end, Default::default())
++            })
+             .1
+             .insert(index);
+         self.by_slot.insert(index, start);
+@@ -1044,8 +1048,10 @@
+         };
+         if let Some(span) = self.by_start.get_mut(&start) {
+             span.1.remove(&index);
+-            if span.1.is_empty() {
+-                self.by_start.remove(&start);
++            if span.1.is_empty()
++                && let Some((old_end, _)) = self.by_start.remove(&start)
++            {
++                crate::um::lazy::tex_span(start, old_end, false);
+             }
+         }
+     }
+@@ -1084,6 +1090,14 @@
+             .flat_map(|span| span.1.iter().copied())
+             .filter(|&slot| self.reaches(slot, start))
+             .collect()
++    }
++}
++
++impl Drop for Spans {
++    fn drop(&mut self) {
++        for (&start, &(end, _)) in &self.by_start {
++            crate::um::lazy::tex_span(start, end, false);
++        }
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/um/lazy.rs b/crates/victory-gpu/src/um/lazy.rs
+--- a/crates/victory-gpu/src/um/lazy.rs
++++ b/crates/victory-gpu/src/um/lazy.rs
+@@ -97,6 +97,73 @@
+     [const { std::sync::atomic::AtomicU32::new(0) }; PAGES];
+ /// Pages shown at once, by who first wanted their address.
+ static AT_ONCE_BY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
++/// Per-64 KiB-page refcount of live placed texture spans covering the whole page.
++static TEX_PAGES: [std::sync::atomic::AtomicU16; PAGES] =
++    [const { std::sync::atomic::AtomicU16::new(0) }; PAGES];
++/// Per-64 KiB-page ownership bitmap: 1 when the most recent resource declared
++/// covering the whole page is a live placed texture (`Spans`), 0 when an explicit
++/// GPU buffer/reader claims the page or no live placed texture covers it.
++static LIVE_TEX: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
++/// Pages kept hidden at `lazy::bind` because they lie strictly inside a live
++/// placed texture (never read by GPU shaders through the UM mirror).
++static SKIPPED_TEX_BINDS: AtomicU64 = AtomicU64::new(0);
++/// Pages previously marked `LIVE_TEX` that were later reclaimed by an explicit
++/// GPU buffer/reader `want()` call.
++static REVEALED_AFTER_TEX: AtomicU64 = AtomicU64::new(0);
++
++/// Whether whole 64 KiB pages strictly inside live placed textures (`Spans`)
++/// are kept `HIDDEN` from the GPU VM at `lazy::bind` (`VICTORY_HIDE_TEX_PAGES=0`
++/// disables; on by default). Placed textures are Xbox-swizzled and uploaded via
++/// CPU detile into Vulkan `VkImage`s rather than read through the UM mirror;
++/// skipping their GPU `AMDGPU_VA_OP_REPLACE` mappings cuts ~48% of `GEM_VA` ops
++/// and `cs_submit` stalls.
++fn hide_tex_pages() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_HIDE_TEX_PAGES").is_none_or(|v| v != "0"))
++}
++
++fn is_live_tex(page: usize) -> bool {
++    LIVE_TEX[page / 64].load(Ordering::Acquire) & (1u64 << (page % 64)) != 0
++}
++
++pub(crate) fn tex_span(start: u64, end: u64, add: bool) {
++    let end = (end as usize).min(SPACE.1);
++    let Some(first_at) = (start as usize).checked_next_multiple_of(K64) else {
++        return;
++    };
++    let first = first_at >> 16;
++    let last = end >> 16;
++    if first >= last {
++        return;
++    }
++    let hide = hide_tex_pages();
++    for page in first..last {
++        let (word, bit) = (page / 64, 1u64 << (page % 64));
++        if add {
++            TEX_PAGES[page].fetch_add(1, Ordering::AcqRel);
++            if hide {
++                LIVE_TEX[word].fetch_or(bit, Ordering::Release);
++                // Clear sticky `WANT` / `ONWARD` on this placed-texture page so
++                // any future GPU buffer/reader reusing this VA will call `reveal`.
++                if WANT[word].load(Ordering::Relaxed) & bit != 0 {
++                    WANT[word].fetch_and(!bit, Ordering::AcqRel);
++                }
++                if ONWARD[word].load(Ordering::Relaxed) & bit != 0 {
++                    ONWARD[word].fetch_and(!bit, Ordering::AcqRel);
++                }
++            }
++        } else {
++            let prev = TEX_PAGES[page]
++                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
++                    Some(v.saturating_sub(1))
++                })
++                .unwrap_or(0);
++            if prev <= 1 && LIVE_TEX[word].load(Ordering::Relaxed) & bit != 0 {
++                LIVE_TEX[word].fetch_and(!bit, Ordering::Release);
++            }
++        }
++    }
++}
+ /// Pages shown to the card, at their unmap: asked for while mapped, only
+ /// touched by the processor, neither; then mapped for under 15 ms, under a
+ /// second, longer.
+@@ -241,22 +308,35 @@
+ pub(crate) fn want(at: usize, len: usize, who: Who) {
+     asked(at, len);
+     super::demand::want(at, len);
+-    want_as(at, len, who);
+-}
+-
+-fn want_as(at: usize, len: usize, who: Who) {
++    want_as(at, len, who, false);
++}
++
++fn want_as(at: usize, len: usize, who: Who, skip_live_tex: bool) {
+     if len == 0 || at >= SPACE.1 {
+         return;
+     }
++    let skip_tex = skip_live_tex && hide_tex_pages();
+     let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+     for word in first / 64..=last / 64 {
+         let low = if word == first / 64 { first % 64 } else { 0 };
+         let high = if word == last / 64 { last % 64 } else { 63 };
+-        let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
++        let mut mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
++        let mut reclaimed = 0u64;
++        if skip_tex {
++            mask &= !LIVE_TEX[word].load(Ordering::Acquire);
++            if mask == 0 {
++                continue;
++            }
++        } else if LIVE_TEX[word].load(Ordering::Relaxed) & mask != 0 {
++            reclaimed = LIVE_TEX[word].fetch_and(!mask, Ordering::AcqRel) & mask;
++        }
+         if WANT[word].load(Ordering::Relaxed) & mask == mask {
+             continue;
+         }
+         let mut new = mask & !WANT[word].fetch_or(mask, Ordering::AcqRel);
++        if reclaimed != 0 && new & reclaimed != 0 {
++            REVEALED_AFTER_TEX.fetch_add((new & reclaimed).count_ones() as u64, Ordering::Relaxed);
++        }
+         while new != 0 {
+             let page = word * 64 + new.trailing_zeros() as usize;
+             FIRST[page].store(who as u8, Ordering::Relaxed);
+@@ -312,7 +392,18 @@
+     let page_end = (at & !(K64 - 1)).saturating_add(K64);
+     let limit = page_end.saturating_add(onward());
+     let end = reached.min(limit);
+-    want_as(at, end.saturating_sub(at).max(CELL - at % CELL), who);
++    let total_len = end.saturating_sub(at).max(CELL - at % CELL);
++    if hide_tex_pages() && is_live_tex(at >> 16) {
++        // Root view literally begins inside a stale placed-texture span:
++        // reclaim its first cell explicitly, then skip live textures past it.
++        let head = (CELL - at % CELL).min(total_len);
++        want_as(at, head, who, false);
++        if total_len > head {
++            want_as(at + head, total_len - head, who, true);
++        }
++    } else {
++        want_as(at, total_len, who, true);
++    }
+     // Never memoize when `reach` returned 0 (mirrors empty or span not yet
+     // registered) or if spans changed concurrently.
+     if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
+@@ -627,6 +718,7 @@
+         TABLE[page].fetch_and(BUSY, Ordering::AcqRel);
+         WANT[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+         ONWARD[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
++        LIVE_TEX[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+     }
+     if left != 0 {
+         tracing::warn!(
+@@ -676,7 +768,14 @@
+             };
+         }
+     }
+-    let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
++    let hide_tex = hide_tex_pages();
++    let kind = |k: usize| {
++        let page = first + k;
++        (
++            was[k] & (BOUND | REAL) == BOUND | REAL,
++            wanted(page) && !(hide_tex && is_live_tex(page)),
++        )
++    };
+     let mut ok = true;
+     let mut k = 0;
+     while k < was.len() {
+@@ -696,6 +795,8 @@
+                 if seen {
+                     let who = FIRST[page].load(Ordering::Relaxed) as usize;
+                     AT_ONCE_BY[who.min(WHO.len() - 1)].fetch_add(1, Ordering::Relaxed);
++                } else if hide_tex && is_live_tex(page) {
++                    SKIPPED_TEX_BINDS.fetch_add(1, Ordering::Relaxed);
+                 }
+             }
+         }
+@@ -1562,8 +1663,10 @@
+             let _ = write!(by, " {who}={pages}");
+         }
+     }
++    let skipped_tex = SKIPPED_TEX_BINDS.load(Ordering::Relaxed);
++    let reclaimed_tex = REVEALED_AFTER_TEX.load(Ordering::Relaxed);
+     let card = format!(
+-        "; {} of the mapped shown to the card, since the start {} at once, {} not, {} of those when first read; of the shown ones unmapped since the start {} were asked for while mapped, {} only touched by the processor, {} neither, and {} were mapped under 15 ms, {} under a second, {} longer; shown at once by who first wanted the address:{by}",
++        "; {} of the mapped shown to the card, since the start {} at once, {} not ({skipped_tex} live placed textures, {reclaimed_tex} reclaimed by buffers), {} of those when first read; of the shown ones unmapped since the start {} were asked for while mapped, {} only touched by the processor, {} neither, and {} were mapped under 15 ms, {} under a second, {} longer; shown at once by who first wanted the address:{by}",
+         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER], u[0], u[1], u[2], u[3], u[4], u[5]
+     );
+     Some(format!(
+@@ -1595,6 +1698,8 @@
+             let mask = !(1u64 << (page % 64));
+             WANT[page / 64].fetch_and(mask, Ordering::SeqCst);
+             ONWARD[page / 64].fetch_and(mask, Ordering::SeqCst);
++            LIVE_TEX[page / 64].fetch_and(mask, Ordering::SeqCst);
++            TEX_PAGES[page].store(0, Ordering::SeqCst);
+         }
+     }
+ 
+@@ -1674,4 +1779,41 @@
+         assert!(!onward_cached(base));
+         clear_test_bits(base, span);
+     }
+-}
++
++    #[test]
++    fn live_placed_texture_pages_skip_onward_and_reclaim_on_explicit_want() {
++        let base = SPACE.1 - (128 << 20);
++        let span = 2 * CELL;
++        clear_test_bits(base, span);
++        // Placed texture spanning partial boundary pages + two whole interior 64 KiB pages.
++        let tex_start = (base + 2 * K64 + 0x1000) as u64;
++        let tex_end = (base + 5 * K64 + 0x2000) as u64;
++        // Pre-existing sticky WANT on the interior pages is cleared when texture arrives.
++        want(base, 6 * K64, Who::Buffer);
++        assert!(wanted(base + 3 * K64));
++        tex_span(tex_start, tex_end, true);
++        // Boundary pages stay untouched; whole interior pages [3*K64, 5*K64) are LIVE_TEX & !WANT.
++        assert!(wanted(base + 2 * K64));
++        assert!(!is_live_tex((base + 2 * K64) >> 16));
++        assert!(is_live_tex((base + 3 * K64) >> 16));
++        assert!(is_live_tex((base + 4 * K64) >> 16));
++        assert!(!wanted(base + 3 * K64));
++        assert!(!wanted(base + 4 * K64));
++        assert!(!is_live_tex((base + 5 * K64) >> 16));
++        // Speculative want_onward from an earlier root buffer skips the live placed texture pages.
++        want_onward_with(base, Who::Root, |_| (base + span) as u64);
++        assert!(wanted(base));
++        assert!(wanted(base + 5 * K64));
++        assert!(!wanted(base + 3 * K64));
++        assert!(!wanted(base + 4 * K64));
++        // An explicit buffer want reclaims the page cleanly.
++        want(base + 3 * K64, K64, Who::Record);
++        assert!(!is_live_tex((base + 3 * K64) >> 16));
++        assert!(wanted(base + 3 * K64));
++        assert!(is_live_tex((base + 4 * K64) >> 16));
++        // Removing the placed texture clears the remaining page.
++        tex_span(tex_start, tex_end, false);
++        assert!(!is_live_tex((base + 4 * K64) >> 16));
++        clear_test_bits(base, span);
++    }
++}

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 16x16 GNOME symbolic icon for Xmemlauncher. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path d="M3 1C1.892 1 1 1.892 1 3v10c0 1.108.892 2 2 2h10c1.108 0 2-.892 2-2V3c0-1.108-.892-2-2-2zm0 2h10v10H3zm1.5 1.5h2L8 6.8l1.5-2.3h2L9.2 8l2.3 3.5h-2L8 9.2l-1.5 2.3h-2L6.8 8z" fill="#222222"/>
+</svg>

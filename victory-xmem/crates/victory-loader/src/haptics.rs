@@ -38,6 +38,10 @@ const OUTPUT_PROLOGUE: [u8; 17] = [
     0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00,
     0x00,
 ];
+#[cfg(windows)]
+const OUTPUT_UNWIND: [u8; 16] = [
+    0x01, 0x0a, 0x05, 0x00, 0x0a, 0x01, 0x14, 0x00, 0x03, 0x30, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00,
+];
 /// The mix group manager (a pointer, title offset) and the `PadHaptics`
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
 const MANAGER: usize = 0xa92_4088;
@@ -67,8 +71,14 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+
+/// Whether DualSense 4-channel USB WASAPI audio haptics are currently active.
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 /// Stereo frames from the mixer to the player.
 struct Ring {
@@ -185,8 +195,13 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
-/// In front of the mixer's per-group output step.
-unsafe extern "system" fn output_step(group: usize) {
+/// In front of the mixer's per-group output step (preserving all 4 ABI regs and return value).
+unsafe extern "system" fn output_step(
+    group: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> usize {
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
@@ -194,7 +209,9 @@ unsafe extern "system" fn output_step(group: usize) {
             take(group);
         }
         let original = TRAMPOLINE.load(Ordering::Relaxed);
-        std::mem::transmute::<usize, unsafe extern "system" fn(usize)>(original)(group);
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize, usize, usize) -> usize>(
+            original,
+        )(group, a2, a3, a4)
     }
 }
 
@@ -229,7 +246,10 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        // Never block the title's real-time audio mixer thread on WASAPI playback.
+        if let Ok(mut guard) = RING_STATE.try_lock()
+            && let Some(ring) = guard.as_mut()
+        {
             ring.push(left, right);
         }
     }
@@ -242,9 +262,15 @@ unsafe fn take(group: usize) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
+        RtlAddFunctionTable, RtlDeleteFunctionTable,
     };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     if !on("VICTORY_DUALSENSE") {
         return;
@@ -267,20 +293,21 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         j[6..].copy_from_slice(&(to as u64).to_le_bytes());
         j
     };
-    // SAFETY: a fresh page of our own for the trampoline.
+    // SAFETY: a fresh page of our own for the trampoline + unwind metadata.
     let trampoline = unsafe {
         VirtualAlloc(
             std::ptr::null(),
-            64,
+            0x1000,
             MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
+            PAGE_READWRITE,
         )
     }
     .cast::<u8>();
     if trampoline.is_null() {
         return;
     }
-    // SAFETY: our page: the displaced prologue, then a jump back after it.
+    let mut old = 0;
+    // SAFETY: our page: displaced prologue, jump back, SEH unwind table, sealed RX + icache flush.
     unsafe {
         std::ptr::copy_nonoverlapping(OUTPUT_PROLOGUE.as_ptr(), trampoline, OUTPUT_PROLOGUE.len());
         let back = jump(at + OUTPUT_PROLOGUE.len());
@@ -289,6 +316,34 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             trampoline.add(OUTPUT_PROLOGUE.len()),
             back.len(),
         );
+        std::ptr::copy_nonoverlapping(
+            OUTPUT_UNWIND.as_ptr(),
+            trampoline.add(48),
+            OUTPUT_UNWIND.len(),
+        );
+        let rf = IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: 0,
+            EndAddress: (OUTPUT_PROLOGUE.len() + back.len()) as u32,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                UnwindInfoAddress: 48,
+            },
+        };
+        let rf_ptr = trampoline.add(64).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+        rf_ptr.write(rf);
+        if !RtlAddFunctionTable(rf_ptr, 1, trampoline as u64) {
+            VirtualFree(trampoline.cast(), 0, MEM_RELEASE);
+            return;
+        }
+        if VirtualProtect(trampoline.cast(), 0x1000, PAGE_EXECUTE_READ, &mut old) == 0 {
+            RtlDeleteFunctionTable(rf_ptr);
+            VirtualFree(trampoline.cast(), 0, MEM_RELEASE);
+            return;
+        }
+        FlushInstructionCache(
+            GetCurrentProcess(),
+            trampoline.cast(),
+            OUTPUT_PROLOGUE.len() + back.len(),
+        );
     }
     *lock() = Some(Ring::new(RING));
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
@@ -296,10 +351,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
     patch[..14].copy_from_slice(&jump(
-        output_step as unsafe extern "system" fn(usize) as usize,
+        output_step as unsafe extern "system" fn(usize, usize, usize, usize) -> usize as usize,
     ));
-    let mut old = 0;
-    // SAFETY: the title's function head (checked above), made writable for the write and put back.
+    // SAFETY: the title's function head (checked above), made writable, patched, restored, flushed.
     unsafe {
         if VirtualProtect(
             at as *const _,
@@ -313,6 +367,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
     }
     if let Err(e) = std::thread::Builder::new()
         .name("victory-haptics".into())
@@ -334,7 +389,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, interleave, lock};
+    use super::{ACTIVE, BACKLOG, GAIN, LOG, RATE, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -377,10 +432,12 @@ mod player {
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
+                    ACTIVE.store(true, Ordering::Relaxed);
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) } {
                         tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                     }
+                    ACTIVE.store(false, Ordering::Relaxed);
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
@@ -464,6 +521,13 @@ mod player {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
             CoTaskMemFree(Some(format as *const _));
             result?;
+            if channels < 4 {
+                tracing::warn!(
+                    channels,
+                    "haptics: controller mix format has fewer than 4 channels; not played"
+                );
+                return Ok(());
+            }
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
                     bits,
@@ -491,7 +555,6 @@ mod player {
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
-            let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             loop {
@@ -521,14 +584,16 @@ mod player {
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-                    let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    let total = got * channels;
                     if float {
-                        std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
+                        let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), total);
+                        interleave(&frames[..got], gain, channels, out);
                     } else {
-                        let data = std::slice::from_raw_parts_mut(data.cast::<i16>(), out.len());
-                        for (d, &s) in data.iter_mut().zip(out.iter()) {
-                            *d = (s * 32767.0) as i16;
+                        let out = std::slice::from_raw_parts_mut(data.cast::<i16>(), total);
+                        out.fill(0);
+                        for (frame, o) in frames[..got].iter().zip(out.chunks_exact_mut(channels)) {
+                            o[2] = ((frame[0] * gain).clamp(-1.0, 1.0) * 32767.0) as i16;
+                            o[3] = ((frame[1] * gain).clamp(-1.0, 1.0) * 32767.0) as i16;
                         }
                     }
                     render.ReleaseBuffer(got as u32, 0)?;

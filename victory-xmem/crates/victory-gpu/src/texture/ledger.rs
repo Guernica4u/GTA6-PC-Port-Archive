@@ -64,7 +64,8 @@ pub(crate) fn costs(us: u64, parts: [u64; 4], reads: [u64; 6]) {
 }
 
 static PASSES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static PHASES: [[AtomicU64; 2]; 9] = [const { [const { AtomicU64::new(0) }; 2] }; 9];
+static PHASES: [[AtomicU64; 2]; super::action_memory::PHASES] =
+    [const { [const { AtomicU64::new(0) }; 2] }; super::action_memory::PHASES];
 
 pub(crate) fn pass(
     us: u64,
@@ -72,8 +73,8 @@ pub(crate) fn pass(
     due: u64,
     refused: u64,
     reused: u64,
-    ns: [u64; 9],
-    calls: [u32; 9],
+    ns: [u64; super::action_memory::PHASES],
+    calls: [u32; super::action_memory::PHASES],
 ) {
     for (sum, value) in PASSES.iter().zip([1, us, active_us, due, refused, reused]) {
         sum.fetch_add(value, Relaxed);
@@ -513,7 +514,7 @@ pub(crate) fn line(frames: f64) {
         .each_ref()
         .map(|p| [p[0].swap(0, Relaxed), p[1].swap(0, Relaxed)]);
     if passes[0] > 0 {
-        const NAMES: [&str; 9] = [
+        const NAMES: [&str; super::action_memory::PHASES] = [
             "queue",
             "fingerprint",
             "mapped",
@@ -523,6 +524,8 @@ pub(crate) fn line(frames: f64) {
             "stage",
             "flip",
             "backing",
+            "placed",
+            "copy",
         ];
         let by_phase: Vec<String> = NAMES
             .iter()

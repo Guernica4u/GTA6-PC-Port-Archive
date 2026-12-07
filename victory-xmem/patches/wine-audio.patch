@@ -1,0 +1,201 @@
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+index f7b76e0e..974e0fb3 100644
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -107,7 +107,12 @@ struct SpatialAudioStreamImpl {
+     IAudioClient *client;
+     IAudioRenderClient *render;
+ 
+-    UINT32 period_frames, update_frames;
++    UINT32 period_frames, update_frames, max_frames;
++    /* Retrying updates the title left silent; see SAORS_EndUpdatingAudioObjects. */
++    PTP_TIMER retry_timer;
++    LONG retry_pending;
++    /* When the title's updates turned silent, by GetTickCount64, or 0. */
++    ULONGLONG silent_since;
+     WAVEFORMATEXTENSIBLE stream_fmtex;
+ 
+     float *buf;
+@@ -310,6 +315,11 @@ static ULONG WINAPI SAORS_Release(ISpatialAudioObjectRenderStream *iface)
+     ULONG ref = InterlockedDecrement(&This->ref);
+     TRACE("(%p) new ref %lu\n", This, ref);
+     if(!ref){
++        if(This->retry_timer){
++            SetThreadpoolTimer(This->retry_timer, NULL, 0, 0);
++            WaitForThreadpoolTimerCallbacks(This->retry_timer, TRUE);
++            CloseThreadpoolTimer(This->retry_timer);
++        }
+         IAudioClient_Stop(This->client);
+         if(This->update_frames != ~0 && This->update_frames > 0)
+             IAudioRenderClient_ReleaseBuffer(This->render, This->update_frames, 0);
+@@ -406,8 +416,21 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
+         return SPTLAUDCLNT_E_OUT_OF_ORDER;
+     }
+ 
++    InterlockedExchange(&This->retry_pending, 0);
+     This->update_frames = This->period_frames;
+ 
++    /* Offer all free space in whole periods, so a caller woken late refills
++     * what drained instead of losing it to an underrun. */
++    if(This->period_frames > 0){
++        UINT32 padding;
++        if(SUCCEEDED(IAudioClient_GetCurrentPadding(This->client, &padding)) && padding < This->max_frames){
++            UINT32 free_frames = This->max_frames - padding;
++            free_frames -= free_frames % This->period_frames;
++            if(free_frames > This->update_frames)
++                This->update_frames = free_frames;
++        }
++    }
++
+     if(This->update_frames > 0){
+         hr = IAudioRenderClient_GetBuffer(This->render, This->update_frames, (BYTE **)&This->buf);
+         if(FAILED(hr)){
+@@ -450,6 +473,66 @@ static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObject
+     }
+ }
+ 
++static BOOL frames_silent(const float *buf, UINT32 count)
++{
++    UINT32 i;
++    for(i = 0; i < count; ++i)
++        if(buf[i] != 0.0f) return FALSE;
++    return TRUE;
++}
++
++static void CALLBACK retry_update(PTP_CALLBACK_INSTANCE instance, void *context, PTP_TIMER timer)
++{
++    SpatialAudioStreamImpl *This = context;
++    if(InterlockedExchange(&This->retry_pending, 0))
++        SetEvent(This->params.EventHandle);
++}
++
++/* How many of the update's frames to commit. A title that mixes on worker
++ * threads kicked by its render callback has nothing ready when a wakeup comes
++ * early, and fills the update with silence; on Windows wakeups are steady
++ * enough that this does not happen, but under Wine they jitter by several ms.
++ * While enough audio is still queued, whole trailing periods of digital
++ * silence are held back and the title is woken again shortly, by when its
++ * mix is done. After 25 ms of silence the title is taken to have dropped
++ * that audio (it goes on from the present, not from where it stopped), and
++ * the silence is committed, keeping the buffer full; when the queue runs
++ * dry, a single period of it. */
++static UINT32 keep_frames(SpatialAudioStreamImpl *This)
++{
++    UINT32 channels = This->stream_fmtex.Format.nChannels, keep = This->update_frames, padding;
++    LARGE_INTEGER due;
++
++    if(!This->retry_timer || This->period_frames == 0 || keep % This->period_frames)
++        return keep;
++    while(keep > 0 && frames_silent(This->buf + (keep - This->period_frames) * channels, This->period_frames * channels))
++        keep -= This->period_frames;
++    if(keep == This->update_frames){
++        This->silent_since = 0;
++        return keep;
++    }
++    if(!This->silent_since)
++        This->silent_since = GetTickCount64();
++    else if(GetTickCount64() - This->silent_since > 25)
++        return This->update_frames;
++    if(FAILED(IAudioClient_GetCurrentPadding(This->client, &padding)))
++        return This->update_frames;
++    if(padding + keep < This->period_frames / 2){
++        /* Running dry: play out one period of the silence and try again. */
++        keep += This->period_frames;
++        InterlockedExchange(&This->retry_pending, 1);
++        due.QuadPart = -20000;
++        SetThreadpoolTimer(This->retry_timer, (FILETIME *)&due, 0, 0);
++        TRACE("playing out a period of silence, %u queued\n", padding + keep);
++        return keep;
++    }
++    TRACE("holding back %u silent frames, %u queued\n", This->update_frames - keep, padding + keep);
++    InterlockedExchange(&This->retry_pending, 1);
++    due.QuadPart = -20000; /* 2 ms */
++    SetThreadpoolTimer(This->retry_timer, (FILETIME *)&due, 0, 0);
++    return keep;
++}
++
+ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface)
+ {
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+@@ -473,7 +556,7 @@ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStr
+                 WARN("Don't know how to mix dynamic object yet. %p\n", object);
+         }
+ 
+-        hr = IAudioRenderClient_ReleaseBuffer(This->render, This->update_frames, 0);
++        hr = IAudioRenderClient_ReleaseBuffer(This->render, keep_frames(This), 0);
+         if(FAILED(hr))
+             WARN("ReleaseBuffer failed: %08lx\n", hr);
+     }
+@@ -518,7 +601,7 @@ static HRESULT WINAPI SAORS_ActivateSpatialAudioObject(ISpatialAudioObjectRender
+     obj->sa_stream = This;
+     SAORS_AddRef(&This->ISpatialAudioObjectRenderStream_iface);
+ 
+-    obj->buf = calloc(This->period_frames, This->sa_client->object_fmtex.Format.nBlockAlign);
++    obj->buf = calloc(This->max_frames, This->sa_client->object_fmtex.Format.nBlockAlign);
+ 
+     EnterCriticalSection(&This->lock);
+ 
+@@ -715,6 +798,21 @@ static void static_mask_to_channels(AudioObjectType static_mask, WORD *count, DW
+     CONVERT_MASK(AudioObjectType_BackCenter, SPEAKER_BACK_CENTER);
+ }
+ 
++/* The stream's buffer: 50 ms (WINE_SPATIAL_BUFFER_MS), at least three
++ * periods. Updates come with several ms of jitter under Wine, and a title
++ * that keeps the buffer full rides them out with room to spare. */
++static REFERENCE_TIME buffer_duration(REFERENCE_TIME period)
++{
++    char value[16];
++    DWORD len = GetEnvironmentVariableA("WINE_SPATIAL_BUFFER_MS", value, sizeof(value));
++    REFERENCE_TIME duration = 500000;
++    if(len && len < sizeof(value))
++        duration = (REFERENCE_TIME)atoi(value) * 10000;
++    if(duration < 3 * period)
++        duration = 3 * period;
++    return duration;
++}
++
+ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+ {
+     WAVEFORMATEXTENSIBLE *object_fmtex = (WAVEFORMATEXTENSIBLE *)stream->params.ObjectFormat;
+@@ -756,7 +854,7 @@ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+ 
+     hr = IAudioClient_Initialize(stream->client, AUDCLNT_SHAREMODE_SHARED,
+             AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+-            period, 0, &stream->stream_fmtex.Format, NULL);
++            buffer_duration(period), 0, &stream->stream_fmtex.Format, NULL);
+     if(FAILED(hr)){
+         WARN("Initialize failed: %08lx\n", hr);
+         IAudioClient_Release(stream->client);
+@@ -779,6 +877,16 @@ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+ 
+     stream->period_frames = MulDiv(period, stream->stream_fmtex.Format.nSamplesPerSec, 10000000);
+ 
++    if(FAILED(IAudioClient_GetBufferSize(stream->client, &stream->max_frames)) || stream->max_frames < stream->period_frames)
++        stream->max_frames = stream->period_frames;
++
++    {
++        char value[8];
++        DWORD len = GetEnvironmentVariableA("WINE_SPATIAL_RETRY", value, sizeof(value));
++        if(!(len && value[0] == '0'))
++            stream->retry_timer = CreateThreadpoolTimer(retry_update, stream, NULL);
++    }
++
+     return S_OK;
+ }
+ 
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index 0539a460..0674774a 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -1082,6 +1082,11 @@ static HRESULT pulse_stream_connect(struct pulse_stream *stream, const char *pul
+     attr.minreq = attr.fragsize = period_bytes;
+     attr.tlength = period_bytes * 3;
+     attr.maxlength = stream->bufsize_frames * pa_frame_size(&stream->ss);
++    /* Let the server hold the client's whole buffer: with only three periods
++     * there, and data sent on our timer, a timer tick a few ms late
++     * underruns the server while we still hold queued audio. */
++    if (stream->dataflow == eRender && attr.maxlength > attr.tlength)
++        attr.tlength = attr.maxlength;
+     attr.prebuf = pa_frame_size(&stream->ss);
+     dump_attr(&attr);
+ 

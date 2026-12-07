@@ -1,0 +1,199 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index eeabbbf..c8b580f 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -7625,6 +7625,7 @@ impl Meter {
+                     crate::um::lazy::MOVING_WAIT_LONGEST_US.swap(0, Ordering::Relaxed) as f64
+                         / 1e3
+                 ),
++                touch_waits = crate::um::lazy::MOVING_WAITS.swap(0, Ordering::Relaxed),
+                 longest_first_touch_ms = %phases(&crate::watch::TOUCH_LONGEST_US, false),
+                 longest_copy_fallback_ms = crate::two(
+                     FALLBACK_LONGEST_US.swap(0, Ordering::Relaxed) as f64 / 1e3
+diff --git a/crates/victory-gpu/src/um/lazy.rs b/crates/victory-gpu/src/um/lazy.rs
+index 2212401..f383267 100644
+--- a/crates/victory-gpu/src/um/lazy.rs
++++ b/crates/victory-gpu/src/um/lazy.rs
+@@ -284,6 +284,7 @@ fn wait_moving(page: usize) {
+         super::residency::wait_word(&TABLE[page], entry, "a first touch of title memory");
+     }
+     MOVING_WAIT_LONGEST_US.fetch_max(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
++    MOVING_WAITS.fetch_add(1, Ordering::Relaxed);
+ }
+ 
+ fn entry(at: usize) -> u64 {
+@@ -742,6 +743,9 @@ pub(super) fn moving_end(at: usize) {
+ /// page it touched ([`moving_begin`]), in microseconds.
+ pub(crate) static MOVING_WAIT_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+ 
++/// Since the last frame line, how many touches of the CPU waited so.
++pub(crate) static MOVING_WAITS: AtomicU64 = AtomicU64::new(0);
++
+ pub(crate) fn materialize(at: usize) -> bool {
+     if at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
+         return false;
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 0f556d9..3d2993f 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -10,6 +10,10 @@ const BUSY: usize = 512;
+ const WHOLE: usize = 64 << 20;
+ const READ: usize = 4096;
+ const PROBATION: u8 = 10;
++/// Waves in a row a page must be seen by the card and untouched by the CPU
++/// before it goes up as such: a page the title fills soon after the card
++/// first sees it is not caught by its first touch in a move.
++const SEEN_HOLD: u8 = 3;
+ const WARM: u8 = 2;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+@@ -40,6 +44,7 @@ const HELD_BACK: usize = 10;
+ const FREE_MB: usize = 11;
+ const UP_SEEN: usize = 12;
+ const KEPT_ON: usize = 13;
++const KEPT_UP: usize = 14;
+ 
+ struct Paged {
+     window: usize,
+@@ -54,6 +59,9 @@ struct Paged {
+     /// Per page: [`MOVING`] while a move of it is under way, and below that
+     /// how many [`WindowHold`]s read or write it through the pool's window.
+     holds: Box<[AtomicU32]>,
++    /// Per page in RAM: the waves in a row it was seen by the card and
++    /// untouched by the CPU, up to [`SEEN_HOLD`].
++    seen_for: Box<[AtomicU8]>,
+ }
+ 
+ impl Paged {
+@@ -77,7 +85,7 @@ impl Paged {
+ static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
+ static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+ static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
+-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
++static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static SAMPLING: AtomicBool = AtomicBool::new(false);
+ static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
+@@ -230,6 +238,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
+         quiet: bytes_of(pages),
+         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+         holds: (0..pages).map(|_| AtomicU32::new(0)).collect(),
++        seen_for: bytes_of(pages),
+     });
+     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
+     if pools.len() <= id {
+@@ -598,6 +607,7 @@ fn tick(ticks: u64) {
+     let pressed = free < LOW || live > room;
+     let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+     let mut retires = RETIRES;
++    let mut watches = RETIRES;
+     for (id, paged) in &pools {
+         let combined = paged.combined.load(Ordering::Relaxed);
+         let settled = BUSY_TICKS.load(Ordering::Relaxed).saturating_sub(paged.opened) >= NEVER;
+@@ -610,9 +620,31 @@ fn tick(ticks: u64) {
+                     index,
+                     weight: age,
+                 };
+-                if !combined && (flags & TOUCHED != 0 || touched_by_processor(paged, index)) {
+-                    reached.push(m);
+-                } else if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
++                let touched =
++                    !combined && (flags & TOUCHED != 0 || touched_by_processor(paged, index));
++                if touched {
++                    // A first touch starts a watch and the page stays; one
++                    // touched again within the watch, or struck and still
++                    // up (its move down did not come about), goes down.
++                    if flags & RETIRED != 0 || paged.quiet[index].load(Ordering::Relaxed) != 0 {
++                        reached.push(m);
++                    } else if watches != 0 {
++                        watches -= 1;
++                        if !watch_up(paged, index) {
++                            reached.push(m);
++                        }
++                    }
++                    continue;
++                }
++                if flags & RETIRED != 0 {
++                    match paged.quiet[index].load(Ordering::Relaxed) {
++                        0 => {
++                            paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
++                        }
++                        quiet => paged.quiet[index].store(quiet - 1, Ordering::Relaxed),
++                    }
++                }
++                if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
+                     cold.push(m);
+                 } else if pressed {
+                     on_card.push(m);
+@@ -629,13 +661,22 @@ fn tick(ticks: u64) {
+                     && seen.len() < MOST
+                     && flags & (CROWDED | RETIRED | STRIKES) == 0
+                     && paged.quiet[index].load(Ordering::Relaxed) == 0
+-                    && seen_untouched(paged, index)
+                 {
+-                    seen.push(Move {
+-                        id: *id,
+-                        index,
+-                        weight: 0,
+-                    });
++                    let held = &paged.seen_for[index];
++                    let waves = held.load(Ordering::Relaxed);
++                    if !seen_untouched(paged, index) {
++                        if waves != 0 {
++                            held.store(0, Ordering::Relaxed);
++                        }
++                    } else if waves < SEEN_HOLD {
++                        held.store(waves + 1, Ordering::Relaxed);
++                    } else {
++                        seen.push(Move {
++                            id: *id,
++                            index,
++                            weight: 0,
++                        });
++                    }
+                 }
+                 continue;
+             }
+@@ -921,6 +962,25 @@ fn touched_by_processor(paged: &Paged, index: usize) -> bool {
+         .any(|view| lazy::state(view) != lazy::Kind::Pending)
+ }
+ 
++/// Starts the watch of a page on the card that the CPU touched: its views
++/// are taken from the CPU and the page stays where it is. A touch within
++/// the watch ([`PROBATION`] ticks) shows the CPU uses it on, and it goes
++/// down (`tick`); a page touched once, as one the title fills and leaves to
++/// the card, is not moved at all. False if a view could not be taken.
++fn watch_up(paged: &Paged, index: usize) -> bool {
++    // Before the views go: a touch after that sets it again (`touched`).
++    paged.flags[index].fetch_and(!TOUCHED, Ordering::AcqRel);
++    let taken = paged
++        .views_of(index)
++        .all(|view| lazy::state(view) != lazy::Kind::Real || crate::watch::retire(view));
++    if taken {
++        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
++        paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
++        count(KEPT_UP, 1);
++    }
++    taken
++}
++
+ fn seen_untouched(paged: &Paged, index: usize) -> bool {
+     let mut any_seen = false;
+     for view in paged.views_of(index) {
+@@ -984,7 +1044,7 @@ pub(super) fn line() -> Option<String> {
+         }
+     }
+     Some(format!(
+-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as a view of theirs could not be kept off the CPU, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
++        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them again, {} watched up at a first touch, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as a view of theirs could not be kept off the CPU, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+         card * K64 >> 20,
+         pages * K64 >> 20,
+         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
+@@ -994,6 +1054,7 @@ pub(super) fn line() -> Option<String> {
+         n[DOWN_COLD],
+         n[DOWN_ROOM],
+         n[DOWN_TOUCHED],
++        n[KEPT_UP],
+         n[RETIRINGS],
+         n[STRUCK],
+         n[NOT_PLACED],

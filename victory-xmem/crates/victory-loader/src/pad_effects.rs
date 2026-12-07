@@ -101,46 +101,61 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
         crate::vehicle_notch::set_pad(pad);
         if !list.is_null() {
             let list = &*list;
-            let show = SHOW.load(Ordering::Relaxed);
-            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.triggers;
-            for i in 0..list.count as usize {
-                let effect = *list.items.add(i);
-                if effect.is_null() {
-                    continue;
-                }
-                let table = *(effect as *const *const usize);
-                let kind: EffectKind = std::mem::transmute(*table.add(1));
-                let kind = kind(effect);
-                let mut fields = [0u8; 24];
-                std::ptr::copy_nonoverlapping(effect.add(8), fields.as_mut_ptr(), 24);
-                apply(&mut state, kind, &fields);
-                if !LOG.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.get_or_insert_with(HashSet::new).insert((kind, fields)) {
-                    tracing::info!(
-                        kind,
-                        table = format_args!("{:#x}", table as usize),
-                        fields = format_args!("{fields:02x?}"),
-                        "pad effect"
-                    );
-                }
-            }
-            if LOG.load(Ordering::Relaxed) {
-                for (i, name) in ["L2", "R2"].iter().enumerate() {
-                    if state.triggers[i] != before[i] {
-                        tracing::info!(trigger = name, effect = ?state.triggers[i], "pad effect: trigger changed");
+            if !list.items.is_null() && list.count > 0 && list.count < 256 {
+                let show = SHOW.load(Ordering::Relaxed);
+                let snap = {
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = state.triggers;
+                    for i in 0..list.count as usize {
+                        let effect = *list.items.add(i);
+                        if effect.is_null() {
+                            continue;
+                        }
+                        let table = *(effect as *const *const usize);
+                        if table.is_null() {
+                            continue;
+                        }
+                        let kind_fn = *table.add(1);
+                        if kind_fn == 0 {
+                            continue;
+                        }
+                        let kind: EffectKind = std::mem::transmute(kind_fn);
+                        let kind = kind(effect);
+                        let mut fields = [0u8; 24];
+                        std::ptr::copy_nonoverlapping(effect.add(8), fields.as_mut_ptr(), 24);
+                        apply(&mut state, kind, &fields);
+                        if !LOG.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.get_or_insert_with(HashSet::new).insert((kind, fields)) {
+                            tracing::info!(
+                                kind,
+                                table = format_args!("{:#x}", table as usize),
+                                fields = format_args!("{fields:02x?}"),
+                                "pad effect"
+                            );
+                        }
                     }
+                    if LOG.load(Ordering::Relaxed) {
+                        for (i, name) in ["L2", "R2"].iter().enumerate() {
+                            if state.triggers[i] != before[i] {
+                                tracing::info!(trigger = name, effect = ?state.triggers[i], "pad effect: trigger changed");
+                            }
+                        }
+                    }
+                    *state
+                };
+                if show {
+                    dualsense::show(snap);
                 }
-            }
-            if show {
-                dualsense::show(*state);
             }
         }
-        let original: Handler = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
-        original(pad, list);
+        let orig = ORIGINAL.load(Ordering::Acquire);
+        if orig != 0 {
+            let original: Handler = std::mem::transmute(orig);
+            original(pad, list);
+        }
     }
 }
 

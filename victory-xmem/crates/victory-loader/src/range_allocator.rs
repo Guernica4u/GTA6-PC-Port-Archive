@@ -86,9 +86,12 @@ fn jump_bytes(to: usize) -> [u8; 14] {
 
 #[cfg(windows)]
 unsafe fn hook_slot_ensure(base: usize, size: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+        VirtualAlloc, VirtualProtect,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     if SLOT_ENSURE + SLOT_ENSURE_PROLOGUE.len() > size
         || LOCK_OBJ + 32 > size
@@ -109,13 +112,13 @@ unsafe fn hook_slot_ensure(base: usize, size: usize) {
         return;
     }
 
-    // SAFETY: fresh RWX page for the displaced prologue + jump back.
+    // SAFETY: fresh RW page for displaced prologue + jump back, sealed RX before use.
     let trampoline = unsafe {
         VirtualAlloc(
             std::ptr::null(),
             64,
             MEM_COMMIT | MEM_RESERVE,
-            PAGE_EXECUTE_READWRITE,
+            PAGE_READWRITE,
         )
     }
     .cast::<u8>();
@@ -124,7 +127,8 @@ unsafe fn hook_slot_ensure(base: usize, size: usize) {
         return;
     }
 
-    // SAFETY: `trampoline` is a 64-byte RWX allocation we own exclusively.
+    let mut old = 0;
+    // SAFETY: `trampoline` is our allocation; sealed RX and icache-flushed.
     unsafe {
         std::ptr::copy_nonoverlapping(
             SLOT_ENSURE_PROLOGUE.as_ptr(),
@@ -137,6 +141,12 @@ unsafe fn hook_slot_ensure(base: usize, size: usize) {
             trampoline.add(SLOT_ENSURE_PROLOGUE.len()),
             back.len(),
         );
+        let len = SLOT_ENSURE_PROLOGUE.len() + back.len();
+        if VirtualProtect(trampoline.cast(), len, PAGE_EXECUTE_READ, &mut old) == 0 {
+            tracing::warn!("range allocator: VirtualProtect RX failed for trampoline");
+            return;
+        }
+        FlushInstructionCache(GetCurrentProcess(), trampoline.cast(), len);
     }
 
     BASE.store(base, Ordering::Relaxed);
@@ -147,7 +157,6 @@ unsafe fn hook_slot_ensure(base: usize, size: usize) {
         wrapped_slot_ensure as unsafe extern "system" fn(usize, u32, usize) -> usize as usize,
     ));
 
-    let mut old = 0;
     // SAFETY: `at` is within the mapped image and nothing runs yet.
     unsafe {
         if VirtualProtect(
@@ -162,6 +171,7 @@ unsafe fn hook_slot_ensure(base: usize, size: usize) {
         }
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
     }
     tracing::info!(
         site = format_args!("{:#x}", SLOT_ENSURE),

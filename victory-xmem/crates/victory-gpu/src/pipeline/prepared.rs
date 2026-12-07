@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{D3D12_CACHED_PIPELINE_STATE, ID3D12PipelineState};
 
 thread_local! { static KEY: RefCell<Option<String>> = const { RefCell::new(None) }; }
@@ -41,6 +41,26 @@ fn root(dir: &Path) -> PathBuf {
 
 fn path(dir: &Path, key: &str) -> PathBuf {
     root(dir).join(&key[..2]).join(format!("{key}.pso"))
+}
+
+/// The folders of pipelines prepared under other keys than this build's
+/// (another Mesa, another revision), the newest first.
+pub(super) fn others(dir: &Path) -> Vec<PathBuf> {
+    let current = root(dir);
+    let mut old: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("native-"))
+                && e.path() != current
+                && e.file_type().is_ok_and(|t| t.is_dir())
+        })
+        .collect();
+    old.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
+    old.into_iter().map(|e| e.path()).collect()
 }
 
 pub(super) fn inventory(dir: &Path) -> HashSet<String> {
@@ -117,8 +137,28 @@ fn sync_each() -> bool {
 /// A file for [`save_later`]'s thread, or a request to say when all those
 /// before it are written.
 enum Job {
-    Save(PathBuf, String, Vec<u8>),
+    Save(PathBuf, String, Arc<Vec<u8>>),
     Flush(mpsc::Sender<()>),
+}
+
+/// Blobs handed to [`save_later`] whose files are not yet on disk: a second
+/// lookup for the same pipeline or rectangle stage finds them here instead of
+/// recompiling.
+static QUEUED: Mutex<Option<HashMap<PathBuf, (String, Arc<Vec<u8>>)>>> = Mutex::new(None);
+
+fn queued(path: &Path, name: &str) -> Option<Arc<Vec<u8>>> {
+    let guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    let (saved_name, bytes) = guard.as_ref()?.get(path)?;
+    (saved_name == name).then(|| Arc::clone(bytes))
+}
+
+fn unqueue(path: &Path, bytes: &Arc<Vec<u8>>) {
+    let mut guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && map.get(path).is_some_and(|(_, b)| Arc::ptr_eq(b, bytes))
+    {
+        map.remove(path);
+    }
 }
 
 /// Files made during play that were not written because the thread's queue
@@ -139,6 +179,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
                                 if let Err(e) = save(&path, &name, &bytes, false) {
                                     tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
                                 }
+                                unqueue(&path, &bytes);
                             }
                             Job::Flush(done) => {
                                 let _ = done.send(());
@@ -155,8 +196,8 @@ fn store() -> Option<&'static SyncSender<Job>> {
 
 /// Saves `bytes` under `path` on a thread of its own, unflushed (see
 /// [`save`]): the worker that made the pipeline hands it to the draw that
-/// waits for it at once. A pipeline asked for again before its file is
-/// written is made again, as it was before it was first saved.
+/// waits for it at once, and keeps the blob in [`QUEUED`] until its file is
+/// written so a second request in the meantime does not recompile it.
 fn save_later(path: PathBuf, name: &str, bytes: Vec<u8>) {
     let Some(store) = store() else {
         if let Err(e) = save(&path, name, &bytes, false) {
@@ -164,7 +205,18 @@ fn save_later(path: PathBuf, name: &str, bytes: Vec<u8>) {
         }
         return;
     };
-    if store.try_send(Job::Save(path, name.to_owned(), bytes)).is_err() {
+    let bytes = Arc::new(bytes);
+    {
+        let mut guard = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(path.clone(), (name.to_owned(), Arc::clone(&bytes)));
+    }
+    if store
+        .try_send(Job::Save(path.clone(), name.to_owned(), Arc::clone(&bytes)))
+        .is_err()
+    {
+        unqueue(&path, &bytes);
         let n = NOT_SAVED.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::warn!(n, "native pipelines not saved: their writer is behind");
@@ -198,6 +250,14 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
         .join("rectangle-stages")
         .join(&key[..2])
         .join(format!("{key}.gs"));
+    if let Some(bytes) = queued(&path, name)
+        && !bytes.is_empty()
+    {
+        return match bytes[0] {
+            1 => Ok(bytes[1..].to_vec()),
+            _ => Err(String::from_utf8_lossy(&bytes[1..]).into_owned()),
+        };
+    }
     if let Ok(data) = std::fs::read(&path)
         && data.len() > 64
         && &data[..32] == name.as_bytes()
@@ -251,6 +311,19 @@ pub(super) fn pipeline(
         })
         .ok()
     };
+    if let Some(bytes) = queued(&path, name) {
+        if let Ok(pso) = create(D3D12_CACHED_PIPELINE_STATE {
+            pCachedBlob: bytes.as_ptr().cast(),
+            CachedBlobSizeInBytes: bytes.len(),
+        }) {
+            let n = RESTORED.fetch_add(1, Ordering::Relaxed) + 1;
+            super::library::LOADED.fetch_add(1, Ordering::Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(n, "native pipelines restored");
+            }
+            return Ok(pso);
+        }
+    }
     if let Ok(file) = std::fs::read(&path) {
         if let Some(pso) = load(&file) {
             let n = RESTORED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -262,23 +335,7 @@ pub(super) fn pipeline(
         }
         tracing::warn!(name, "native pipeline rejected; rebuilding");
     }
-    let others = OTHER.get_or_init(|| {
-        let current = root(&dir);
-        let mut old: Vec<_> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("native-"))
-                    && e.path() != current
-                    && e.file_type().is_ok_and(|t| t.is_dir())
-            })
-            .collect();
-        old.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
-        old.into_iter().map(|e| e.path()).collect()
-    });
+    let others = OTHER.get_or_init(|| others(&dir));
     for other in others {
         let old = other.join(&key[..2]).join(path.file_name().unwrap());
         let Ok(file) = std::fs::read(&old) else {

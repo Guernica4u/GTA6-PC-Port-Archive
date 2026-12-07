@@ -1,0 +1,219 @@
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 86d65cf..9873d6f 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -352,22 +352,8 @@ impl<B: Clone> Pool<B> {
+         self.take_piece(len, align, now, ripe, true, &mut dropped, &mut make)
+     }
+ 
+-    fn take_piece(
+-        &mut self,
+-        len: u64,
+-        align: u64,
+-        now: u64,
+-        ripe: Ripe,
+-        grow: bool,
+-        dropped: &mut Vec<B>,
+-        mut make: impl FnMut() -> Option<B>,
+-    ) -> Option<(Piece, B, bool)> {
+-        // With blocks made ahead, what would be an allocation of its own (and
+-        // new when the card first reads it) lies in one of those too.
+-        if len == 0 || len > if ripe.ahead > 0 { self.block } else { self.piece_most } {
+-            return None;
+-        }
+-        dropped.extend(self.rested(now));
++    /// Finds a piece in existing blocks without creating new blocks.
++    fn find_existing(&mut self, len: u64, align: u64, ripe: Ripe, grow: bool) -> Option<(usize, u64)> {
+         let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
+         let mut found = if self.fullest {
+             let small = len <= SMALL;
+@@ -425,34 +411,24 @@ impl<B: Clone> Pool<B> {
+                 .into_iter()
+                 .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+         }
+-        let (i, start) = match found {
+-            Some(found) => found,
+-            None if !grow => return None,
+-            None => {
+-                let memory = self.grow(now, &mut make)?;
+-                let i = self.add(memory, ripe.started);
+-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+-            }
+-        };
+-        if grow && ripe.ahead > 0 {
+-            if !ripe.is(self.blocks[i].as_ref()?) {
+-                let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
+-                if n.is_power_of_two() {
+-                    tracing::info!(
+-                        "textures cut from blocks made while lists ran that still run: {n}"
+-                    );
+-                }
+-            }
+-            let empty = self
+-                .blocks
+-                .iter()
+-                .flatten()
+-                .filter(|b| b.free.whole(self.block))
+-                .count();
+-            if empty < ripe.ahead
+-                && let Some(memory) = self.grow(now, &mut make)
+-            {
+-                self.add(memory, ripe.started);
++        found
++    }
++
++    fn finish_take(
++        &mut self,
++        i: usize,
++        start: u64,
++        len: u64,
++        now: u64,
++        ripe: Ripe,
++        grow: bool,
++    ) -> Option<((Piece, B, bool), bool)> {
++        if grow && ripe.ahead > 0 && !ripe.is(self.blocks[i].as_ref()?) {
++            let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
++            if n.is_power_of_two() {
++                tracing::info!(
++                    "textures cut from blocks made while lists ran that still run: {n}"
++                );
+             }
+         }
+         let block = self.blocks[i].as_mut()?;
+@@ -466,15 +442,108 @@ impl<B: Clone> Pool<B> {
+         if std::mem::take(&mut block.draining) {
+             REFILLED.fetch_add(1, Ordering::Relaxed);
+         }
+-        Some((
+-            Piece {
+-                block: i,
+-                start,
+-                len,
+-            },
+-            block.memory.clone(),
+-            again,
+-        ))
++        let memory = block.memory.clone();
++        let need_ahead = grow
++            && ripe.ahead > 0
++            && now >= self.retry_growth_at
++            && self
++                .blocks
++                .iter()
++                .flatten()
++                .filter(|b| b.free.whole(self.block))
++                .count()
++                < ripe.ahead;
++        Some(((Piece { block: i, start, len }, memory, again), need_ahead))
++    }
++
++    fn take_piece(
++        &mut self,
++        len: u64,
++        align: u64,
++        now: u64,
++        ripe: Ripe,
++        grow: bool,
++        dropped: &mut Vec<B>,
++        mut make: impl FnMut() -> Option<B>,
++    ) -> Option<(Piece, B, bool)> {
++        // With blocks made ahead, what would be an allocation of its own (and
++        // new when the card first reads it) lies in one of those too.
++        if len == 0 || len > if ripe.ahead > 0 { self.block } else { self.piece_most } {
++            return None;
++        }
++        dropped.extend(self.rested(now));
++        let (i, start) = match self.find_existing(len, align, ripe, grow) {
++            Some(found) => found,
++            None if !grow => return None,
++            None => {
++                let memory = self.grow(now, &mut make)?;
++                let i = self.add(memory, ripe.started);
++                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
++            }
++        };
++        let (taken, need_ahead) = self.finish_take(i, start, len, now, ripe, grow)?;
++        if need_ahead && let Some(memory) = self.grow(now, &mut make) {
++            self.add(memory, ripe.started);
++        }
++        Some(taken)
++    }
++
++    /// As [`Self::take_piece`], but calls `make` without holding `pool`'s
++    /// mutex so D3D12 heap/buffer creation and residency calls never stall
++    /// concurrent texture/staging callers on the lock.
++    #[allow(clippy::too_many_arguments)]
++    fn take_unlocked(
++        pool: &'static Mutex<Pool<B>>,
++        len: u64,
++        align: u64,
++        now: u64,
++        ripe: Ripe,
++        grow: bool,
++        dropped: &mut Vec<B>,
++        mut make: impl FnMut() -> Option<B>,
++    ) -> Option<(Piece, B, bool)> {
++        let existing = {
++            let mut guard = lock(pool);
++            if len == 0 || len > if ripe.ahead > 0 { guard.block } else { guard.piece_most } {
++                return None;
++            }
++            dropped.extend(guard.rested(now));
++            if let Some((i, start)) = guard.find_existing(len, align, ripe, grow) {
++                Some(guard.finish_take(i, start, len, now, ripe, grow)?)
++            } else {
++                if !grow || now < guard.retry_growth_at {
++                    return None;
++                }
++                None
++            }
++        };
++        let (taken, need_ahead) = match existing {
++            Some(done) => done,
++            None => {
++                let memory = make();
++                let mut guard = lock(pool);
++                let Some(memory) = memory else {
++                    guard.retry_growth_at = now.saturating_add(500);
++                    return None;
++                };
++                let i = guard.add(memory, ripe.started);
++                let start = guard.blocks[i].as_mut()?.free.take(len, align)?;
++                guard.finish_take(i, start, len, now, ripe, grow)?
++            }
++        };
++        if need_ahead {
++            let ahead = make();
++            let mut guard = lock(pool);
++            match ahead {
++                Some(memory) => {
++                    guard.add(memory, ripe.started);
++                }
++                None => {
++                    guard.retry_growth_at = now.saturating_add(500);
++                }
++            }
++        }
++        Some(taken)
+     }
+ 
+     /// A new block from `make`, unless one was refused less than 500 ms ago
+@@ -767,7 +836,7 @@ pub(crate) fn staging(
+     // Copies from a buffer begin at multiples of 512.
+     let bytes = bytes.next_multiple_of(512);
+     let mut dropped = Vec::new();
+-    let taken = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
++    let taken = Pool::take_unlocked(&STAGING, bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
+         let (buffer, data) = host.texture_staging(STAGING_BLOCK)?;
+         crate::host::name(&buffer, || "staging of textures (a block)".into());
+         Some(Upload(buffer, data))
+@@ -1159,7 +1228,8 @@ pub(crate) unsafe fn texture_with_growth(
+     // ever does, this says so in a debug build.
+     debug_assert!(info.Alignment <= 64 << 10, "a texture aligned past a block's 64 KiB: {}", info.Alignment);
+     let mut dropped = Vec::new();
+-    let taken = lock(&TEXTURES).take_piece(
++    let taken = Pool::take_unlocked(
++        &TEXTURES,
+         info.SizeInBytes,
+         info.Alignment.max(1),
+         now(),

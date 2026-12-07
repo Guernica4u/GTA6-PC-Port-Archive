@@ -1,0 +1,354 @@
+commit 2c0545bb76eda91989b0cae1af3ac154ff00e2e6
+Author: Tim-van-Oudheusden <timvanoudheusden@protonmail.com>
+Date:   Sun Dec 6 04:27:35 2026 +0100
+
+    perf(rt): filter one-shot BVH writes, batch replicas, and widen barrier/joint narrowing
+    
+    Use a 3-bitmap WRITTEN_REPEAT filter (WRITTEN_TICKS=15, 2-tick FRESH burst window) in um/residency.rs so one-shot unpacked static BLASes wait 3-6 s and promote as zero-stall VRAM replicas instead of moving whole and faulting on CPU touch, while continuously GPU-written dynamic TLAS/BLAS/scratch move whole immediately. Separate Down/UpWhole/UpCopy moves into pure-kind batches (COPY_BATCH=64 for replicas) to cut full-GPU-draining RADV swap submits.
+    
+    Expand waits.rs SyncAfter narrowing to all shader stages (COMPUTE/VERTEX/PIXEL/NON_PIXEL) with per-consumer HostList ran/dirty tracking, replace COPY/RESOLVE/CLEAR_UAV unnamed legacy UAV barriers with enhanced global barriers, switch memory/card.rs BVH arena merges to enhanced compute barriers, and allow direct-queue compute-only parts to use COMPUTE_JOINT once prior direct work is drained.
+
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index d78f053..21913fd 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -117,10 +117,23 @@ static COPIED: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 6
+ /// would land in the copy and never reach the page's own frame.
+ static WRITTEN: [[AtomicU64; PAGES / 64]; 2] =
+     [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
++/// Pages written for the first time inside the current 2-tick burst window
++/// (cleared every 2 ticks = 400 ms) so multi-submission one-shot static BLAS
++/// unpack/build bursts in the same frame do not look like recurring writes.
++static WRITTEN_FRESH: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
++/// Title pages written by the card again *after* their initial burst cleared
++/// (dynamic TLAS / skinned BLAS / RT scratch written across multiple frames).
++/// Rotated alongside [`WRITTEN`] every [`WRITTEN_TICKS`].
++static WRITTEN_REPEAT: [[AtomicU64; PAGES / 64]; 2] =
++    [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
+ static WRITTEN_NOW: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// Ticks of a round of [`WRITTEN`]: 30 s.
+-const WRITTEN_TICKS: u64 = 150;
++/// Ticks of a round of [`WRITTEN`] / [`WRITTEN_REPEAT`]: 3 s (3–6 s safety
++/// window across two rounds). One-shot unpacked static BLASes wait out this
++/// window and promote as zero-stall read-only VRAM replicas (`copy_up`), while
++/// continuously GPU-written dynamic TLAS/BLAS/scratch hit [`WRITTEN_REPEAT`]
++/// within 400 ms and promote whole immediately at normal [`WARM`].
++const WRITTEN_TICKS: u64 = 15;
+ 
+ /// Whether a page that goes to the card gets a copy there and keeps its own
+ /// frame in memory, where the CPU and the pool window stay (on unless
+@@ -160,6 +173,26 @@ fn card_written(paged: &Paged, index: usize) -> bool {
+     })
+ }
+ 
++/// Whether the card wrote page `index` repeatedly across separate ticks
++/// (continuously updated dynamic TLAS/BLAS/scratch rather than a one-shot
++/// static BLAS unpack).
++fn card_written_repeat(paged: &Paged, index: usize) -> bool {
++    paged.views_of(index).any(|view| {
++        let page = view >> 16;
++        WRITTEN_REPEAT
++            .iter()
++            .any(|round| round[page / 64].load(Ordering::Relaxed) & 1 << (page % 64) != 0)
++    })
++}
++
++/// Whether a `card_written` page should move whole to VRAM under [`copies`]:
++/// only continuously GPU-written dynamic pages (`repeat`) that have never been
++/// CPU-struck. One-shot unpacked static BLASes wait out [`WRITTEN`] and promote
++/// as zero-stall read-only VRAM replicas (`copy_up`).
++fn written_allows_whole(flags: u8, written: bool, repeat: bool) -> bool {
++    !written || (flags & STRIKES == 0 && repeat)
++}
++
+ /// Takes the copy on the card from page `index`, if it has one or is being
+ /// given one: the card reads the page's own frame from its next submission
+ /// on. Nothing is copied or waited for. Counted as `why`.
+@@ -194,7 +227,10 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
+     if !ACTIVE.load(Ordering::Relaxed) {
+         return;
+     }
+-    let now = &WRITTEN[WRITTEN_NOW.load(Ordering::Relaxed) & 1];
++    let cur = WRITTEN_NOW.load(Ordering::Relaxed) & 1;
++    let now = &WRITTEN[cur];
++    let prev = &WRITTEN[1 - cur];
++    let rep_now = &WRITTEN_REPEAT[cur];
+     for &(start, end) in ranges {
+         if start >= end || start >= SPACE.1 {
+             continue;
+@@ -204,9 +240,20 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
+             let low = if word == first / 64 { first % 64 } else { 0 };
+             let high = if word == last / 64 { last % 64 } else { 63 };
+             let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
++            let already =
++                (now[word].load(Ordering::Relaxed) | prev[word].load(Ordering::Relaxed)) & mask;
++            let fresh = WRITTEN_FRESH[word].load(Ordering::Relaxed) & mask;
++            let repeated = already & !fresh;
++            if repeated != 0 && (rep_now[word].load(Ordering::Relaxed) & repeated) != repeated {
++                rep_now[word].fetch_or(repeated, Ordering::Relaxed);
++            }
+             if now[word].load(Ordering::Relaxed) & mask != mask {
+                 now[word].fetch_or(mask, Ordering::Relaxed);
+             }
++            let newly = mask & !already;
++            if newly != 0 && (WRITTEN_FRESH[word].load(Ordering::Relaxed) & newly) != newly {
++                WRITTEN_FRESH[word].fetch_or(newly, Ordering::Relaxed);
++            }
+             let mut copied = COPIED[word].load(Ordering::Relaxed) & mask;
+             while copied != 0 {
+                 let page = word * 64 + copied.trailing_zeros() as usize;
+@@ -976,6 +1023,13 @@ fn tick(ticks: u64) {
+         .enumerate()
+         .filter_map(|(id, p)| Some((id, p.clone()?)))
+         .collect();
++    if ticks.is_multiple_of(2) {
++        for word in &WRITTEN_FRESH {
++            if word.load(Ordering::Relaxed) != 0 {
++                word.store(0, Ordering::Relaxed);
++            }
++        }
++    }
+     if ticks.is_multiple_of(WRITTEN_TICKS) {
+         let next = 1 - (WRITTEN_NOW.load(Ordering::Relaxed) & 1);
+         for word in &WRITTEN[next] {
+@@ -983,6 +1037,11 @@ fn tick(ticks: u64) {
+                 word.store(0, Ordering::Relaxed);
+             }
+         }
++        for word in &WRITTEN_REPEAT[next] {
++            if word.load(Ordering::Relaxed) != 0 {
++                word.store(0, Ordering::Relaxed);
++            }
++        }
+         WRITTEN_NOW.store(next, Ordering::Relaxed);
+     }
+     SAMPLING.store(ticks.is_multiple_of(2), Ordering::Relaxed);
+@@ -1162,9 +1221,17 @@ fn tick(ticks: u64) {
+                 // a touch of a page on the move waits for the card's queue:
+                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
+                 // 553 such pages going up in two minutes (run
+-                // `play-20261202-203523`). One the CPU came back to stays
+-                // in memory.
+-                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
++                // `play-20261202-203523`). Only continuously GPU-written pages
++                // (`card_written_repeat`) with zero CPU strikes move whole;
++                // one-shot unpacked static BLASes wait out `WRITTEN` (3-6 s)
++                // and promote as zero-stall read-only VRAM replicas (`copy_up`).
++                if copies()
++                    && !written_allows_whole(
++                        flags,
++                        card_written(paged, index),
++                        card_written_repeat(paged, index),
++                    )
++                {
+                     hot[HOT_WRITTEN] += 1;
+                     continue;
+                 }
+@@ -1233,14 +1300,73 @@ fn tick(ticks: u64) {
+         }
+     }
+     // The plan is carried out over this tick and the next ones (`drain`), a
+-    // batch of copies at a time.
+-    let items: std::collections::VecDeque<(usize, usize, usize, bool, usize)> = plan
+-        .into_iter()
+-        .flat_map(|(runs, card, what)| {
+-            runs.into_iter()
+-                .map(move |(id, first, n)| (id, first, n, card, what))
+-        })
+-        .collect();
++    // pure-direction batch of copies at a time so replica promotions (`UpCopy`),
++    // whole promotions (`UpWhole`), and demotions (`Down`) do not split into
++    // redundant full-GPU-draining RADV copy submits.
++    let use_copies = copies();
++    let mut down_items: Vec<(usize, usize, usize, MoveKind, usize)> = Vec::new();
++    let mut up_copy_items: Vec<(usize, usize, usize, MoveKind, usize)> = Vec::new();
++    let mut up_whole_items: Vec<(usize, usize, usize, MoveKind, usize)> = Vec::new();
++    for (runs, card, what) in plan {
++        for (id, first, n) in runs {
++            if !card {
++                down_items.push((id, first, n, MoveKind::Down, what));
++            } else if !use_copies {
++                up_whole_items.push((id, first, n, MoveKind::UpWhole, what));
++            } else if let Some(paged) = by_id(id) {
++                // Split contiguous run by whether pages are currently card-written
++                // so `drain` groups replicas (up to COPY_BATCH=64) separately from
++                // whole dynamic writes (up to BATCH=32).
++                let mut cur_start = first;
++                let mut cur_written = card_written(paged, first);
++                for index in first + 1..first + n {
++                    let w = card_written(paged, index);
++                    if w != cur_written {
++                        let item = (
++                            id,
++                            cur_start,
++                            index - cur_start,
++                            if cur_written {
++                                MoveKind::UpWhole
++                            } else {
++                                MoveKind::UpCopy
++                            },
++                            what,
++                        );
++                        if cur_written {
++                            up_whole_items.push(item);
++                        } else {
++                            up_copy_items.push(item);
++                        }
++                        cur_start = index;
++                        cur_written = w;
++                    }
++                }
++                let item = (
++                    id,
++                    cur_start,
++                    first + n - cur_start,
++                    if cur_written {
++                        MoveKind::UpWhole
++                    } else {
++                        MoveKind::UpCopy
++                    },
++                    what,
++                );
++                if cur_written {
++                    up_whole_items.push(item);
++                } else {
++                    up_copy_items.push(item);
++                }
++            }
++        }
++    }
++    let mut items = std::collections::VecDeque::with_capacity(
++        down_items.len() + up_whole_items.len() + up_copy_items.len(),
++    );
++    items.extend(down_items);
++    items.extend(up_whole_items);
++    items.extend(up_copy_items);
+     *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = items;
+     for (id, index) in struck {
+         if let Some(paged) = by_id(id) {
+@@ -1249,20 +1375,33 @@ fn tick(ticks: u64) {
+     }
+ }
+ 
+-/// Pages whose copies are waited for together: a first touch of one of them
+-/// waits for its batch alone.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum MoveKind {
++    Down,
++    UpWhole,
++    UpCopy,
++}
++
++/// Whole-move pages whose copies are waited for together: a first touch of one
++/// of them waits for its batch alone.
+ const BATCH: usize = 32;
+ 
++/// Zero-stall replica pages (`copy_up`) promoted in one copy submit: replicas
++/// never mark pages `MOVING` and never block CPU touches (`reaching` collapses
++/// them immediately), so batching 64 pages halves full-GPU-draining copy submits
++/// while keeping `um.state()` / `um->lock` holds under ~8 ms.
++const COPY_BATCH: usize = 64;
++
+ /// The time a tick gives to moves; the rest of the plan waits for the next
+ /// ticks.
+ const MOVING_BUDGET: Duration = Duration::from_millis(8);
+ 
+ /// The runs of the last plan (`tick`) not moved yet: (pool, first page,
+-/// pages, to the card, what for).
+-static QUEUE: std::sync::Mutex<std::collections::VecDeque<(usize, usize, usize, bool, usize)>> =
++/// pages, move kind, what for).
++static QUEUE: std::sync::Mutex<std::collections::VecDeque<(usize, usize, usize, MoveKind, usize)>> =
+     std::sync::Mutex::new(std::collections::VecDeque::new());
+ 
+-/// Moves planned runs a batch at a time until the tick's time is spent.
++/// Moves planned runs a pure-kind batch at a time until the tick's time is spent.
+ fn drain() {
+     let Some(um) = get() else {
+         return;
+@@ -1276,11 +1415,19 @@ fn drain() {
+         .collect();
+     let started = Instant::now();
+     while started.elapsed() < MOVING_BUDGET {
+-        let batch: Vec<(usize, usize, usize, bool, usize)> = {
++        let batch: Vec<(usize, usize, usize, MoveKind, usize)> = {
+             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(&(_, _, _, kind, _)) = queue.front() else {
++                break;
++            };
++            let limit = match kind {
++                MoveKind::UpCopy => COPY_BATCH,
++                MoveKind::Down | MoveKind::UpWhole => BATCH,
++            };
+             let mut pages = 0;
+             std::iter::from_fn(|| {
+-                (pages < BATCH)
++                let same = queue.front().is_some_and(|run| run.3 == kind);
++                (same && pages < limit)
+                     .then(|| queue.pop_front())
+                     .flatten()
+                     .inspect(|run| pages += run.2)
+@@ -1310,12 +1457,13 @@ fn drain() {
+ fn move_batch(
+     um: &Um,
+     pools: &[(usize, Arc<Paged>)],
+-    items: &[(usize, usize, usize, bool, usize)],
++    items: &[(usize, usize, usize, MoveKind, usize)],
+ ) {
+     let by_id = |id: usize| pools.iter().find(|(i, _)| *i == id).map(|(_, p)| p);
+     let mut whole: Vec<(usize, usize, bool, usize)> = Vec::new();
+     let mut up: Vec<(&Paged, usize, usize)> = Vec::new();
+-    for &(id, first, n, card, what) in items {
++    for &(id, first, n, kind, what) in items {
++        let card = !matches!(kind, MoveKind::Down);
+         let Some(paged) = by_id(id) else {
+             continue;
+         };
+@@ -1323,8 +1471,18 @@ fn move_batch(
+             if !card && collapse(paged, index, what) {
+                 continue;
+             }
+-            if card && copies() && !card_written(paged, index) {
+-                up.push((&**paged, index, what));
++            if card && copies() {
++                if !card_written(paged, index) {
++                    up.push((&**paged, index, what));
++                } else if paged.combined.load(Ordering::Relaxed)
++                    || written_allows_whole(
++                        paged.flags[index].load(Ordering::Relaxed),
++                        true,
++                        card_written_repeat(paged, index),
++                    )
++                {
++                    whole.push((id, index, true, what));
++                }
+             } else {
+                 whole.push((id, index, card, what));
+             }
+@@ -1763,7 +1921,7 @@ pub(super) fn line() -> Option<String> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
++    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes, written_allows_whole};
+ 
+     #[test]
+     fn four_strikes_settle_a_page_in_ram() {
+@@ -1775,4 +1933,17 @@ mod tests {
+             assert!(settled_strikes((strikes << 4) | RETIRED));
+         }
+     }
++
++    #[test]
++    fn one_shot_written_pages_wait_while_repeated_dynamic_writes_move_whole() {
++        // Non-written page is always eligible (takes replica copy_up).
++        assert!(written_allows_whole(0, false, false));
++        assert!(written_allows_whole(1 << 4, false, false));
++        // Single-shot unpacked static BLAS (written=true, repeat=false): waits for replica.
++        assert!(!written_allows_whole(0, true, false));
++        // Continuously written dynamic TLAS/BLAS/scratch (written=true, repeat=true):
++        // moves whole immediately when unstruck, held back once CPU-struck.
++        assert!(written_allows_whole(0, true, true));
++        assert!(!written_allows_whole(1 << 4, true, true));
++    }
+ }

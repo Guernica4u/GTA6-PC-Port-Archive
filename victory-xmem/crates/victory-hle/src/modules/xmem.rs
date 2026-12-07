@@ -246,6 +246,23 @@ fn back(at: usize, size: usize, combined: bool) {
         victory_gpu::um::refuse();
         return;
     };
+    if combined && victory_gpu::um::is_demand_pool(id) {
+        if victory_gpu::um::lazy::bind_committed(id, 0, size, at).unwrap_or(false) {
+            BACKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(at, (size, id));
+            return;
+        }
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            size,
+            "unified memory: demand-promoted committed pool could not bind lazily; copies there as before"
+        );
+        victory_gpu::um::pool_gone(id);
+        victory_gpu::um::refuse();
+        return;
+    }
     if !victory_gpu::um::alias(id, 0, size, at) {
         tracing::warn!(
             at = format_args!("{at:#x}"),
@@ -267,7 +284,9 @@ fn unback(at: usize) {
     let Some((size, id)) = BACKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
         return;
     };
-    victory_gpu::um::unalias(at, size);
+    if victory_gpu::um::lazy::unbind(at, size).is_none() {
+        victory_gpu::um::unalias(at, size);
+    }
     victory_gpu::um::pool_gone(id);
 }
 
@@ -788,6 +807,10 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         let Some(at) = slice.section.window(slice.index, *n) else {
             return false;
         };
+        // The run's pages held: a move of them waits for the copy, and one
+        // under way is waited out (their window is read-only meanwhile).
+        let _held = victory_gpu::um::hold_window(at + within, k);
+        victory_gpu::um::window_written(at + within, k);
         // SAFETY: bytes of the pool's view, which `runs` holds; the title's
         // other uses of them race as on the console.
         unsafe {
@@ -806,6 +829,8 @@ pub(crate) struct PageWindow {
     #[expect(dead_code, reason = "held for the view")]
     section: Arc<Section>,
     len: usize,
+    /// No move of the pages begins while the window is written.
+    _held: victory_gpu::um::WindowHold,
 }
 
 impl PageWindow {
@@ -814,6 +839,7 @@ impl PageWindow {
     }
 
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        victory_gpu::um::window_written(self.at, self.len);
         // SAFETY: bytes of the pool's view, which the section holds, ours
         // alone as far as the runtime goes (other views alias them, as the
         // console's do).
@@ -830,10 +856,12 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let at = slice.section.window(slice.index, *n)? + offset % PAGE;
     Some(PageWindow {
-        at: slice.section.window(slice.index, *n)? + offset % PAGE,
+        at,
         section: slice.section.clone(),
         len,
+        _held: victory_gpu::um::hold_window(at, len),
     })
 }
 
@@ -873,6 +901,44 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
         match runs.last_mut() {
             Some((start, n)) if *start + *n == at => *n += bytes,
             _ => runs.push((at, bytes)),
+        }
+    }
+    runs
+}
+
+/// Exact physical byte spans `(section_handle, byte_start, byte_end)` covered
+/// by `[offset, offset + len)` of `pages`, merged across contiguous pages in
+/// the same section. Used by DirectStorage to guard queued writes even when
+/// pages are mapped into a virtual address after `Submit`.
+pub(crate) fn physical_spans(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+) -> Vec<(usize, u64, u64)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let table = page_table();
+    let mut runs: Vec<(usize, u64, u64)> = Vec::new();
+    for (i, page) in touched.iter().enumerate() {
+        let Some(slice) = table.pages.get(page) else {
+            continue;
+        };
+        let lo = if i == 0 { offset % PAGE } else { 0 };
+        let hi = (end - (first + i) * PAGE).min(PAGE);
+        if hi <= lo {
+            continue;
+        }
+        let sec = slice.section.handle as usize;
+        let base = (slice.index * PAGE) as u64;
+        let (a, b) = (base + lo as u64, base + hi as u64);
+        match runs.last_mut() {
+            Some((last_sec, _, last_hi)) if *last_sec == sec && *last_hi == a => *last_hi = b,
+            _ => runs.push((sec, a, b)),
         }
     }
     runs
@@ -1156,7 +1222,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
 }
 
 /// Pages changed under the locks at once.
-const GROUP: usize = 64;
+const GROUP: usize = 256;
 
 /// A page of address space to unmap and, with a slice, map anew.
 struct Op {
@@ -1380,6 +1446,7 @@ extern "system" fn title_virtual_alloc(
     let at = unsafe { VirtualAlloc(address, size, kind, protect) };
     if !at.is_null() && !address.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::um::lazy::eager(at as usize, size, true);
+        victory_gpu::title_memory_views_ready(at as usize, size);
     }
     at
 }

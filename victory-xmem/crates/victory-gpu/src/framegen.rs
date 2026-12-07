@@ -24,8 +24,11 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Direct3D12::{ID3D12QueryHeap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
@@ -35,15 +38,12 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
-pub(crate) mod camera;
 mod slot;
 pub(crate) use slot::Trigger;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
 const RUNTIME_ERROR: u32 = 3;
-const ML_PREFIX: &str = "4.";
-const ML_NEEDS: &str = "the prefix must report Windows 11 (./setup.sh win11) and amdxc64.dll must have MLFG support (./setup.sh fsr4 with GE-Proton 11, Proton-EM or proton-cachyos)";
 
 // FidelityFX SDK v2.4.0: ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h
 // and dx12/ffx_api_framegeneration_dx12.h.
@@ -61,14 +61,76 @@ const SWAPCHAIN_WAIT: u64 = 0x30007;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const SWAPCHAIN_UI: u64 = 0x30002;
 const TEXTURE_2D: u32 = 2;
+const RGBA16_FLOAT: u32 = 4;
 const RGBA8_UNORM: u32 = 10;
+const BGRA8_UNORM: u32 = 14;
+const R10G10B10A2_UNORM: u32 = 17;
+const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
+const TRANSFER_SCRGB: u32 = 2;
+const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 const UI_PREMULTIPLIED: u32 = 1 << 0;
 // The title redraws the plane while the proxy still composes it over generated frames.
 const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
 /// Display-resolution motion vectors, jitter cancellation, inverted and
 /// infinite depth: the upscale's creation flags that also mean something here.
 const MOTION_DEPTH_FLAGS: u32 = 0b11110;
-const DEPTH_INVERTED: u32 = 1 << 3;
+
+/// FFX surface format ID for swap-chain formats supported by frame generation.
+fn ffx_surface_format(format: DXGI_FORMAT) -> Option<u32> {
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => RGBA8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM => BGRA8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM => R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => RGBA16_FLOAT,
+        _ => return None,
+    })
+}
+
+pub(crate) fn supports_format(format: DXGI_FORMAT) -> bool {
+    ffx_surface_format(format).is_some()
+}
+
+pub(crate) fn same_family(texture_format: DXGI_FORMAT, swap_format: DXGI_FORMAT) -> bool {
+    match swap_format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => matches!(
+            texture_format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ),
+        DXGI_FORMAT_B8G8R8A8_UNORM => matches!(
+            texture_format,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        ),
+        DXGI_FORMAT_R10G10B10A2_UNORM => matches!(
+            texture_format,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM
+        ),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => matches!(
+            texture_format,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT
+        ),
+        _ => false,
+    }
+}
+
+fn is_hdr(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr())
+}
+
+fn transfer_and_luminance(format: DXGI_FORMAT) -> (u32, [f32; 2]) {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => (TRANSFER_SCRGB, [0.0, 80.0]),
+        DXGI_FORMAT_R10G10B10A2_UNORM if crate::host::hdr() => {
+            (TRANSFER_PQ, [0.0, crate::host::hdr_nits()])
+        }
+        _ => (TRANSFER_SRGB, [0.0, 0.0]),
+    }
+}
 const NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 const DEBUG_PACING_LINES: u32 = 1 << 4;
 /// Tear lines, reset indicators, debug view and pacing lines.
@@ -260,8 +322,9 @@ struct Api {
 
 static API: OnceLock<Api> = OnceLock::new();
 
-/// A null device lists only the SDK's built-in providers; the real one adds the driver's.
-fn providers(query: CallFn, effect: u64, device: *mut c_void) -> Vec<(u64, String)> {
+/// The id of a provider of `effect` whose version is `version` (a prefix
+/// when it ends in a dot). A null device lists the SDK's built-in providers.
+fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]) -> Option<u64> {
     let mut count = 0;
     let mut versions = Versions {
         header: header(GET_VERSIONS),
@@ -274,7 +337,7 @@ fn providers(query: CallFn, effect: u64, device: *mut c_void) -> Vec<(u64, Strin
     // SAFETY: a null context asks for the versions; the description and its
     // count live through both calls.
     if unsafe { query(null_mut(), &mut versions.header) } != OK || !(1..=64).contains(&count) {
-        return Vec::new();
+        return None;
     }
     let mut ids = vec![0; count as usize];
     let mut names = vec![null(); count as usize];
@@ -282,62 +345,21 @@ fn providers(query: CallFn, effect: u64, device: *mut c_void) -> Vec<(u64, Strin
     versions.names = names.as_mut_ptr();
     // SAFETY: both arrays hold `count` entries.
     if unsafe { query(null_mut(), &mut versions.header) } != OK {
-        return Vec::new();
+        return None;
     }
-    ids.into_iter()
-        .zip(names)
-        .take(count as usize)
-        .filter(|&(id, name)| id != 0 && !name.is_null())
-        .map(|(id, name)| {
-            // SAFETY: the API's version names are static and NUL-terminated.
-            let name = unsafe { CStr::from_ptr(name) };
-            (id, name.to_string_lossy().into_owned())
-        })
-        .collect()
-}
-
-/// `version` ending in a dot matches as a prefix.
-fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &str) -> Option<u64> {
-    providers(query, effect, device)
-        .into_iter()
-        .find_map(|(id, name)| {
-            let matches = if version.ends_with('.') {
-                name.starts_with(version)
-            } else {
-                name == version
-            };
-            matches.then_some(id)
-        })
-}
-
-/// Every provider the SDK offers, with the real device and without, once per run.
-fn log_providers(query: CallFn, device: *mut c_void) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        for (effect, kind) in [("generator", CREATE), ("swap chain", SWAPCHAIN_CREATE)] {
-            for (on, device) in [("device", device), ("built-in", null_mut())] {
-                let list = providers(query, kind, device);
-                if list.is_empty() {
-                    tracing::info!(effect, on, "FidelityFX frame generation provider: none");
-                }
-                for (id, version) in list {
-                    tracing::info!(
-                        effect,
-                        on,
-                        id = format_args!("{id:#x}"),
-                        version,
-                        "FidelityFX frame generation provider"
-                    );
-                }
-            }
+    ids.into_iter().zip(names).find_map(|(id, name)| {
+        if id == 0 || name.is_null() {
+            return None;
         }
-    });
-}
-
-/// The driver's ML generator, looked up with the real device on first use.
-fn ml_provider(query: CallFn, device: *mut c_void) -> Option<u64> {
-    static ID: OnceLock<Option<u64>> = OnceLock::new();
-    *ID.get_or_init(|| find_provider(query, CREATE, device, ML_PREFIX))
+        // SAFETY: the API's version names are static and NUL-terminated.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let matches = if version.ends_with(b".") {
+            name.starts_with(version)
+        } else {
+            name == version
+        };
+        matches.then_some(id)
+    })
 }
 
 /// Loads AMD's frame generation from `dir`, which turns it on: the DLL's
@@ -377,9 +399,9 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxConfigure")?),
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
-            generator: find_provider(query, CREATE, null_mut(), "3.")
+            generator: find_provider(query, CREATE, null_mut(), b"3.")
                 .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), "3.")
+            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
                 .ok_or("no built-in Frame Generation 3 swap chain provider")?,
             query,
         }
@@ -403,8 +425,6 @@ pub(crate) fn hud_tag() -> &'static str {
     match (enabled(), ARMED.load(Ordering::Relaxed)) {
         (false, _) => "FG:OFF",
         (true, false) => "FG:IDLE",
-        (true, true) if ml_active() && ML_NO_POSE.load(Ordering::Relaxed) => "FG:ML-NOCAM",
-        (true, true) if ml_active() => "FG:ML",
         (true, true) if direct() => "FG:DIRECT",
         (true, true) => "FG:ON",
     }
@@ -418,43 +438,13 @@ fn direct_switch() -> bool {
     })
 }
 
-/// Mode 4 (ML) is direct only.
 pub(crate) fn direct() -> bool {
-    API.get().is_some() && (direct_switch() || ml_enabled())
-}
-
-/// Successful generated presents, kept independently of the periodically reset log stats.
-static DIRECT_GENERATED_PRESENTS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn direct_generated_presented() {
-    DIRECT_GENERATED_PRESENTS.fetch_add(1, Ordering::Relaxed);
-}
-
-pub(crate) fn direct_generated_count() -> u64 {
-    DIRECT_GENERATED_PRESENTS.load(Ordering::Relaxed)
+    API.get().is_some() && direct_switch()
 }
 
 static DIRECT_WARNED: AtomicBool = AtomicBool::new(false);
 static DIRECT_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static DIRECT_REFUSED: AtomicBool = AtomicBool::new(false);
-static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ML_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-static ML_NO_POSE: AtomicBool = AtomicBool::new(false);
-
-/// The live generator is the driver's ML one (mode 4, until it falls back).
-pub(crate) fn ml_active() -> bool {
-    ML_ACTIVE.load(Ordering::Relaxed)
-}
-
-/// Mode 4 continues for the run as mode 1 direct does, with the built-in 3.x generator.
-fn ml_unavailable(why: &str) {
-    ML_ACTIVE.store(false, Ordering::Relaxed);
-    ML_UNAVAILABLE.store(true, Ordering::Relaxed);
-    tracing::warn!(
-        why,
-        "FidelityFX frame generation (ML): the driver's 4.x generator is unavailable; the built-in 3.x generator on the direct path instead"
-    );
-}
 
 const REAL: usize = 0;
 const GEN: usize = 1;
@@ -463,9 +453,7 @@ const PRESENT_MAX_US: usize = 3;
 const PLAIN: usize = 4;
 const RESETS: usize = 5;
 const TIMED: usize = 6;
-const POSE: usize = 7;
-const NO_POSE: usize = 8;
-const MARK_US: usize = 9;
+const MARK_US: usize = 7;
 const MARKS: usize = 5;
 static DIRECT_STATS: [AtomicU64; MARK_US + MARKS - 1] =
     [const { AtomicU64::new(0) }; MARK_US + MARKS - 1];
@@ -584,20 +572,7 @@ pub(crate) fn direct_line(seconds: f64) {
         plain,
         resets,
         timed,
-        pose,
-        no_pose,
-    ] = [
-        REAL,
-        GEN,
-        PRESENT_US,
-        PRESENT_MAX_US,
-        PLAIN,
-        RESETS,
-        TIMED,
-        POSE,
-        NO_POSE,
-    ]
-    .map(take);
+    ] = [REAL, GEN, PRESENT_US, PRESENT_MAX_US, PLAIN, RESETS, TIMED].map(take);
     let [prepare, inputs, interp, compose] =
         [0, 1, 2, 3].map(|i| take(MARK_US + i) as f64 / 1e3 / timed.max(1) as f64);
     let presents = (real + generated).max(1) as f64;
@@ -610,8 +585,6 @@ pub(crate) fn direct_line(seconds: f64) {
         gen = crate::two(generated as f64 / seconds),
         without_gen = crate::two(plain as f64 / seconds),
         resets,
-        pose,
-        no_pose,
         present_ms = crate::two(present_us as f64 / 1e3 / presents),
         present_max_ms = crate::two(present_max_us as f64 / 1e3),
         fg_prepare_ms = crate::two(prepare),
@@ -631,6 +604,55 @@ pub(crate) fn direct_line(seconds: f64) {
     );
 }
 
+static CAMERA_SOURCE: OnceLock<fn() -> Option<crate::external::Camera>> = OnceLock::new();
+
+pub(crate) fn set_camera_source(source: fn() -> Option<crate::external::Camera>) {
+    let _ = CAMERA_SOURCE.set(source);
+}
+
+pub(crate) fn read_camera() -> Option<crate::external::Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
+/// Validates the title's viewport camera against the upscaler dispatch and
+/// extracts `[right, up, forward, position]` in world space.
+fn camera_axes(
+    camera: &crate::external::Camera,
+    frame: &crate::external::FrameInputs,
+) -> Option<[[f32; 3]; 4]> {
+    let m = camera.matrix;
+    let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+    let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+        return None;
+    }
+    let (near, far) = (
+        f64::from(camera.near.min(camera.far)),
+        f64::from(camera.near.max(camera.far)),
+    );
+    let fov = f64::from(camera.fov_degrees).to_radians();
+    let aspect = f64::from(camera.aspect);
+    if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        return None;
+    }
+    let (least, most) = (
+        f64::from(frame.camera[0].min(frame.camera[1])),
+        f64::from(frame.camera[0].max(frame.camera[1])),
+    );
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    if !(close(near, least) && close(far, most) && close(fov, f64::from(frame.camera[2]))) {
+        return None;
+    }
+    let cast = |a: [f64; 3], sign: f64| [(a[0] * sign) as f32, (a[1] * sign) as f32, (a[2] * sign) as f32];
+    Some([cast(right, 1.0), cast(up, 1.0), cast(back, -1.0), cast(at, 1.0)])
+}
+
 /// An upscaled frame's depth and motion host copies, held until the
 /// present that reads them has run, and its constants.
 #[derive(Clone)]
@@ -638,7 +660,7 @@ pub(crate) struct Inputs {
     pub(crate) depth: Arc<HostTexture>,
     pub(crate) motion: Arc<HostTexture>,
     pub(crate) frame: crate::external::FrameInputs,
-    pub(crate) pose: Option<camera::Pose>,
+    pub(crate) camera: Option<crate::external::Camera>,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the rest is plain data.
@@ -652,14 +674,10 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 /// inputs feed the next present, which runs after it on the queue.
 pub(crate) fn record(list: &HostList, inputs: Inputs) {
     list.defer_host(move || {
-        let mut submitted = inputs.clone();
-        if ml_active() {
-            submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
-        }
         let replaced = SUBMITTED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(submitted)
+            .replace(inputs.clone())
             .is_some();
         if replaced {
             let n = REPLACED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -792,6 +810,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
 /// the generator for the current sizes.
 pub(crate) struct Presentation {
     api: &'static Api,
+    format: DXGI_FORMAT,
     /// `None` on the direct path.
     proxy: Option<Context>,
     pub(crate) direct: Option<Direct>,
@@ -807,7 +826,6 @@ pub(crate) struct Presentation {
     ui_registered: bool,
     ui_texture: Option<ID3D12Resource>,
     retry_after: Option<Instant>,
-    ml_configured: bool,
 }
 
 impl Presentation {
@@ -823,10 +841,10 @@ impl Presentation {
             return None;
         }
         let api = API.get()?;
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
+        if !supports_format(desc.Format) {
             tracing::warn!(
                 format = desc.Format.0,
-                "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it"
+                "FidelityFX frame generation: unsupported swap chain format; presenting without it"
             );
             return None;
         }
@@ -875,6 +893,7 @@ impl Presentation {
             swap_chain,
             Self {
                 api,
+                format: desc.Format,
                 proxy: Some(proxy),
                 direct: None,
                 generator: None,
@@ -889,7 +908,6 @@ impl Presentation {
                 ui_registered: false,
                 ui_texture: None,
                 retry_after: None,
-                ml_configured: false,
             },
         ))
     }
@@ -1007,9 +1025,6 @@ impl Presentation {
         rect: [u32; 4],
         frame: u64,
     ) -> bool {
-        if ml_active() {
-            camera::clear();
-        }
         let Some(input) = take_inputs().filter(|i| {
             i.frame
                 .render
@@ -1061,39 +1076,6 @@ impl Presentation {
             // Only a new generator (a changed key or a new presenter) may arm again.
             return false;
         }
-        // Before configure: ML FG wants Configure, PrepareV2 and Dispatch together; a skip resets via last_frame.
-        let pose = if ml_active() {
-            DIRECT_STATS[if input.pose.is_some() { POSE } else { NO_POSE }]
-                .fetch_add(1, Ordering::Relaxed);
-            ML_NO_POSE.store(input.pose.is_none(), Ordering::Relaxed);
-            static MISSING: Mutex<camera::MissingCameraWarning> =
-                Mutex::new(camera::MissingCameraWarning {
-                    misses: 0,
-                    warned: false,
-                });
-            if MISSING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .observe(input.pose.is_some())
-            {
-                tracing::warn!(
-                    upscales = camera::WARNING_AFTER_UPSCALES,
-                    "FidelityFX frame generation (ML): no matching velocity-pass camera; presenting real frames only. The shader pair was verified on one title build. Set VICTORY_LOG=info,victory_gpu::framegen=debug for matching details"
-                );
-            }
-            // Zero camera vectors would let the ML arbitrator fall back to its analytical generator.
-            let Some(pose) = input.pose else {
-                return false;
-            };
-            pose
-        } else {
-            camera::Pose {
-                position: [0.0; 3],
-                up: [0.0, 1.0, 0.0],
-                right: [1.0, 0.0, 0.0],
-                forward: [0.0, 0.0, 1.0],
-            }
-        };
         // A prepare left without its dispatch by an early exit of the direct path.
         let orphaned = self.direct.as_ref().is_some_and(|d| d.pending.is_some());
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || orphaned;
@@ -1105,24 +1087,12 @@ impl Presentation {
             unsafe { list.list.ResourceBarrier(&barriers) };
         }
         let code = g.context.configure(&mut self.config(chain, true, rect));
-        if ml_active() && !self.ml_configured {
-            if code != OK {
-                ml_unavailable(&format!(
-                    "its context's first configure failed with code {code} (3: no NO_SWAPCHAIN_CONTEXT_NOTIFY)"
-                ));
-                // The next present renews the key with the built-in generator.
-                self.key = None;
-                return false;
-            }
-            self.ml_configured = true;
-        }
         if let Some(d) = &self.direct
             && !DIRECT_CONFIGURED.load(Ordering::Relaxed)
         {
             if code == OK {
                 DIRECT_CONFIGURED.store(true, Ordering::Relaxed);
                 tracing::info!(
-                    ml = ml_active(),
                     buffers = DIRECT_BUFFERS,
                     latency_frames = %d.latency,
                     "FidelityFX frame generation (direct): on, without the proxy swap chain; generated in the present's list, the real frame presented within the next frame's submissions"
@@ -1148,6 +1118,19 @@ impl Presentation {
             self.failed(chain);
             return false;
         }
+        let [camera_right, camera_up, camera_forward, camera_position] = input
+            .camera
+            .as_ref()
+            .and_then(|c| camera_axes(c, &input.frame))
+            .inspect(|_| {
+                static REAL_CAMERA_SAID: AtomicBool = AtomicBool::new(false);
+                if !REAL_CAMERA_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        "FidelityFX frame generation: feeding real camera vectors from title viewport"
+                    );
+                }
+            })
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]]);
         let mut prepare = Prepare {
             header: header(PREPARE),
             id: self.next_id,
@@ -1158,17 +1141,13 @@ impl Presentation {
             scale: input.frame.motion_scale,
             time_ms: input.frame.frame_time_ms,
             reset,
-            camera: if ml_active() {
-                ml_camera(input.frame.camera, input.frame.flags & DEPTH_INVERTED != 0)
-            } else {
-                input.frame.camera
-            },
+            camera: input.frame.camera,
             depth,
             motion,
-            camera_position: pose.position,
-            camera_up: pose.up,
-            camera_right: pose.right,
-            camera_forward: pose.forward,
+            camera_position,
+            camera_up,
+            camera_right,
+            camera_forward,
         };
         let code = g.context.dispatch(&mut prepare.header);
         self.held = Some(input);
@@ -1198,8 +1177,6 @@ impl Presentation {
                 ?render,
                 ?screen,
                 ?rect,
-                camera = ?prepare.camera,
-                ml = ml_active(),
                 "FidelityFX frame generation: first upscaled frame's depth and motion given to it"
             );
         }
@@ -1229,24 +1206,12 @@ impl Presentation {
         self.generator = None;
         self.key = Some(key);
         self.retry_after = None;
-        self.ml_configured = false;
         self.next_id = 0;
         self.continuous = 0;
         self.logged = false;
         // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
-        let ml = if ml_enabled() && !ML_UNAVAILABLE.load(Ordering::Relaxed) {
-            log_providers(self.api.query, device.as_raw());
-            let id = ml_provider(self.api.query, device.as_raw());
-            if id.is_none() {
-                ml_unavailable(&format!("the device offers none; {ML_NEEDS}"));
-            }
-            id
-        } else {
-            None
-        };
-        let id = ml.unwrap_or(self.api.generator);
         let mut backend = BackendDx12 {
             header: header(BACKEND_DX12),
             device: device.as_raw(),
@@ -1263,48 +1228,31 @@ impl Presentation {
                 kind: OVERRIDE_VERSION,
                 next: &mut version.header,
             },
-            id,
+            id: self.api.generator,
         };
         let mut args = Create {
             header: Header {
                 kind: CREATE,
                 next: &mut provider.header,
             },
-            flags,
+            flags: flags | if is_hdr(self.format) { HIGH_DYNAMIC_RANGE } else { 0 },
             display: screen,
             max_render: render,
-            format: RGBA8_UNORM,
+            format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
         };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
-                let provider = context.provider();
                 tracing::info!(
-                    provider,
-                    id = format_args!("{id:#x}"),
+                    provider = context.provider(),
                     ?screen,
                     ?render,
                     "FidelityFX frame generation: generator for the upscaled frames"
                 );
-                if ml.is_some() {
-                    if !provider.starts_with(ML_PREFIX) {
-                        ml_unavailable(&format!("its context bound provider {provider:?}"));
-                        drop(context);
-                        return self.renew(chain, device, key);
-                    }
-                    ML_ACTIVE.store(true, Ordering::Relaxed);
-                }
                 self.generator = Some(Box::new(Generator {
                     context,
                     generated: AtomicU64::new(0),
                     error: AtomicU32::new(0),
                 }));
-            }
-            Err(code) if ml.is_some() => {
-                // A Windows 10 prefix lists a "4.0.1 *" generator whose create fails with 6.
-                ml_unavailable(&format!(
-                    "creating its context failed with code {code}; {ML_NEEDS}"
-                ));
-                self.renew(chain, device, key);
             }
             Err(code) => {
                 self.failed(chain);
@@ -1369,53 +1317,17 @@ impl Presentation {
 
 pub(crate) const DIRECT_BUFFERS: u32 = 3;
 
-/// The title's near, far, vertical fov and metres factor, made usable for the ML generator.
-fn ml_camera(camera: [f32; 4], inverted: bool) -> [f32; 4] {
-    let [near, far, fov, meters] = camera;
-    // The SDK reads a factor <= 0 as unset, 1.0 (upscaler and FG 3.1); the title passes 0.
-    let meters = if meters > 0.0 && meters.is_finite() {
-        meters
-    } else {
-        1.0
-    };
-    let depth_ok = [near, far].iter().all(|v| v.is_finite() && *v > 0.0) && near != far;
-    let fov_ok = fov > 0.0 && fov < std::f32::consts::PI;
-    if depth_ok && fov_ok {
-        return [near, far, fov, meters];
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        tracing::warn!(
-            ?camera,
-            "FidelityFX frame generation (ML): the upscale's camera is not usable; planes 0.1 and 10000 (in the depth's order), fov 1.0 rad stand in for what is wrong"
-        )
-    });
-    let (near, far) = match (depth_ok, inverted) {
-        (true, _) => (near, far),
-        (false, false) => (0.1, 10000.0),
-        (false, true) => (10000.0, 0.1),
-    };
-    [near, far, if fov_ok { fov } else { 1.0 }, meters]
-}
-
 fn direct_failure(code: u32, what: &str) {
-    static FAILURES: AtomicU64 = AtomicU64::new(0);
-    let n = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
     if DIRECT_WARNED.swap(true, Ordering::Relaxed) {
-        if n.is_power_of_two() {
-            tracing::warn!(
-                code,
-                what,
-                n,
-                ml = ml_active(),
-                "FidelityFX frame generation (direct): failed again"
-            );
-        }
+        tracing::debug!(
+            code,
+            what,
+            "FidelityFX frame generation (direct): failed again"
+        );
     } else {
         tracing::warn!(
             code,
             what,
-            ml = ml_active(),
             "FidelityFX frame generation (direct): failed; real frames only, a new generator every 2 s"
         );
     }
@@ -1447,6 +1359,7 @@ pub(crate) const REAL_STATE: windows::Win32::Graphics::Direct3D12::D3D12_RESOURC
 fn display_texture(
     host: &crate::host::Host,
     display: [u32; 2],
+    format: DXGI_FORMAT,
     flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
     state: D3D12_RESOURCE_STATES,
     what: &str,
@@ -1468,7 +1381,7 @@ fn display_texture(
                 Height: display[1],
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: format,
                 SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -1497,11 +1410,7 @@ struct Marks {
 impl Presentation {
     pub(crate) fn direct(queue: &ID3D12CommandQueue, desc: &DXGI_SWAP_CHAIN_DESC1) -> Option<Self> {
         if !direct() {
-            if ml_enabled() {
-                tracing::warn!(
-                    "VICTORY_FIDELITYFX_FRAMEGEN=4 needs frame generation (its DLL beside FSR 4)"
-                );
-            } else if direct_switch() {
+            if direct_switch() {
                 tracing::warn!(
                     "VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 needs frame generation (VICTORY_FIDELITYFX_FRAMEGEN=1 with FSR 4)"
                 );
@@ -1509,10 +1418,10 @@ impl Presentation {
             return None;
         }
         let api = API.get()?;
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
+        if !supports_format(desc.Format) {
             tracing::warn!(
                 format = desc.Format.0,
-                "FidelityFX frame generation (direct): only an RGBA8 swap chain; presenting without it"
+                "FidelityFX frame generation (direct): unsupported swap chain format; presenting without it"
             );
             return None;
         }
@@ -1535,6 +1444,7 @@ impl Presentation {
         }
         Some(Self {
             api,
+            format: desc.Format,
             proxy: None,
             direct: Some(Direct {
                 latency,
@@ -1562,7 +1472,6 @@ impl Presentation {
             ui_registered: false,
             ui_texture: None,
             retry_after: None,
-            ml_configured: false,
         })
     }
 
@@ -1579,26 +1488,28 @@ impl Presentation {
         rect: [u32; 4],
     ) -> Option<DirectTextures> {
         use windows::Win32::Graphics::Direct3D12::*;
+        let format = self.format;
         let d = self.direct.as_mut()?;
         let stale = |t: &Option<ID3D12Resource>| {
             t.as_ref().is_none_or(|t| {
                 // SAFETY: a live resource.
                 let have = unsafe { t.GetDesc() };
-                [have.Width as u32, have.Height] != display
+                [have.Width as u32, have.Height] != display || have.Format != format
             })
         };
         if stale(&d.scene) || stale(&d.generated) || stale(&d.real) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            d.scene = display_texture(host, display, target, read, "scene");
+            d.scene = display_texture(host, display, format, target, read, "scene");
             d.generated = display_texture(
                 host,
                 display,
+                format,
                 target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 read,
                 "generated",
             );
-            d.real = display_texture(host, display, target, REAL_STATE, "real");
+            d.real = display_texture(host, display, format, target, REAL_STATE, "real");
             d.cleared = None;
         }
         let textures = DirectTextures {
@@ -1645,11 +1556,13 @@ impl Presentation {
         let Some(g) = &self.generator else {
             return false;
         };
+        let ffx_format = ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM);
+        let (transfer, luminance) = transfer_and_luminance(self.format);
         let texture = |r: &ID3D12Resource, usage| Resource {
             resource: r.as_raw(),
             description: [
                 TEXTURE_2D,
-                RGBA8_UNORM,
+                ffx_format,
                 display[0],
                 display[1],
                 1,
@@ -1671,8 +1584,8 @@ impl Presentation {
             output: [texture(output, FFX_USAGE_UAV), empty, empty, empty],
             count: 1,
             reset,
-            transfer: 0,
-            luminance: [0.0, 0.0],
+            transfer,
+            luminance,
             rect: rect.map(|v| v as i32),
             id,
         };
@@ -1877,10 +1790,11 @@ pub(crate) struct UiPlane {
 }
 
 impl UiPlane {
-    fn new(texture: ID3D12Resource, display: [u32; 2]) -> Self {
+    fn new(texture: ID3D12Resource, display: [u32; 2], format: DXGI_FORMAT) -> Self {
+        let ffx_format = ffx_surface_format(format).unwrap_or(RGBA8_UNORM);
         let resource = Resource {
             resource: texture.as_raw(),
-            description: [TEXTURE_2D, RGBA8_UNORM, display[0], display[1], 1, 1, 0, 0],
+            description: [TEXTURE_2D, ffx_format, display[0], display[1], 1, 1, 0, 0],
             state: FFX_COMPUTE_READ | FFX_PIXEL_READ,
         };
         Self { texture, resource }
@@ -1926,22 +1840,15 @@ impl Presentation {
         scene: DXGI_FORMAT,
     ) -> Option<UiPlane> {
         use windows::Win32::Graphics::Direct3D12::*;
-        let rgba8 = |f: DXGI_FORMAT| {
-            matches!(
-                f,
-                DXGI_FORMAT_R8G8B8A8_TYPELESS
-                    | DXGI_FORMAT_R8G8B8A8_UNORM
-                    | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-            )
-        };
         // SAFETY: a live resource.
         let desc = unsafe { plane.GetDesc() };
-        let same_size =
-            [desc.Width as u32, desc.Height] == display && rect == [0, 0, display[0], display[1]];
+        let same_size = [desc.Width as u32, desc.Height] == display
+            && rect == [0, 0, display[0], display[1]];
+        let copyable = same_size && same_family(desc.Format, self.format);
         let scaler = composer
-            .filter(|_| !same_size)
+            .filter(|_| !copyable)
             .zip(crate::compose::view(&desc));
-        let fits = (same_size || scaler.is_some()) && rgba8(desc.Format) && rgba8(scene);
+        let fits = (copyable || scaler.is_some()) && same_family(scene, self.format);
         if !fits {
             static ONCE: std::sync::Once = std::sync::Once::new();
             let screen = display;
@@ -2028,7 +1935,7 @@ impl Presentation {
                 }
             }
         }
-        Some(UiPlane::new(own, display))
+        Some(UiPlane::new(own, display, self.format))
     }
 
     /// The panel needs a plane even when the title presents none.
@@ -2056,7 +1963,7 @@ impl Presentation {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
         }
-        Some(UiPlane::new(own, display))
+        Some(UiPlane::new(own, display, self.format))
     }
 
     fn ui_texture_for(
@@ -2065,15 +1972,17 @@ impl Presentation {
         display: [u32; 2],
     ) -> Option<(ID3D12Resource, bool)> {
         use windows::Win32::Graphics::Direct3D12::*;
+        let format = self.format;
         let fresh = self.ui_texture.as_ref().is_none_or(|t| {
             // SAFETY: a live resource.
             let have = unsafe { t.GetDesc() };
-            [have.Width as u32, have.Height] != display
+            [have.Width as u32, have.Height] != display || have.Format != format
         });
         if fresh {
             self.ui_texture = Some(display_texture(
                 host,
                 display,
+                format,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                 "interface plane",
@@ -2172,22 +2081,6 @@ mod tests {
     }
 
     #[test]
-    fn ml_camera_reads_zero_metres_as_one_and_stands_in_by_depth_order() {
-        assert_eq!(
-            ml_camera([10000.0, 0.15, 0.47, 0.0], true),
-            [10000.0, 0.15, 0.47, 1.0]
-        );
-        assert_eq!(
-            ml_camera([0.1, 0.1, 0.0, 2.0], false),
-            [0.1, 10000.0, 1.0, 2.0]
-        );
-        assert_eq!(
-            ml_camera([10000.0, f32::INFINITY, 0.5, 1.0], true),
-            [10000.0, 0.1, 0.5, 1.0]
-        );
-    }
-
-    #[test]
     fn without_the_dll_frame_generation_stays_off() {
         let dir = std::env::temp_dir().join("victory-no-framegen");
         let _ = std::fs::create_dir_all(&dir);
@@ -2222,19 +2115,60 @@ mod tests {
             OK
         }
 
-        assert_eq!(find_provider(query, CREATE, null_mut(), "3."), Some(31));
+        assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(31));
         assert_eq!(
-            find_provider(query, CREATE, null_mut(), ML_PREFIX),
-            Some(40)
-        );
-        assert_eq!(
-            find_provider(query, SWAPCHAIN_CREATE, null_mut(), "3."),
+            find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."),
             Some(32)
         );
     }
-}
 
-pub(crate) fn ml_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "4"))
+    #[test]
+    fn validates_camera_axes_against_dispatch_and_rejects_mismatches() {
+        let fov_deg = 60.0f32;
+        let cam = crate::external::Camera {
+            matrix: [
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [10.0, 20.0, 30.0, 1.0],
+            ],
+            near: 0.15,
+            far: 5000.0,
+            fov_degrees: fov_deg,
+            aspect: 16.0 / 9.0,
+        };
+        // Inverted-depth dispatch swaps near and far.
+        let frame = crate::external::FrameInputs {
+            camera: [5000.0, 0.15, fov_deg.to_radians(), 1.0],
+            ..Default::default()
+        };
+        let axes = camera_axes(&cam, &frame).expect("valid camera");
+        assert_eq!(axes[0], [0.0, 0.0, 1.0]); // right
+        assert_eq!(axes[1], [0.0, 1.0, 0.0]); // up
+        assert_eq!(axes[2], [1.0, 0.0, 0.0]); // forward = -back
+        assert_eq!(axes[3], [10.0, 20.0, 30.0]); // position
+
+        // Mismatched FOV is rejected.
+        let bad_fov = crate::external::FrameInputs {
+            camera: [5000.0, 0.15, 45.0f32.to_radians(), 1.0],
+            ..Default::default()
+        };
+        assert!(camera_axes(&cam, &bad_fov).is_none());
+
+        // Non-orthonormal matrix is rejected.
+        let mut sheared = cam;
+        sheared.matrix[0] = [1.0, 0.5, 0.0, 0.0];
+        assert!(camera_axes(&sheared, &frame).is_none());
+    }
+
+    #[test]
+    fn supports_sdr_and_hdr_swap_formats() {
+        assert_eq!(ffx_surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(RGBA8_UNORM));
+        assert_eq!(ffx_surface_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(BGRA8_UNORM));
+        assert_eq!(ffx_surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), Some(R10G10B10A2_UNORM));
+        assert_eq!(ffx_surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(RGBA16_FLOAT));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert!(same_family(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(same_family(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
 }

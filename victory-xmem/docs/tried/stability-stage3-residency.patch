@@ -1,0 +1,146 @@
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 6816179..a0c18ef 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -9,19 +9,21 @@ const NEVER: u64 = 600;
+ const BUSY: usize = 512;
+ const WHOLE: usize = 64 << 20;
+ const READ: usize = 4096;
+-const PROBATION: u8 = 10;
++const PROBATION: u8 = 5;
+ const WARM: u8 = 2;
+-/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
+-/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
+-/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+-/// while persistent live RT BVHs promote fast at `MOST = 384`.
+-const WARM_WRITTEN: u8 = 8;
++/// Sustained GPU-read ticks (4.4 s, strictly > `2 * WRITTEN_TICKS` = 4.0 s and
++/// < 32-tick hit-halving window) required before moving a `card_written` page
++/// whole to VRAM. One-shot static BLAS builds clear `WRITTEN` in 2-4 s and
++/// promote as zero-stall `UpCopy` replicas instead of thrashing `UpWhole` +
++/// `DOWN_TOUCHED`, while continuously GPU-written live TLAS/scratch buffers
++/// stay `card_written` past 4.4 s and promote whole to VRAM cleanly.
++const WARM_WRITTEN: u8 = 22;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+-const MOST: usize = 384;
+-const RETIRES: usize = 48;
++const MOST: usize = 768;
++const RETIRES: usize = 192;
+ const VIEWS: usize = 4;
+ const MOST_POOLS: usize = 255;
+ 
+@@ -124,8 +126,11 @@ static WRITTEN: [[AtomicU64; PAGES / 64]; 2] =
+     [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
+ static WRITTEN_NOW: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// Ticks of a round of [`WRITTEN`]: 30 s.
+-const WRITTEN_TICKS: u64 = 150;
++/// Ticks of a round of [`WRITTEN`]: 2 s (so two rounds = 2-4 s). Long enough
++/// that continuously GPU-written buffers (live TLAS, scratch, UAVs) stay marked
++/// across ticks, short enough that one-shot static BLAS builds expire before
++/// [`WARM_WRITTEN`] and promote as zero-stall `UpCopy` replicas.
++const WRITTEN_TICKS: u64 = 10;
+ 
+ /// Whether a page that goes to the card gets a copy there and keeps its own
+ /// frame in memory, where the CPU and the pool window stay (on unless
+@@ -962,6 +967,12 @@ pub(super) fn touched(at: usize) {
+     if paged.combined.load(Ordering::Relaxed) {
+         return;
+     }
++    // Close any narrow window where `copy_up` set `rep = 1` while `materialize`
++    // was mapping the page without holding `um.state()`.
++    if collapse(&paged, index, DOWN_TOUCHED) {
++        strike(&paged, index);
++        return;
++    }
+     let flags = paged.flags[index].load(Ordering::Acquire);
+     if flags & (ON_CARD | RETIRED) == 0 {
+         return;
+@@ -1410,10 +1421,10 @@ enum MoveKind {
+ const BATCH: usize = 32;
+ 
+ /// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
+-/// pages `MOVING` and never block CPU touches, so 64 pages per copy submit
+-/// cuts full-GPU-draining RADV swap submits in half while keeping `um->lock`
+-/// holds short.
+-const COPY_BATCH: usize = 64;
++/// pages `MOVING` and never block CPU touches, so 96 pages (6 MiB) per copy
++/// submit warms Pool 15 in VRAM rapidly while cutting full-GPU-draining RADV
++/// swap submits and `GEM_VA` TLB flushes.
++const COPY_BATCH: usize = 96;
+ 
+ /// The time a tick gives to moves; the rest of the plan waits for the next
+ /// ticks.
+@@ -1679,7 +1690,7 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+         // Marked before the look at the holds: a writer that takes its hold
+         // after the look finds the mark and takes the copy away
+         // (`window_written`), whenever the driver makes it.
+-        paged.rep[index].store(1, Ordering::Release);
++        paged.rep[index].store(1, Ordering::SeqCst);
+         if paged.holds[index].load(Ordering::Acquire) != 0 {
+             paged.rep[index].store(0, Ordering::Release);
+             count(KEPT_ON, 1);
+@@ -1702,6 +1713,7 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+     if !made {
+         count(NOT_PLACED, ready.len() as u64);
+     }
++    let mut undo: Vec<(u64, usize, u64)> = Vec::new();
+     for (paged, index, what) in ready {
+         paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+         // Reached or written meanwhile, or refused: the copy, if the driver
+@@ -1711,11 +1723,7 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+             || touched_by_processor(paged, index)
+         {
+             paged.rep[index].store(0, Ordering::Release);
+-            um.collapse_runs(&[[
+-                paged.window as u64,
+-                (index * K64) as u64,
+-                paged.page_bytes(index),
+-            ]]);
++            undo.push((paged.window as u64, index, paged.page_bytes(index)));
+             continue;
+         }
+         placed(paged, index, true);
+@@ -1725,6 +1733,10 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+         count(what, 1);
+         count(COPIES, 1);
+     }
++    if !undo.is_empty() {
++        let runs = coalesce_collapse_runs(&mut undo);
++        um.collapse_runs(&runs);
++    }
+     drop(maps);
+     true
+ }
+@@ -1732,7 +1744,7 @@ fn copy_up(um: &Um, pages: &[(&Paged, usize, usize)]) -> bool {
+ fn touched_by_processor(paged: &Paged, index: usize) -> bool {
+     paged
+         .views_of(index)
+-        .any(|view| lazy::state(view) != lazy::Kind::Pending)
++        .any(|view| lazy::state(view) != lazy::Kind::Pending || lazy::is_busy(view))
+ }
+ 
+ fn seen_untouched(paged: &Paged, index: usize) -> bool {
+@@ -1954,7 +1966,7 @@ pub(super) fn line() -> Option<String> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
++    use super::{ON_CARD, RETIRED, SETTLED, WARM_WRITTEN, WRITTEN_TICKS, settled_strikes};
+ 
+     #[test]
+     fn four_strikes_settle_a_page_in_ram() {
+@@ -1966,4 +1978,10 @@ mod tests {
+             assert!(settled_strikes((strikes << 4) | RETIRED));
+         }
+     }
++
++    #[test]
++    fn one_shot_card_writes_expire_before_whole_promotion() {
++        assert!(u64::from(WARM_WRITTEN) > WRITTEN_TICKS * 2);
++        assert!(WARM_WRITTEN < 32);
++    }
+ }

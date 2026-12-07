@@ -1,0 +1,285 @@
+//! Per-build hooks placed in the title executable before its main thread runs.
+//!
+//! Offsets and expected instruction bytes live in [`victory_game::hooks`];
+//! every detour, call-site retarget, and replacement verifies the target bytes
+//! before patching.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Installs all applicable hooks for the executable identified by `blake3_hex`,
+/// mapped at `base`. Must be called before title code executes.
+pub fn install(blake3_hex: &str, base: usize) {
+    watchdog_heartbeat(blake3_hex, base);
+    rain_height_range(blake3_hex, base);
+    global_tables(blake3_hex, base);
+    camera_source(blake3_hex, base);
+    stream_band(blake3_hex, base);
+}
+
+fn watchdog_heartbeat(blake3_hex: &str, base: usize) {
+    let Some(rva) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.watchdog_heartbeat) else {
+        return;
+    };
+    victory_hle::modules::d3d12x::feed_watchdog_at(base + rva);
+    tracing::debug!(
+        rva = format_args!("{rva:#x}"),
+        "hook: watchdog heartbeat wired for pipeline waits"
+    );
+}
+
+static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
+    // SAFETY: relocated original `pass_rain_collision_render_prepare_q`.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
+    let result = original(phase);
+    // SAFETY: `phase` is the live rain collision phase whose prepare just ran.
+    unsafe { victory_hle::rainrange::prepared(phase) };
+    result
+}
+
+extern "system" fn rain_height_range_read() -> usize {
+    victory_hle::rainrange::read()
+}
+
+fn rain_height_range(blake3_hex: &str, base: usize) {
+    let Some(r) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range) else {
+        return;
+    };
+    for site in &r.reads {
+        // SAFETY: image mapped at `base`; verified build hash.
+        if unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, 5) } != site.bytes {
+            tracing::warn!(
+                rva = format_args!("{:#x}", site.rva),
+                "hook: rain height range call-site bytes differ; skipped"
+            );
+            return;
+        }
+    }
+    victory_hle::rainrange::hooked(r.range_at);
+    let f = &r.prepare;
+    // SAFETY: verified build hash, image mapped at `base`, title not running yet.
+    if let Err(e) = unsafe {
+        victory_loader::detour::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            rain_collision_prepared as *const () as usize,
+            &RAIN_PREPARE,
+        )
+    } {
+        tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: rain collision prepare detour not placed"
+        );
+        return;
+    }
+    for site in &r.reads {
+        // SAFETY: direct 5-byte call site checked above; title not running yet.
+        if let Err(e) = unsafe {
+            victory_loader::detour::call_site(
+                base + site.rva,
+                &site.bytes,
+                rain_height_range_read as *const () as usize,
+            )
+        } {
+            panic!(
+                "hook: rain height range call site at title+{:#x} failed after verification: {e}",
+                site.rva
+            );
+        }
+    }
+    tracing::debug!("hook: rain height range snapshot placed");
+}
+
+static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+    // SAFETY: relocated original `desc_global_table_bind_{gfx,compute}_q`.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+    let index = block as u32 as usize;
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: title's `g_desc_global_table_written` array in mapped image.
+        && unsafe {
+            ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile()
+        } & 1
+            != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if waited.is_power_of_two() {
+                tracing::debug!(
+                    waited,
+                    first_binds = GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1,
+                    "hook: serialized concurrent first-frame global descriptor table rewrite"
+                );
+            }
+            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    GLOBAL_TABLE_INSIDE.set(false);
+    drop(held);
+    result
+}
+
+extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+    global_table_bound::<0>(context, block)
+}
+
+extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+    global_table_bound::<1>(context, block)
+}
+
+fn global_tables(blake3_hex: &str, base: usize) {
+    let Some(tables) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+        return;
+    };
+    GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let binds = [
+        (
+            "desc_global_table_bind_gfx_q",
+            global_table_bound_gfx as *const () as usize,
+        ),
+        (
+            "desc_global_table_bind_compute_q",
+            global_table_bound_compute as *const () as usize,
+        ),
+    ];
+    for (((name, hook), f), original) in binds
+        .into_iter()
+        .zip(&tables.binds)
+        .zip(&GLOBAL_TABLE_BINDS)
+    {
+        // SAFETY: verified build hash, image mapped at `base`, title not running yet.
+        match unsafe { victory_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+        {
+            Ok(()) => tracing::debug!(rva = format_args!("{:#x}", f.rva), "hook: {name} placed"),
+            Err(e) => tracing::warn!(
+                rva = format_args!("{:#x}", f.rva),
+                error = %e,
+                "hook: {name} not placed"
+            ),
+        }
+    }
+}
+
+static VIEWPORTS: OnceLock<(victory_game::hooks::Viewports, usize, u32)> = OnceLock::new();
+
+fn camera() -> Option<victory_hle::modules::fidelityfx::Camera> {
+    let (v, base, tls_index) = VIEWPORTS.get()?;
+    let array: usize;
+    // SAFETY: reads TEB->ThreadLocalStoragePointer (`gs:[0x58]`).
+    unsafe {
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) array,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: reads the calling title thread's static TLS block and the bounded
+    // viewport record from the mapped title image.
+    unsafe {
+        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
+        if block == 0 {
+            return None;
+        }
+        let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
+        let idx_rva = v.index[usize::from(flags & v.thread_mask != 0)];
+        let index = ((base + idx_rva) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] =
+            ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        Some(victory_hle::modules::fidelityfx::Camera {
+            matrix,
+            near,
+            far,
+            fov_degrees,
+            aspect,
+        })
+    }
+}
+
+fn camera_source(blake3_hex: &str, base: usize) {
+    let Some(viewports) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+        return;
+    };
+    let Some(tls_index) = victory_loader::title_tls_index() else {
+        tracing::warn!("hook: no title TLS index; frame generation camera hook disabled");
+        return;
+    };
+    let _ = VIEWPORTS.set((viewports, base, tls_index));
+    victory_hle::modules::fidelityfx::set_camera_source(camera);
+    tracing::debug!(tls_index, "hook: frame generation camera source wired");
+}
+
+static MIP_DROP: AtomicU32 = AtomicU32::new(0);
+
+extern "system" fn stream_band_choice(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let x = d2 * scale;
+    let i = if n == 0 {
+        0
+    } else {
+        // SAFETY: title's threshold array of `n` f32 values.
+        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
+        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+    };
+    3u32.saturating_sub(i as u32)
+        .saturating_sub(MIP_DROP.load(Ordering::Relaxed))
+}
+
+fn stream_band(blake3_hex: &str, base: usize) {
+    let drop = std::env::var("VICTORY_MIP_DROP")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        .min(2);
+    if drop == 0 {
+        return;
+    }
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+        return;
+    };
+    MIP_DROP.store(drop, Ordering::Relaxed);
+    // SAFETY: verified build hash, pure leaf replacement checked against `f.entry`.
+    match unsafe {
+        victory_loader::detour::replace(base + f.rva, f.entry, stream_band_choice as *const () as usize)
+    } {
+        Ok(()) => tracing::info!(
+            drop,
+            rva = format_args!("{:#x}", f.rva),
+            "hook: tex_stream_band_from_thresholds replaced (VICTORY_MIP_DROP={drop})"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: tex_stream_band_from_thresholds not replaced"
+        ),
+    }
+}

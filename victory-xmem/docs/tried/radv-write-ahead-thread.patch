@@ -1,0 +1,183 @@
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h	2026-12-03 20:30:15.830231232 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h	2026-12-03 20:30:15.813940805 +0100
+@@ -12,6 +12,7 @@
+ #define RADV_AMDGPU_WINSYS_H
+ 
+ #include <pthread.h>
++#include "c11/threads.h"
+ #include "util/list.h"
+ #include "util/rb_tree.h"
+ #include "util/rwlock.h"
+@@ -73,6 +74,7 @@
+    RADV_AMDGPU_UM_LOCK_SWAP,
+    RADV_AMDGPU_UM_LOCK_SETTLE,
+    RADV_AMDGPU_UM_LOCK_MIRROR,
++   RADV_AMDGPU_UM_LOCK_AHEAD,
+    RADV_AMDGPU_UM_LOCK_OTHER,
+    RADV_AMDGPU_UM_LOCK_SITES,
+ };
+@@ -162,6 +164,18 @@
+    /* Of the maps with CPU access, with lock held: ns taking copies on the card away and the longest, ns in mmap
+     * and the longest. */
+    uint64_t map_ns[4];
++   /* The thread that writes noted ranges into the card's page tables before a submit asks for them
++    * (radv_amdgpu_um_ahead_thread), through ahead_ws. ahead_started and ahead_off (not to be started: it could
++    * not be, or it is being ended) are written with lock held; ahead_wanted and ahead_stop with ahead_lock,
++    * which is taken after lock, never before it. */
++   thrd_t ahead_thread;
++   mtx_t ahead_lock;
++   cnd_t ahead_wake;
++   bool ahead_started;
++   bool ahead_off;
++   bool ahead_wanted;
++   bool ahead_stop;
++   struct radv_amdgpu_winsys *ahead_ws;
+ };
+ 
+ struct radv_amdgpu_winsys {
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c	2026-12-03 20:30:15.830121981 +0100
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c	2026-12-03 20:30:15.812415452 +0100
+@@ -31,6 +31,7 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
++#include "util/u_thread.h"
+ 
+ static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+ 
+@@ -365,6 +366,12 @@
+  * radv_amdgpu_um_frame_take); both kinds take a GEM_CREATE and a GEM_CLOSE on the shared reservation. */
+ #define RADV_AMDGPU_UM_FREE_VRAM 256u
+ #define RADV_AMDGPU_UM_FREE_GTT  1024u
++/* Ranges noted for the card's page tables at which the thread that writes them ahead is woken. A flush that makes
++ * 300 GEM_VA calls and more at once fills the kernel's pool of command memory for page table updates (two askings
++ * a call, given back when the card has run them): the call then sleeps in the pool with the reservation of the
++ * address space held, for up to a frame, and every other GEM call and CPU fault on a driver page waits behind it
++ * (23 of 39 flushes of 300 to 599 calls, 8 of 9 of 600 and more; trace of 2026-12-03, play-20261203-201026). */
++#define RADV_AMDGPU_UM_AHEAD 32u
+ 
+ struct radv_amdgpu_um_alias {
+    struct rb_node node;
+@@ -528,6 +535,8 @@
+    return um;
+ }
+ 
++static void radv_amdgpu_um_ahead_end(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um);
++
+ void
+ radv_amdgpu_um_release(struct radv_amdgpu_winsys *ws)
+ {
+@@ -538,6 +547,8 @@
+    if (!um)
+       return;
+ 
++   radv_amdgpu_um_ahead_end(ws, um);
++
+    simple_mtx_lock(&radv_amdgpu_um_mutex);
+    last = !--um->refcount;
+    if (last) {
+@@ -947,6 +958,12 @@
+    um->dirty[um->dirty_count].start = start;
+    um->dirty[um->dirty_count].end = end;
+    p_atomic_set(&um->dirty_count, um->dirty_count + 1);
++   if (um->ahead_started && um->dirty_count == RADV_AMDGPU_UM_AHEAD) {
++      mtx_lock(&um->ahead_lock);
++      um->ahead_wanted = true;
++      cnd_signal(&um->ahead_wake);
++      mtx_unlock(&um->ahead_lock);
++   }
+    return true;
+ }
+ 
+@@ -1230,6 +1247,61 @@
+    p_atomic_set(&um->dirty_count, 0);
+ }
+ 
++/* Writes the ranges noted so far whenever RADV_AMDGPU_UM_AHEAD of them have come together, so that the flush at
++ * a submit finds few: the same GEM_VA calls, spread over the frame. A range written here is written as a flush
++ * at a submit would write it, only sooner. */
++static int
++radv_amdgpu_um_ahead_thread(void *data)
++{
++   struct radv_amdgpu_um *um = data;
++
++   u_thread_setname("radv:um-ahead");
++   mtx_lock(&um->ahead_lock);
++   while (!um->ahead_stop) {
++      if (!um->ahead_wanted) {
++         cnd_wait(&um->ahead_wake, &um->ahead_lock);
++         continue;
++      }
++      um->ahead_wanted = false;
++      mtx_unlock(&um->ahead_lock);
++      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_AHEAD);
++      radv_amdgpu_um_flush_locked(um->ahead_ws, um);
++      radv_amdgpu_um_unlock(um);
++      mtx_lock(&um->ahead_lock);
++   }
++   mtx_unlock(&um->ahead_lock);
++   return 0;
++}
++
++/* Ends the thread if it writes through `ws`; another winsys that flushes starts it again. Called without
++ * um->lock. */
++static void
++radv_amdgpu_um_ahead_end(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um)
++{
++   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_OTHER);
++   const bool ours = um->ahead_started && um->ahead_ws == ws;
++   if (ours) {
++      um->ahead_started = false;
++      um->ahead_off = true;
++   }
++   radv_amdgpu_um_unlock(um);
++   if (!ours)
++      return;
++
++   mtx_lock(&um->ahead_lock);
++   um->ahead_stop = true;
++   cnd_signal(&um->ahead_wake);
++   mtx_unlock(&um->ahead_lock);
++   thrd_join(um->ahead_thread, NULL);
++   mtx_destroy(&um->ahead_lock);
++   cnd_destroy(&um->ahead_wake);
++
++   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_OTHER);
++   um->ahead_stop = false;
++   um->ahead_off = false;
++   radv_amdgpu_um_unlock(um);
++}
++
+ void
+ radv_amdgpu_um_flush(struct radv_amdgpu_winsys *ws)
+ {
+@@ -1239,6 +1311,20 @@
+       return;
+ 
+    radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_FLUSH);
++   if (!um->ahead_started && !um->ahead_off) {
++      /* By the first winsys that flushes; it ends with that winsys (radv_amdgpu_um_release). */
++      mtx_init(&um->ahead_lock, mtx_plain);
++      cnd_init(&um->ahead_wake);
++      um->ahead_ws = ws;
++      um->ahead_wanted = false;
++      if (u_thread_create(&um->ahead_thread, radv_amdgpu_um_ahead_thread, um) == thrd_success) {
++         um->ahead_started = true;
++      } else {
++         mtx_destroy(&um->ahead_lock);
++         cnd_destroy(&um->ahead_wake);
++         um->ahead_off = true;
++      }
++   }
+    radv_amdgpu_um_flush_locked(ws, um);
+    if (um->keep) {
+       const int64_t now = os_time_get_nano();
+@@ -2136,7 +2222,7 @@
+ 
+       static const char *const sites[RADV_AMDGPU_UM_LOCK_SITES] = {
+          "a map", "an unmap", "a flush", "copies taken away", "a move's frames", "a move's swap", "a settle",
+-         "a mirror", "others",
++         "a mirror", "ranges written ahead", "others",
+       };
+       char by[1024];
+       int at = 0;

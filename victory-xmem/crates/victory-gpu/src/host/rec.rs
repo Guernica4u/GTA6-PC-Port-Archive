@@ -31,8 +31,12 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    /// Something is held: barriers, or an indirect execution.
     any: AtomicBool,
     held: Mutex<Held>,
+    /// An indirect execution held back for the next ones to join
+    /// (`crate::indirect::merge`).
+    run: Mutex<Option<crate::indirect::merge::Held>>,
 }
 
 impl Rec {
@@ -42,7 +46,40 @@ impl Rec {
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
+            run: Mutex::new(None),
         }
+    }
+
+    /// Holds an indirect execution back: it is recorded at the next use of
+    /// the list for anything else, with the records that joined it by then.
+    pub(crate) fn hold(&self, run: crate::indirect::merge::Held) {
+        *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+        self.any.store(true, Relaxed);
+    }
+
+    /// One record more for the execution held back, which is recorded with
+    /// `signature` from here on. `false` if none is held (it was recorded).
+    pub(crate) fn join(&self, signature: ID3D12CommandSignature) -> bool {
+        match self.run.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(run) => {
+                run.signature = signature;
+                run.records += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What is held is recorded now.
+    pub(crate) fn settle(&self) {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+    }
+
+    /// The execution held back is dropped, not recorded: the list is reset.
+    pub(crate) fn forget(&self) {
+        *self.run.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
@@ -61,6 +98,13 @@ impl Rec {
             self.flush();
         }
         Some(list)
+    }
+
+    /// The list's identity, for diagnostics: nothing held is recorded.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn key(&self) -> usize {
+        use windows::core::Interface;
+        self.list.as_raw() as usize
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -83,10 +127,14 @@ impl Rec {
         // through them (their pointers are borrowed, `ManuallyDrop`).
     }
 
-    /// What is held goes to the list, in one call.
+    /// What is held goes to the list: the indirect execution, then the
+    /// barriers in one call.
     fn flush(&self) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
+        if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            run.record(&self.list);
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if held.0.is_empty() {
             return;
         }

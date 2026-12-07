@@ -1,0 +1,470 @@
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -762,13 +762,8 @@
+ 
+     /// Whether the packed structure at `address` is still in title memory.
+     fn there(&self, address: u64) -> bool {
+-        let mut header = [0u8; 8];
+-        crate::texture::gpu_mapped(address as *const u8, 8) && {
+-            crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+-            self.packed
+-                .get(&address)
+-                .is_some_and(|p| p.header == u64::from_le_bytes(header))
+-        }
++        read_header_u64(address)
++            .is_some_and(|raw| self.packed.get(&address).is_some_and(|p| p.header == raw))
+     }
+ 
+     fn structure_len(&self, address: u64) -> Option<u64> {
+@@ -803,6 +798,10 @@
+         for _ in 0..self.walked_order.len().div_ceil(SWEEP) {
+             self.walked_sweep = (self.walked_sweep + 1) % self.walked_order.len();
+             let address = self.walked_order[self.walked_sweep];
++            // Never stall a frame thread on a transient BVH VRAM move: re-check on the next sweep.
++            if crate::um::is_moving(address as usize, 8) {
++                continue;
++            }
+             let len = self.structure_len(address);
+             let frame = self.frame;
+             let keep = match self.walked.get_mut(&address) {
+@@ -857,7 +856,7 @@
+                 if self.packed_order.is_empty() {
+                     break;
+                 }
+-            } else if !self.there(address) {
++            } else if !crate::um::is_moving(address as usize, 8) && !self.there(address) {
+                 self.gone(address);
+             }
+         }
+@@ -962,12 +961,7 @@
+     /// The bytes of a packed structure title memory has at `address` by now,
+     /// and its first two dwords.
+     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
+-        if address & 0xFF != 0 || !crate::texture::gpu_mapped(address as *const u8, 8) {
+-            return None;
+-        }
+-        let mut header = [0u8; 8];
+-        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+-        let header = u64::from_le_bytes(header);
++        let header = read_header_u64(address)?;
+         Some((packed_len(header)?, header))
+     }
+ 
+@@ -1569,20 +1563,33 @@
+     }
+ }
+ 
+-/// Reads a single 8-byte BVH header at `address` and returns
+-/// `(packed_bytes, structure_bytes)` in one `copy_mapped` call.
+-/// Checks `texture::gpu_mapped` first so lazy-unmapped pages skip faulting
+-/// through `copy_mapped` -> `read_pieces`.
+-pub(crate) fn bvh_header_bytes(address: u64) -> (Option<u64>, Option<u64>) {
++/// Reads an 8-byte 256-byte-aligned BVH header at `address`, preferring the
++/// paged pool window when backed by residency so inspecting BVH headers never
++/// faults or materializes lazy views (`residency::touched`).
++fn read_header_u64(address: u64) -> Option<u64> {
+     if address & 0xFF != 0
+         || !crate::um::covers(address, 8)
+         || !crate::texture::gpu_mapped(address as *const u8, 8)
+     {
+-        return (None, None);
++        return None;
+     }
+     let mut header = [0u8; 8];
+-    crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+-    let raw = u64::from_le_bytes(header);
++    match crate::um::read_paged_bytes(address as usize, &mut header) {
++        Some(true) => Some(u64::from_le_bytes(header)),
++        Some(false) => None,
++        None => {
++            crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
++            Some(u64::from_le_bytes(header))
++        }
++    }
++}
++
++/// Reads a single 8-byte BVH header at `address` and returns
++/// `(packed_bytes, structure_bytes)` in one read.
++pub(crate) fn bvh_header_bytes(address: u64) -> (Option<u64>, Option<u64>) {
++    let Some(raw) = read_header_u64(address) else {
++        return (None, None);
++    };
+     (packed_len(raw), structure_len_from_header(raw))
+ }
+ 
+--- a/crates/victory-gpu/src/um.rs
++++ b/crates/victory-gpu/src/um.rs
+@@ -272,16 +272,31 @@
+ /// pools are pinned as contiguous non-paged VRAM (2 MiB huge pages).
+ const STATIC_CARD_HEADROOM: u64 = 2 << 30;
+ 
+-/// Whether dynamic 64 KiB page residency migration is enabled (`VICTORY_PAGES=1`).
+-/// Off by default outside tests: static write-combined pools (`1w`/`5w`) stay on
+-/// contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM`, while keeping physical pools
+-/// contiguous eliminates `anchor_va` GPU stalls, CPU `touch_wait` stalls, and
+-/// 64 KiB page-table fragmentation.
+-pub(super) fn pages_requested() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| match std::env::var_os("VICTORY_PAGES") {
+-        Some(v) => v != "0",
+-        None => cfg!(test),
++/// Minimum non-combined physical pool size eligible for BVH-only paging
++/// (`Pool 15` = 6,236 MB; keeps smaller `Pool 7` = 185 MB contiguous in RAM).
++const BVH_POOL_MIN_BYTES: u64 = 1 << 30;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) enum PageMode {
++    Off,
++    Bvh,
++    All,
++}
++
++/// Requested dynamic page-residency mode from `VICTORY_PAGES`:
++/// - `0`: off (every pool stays contiguous where it starts)
++/// - `1`: full dynamic paging on all physical pools + 2 MiB demand pools
++/// - `bvh` (default outside tests): BVH-only VRAM promotion (`Reader::Structure`)
++///   on large (`>= 1 GiB`) non-combined pools (`Pool 15`), with zero `UpCopy`
++///   replicas and zero CPU-fault demotion on tiny header reads.
++pub(super) fn requested_page_mode() -> PageMode {
++    static MODE: OnceLock<PageMode> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("VICTORY_PAGES").ok().as_deref() {
++        Some("0") => PageMode::Off,
++        Some("1") => PageMode::All,
++        Some("bvh") | Some("BVH") => PageMode::Bvh,
++        _ if cfg!(test) => PageMode::All,
++        _ => PageMode::Bvh,
+     })
+ }
+ 
+@@ -839,6 +854,13 @@
+     lazy::any_moving(at, len) || residency::any_moving(at, len)
+ }
+ 
++/// Reads `out.len()` bytes within one 64 KiB page directly through a residency
++/// pool window without faulting or materializing the lazy title view. Returns
++/// `None` if `at` is not backed by an active residency pool.
++pub(crate) fn read_paged_bytes(at: usize, out: &mut [u8]) -> Option<bool> {
++    residency::read_through_window(at, out)
++}
++
+ impl Um {
+     fn state(&self) -> MutexGuard<'_, State> {
+         self.state.lock().unwrap_or_else(|e| e.into_inner())
+@@ -997,20 +1019,26 @@
+         (unsafe { (self.map2)(self.device, &info, &mut out) } == 0).then_some((usage[0], usage[1]))
+     }
+ 
+-    fn paging(&self) -> bool {
+-        static ON: OnceLock<bool> = OnceLock::new();
+-        *ON.get_or_init(|| {
+-            if !pages_requested() {
++    fn paging_mode(&self) -> PageMode {
++        static MODE: OnceLock<PageMode> = OnceLock::new();
++        *MODE.get_or_init(|| {
++            let requested = requested_page_mode();
++            if requested == PageMode::Off {
+                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
+-                return false;
++                return PageMode::Off;
+             }
+-            let moves = self.pages_move();
+-            if !moves {
++            if !self.pages_move() {
+                 tracing::warn!(
+                     "unified memory: the driver does not move single pages of title memory between the PC's memory and the card (an older RADV than setup.sh builds now): each pool stays where it starts"
+                 );
++                return PageMode::Off;
+             }
+-            moves
++            if requested == PageMode::Bvh {
++                tracing::info!(
++                    "unified memory: VICTORY_PAGES=bvh, RT BVH structures in large physical pools promote to VRAM"
++                );
++            }
++            requested
+         })
+     }
+ 
+@@ -1309,15 +1337,22 @@
+ 
+ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
+     let um = get()?;
+-    let use_demand = combined
++    let mode = um.paging_mode();
++    let use_demand = mode == PageMode::All
++        && combined
+         && paged
+         && demand::on()
+         && bytes >= demand::MIN_POOL_BYTES
+         && bytes.is_multiple_of(K64 as u64)
+-        && um.paging()
+         && um.vram.is_some();
+     let static_card =
+         !use_demand && combined && paged && static_vram_on() && um.static_card_room(bytes);
++    let use_paged = paged
++        && match mode {
++            PageMode::Off => false,
++            PageMode::All => true,
++            PageMode::Bvh => !combined && bytes >= BVH_POOL_MIN_BYTES,
++        };
+     let (memory, window, vram, paged, is_demand) = if use_demand
+         && let Some(window) = um.paged_grain(bytes, demand::CHUNK_2M as u64, false)
+     {
+@@ -1332,7 +1367,7 @@
+             "unified memory: write-combined pool backed by contiguous VRAM (2 MiB pages)"
+         );
+         (memory, window, true, false, false)
+-    } else if paged && um.paging() {
++    } else if use_paged {
+         let (window, card) = um.paged_memory(bytes, combined)?;
+         (0, window, card, true, false)
+     } else {
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -16,8 +16,23 @@
+ /// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+ /// while persistent Pool 7 dynamic buffers and live RT BVHs stay resident.
+ const WARM_WRITTEN: u8 = 8;
++/// Sustained `Reader::Structure` ticks (0.8 s) before promoting a BVH page in
++/// `VICTORY_PAGES=bvh` mode, skipping 1-frame scratch while promoting live
++/// BLAS/TLAS structures quickly.
++const WARM_BVH: u8 = 4;
++/// Probation ticks (2.0 s) for a CPU-touched BVH page before promoting in
++/// `VICTORY_PAGES=bvh` mode.
++const BVH_PROBATION: u8 = 10;
++/// Cold/unmapped BVH pages proactively demoted per wave in `VICTORY_PAGES=bvh`
++/// mode so freed Pool 15 pages return to RAM before the title recycles them
++/// for CPU-read textures or gameplay data.
++const BVH_COLD_DEMOTE: usize = 64;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
++/// Larger VRAM headroom reserved in `VICTORY_PAGES=bvh` mode so BVH promotion
++/// never pushes the host texture pool over `vram_plan_at`'s pressure line.
++const BVH_RESERVE: u64 = 2048 << 20;
++const BVH_LOW: u64 = 1024 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+ const MOST: usize = 384;
+@@ -150,7 +165,9 @@
+ fn copies() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        !audit() && std::env::var_os("VICTORY_PAGE_COPIES").is_none_or(|v| v != "0")
++        !bvh_only()
++            && !audit()
++            && std::env::var_os("VICTORY_PAGE_COPIES").is_none_or(|v| v != "0")
+     })
+ }
+ 
+@@ -845,6 +862,12 @@
+         for slot in &paged.views[index * VIEWS..(index + 1) * VIEWS] {
+             let _ = slot.compare_exchange(page as u32, 0, Ordering::AcqRel, Ordering::Acquire);
+         }
++        if bvh_only() {
++            paged.hits[index].store(0, Ordering::Relaxed);
++            if paged.views_of(index).next().is_none() {
++                paged.age[index].store(COLD, Ordering::Relaxed);
++            }
++        }
+     }
+     mark_vram(at, len, false);
+ }
+@@ -935,6 +958,9 @@
+     if len == 0 || len >= WHOLE || at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
+         return;
+     }
++    if bvh_only() && !matches!(who, Reader::Structure) {
++        return;
++    }
+     let (first, last) = (at >> 16, (at.saturating_add(len).min(SPACE.1) - 1) >> 16);
+     if reads() {
+         read_counted(first, last, who);
+@@ -1058,6 +1084,49 @@
+ pub(crate) static PLACE_LONGEST_US: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(0);
+ 
++/// Reads `out.len()` bytes at `at` (which must not cross a 64 KiB boundary)
++/// directly through the paged pool's window when `at` belongs to a residency
++/// pool, without touching or faulting the lazy title view (`lazy::materialize`
++/// / `residency::touched`). Returns:
++/// - `None` if `at` is not in an active residency pool (caller falls back)
++/// - `Some(false)` if the page is currently moving or the read faulted
++/// - `Some(true)` if `out` was populated safely.
++pub(super) fn read_through_window(at: usize, out: &mut [u8]) -> Option<bool> {
++    if !ACTIVE.load(Ordering::Relaxed)
++        || out.is_empty()
++        || at >= SPACE.1
++        || (at & (K64 - 1)) + out.len() > K64
++    {
++        return None;
++    }
++    let (id, index) = forward(at >> 16)?;
++    let _live = lazy::warming_read();
++    let paged = pool(id).filter(|p| index < p.pages())?;
++    let hold = &paged.holds[index];
++    let held = loop {
++        let seen = hold.load(Ordering::Acquire);
++        if seen & MOVING != 0 {
++            return Some(false);
++        }
++        if hold
++            .compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire)
++            .is_ok()
++        {
++            break true;
++        }
++    };
++    let offset = index * K64 + (at & (K64 - 1));
++    let src = (paged.window + offset) as *const u8;
++    // SAFETY: `_live` keeps the pool window mapped and `hold` prevents a move
++    // of `index`; `safecopy::copy` catches any fault safely.
++    let ok = unsafe { crate::safecopy::copy(out.as_mut_ptr(), src, out.len()) };
++    if held {
++        std::sync::atomic::fence(Ordering::SeqCst);
++        hold.fetch_sub(1, Ordering::Release);
++    }
++    Some(ok)
++}
++
+ pub(super) fn touched(at: usize) {
+     let Some((id, index)) = forward(at >> 16) else {
+         return;
+@@ -1210,8 +1279,9 @@
+             }
+         }
+     }
++    let bvh = bvh_only();
+     let heated = warm.len() as u64;
+-    let busy = warm.len() >= BUSY;
++    let busy = warm.len() >= if bvh { 64 } else { BUSY };
+     if busy {
+         let busy_ticks = BUSY_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+         for (_, paged) in &pools {
+@@ -1255,7 +1325,9 @@
+     // descriptors, records, mirrors, ranges of 64 MiB and more that `heat`
+     // leaves out) and the CPU never touched; they go up after the warm ones.
+     let mut seen: Vec<Move> = Vec::new();
+-    let pressed = free < LOW || live > room;
++    let reserve = if bvh { BVH_RESERVE } else { RESERVE };
++    let low = if bvh { BVH_LOW } else { LOW };
++    let pressed = free < low || live > room;
+     // Who moves is planned on a wave's tick only (upstream's 0b3d415): on
+     // the four ticks between, the lists were filled, with a look at every
+     // view of every touched page on the card, and dropped. The tally, the
+@@ -1294,7 +1366,8 @@
+                 continue;
+             }
+             let hits = paged.hits[index].load(Ordering::Relaxed);
+-            if age > 1 || hits < WARM {
++            let min_hits = if bvh { WARM_BVH } else { WARM };
++            if age > 1 || hits < min_hits {
+                 hot[WARM_RAM] += u64::from(age < COLD);
+                 if flags & RETIRED != 0 && age >= COLD {
+                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+@@ -1344,6 +1417,7 @@
+                         hot[HOT_WRITTEN] += 1;
+                         continue;
+                     }
++                    let prob = if bvh { BVH_PROBATION } else { PROBATION };
+                     if retires != 0 && flags & STRIKES != STRIKES && moves() {
+                         let views: Vec<usize> = paged.views_of(index).collect();
+                         if views.iter().any(|&view| {
+@@ -1354,13 +1428,13 @@
+                             // hold them off for one probation window without burning
+                             // `retires` budget so unprotected hot pages (e.g., RT BVHs)
+                             // behind them are not starved.
+-                            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
++                            paged.quiet[index].store(prob, Ordering::Relaxed);
+                         } else if views.iter().all(|&view| {
+                             lazy::state(view) != lazy::Kind::Real || crate::watch::retire(view)
+                         }) {
+                             retires -= 1;
+                             paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
+-                            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
++                            paged.quiet[index].store(prob, Ordering::Relaxed);
+                             count(RETIRINGS, 1);
+                         } else {
+                             // Transiently blocked (e.g., kernel guard or busy page):
+@@ -1425,7 +1499,7 @@
+         freed += planned(reached, most, false, DOWN_TOUCHED, &mut all) * K64 as u64;
+     }
+     if pressed && moves() {
+-        let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
++        let need = low.saturating_sub(free).max(live.saturating_sub(room));
+         let most = (need.div_ceil(K64 as u64) as usize).max(RUN);
+         cold.append(&mut on_card);
+         freed += planned(std::mem::take(&mut cold), most, false, DOWN_ROOM, &mut budget) * K64 as u64;
+@@ -1435,11 +1509,17 @@
+         let live = LIVE_VRAM.load(Ordering::Relaxed);
+         let space = room
+             .saturating_sub(live)
+-            .min((free + freed).saturating_sub(RESERVE));
++            .min((free + freed).saturating_sub(reserve));
+         let mut most = (space / K64 as u64) as usize;
+         let lacking = up.len().min(budget).saturating_sub(most);
+-        if lacking != 0 {
+-            most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut budget) as usize;
++        let cold_take = if bvh {
++            lacking.max(BVH_COLD_DEMOTE)
++        } else {
++            lacking
++        };
++        if cold_take != 0 && !cold.is_empty() {
++            most +=
++                planned(std::mem::take(&mut cold), cold_take, false, DOWN_COLD, &mut budget) as usize;
+         }
+         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
+         let warm = planned(up, most, true, UP, &mut budget) as usize;
+@@ -1539,6 +1619,7 @@
+ /// Whole-move pages promoted up (`UpWhole`) whose copies are waited for
+ /// together.
+ const BATCH: usize = 16;
++const BVH_BATCH: usize = 16;
+ 
+ /// Active CPU-touched pages moved down (`Down`) per settle.
+ const DOWN_BATCH: usize = 8;
+@@ -1578,7 +1659,7 @@
+             };
+             let limit = match kind {
+                 MoveKind::UpCopy => COPY_BATCH,
+-                MoveKind::UpWhole => BATCH,
++                MoveKind::UpWhole => if bvh_only() { BVH_BATCH } else { BATCH },
+                 MoveKind::Down => DOWN_BATCH,
+             };
+             let mut pages = 0;
+@@ -2013,21 +2094,27 @@
+     ))
+ }
+ 
+-/// Dynamic 64 KiB page residency migration (`VICTORY_PAGES=1`; off by default).
++/// Whether `VICTORY_PAGES=bvh` (default outside tests): promote only RT BVH
++/// structures (`Reader::Structure`) in large (`>= 1 GiB`) non-combined pools
++/// directly to CPU-accessible ReBAR VRAM with zero `UpCopy` replicas and zero
++/// CPU-fault demotion on tiny header reads.
++fn bvh_only() -> bool {
++    requested_page_mode() == PageMode::Bvh
++}
++
++/// Dynamic 64 KiB page residency migration (`VICTORY_PAGES=bvh|1`; `0` off).
+ fn moves() -> bool {
+-    pages_requested()
++    requested_page_mode() != PageMode::Off
+ }
+ 
+ /// Whether pages the card was shown and the CPU never touched go up as well,
+ /// after the warm ones (`VICTORY_PAGES_SEEN=1`). Off unless asked (upstream
+-/// PR #93): "shown" takes in whole stretches from what the card reads by
+-/// address to the end of its span (`lazy::want_onward`, up to 1 GiB), far
+-/// more than the card reads. Here they were 6,800 of 10,900 up moves in two
+-/// minutes, and half as many pages came down again at a CPU touch
+-/// (`docs/ARCHITECTURE-PERF.md`, run play-20261202-132409).
++/// PR #93) and always off in `VICTORY_PAGES=bvh` mode.
+ fn seen_moves() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| {
++        !bvh_only() && std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1")
++    })
+ }
+ 
+ pub(super) fn line() -> Option<String> {

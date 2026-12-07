@@ -90,6 +90,22 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
+pub(crate) fn title_memory_freeing_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    let mut gone = 0u64;
+    for &(at, len) in ranges {
+        if len != 0 {
+            gone += crate::shadow::in_place_let_go(at as u64, len as u64);
+        }
+    }
+    if gone != 0 {
+        STATS[7].fetch_add(gone, Ordering::Relaxed);
+    }
+}
+
 /// Opens a heap on `bytes` of private memory at `at`, a committed part of a
 /// `VirtualAlloc` allocation.
 pub(crate) fn open(
@@ -160,6 +176,11 @@ struct PhysicalPage {
     shown: Vec<usize>,
     version: std::sync::atomic::AtomicU64,
     follow: std::sync::atomic::AtomicBool,
+    /// The frame a look last set the page's guard again
+    /// ([`follow_texture`]; 0: none did), and how many of them in a row
+    /// found it broken by a write.
+    guarded_at: std::sync::atomic::AtomicU64,
+    broken: std::sync::atomic::AtomicU8,
 }
 
 fn next_version() -> u64 {
@@ -296,6 +317,111 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::views_mapped(section, offset, len);
 }
 
+/// Batched version of [`title_memory_view`]: inserts every `(at, len, section, offset)`
+/// under a single `VIEWS` write lock and returns the distinct `(section, offset, len)`
+/// spans for batched alias unguarding (`crate::watch::views_mapped_batch`).
+pub(crate) fn views_insert_batch(runs: &[(usize, usize, usize, u64)]) -> Vec<(usize, u64, usize)> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut v = views_mut();
+    let mut notify = Vec::with_capacity(runs.len());
+    for &(at, len, section, offset) in runs {
+        if len == 0 {
+            continue;
+        }
+        v.generation.entry(section).or_insert_with(next_version);
+        v.extend(at, at + len, section, offset);
+        v.views.insert(at, (len, section, offset));
+        let mut aliased = false;
+        for k in 0..len.div_ceil(K64) {
+            let page = v
+                .pages
+                .entry((section, offset + (k * K64) as u64))
+                .or_default();
+            page.remapped();
+            if *page.version.get_mut() != 0 {
+                OBSERVED.set(at / K64 + k);
+            }
+            let shown = &mut page.shown;
+            shown.push(at + k * K64);
+            let n_shown = shown.len();
+            v.pages_twice += usize::from(n_shown == 2);
+            if n_shown >= 2 {
+                aliased = true;
+            }
+        }
+        if aliased {
+            notify.push((section, offset, len));
+        }
+    }
+    notify
+}
+
+/// Batched version of [`views_gone`]: removes all overlapping views for `ranges`
+/// under a single `VIEWS` write lock.
+pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut v = views_mut();
+    if v.views.is_empty() {
+        return;
+    }
+    let mut gone: Vec<usize> = Vec::new();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        let first = v
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        gone.extend(first);
+        gone.extend(
+            v.views
+                .range(at.saturating_add(1)..end)
+                .map(|(base, _)| *base),
+        );
+    }
+    for base in gone {
+        let Some((bytes, section, offset)) = v.views.remove(&base) else {
+            continue;
+        };
+        v.cut(base, base + bytes);
+        for k in 0..bytes.div_ceil(K64) {
+            let key = (section, offset + (k * K64) as u64);
+            if let Some(entry) = v.pages.get_mut(&key) {
+                entry.remapped();
+                let pages = &mut entry.shown;
+                let page = base + k * K64;
+                if *entry.version.get_mut() != 0 {
+                    OBSERVED.clear(page / K64);
+                }
+                let before = pages.len();
+                pages.retain(|&shown| shown != page);
+                let after = pages.len();
+                if after == 0 {
+                    let observed = *entry.version.get_mut() != 0;
+                    v.pages.remove(&key);
+                    if observed {
+                        v.watched
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                    }
+                }
+                v.pages_twice = v
+                    .pages_twice
+                    .saturating_sub(usize::from(before >= 2 && after < 2));
+            }
+        }
+    }
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
@@ -397,6 +523,17 @@ fn view_runs(v: &Views, start: usize, end: usize) -> impl Iterator<Item = (usize
             )
         },
     )
+}
+
+/// Physical `(section, byte_start, byte_end)` runs currently mapped in
+/// `[start, end)`. Drops the `VIEWS` lock before returning so callers never
+/// nest `VIEWS` with another mutex.
+pub(crate) fn mapped_physical_runs(start: usize, end: usize) -> Vec<(usize, u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let v = views();
+    view_runs(&v, start, end).collect()
 }
 
 pub(crate) struct WriteMapping(Vec<(usize, usize, usize, u64, u64)>);
@@ -535,22 +672,61 @@ impl WrittenSections {
     }
 }
 
+/// Frames a look waits, after it set a followed texture's guard and a write
+/// broke it, before it sets the guard again: twice as many for each time in
+/// a row, up to 32 times. Every look set it again at once, and the passes
+/// over textures picked by index look 186 to 331 times a frame since they
+/// have a thread of their own: 30 to 57 blocks a frame were made read-only
+/// where 1 was, as many writes of the title faulted on them, and all threads
+/// together waited 4.5 ms a frame for the guards (run
+/// `play-20261202-192011`). A texture whose guard is left open is still
+/// looked at by its fingerprint.
+const GUARD_AGAIN: u64 = 8;
+
+/// The pages of the texture at `[start, end)` are followed from now on if
+/// `found` (a look found it changed with nothing to tell of it), and a
+/// followed texture's guard is set where it is open: a write to it is then
+/// told at once. A look (`found` false) leaves an open guard alone for a
+/// while after a write broke the one it set ([`GUARD_AGAIN`]).
 pub(crate) fn follow_texture(start: usize, end: usize, found: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if start >= end {
         return;
     }
-    let mut follow = false;
+    let clean = crate::watch::guarded_clean(start, end);
+    let frame = crate::frame::current();
+    let mut set = false;
     {
         let v = views();
         visit_texture_pages(&v, start, end, |p, _, _, _| {
             if found {
                 p.follow.store(true, Relaxed);
             }
-            follow |= p.follow.load(Relaxed);
+            if !p.follow.load(Relaxed) {
+                return;
+            }
+            if clean {
+                p.broken.store(0, Relaxed);
+                return;
+            }
+            let at = p.guarded_at.load(Relaxed);
+            let wait = GUARD_AGAIN << p.broken.load(Relaxed).min(5);
+            set |= found || at == 0 || frame >= at + wait;
         });
+        if set {
+            visit_texture_pages(&v, start, end, |p, _, _, _| {
+                if !p.follow.load(Relaxed) {
+                    return;
+                }
+                if !found && p.guarded_at.load(Relaxed) != 0 {
+                    let broken = p.broken.load(Relaxed);
+                    p.broken.store(broken.saturating_add(1), Relaxed);
+                }
+                p.guarded_at.store(frame.max(1), Relaxed);
+            });
+        }
     }
-    if follow && !crate::watch::guarded_clean(start, end) {
+    if set {
         crate::watch::writes(start, end, true);
     }
 }
@@ -663,23 +839,6 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
-/// The address of the 64 KiB page shown at `page` in every title view that
-/// shows it, `page`'s own address included; empty if `page` is not a view.
-pub(crate) fn pages_of(page: usize) -> Vec<usize> {
-    let v = views();
-    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
-        return Vec::new();
-    };
-    let within = page.wrapping_sub(base);
-    if within >= bytes || !within.is_multiple_of(K64) {
-        return Vec::new();
-    }
-    v.pages
-        .get(&(section, offset + within as u64))
-        .map(|p| p.shown.clone())
-        .unwrap_or_default()
-}
-
 /// Whether the 64 KiB page at `page` is shown in more than
 /// [`crate::watch::MANY_VIEWS`] views: [`shown_elsewhere`] leaves those out, so
 /// the other views of it are never made read-only, and a block of it is never
@@ -696,6 +855,23 @@ pub(crate) fn shown_in_many_views(page: usize) -> bool {
     v.pages
         .get(&(section, offset + within as u64))
         .is_some_and(|p| p.shown.len() > crate::watch::MANY_VIEWS)
+}
+
+/// The address of the 64 KiB page shown at `page` in every title view that
+/// shows it, `page`'s own address included; empty if `page` is not a view.
+pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+    let v = views();
+    let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+        return Vec::new();
+    };
+    let within = page.wrapping_sub(base);
+    if within >= bytes || !within.is_multiple_of(K64) {
+        return Vec::new();
+    }
+    v.pages
+        .get(&(section, offset + within as u64))
+        .map(|p| p.shown.clone())
+        .unwrap_or_default()
 }
 
 /// Every address the title sees the 64 KiB page at `offset` of `section` at.

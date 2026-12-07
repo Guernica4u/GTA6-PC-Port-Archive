@@ -82,13 +82,48 @@ impl Pool {
         });
     }
 
-    /// A block and its first slot of `n` free ones in a row.
+    /// A block and its first slot of `n` free ones in a row, preferring the
+    /// fullest block that fits so sparse blocks empty out and can be freed.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks.iter().enumerate().find_map(|(b, block)| {
-            (0..=SLOTS - n)
-                .find(|&first| block.used & mask(first, n) == 0)
-                .map(|first| (b, first))
-        })
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(b, block)| {
+                let first = (0..=SLOTS - n).find(|&first| block.used & mask(first, n) == 0)?;
+                Some((block.used.count_ones(), b, first))
+            })
+            .max_by_key(|&(used, _, _)| used)
+            .map(|(_, b, first)| (b, first))
+    }
+
+    /// Drops empty blocks beyond `keep_empty` and remaps `live` block indices.
+    fn trim_empty(&mut self, keep_empty: usize) -> Vec<ID3D12Heap> {
+        self.reclaim();
+        let mut kept_empty = 0usize;
+        let mut remap = vec![usize::MAX; self.blocks.len()];
+        let mut new_blocks = Vec::with_capacity(self.blocks.len());
+        let mut dropped = Vec::new();
+        for (old_idx, block) in self.blocks.drain(..).enumerate() {
+            if block.used == 0 {
+                if kept_empty < keep_empty {
+                    kept_empty += 1;
+                    remap[old_idx] = new_blocks.len();
+                    new_blocks.push(block);
+                } else {
+                    dropped.push(block.heap);
+                }
+            } else {
+                remap[old_idx] = new_blocks.len();
+                new_blocks.push(block);
+            }
+        }
+        self.blocks = new_blocks;
+        if !dropped.is_empty() {
+            for (_, block_idx, _, _) in self.live.values_mut() {
+                *block_idx = remap[*block_idx];
+            }
+        }
+        dropped
     }
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
@@ -138,6 +173,31 @@ impl Pool {
             );
         }
         Some((self.blocks.len() - 1, 0))
+    }
+}
+
+/// Reclaims dropped buffers and retires empty 4 MiB heaps beyond `keep_empty`.
+pub(crate) fn trim(keep_empty: usize) {
+    let (dropped, remaining) = {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return;
+        };
+        let dropped = pool.trim_empty(keep_empty);
+        (dropped, pool.blocks.len())
+    };
+    if !dropped.is_empty() {
+        let freed_mb = (dropped.len() as u64 * BLOCK) >> 20;
+        tracing::info!(
+            freed_blocks = dropped.len(),
+            freed_mb,
+            remaining_blocks = remaining,
+            remaining_mb = (remaining as u64 * BLOCK) >> 20,
+            "small device-local buffers: empty heaps returned (VICTORY_CARD_POOL)"
+        );
+        for heap in dropped {
+            crate::host::retire(heap);
+        }
     }
 }
 
@@ -276,5 +336,74 @@ mod tests {
             census().1 < 200 * SLOT,
             "the dropped buffers' slots are free again"
         );
+    }
+
+    #[test]
+    fn room_prefers_fullest_block_and_trim_empty_remaps_live_blocks() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut pool = Pool::default();
+        let make_heap = || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.unwrap();
+            heap.unwrap()
+        };
+        // Block 0: empty; Block 1: 1 slot used; Block 2: 3 slots used; Block 3: empty.
+        pool.blocks.push(Block { heap: make_heap(), used: 0 });
+        pool.blocks.push(Block { heap: make_heap(), used: 0b1 });
+        pool.blocks.push(Block { heap: make_heap(), used: 0b111 });
+        pool.blocks.push(Block { heap: make_heap(), used: 0 });
+        // Fullest fitting block is block 2 (3 slots used), next free slot 3.
+        assert_eq!(pool.room(1), Some((2, 3)));
+        // Place a real live resource in block 2 so we can verify live index remapping.
+        let bdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: SLOT,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreatePlacedResource(
+                    &pool.blocks[2].heap,
+                    0,
+                    &bdesc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buf,
+                )
+                .unwrap();
+        }
+        let buf = buf.unwrap();
+        let key = buf.as_raw() as usize;
+        // Hold an external clone so reclaim() keeps it live during trim_empty.
+        pool.live.insert(key, (buf.clone(), 2, 0, 1));
+        let dropped = pool.trim_empty(1);
+        assert_eq!(dropped.len(), 1, "one of two empty blocks should be dropped");
+        assert_eq!(pool.blocks.len(), 3);
+        // Block 0 stayed (first empty kept), block 1 stayed, block 2 stayed at index 2, block 3 dropped.
+        assert_eq!(pool.live[&key].1, 2);
+        // Trimming to keep_empty=0 drops block 0 and shifts block 2 -> index 1.
+        let dropped2 = pool.trim_empty(0);
+        assert_eq!(dropped2.len(), 1);
+        assert_eq!(pool.blocks.len(), 2);
+        assert_eq!(pool.live[&key].1, 1);
+        drop(buf);
     }
 }

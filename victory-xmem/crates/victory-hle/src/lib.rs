@@ -20,6 +20,7 @@ pub use victory_gpu::frames_begun;
 pub use victory_gpu::node_probe;
 
 pub mod modules;
+pub mod rainrange;
 mod registry;
 pub mod runtime;
 

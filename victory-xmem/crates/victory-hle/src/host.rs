@@ -88,9 +88,15 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
-        // With a timeline asked for, what threads wait with is wrapped.
+        // With a capture asked for, the title's long sleeps last while it
+        // holds the frame; with a timeline asked for, what threads wait with
+        // is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {
+            let ours = victory_gpu::replay::sleep::import(name, address);
+            if ours != address {
+                return Some(ours);
+            }
             return Some(victory_gpu::timeline::import(name, address));
         }
         Some(address)

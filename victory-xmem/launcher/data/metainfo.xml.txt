@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>@APP_ID@</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Xmemlauncher</name>
+  <summary>Launch, configure, and maintain VIctory-xmem</summary>
+  <description>
+    <p>
+      Xmemlauncher is a native GNOME and Libadwaita desktop launcher for your local VIctory-xmem
+      repository. It starts and stops the game cleanly, runs setup, build, shader translation, and
+      pipeline warming workflows with live logs, and edits run.conf in plain language without ever
+      overwriting your existing configuration.
+    </p>
+    <p>
+      It inspects shader and pipeline cache health with safe pruning that always protects your active
+      pipeline cache, detects your GPU, CPU, RAM, and display for strictly opt-in setting recommendations,
+      and checks hourly whether your repository checkout is up to date.
+    </p>
+    <p>
+      It can run the game inside gamescope, and when something goes wrong it collects every log and
+      system detail into one diagnostic report, ready to attach to a bug report.
+    </p>
+  </description>
+
+  <developer id="io.github.tim_van_oudheusden">
+    <name>Tim van Oudheusden</name>
+  </developer>
+
+  <launchable type="desktop-id">@APP_ID@.desktop</launchable>
+
+  <url type="homepage">https://github.com/lobomfz/VIctory-xmem</url>
+  <url type="bugtracker">https://github.com/lobomfz/VIctory-xmem/issues</url>
+  <url type="vcs-browser">https://github.com/lobomfz/VIctory-xmem</url>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#f66151</color>
+    <color type="primary" scheme_preference="dark">#a51d2d</color>
+  </branding>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="@VERSION@" date="2026-12-07">
+      <description>
+        <p>Run the game inside gamescope with every option as a dropdown, create a crash and diagnostic report in one click, and install the checkout, missing build programs, a build container and launcher updates from the launcher itself.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-05">
+      <description>
+        <p>Initial release of Xmemlauncher as a native Libadwaita Flatpak with responsive layout and plain-English settings.</p>
+      </description>
+    </release>
+  </releases>
+</component>

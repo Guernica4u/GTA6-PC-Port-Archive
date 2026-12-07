@@ -1,0 +1,90 @@
+"""Unit tests for installing from the launcher (checkout, host programs, container, self-update)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from victory_launcher import config
+from victory_launcher.core.install import (
+    PROGRAM_PACKAGES,
+    clone_command,
+    distrobox_install_command,
+    install_script,
+    is_immutable_os,
+    is_newer,
+    packages_for,
+    parse_install_first,
+    read_checkout_launcher_version,
+)
+
+LAUNCHER_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = LAUNCHER_ROOT.parent
+
+# The programs setup.sh's step_tools checks for, read from setup.sh itself.
+def setup_sh_programs() -> list[str]:
+    text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if line.strip().startswith("for t in git curl"):
+            return line.split("for t in", 1)[1].split(";", 1)[0].split()
+    raise AssertionError("program list not found in setup.sh")
+
+
+class InstallTests(unittest.TestCase):
+    def test_parse_install_first_programs_and_modules(self) -> None:
+        programs, modules = parse_install_first([
+            "install first: git ninja x86_64-w64-mingw32-gcc",
+            "install first: libdrm >= 2.4.133 libdrm_amdgpu >= 2.4.133 xcb xcb-randr wayland-protocols >= 1.49",
+            "unrelated line",
+        ])
+        self.assertEqual(programs, ["git", "ninja", "x86_64-w64-mingw32-gcc"])
+        self.assertEqual(modules, ["libdrm", "libdrm_amdgpu", "xcb", "xcb-randr", "wayland-protocols"])
+
+    def test_every_setup_program_has_a_package(self) -> None:
+        progs = setup_sh_programs() + ["wine", "rustup"]
+        for manager, table in PROGRAM_PACKAGES.items():
+            missing = [p for p in progs if p not in table]
+            self.assertEqual(missing, [], manager)
+
+    def test_packages_and_script(self) -> None:
+        pkgs, unknown = packages_for("dnf", ["ninja", "cargo", "frob"], ["libdrm"])
+        self.assertIn("ninja-build", pkgs)
+        self.assertIn("rustup", pkgs)
+        self.assertIn("libdrm-devel", pkgs)
+        self.assertEqual(unknown, ["frob"])
+        script = install_script(["ninja"], [])
+        self.assertIn("dnf install -y ninja-build", script)
+        self.assertIn("apt-get install -y ninja-build", script)
+        self.assertIn("pacman -S --needed --noconfirm ninja", script)
+        cmd = distrobox_install_command("development", script)
+        self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
+
+    def test_clone_command(self) -> None:
+        cmd = clone_command(Path("/home/u/Games"), "VIctory-xmem")
+        self.assertEqual(cmd.argv[-1], "/home/u/Games/VIctory-xmem")
+        with self.assertRaises(ValueError):
+            clone_command(Path("/x"), "../evil")
+
+    def test_versions(self) -> None:
+        self.assertTrue(is_newer("0.2.0", "0.1.0"))
+        self.assertTrue(is_newer("0.10.0", "0.9.9"))
+        self.assertFalse(is_newer("0.2.0", "0.2.0"))
+        self.assertFalse(is_newer("", "0.1.0"))
+        self.assertEqual(read_checkout_launcher_version(REPO_ROOT), config.VERSION)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(read_checkout_launcher_version(Path(tmp)), "")
+
+    def test_build_script_version_matches_config(self) -> None:
+        text = (LAUNCHER_ROOT / "build_flatpak.py").read_text(encoding="utf-8")
+        self.assertIn(f'VERSION = "{config.VERSION}"', text)
+
+    def test_immutable_detection(self) -> None:
+        self.assertTrue(is_immutable_os('ID=bazzite\nID_LIKE="fedora"\n', False))
+        self.assertTrue(is_immutable_os("ID=steamos\n", False))
+        self.assertTrue(is_immutable_os("ID=fedora\n", True))
+        self.assertFalse(is_immutable_os("ID=fedora\nVARIANT_ID=workstation\n", False))
+
+
+if __name__ == "__main__":
+    unittest.main()

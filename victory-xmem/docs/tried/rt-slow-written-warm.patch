@@ -1,0 +1,28 @@
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 3ae25f7..6a1e8c7 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -11,16 +11,17 @@ const WHOLE: usize = 64 << 20;
+ const READ: usize = 4096;
+ const PROBATION: u8 = 10;
+ const WARM: u8 = 2;
+-/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
+-/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
+-/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+-/// while persistent live RT BVHs promote fast at `MOST = 384`.
+-const WARM_WRITTEN: u8 = 8;
++/// Sustained GPU-read ticks (3.2 s) required before moving a `card_written`
++/// page whole to VRAM, filtering out short-lived Pool 15 pages that get
++/// CPU-touched (`DOWN_TOUCHED` / `MOVING_WAIT` stalls) shortly after creation,
++/// while `MOST = 128` lets `runs()` prioritize the highest-`hits` persistent
++/// RT BVHs first.
++const WARM_WRITTEN: u8 = 16;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+-const MOST: usize = 384;
++const MOST: usize = 128;
+ const RETIRES: usize = 48;
+ const VIEWS: usize = 4;
+ const MOST_POOLS: usize = 255;

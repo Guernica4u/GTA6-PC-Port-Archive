@@ -1,0 +1,210 @@
+diff --git a/crates/victory-gpu/src/texture/ahead.rs b/crates/victory-gpu/src/texture/ahead.rs
+index bb5e519..a4916ea 100644
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -32,7 +32,7 @@ pub(crate) const LISTED: u8 = 3;
+ 
+ /// Bytes of title memory on their way at most: past it uploads go into the
+ /// lists, as before.
+-const MOST: u64 = 96 << 20;
++const MOST: u64 = 192 << 20;
+ /// Bytes and textures of one submission at most.
+ const BATCH: (u64, usize) = (16 << 20, 64);
+ 
+@@ -102,7 +102,6 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+     if BYTES.load(Relaxed) >= most
+         || copy.flags() & 0x7 != 0
+         || copy.state.load(Relaxed) != 0
+-        || copy.grown.load(Relaxed)
+         || copy
+             .holds
+             .lock()
+@@ -205,7 +204,7 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
+                     })
+                     .ok()?
+             };
+-            for n in 0..2 {
++            for n in 0..4 {
+                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
+                 std::thread::Builder::new()
+                     .name(format!("uploads ahead {n}"))
+@@ -419,6 +418,12 @@ pub(crate) fn there(resource: This) -> bool {
+         .is_some_and(|copy| copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE)
+ }
+ 
++/// Whether `resource`'s host copy currently has a copy-queue upload in flight.
++pub(crate) fn pending(resource: This) -> bool {
++    crate::resource::made_copy(resource)
++        .is_some_and(|copy| copy.ahead.load(std::sync::atomic::Ordering::Acquire) == PENDING)
++}
++
+ /// The state of [`HostTexture::ahead`] of a new host copy.
+ pub(crate) fn fresh() -> AtomicU8 {
+     AtomicU8::new(NONE)
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 5595aea..437633d 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -3174,6 +3174,31 @@ impl HostHeap {
+         });
+     }
+ 
++    /// [`HostHeap::texture_slot_flip`] of a grown/replaced texture whose upload
++    /// `job` runs on the copy queue: keeps the earlier view visible until `job`
++    /// finishes, then flips the slot to the new host copy.
++    pub(crate) fn texture_slot_flip_ahead(
++        &self,
++        job: &crate::texture::ahead::Job,
++        index: u32,
++        handle: u64,
++    ) {
++        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
++        let asked = crate::host::now_ms();
++        job.then(move || {
++            let flip = Flip {
++                after: 0,
++                heap,
++                index,
++                handle,
++                key,
++                late: None,
++                asked,
++            };
++            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
++        });
++    }
++
+     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+         let asked = crate::host::now_ms();
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 843bfa2..8f2f8b9 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4560,6 +4583,7 @@ impl State {
+                 is_alias,
+                 tabled,
+                 late,
++                shows_other,
+                 texture.is_some_and(crate::pool::fresh),
+             );
+             if matches!(plan, BindlessSlotAction::DoneImmediate) {
+@@ -4584,18 +4620,38 @@ impl State {
+                     crate::texture::action_memory::add(3, 1);
+                 }
+                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+-                if shows_other && let Some(handle) = heap.handle(index) {
++                let ahead_pending =
++                    texture.is_some_and(crate::pool::fresh) && crate::texture::ahead::pending(resource);
++                if shows_other
++                    && !ahead_pending
++                    && let Some(handle) = heap.handle(index)
++                {
+                     let _ = host.mirror(index, handle, true);
+                 }
+                 // Its bytes are in, or on the way there in a list before.
+-                if late
++                if (late || (shows_other && ahead_pending))
+                     && texture.is_some_and(crate::pool::fresh)
+                     && !crate::texture::ahead::there(resource)
+                 {
+                     if let Some(handle) = heap.handle(index) {
+-                        host.texture_slot_show_after(list, index, handle);
++                        if shows_other {
++                            if let Some(
++                                crate::texture::ahead::Taken::New(job)
++                                | crate::texture::ahead::Taken::Known(job),
++                            ) = crate::texture::ahead::take(
++                                resource,
++                                first,
++                                there.filter(|_| partly.is_none()).unwrap_or(u64::MAX),
++                            ) {
++                                host.texture_slot_flip_ahead(&job, index, handle);
++                            } else {
++                                host.texture_slot_flip(list, index, handle);
++                            }
++                        } else {
++                            host.texture_slot_show_after(list, index, handle);
++                        }
+                     }
+-                } else {
++                } else if !shows_other {
+                     at_once();
+                 }
+                 let again = partly.map(|mapped| (frame + 1, mapped));
+@@ -4665,7 +4721,11 @@ impl State {
+                 use crate::texture::ahead::Taken;
+                 let (Taken::New(job) | Taken::Known(job)) = ahead;
+                 if let Some(handle) = heap.handle(index) {
+-                    host.texture_slot_show_ahead(job, index, handle);
++                    if shows_other {
++                        host.texture_slot_flip_ahead(job, index, handle);
++                    } else {
++                        host.texture_slot_show_ahead(job, index, handle);
++                    }
+                 }
+                 if changed.is_some() {
+                     crate::texture::action_memory::add(4, 1);
+@@ -4702,7 +4762,7 @@ impl State {
+                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
+                 note(Kind::Noticed, away);
+             }
+-            if shows_other && let Some(handle) = heap.handle(index) {
++            if shows_other && ahead.is_none() && let Some(handle) = heap.handle(index) {
+                 phase(&mut measure, 7, || {
+                     host.texture_slot_flip(list, index, handle)
+                 });
+@@ -7282,19 +7349,23 @@ mod record_hash_tests {
+     fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
+         use super::{BindlessSlotAction, plan_bindless_slot};
+         assert_eq!(
+-            plan_bindless_slot(false, false, false, true, true),
++            plan_bindless_slot(false, false, false, true, false, true),
+             BindlessSlotAction::DoneImmediate
+         );
+         assert_eq!(
+-            plan_bindless_slot(true, true, false, true, true),
++            plan_bindless_slot(true, true, false, true, false, true),
+             BindlessSlotAction::RefreshAliasViaReadable
+         );
+         assert_eq!(
+-            plan_bindless_slot(true, false, false, true, true),
++            plan_bindless_slot(true, false, false, true, false, true),
++            BindlessSlotAction::CheckCpuUpload { allow_ahead: true }
++        );
++        assert_eq!(
++            plan_bindless_slot(true, false, false, false, true, true),
+             BindlessSlotAction::CheckCpuUpload { allow_ahead: true }
+         );
+         assert_eq!(
+-            plan_bindless_slot(true, false, true, true, true),
++            plan_bindless_slot(true, false, true, true, false, true),
+             BindlessSlotAction::CheckCpuUpload { allow_ahead: false }
+         );
+     }
+@@ -7312,12 +7383,14 @@ enum BindlessSlotAction {
+ /// - Placed aliases of GPU targets/UAVs must run `readable()` (to schedule
+ ///   `texture::alias()` and shader-resource transitions) while skipping CPU
+ ///   `compare_source` and async `ahead` upload shortcuts.
+-/// - Ordinary CPU-filled textures use `compare_source` and optional `ahead`.
++/// - Ordinary CPU-filled textures use `compare_source` and optional `ahead`
++///   (both initial `late` slots and `shows_other` mip-upgrade replacements).
+ fn plan_bindless_slot(
+     title_fills: bool,
+     is_alias: bool,
+     tabled: bool,
+     late: bool,
++    shows_other: bool,
+     fresh: bool,
+ ) -> BindlessSlotAction {
+     if !title_fills {
+@@ -7327,7 +7400,7 @@ fn plan_bindless_slot(
+         return BindlessSlotAction::RefreshAliasViaReadable;
+     }
+     BindlessSlotAction::CheckCpuUpload {
+-        allow_ahead: late && !tabled && fresh,
++        allow_ahead: (late || shows_other) && !tabled && fresh,
+     }
+ }
+ 
+

@@ -3,9 +3,10 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
+source "$root/tools/built.sh"
 mode=$1; shift
 case "$mode" in
   shaders|warm|play) ;;
@@ -32,7 +33,7 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
     echo "No game_scarlett_master.exe in '$answer'. Try again (Ctrl+C to quit)."
   done || exit 1
 fi
-if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
+if [ ! -d "${GAME:-}" ]; then stop "no game" "write GAME=/path/to/your/dump in $root/run.conf"; fi
 # One run at a time: two share the prefix and the caches, the second fails
 # with "Access denied (os error 5)" and its exit stops the wineserver under
 # the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
@@ -51,7 +52,13 @@ if [ -z "${EXE:-}" ]; then
 else
   exe="$EXE"
 fi
-if [ ! -f "$exe" ] || [ ! -f "$VK_DRIVER_FILES" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
+if [ ! -f "$exe" ] || [ ! -f "$VK_DRIVER_FILES" ]; then stop "not built yet" "run $root/setup.sh"; fi
+# A binary built from other source than the checkout's (after a git pull):
+# the new switches would do nothing, without a word. EXE names a binary of
+# the user's own choice, and RUN_STALE=1 starts the one there is.
+if [ -z "${EXE:-}" ] && [ "${RUN_STALE:-0}" != 1 ] && want=$(source_id) && [ "$(cat "${exe%.exe}.source" 2>/dev/null)" != "$want" ]; then
+  stop "the game is built from an older version" "Run ./setup.sh victory in $root, then start again. (RUN_STALE=1 starts the old build.)"
+fi
 for dev in /sys/bus/pci/devices/*; do
   if [ "$(cat "$dev/vendor")" = 0x1002 ] && [[ $(cat "$dev/class") = 0x03* ]]; then
     echo on | sudo -n tee "$dev/power/control" >/dev/null 2>&1
@@ -114,7 +121,6 @@ if [ "${VERBOSE:-0}" != 1 ]; then
   export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
 fi
 unset MLFG_UPGRADE FSR_FG_WATERMARK || true
-export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
 # then apply explicit CLI VAR=value arguments on top.
 if [ -f "$root/run.conf" ]; then
@@ -124,16 +130,30 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
-# Preserve the existing 2 GiB limit unless explicitly overridden.
-swap_limit() {
-  local mb=${SWAP_MAX_MB:-2048}
-  if [[ ! $mb =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
-    echo "invalid SWAP_MAX_MB: use a non-negative integer in MiB" >&2
-    return 1
-  fi
-  printf '%sM\n' "$mb"
-}
-swap_max=$(swap_limit) || exit 1
+# VICTORY_DSP_DUMP=1: the audio DSP's impulse responses go to local/dsp.
+if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICTORY_DSP_DUMP=$(win "$root/local/dsp"); fi
+# RADV keeps its command buffers and push-data uploads in system memory
+# (nosam) only with NOSAM=1: without it small draws and dispatches cost less
+# on the card and the picture flickers less (RESEARCH-FRAME-RATE-HOST.md (in the history, commit 71955de),
+# section 3.3).
+if [ "${NOSAM:-0}" = 1 ]; then export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"; fi
+# Skip redundant GPU FillBuffer zero-clears on DENY_BUFFERS texture pool heaps
+# (every sampled texture is filled before its descriptor slot flips to it),
+# reducing cross-queue semaphore waits and memory_transfers.mutex contention.
+if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,memory_allocator_skip_image_heap_clear,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
+  esac
+fi
+# Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
+# on tcc_rb_non_coherent GPUs (e.g. RX 7900 XT), DCC on STORAGE images makes
+# them pipe-misaligned (`!image_is_coherent`), forcing ~135 full L2 invalidates
+# per frame. Disabling DCC strictly on STORAGE images makes them hardware
+# L2-coherent while keeping DCC/HTILE active on pure render and depth targets.
+if [ "${VICTORY_DISABLE_DCC_STORES:-1}" != 0 ] && [ -z "${radv_disable_dcc_stores:-}" ]; then
+  export radv_disable_dcc_stores=true
+fi
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}
@@ -145,22 +165,33 @@ if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   esac
 fi
 # A benchmark run (VICTORY_BENCH=rt|nort): PortWatch's settings over the
-# user's for this run only.
+# user's for this run only, unless BENCH_USE_CONF=1 (which keeps run.conf's
+# display/upscaler settings while keeping automated route, panel, uncapped
+# frame interval, and auto-close).
 bench=
 if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   bench=$VICTORY_BENCH
-  unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
-    VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
-    VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
-  export CONSOLE=series-x VICTORY_FSR_4K=quality VICTORY_OUTPUT=3840x2160 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+  if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
+    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
+      VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
+      VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
+    export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=3840x2160 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+  else
+    export VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+  fi
   # A play cap (run.conf or the title's settings) must not limit a benchmark.
   export VICTORY_FRAME_INTERVAL_MS=0
   export VICTORY_BVH_BUILDER=$([ "$bench" = rt ] && echo 1 || echo 0)
   export VICTORY_BENCH_MINUTES=${VICTORY_BENCH_MINUTES:-5}
-  benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench
+  bench_tag=$bench
+  [ "${BENCH_USE_CONF:-0}" = 1 ] && bench_tag="${bench}-conf"
+  benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench_tag
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
-  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}$([ "${BENCH_USE_CONF:-0}" = 1 ] && echo ', run.conf settings')): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+fi
+if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
+  stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
 fi
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # lsfg-vk (Lossless Scaling frame generation, a Vulkan layer) only when asked for, by naming the profile
@@ -176,14 +207,10 @@ fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
-total=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
-# On 16 GiB hosts, keeping 8 GiB free leaves a ~2-4 GiB MemoryMax that forces
-# immediate swapping or fails shaders/warm; default to 2 GiB unless set.
-keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
-cap=$((avail-keep_free))
+cap=$((avail-${KEEP_FREE:-8192}))
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -193,103 +220,15 @@ if [ ! -f /proc/self/fd/1 ]; then
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
-echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
+echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
 # and all 2 GiB of swap used).
 if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
-  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, $keep_free kept free); below ${WANT_RAM:-12288} it swaps and stutters."
+  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, ${KEEP_FREE:-8192} kept free); below ${WANT_RAM:-12288} it swaps and stutters."
   echo "         Close what holds memory (largest now below), or set KEEP_FREE lower in run.conf."
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
-fi
-if [ "$mode" = play ]; then
-  gtt=$(awk '{if($1>m)m=$1} END{if(m>0)print int(m/1048576)}' /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null)
-  if [ -n "$gtt" ] && (( gtt < 10240 )); then
-    echo "warning: GPU GTT is ${gtt} MiB (Linux defaults to 50% of RAM); below 10240 MiB the driver runs out of submission memory (0x887A0005)."
-    echo "         Add amdgpu.gttsize=11264 ttm.pages_limit=3145728 to your kernel command line and reboot."
-  fi
-fi
-# The title's memory is the card driver's own (TTM pages), which the MemoryMax
-# cap below does not count. On an APU it is the PC's RAM under the kernel's
-# limit for the driver (amdgpu GTT size, ttm pages_limit: 8 GiB on a 16 GB
-# Steam Deck). A run that reaches it deadlocks the kernel's swap-out of GPU
-# memory and the whole desktop stops, compositor included (play-20261202-112510
-# and -120422: 7757 MB in use while booting, then eDP-1, plasmashell and our
-# threads blocked in ttm_global_swapout; a restart of the machine each time).
-# So a play run is killed short of the limit when asked: VICTORY_GPU_GUARD=1
-# (or its Steam Deck name, VICTORY_STEAMDECK=1), at 85 percent of the limit by
-# default. Off by default: on a host whose driver limit is low this stops runs
-# that would still have fitted. VICTORY_GPU_GUARD_PERCENT sets the line;
-# GPU_GUARD_PERCENT still overrides it for local testing, 0 turns it off.
-gpu=
-for dev in /sys/class/drm/card*/device; do
-  if [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x1002 ] && [ -r "$dev/mem_info_gtt_used" ]; then gpu=$dev; break; fi
-done
-guard=0
-if [ "${VICTORY_GPU_GUARD:-0}" = 1 ] || [ "${VICTORY_STEAMDECK:-0}" = 1 ]; then
-  guard=${VICTORY_GPU_GUARD_PERCENT:-85}
-fi
-guard=${GPU_GUARD_PERCENT:-$guard}
-if [ "$mode" = play ] && [ -n "$gpu" ] && (( guard > 0 )); then
-  gtt=$(( $(cat "$gpu/mem_info_gtt_total") >> 20 ))
-  stop_at=$(( gtt * guard / 100 ))
-  if (( gtt < ${WANT_GPU_RAM:-10240} )); then
-    echo "warning: the kernel gives the card's driver $gtt MiB of this PC's RAM; the title held 7757 MiB of it while still booting."
-    echo "         The run is stopped at $stop_at MiB, before the desktop freezes. More needs a higher amdgpu.gttsize and ttm pages limit."
-  fi
-  used=$(( $(cat "$gpu/mem_info_gtt_used") >> 20 ))
-  if (( used >= stop_at )); then
-    echo "not started: the card driver's memory is at $used of $gtt MiB already (stop at $stop_at). Close what holds it."
-    exit 1
-  fi
-  # With a higher limit the card's driver can hold most of the PC's RAM, and
-  # what is left runs out instead: the run is also killed when everything
-  # stood still for memory for VICTORY_RAM_GUARD_STALL percent of the last
-  # 10 s (/proc/pressure/memory, "full"; 0 turns this off).
-  stall=${VICTORY_RAM_GUARD_STALL:-${RAM_GUARD_STALL:-40}}
-  psi=${PSI_FILE:-/proc/pressure/memory}
-  (
-    why=
-    n=0
-    while [ -d "/proc/$$" ]; do
-      read -r used < "$gpu/mem_info_gtt_used" || break
-      n=$((n + 1))
-      # Every 5 s, where the memory stands: a stop then has its curve in the log.
-      if (( n % 100 == 0 )); then
-        avail=0 swap_total=0 swap_free=0
-        while read -r key kb _; do
-          case $key in
-            MemAvailable:) avail=$kb;;
-            SwapTotal:) swap_total=$kb;;
-            SwapFree:) swap_free=$kb;;
-          esac
-        done < /proc/meminfo
-        echo "memory: card driver $((used >> 20)) of $gtt MiB (stop at $stop_at); RAM available $((avail >> 10)) MiB, swap used $(((swap_total - swap_free) >> 10)) MiB"
-      fi
-      if [ -z "$why" ]; then
-        if [ -n "${UM_LAUNCHER_PID:-}" ] && [ ! -d "/proc/$UM_LAUNCHER_PID" ]; then
-          # The run is a scope of its own and outlives what started it.
-          why="what started it is gone (its window was closed, or Steam's Exit game)."
-        elif (( (used >> 20) >= stop_at )); then
-          why="the card driver's memory reached $((used >> 20)) of $gtt MiB (stop at $stop_at). Past the limit the whole desktop freezes."
-        elif (( stall > 0 && n % 10 == 0 )) && { read -r _; read -r _ full _; } 2>/dev/null < "$psi" \
-          && [[ $full =~ ^avg10=([0-9]+) ]] && (( BASH_REMATCH[1] >= stall )); then
-          why="everything stood still for memory ${BASH_REMATCH[1]}% of the last 10 s (stop at $stall%): RAM and swap are used up."
-        fi
-        # Said before the kill: the terminal goes with the run.
-        if [ -n "$why" ]; then
-          echo
-          echo "stopped: $why"
-        fi
-      fi
-      if [ -n "$why" ]; then
-        systemctl --user kill -s KILL "um-$mode-$$.scope" 2>/dev/null && break
-      fi
-      sleep 0.05
-    done
-  ) &
-  guard_pid=$!
 fi
 cd "$root"
 case "$mode" in
@@ -303,16 +242,9 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-if [ -n "${PROTON_DIR:-}" ]; then
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_max" -- \
-    "$root/tools/play-wine.sh" "$exe" "${args[@]}"
-else
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_max" -- \
-    unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
-fi
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
-# The guard watches this process, which the restart below keeps: it ends here.
-if [ -n "${guard_pid:-}" ]; then kill "$guard_pid" 2>/dev/null; fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.
@@ -324,12 +256,12 @@ else
 fi
 if [ -n "$bench" ] && [ -z "$again" ]; then
   "$root/tools/bench-results.sh" "$benchdir" "$bench" "$code" "$root"
-  # Back to the user's own settings, unless the run was closed by hand.
-  if [ -f "$benchdir/bench_stats.txt" ] || (( code != 0 )); then again=1; fi
+  # Back to the user's own settings, unless the run was closed by hand or BENCH_NO_RESTART=1.
+  if [ "${BENCH_NO_RESTART:-0}" != 1 ] && { [ -f "$benchdir/bench_stats.txt" ] || (( code != 0 )); }; then again=1; fi
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next

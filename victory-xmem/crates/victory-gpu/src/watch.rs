@@ -1171,9 +1171,8 @@ pub(crate) fn nothing_new(
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
-/// The blocks a thread is changing the state of (holding [`GUARDS`] shared,
-/// or materializing lazy pages in [`reading`]/[`kernel_writing`] before
-/// taking [`GUARDS`]; renderer port #6): a bit each, set by who changes it
+/// The blocks a thread holding [`GUARDS`] shared is changing the state of
+/// (renderer port #6): a bit each, set by who changes it
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
@@ -1271,6 +1270,157 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_HOT],
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
+    );
+}
+
+/// Who takes the guards' lock ([`GUARDS`]): the line of how long each waits
+/// for it and holds it ([`guard_lock_line`]).
+#[derive(Clone, Copy)]
+enum Site {
+    Fault,
+    Retire,
+    Publish,
+    Allocated,
+    Holes,
+    Look,
+    Came,
+    Refresh,
+    Writing,
+    Reading,
+    KernelWriting,
+    KernelDone,
+    CardWrote,
+    ViewsMapped,
+    Remapped,
+    Freed,
+    Changed,
+    #[cfg(test)]
+    Test,
+}
+
+const SITES: [&str; 18] = [
+    "a fault (shared)",
+    "retiring a view (shared)",
+    "publishing (shared)",
+    "memory allocated",
+    "the look at holes",
+    "a refresh's look (shared)",
+    "a refresh's holes that came",
+    "a refresh's guards (shared)",
+    "our write through the kernel",
+    "the kernel's read",
+    "the kernel's write",
+    "the kernel's write done",
+    "the card wrote",
+    "views mapped",
+    "a remapping done",
+    "memory freed",
+    "memory unmapped or mapped again",
+    "a test",
+];
+
+/// Per [`Site`] since the last line: takings, nanoseconds waited for the
+/// lock, nanoseconds it was held, the longest wait, the longest hold.
+static HELD: [[std::sync::atomic::AtomicU64; 5]; SITES.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; SITES.len()];
+
+/// Of the faults since the last line: nanoseconds waiting for their blocks'
+/// claims under the lock and the longest, nanoseconds making the page
+/// (`lazy::materialize`, before the lock is taken) and the longest.
+static FAULT_PARTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn fault_part(part: usize, began: crate::clock::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = began.elapsed().as_nanos() as u64;
+    FAULT_PARTS[2 * part].fetch_add(ns, Relaxed);
+    FAULT_PARTS[2 * part + 1].fetch_max(ns, Relaxed);
+}
+
+/// The guards' lock as `site` took it: how long it is held is counted when
+/// this is dropped.
+struct Taken<G> {
+    guard: G,
+    site: Site,
+    since: crate::clock::Instant,
+}
+
+impl<G: std::ops::Deref<Target = Guards>> std::ops::Deref for Taken<G> {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.guard
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = Guards>> std::ops::DerefMut for Taken<G> {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.guard
+    }
+}
+
+impl<G> Drop for Taken<G> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ns = self.since.elapsed().as_nanos() as u64;
+        let cell = &HELD[self.site as usize];
+        cell[2].fetch_add(ns, Relaxed);
+        cell[4].fetch_max(ns, Relaxed);
+    }
+}
+
+/// Takes the lock by `lock` for `site`, the wait counted.
+fn taken<G>(site: Site, lock: impl FnOnce() -> G) -> Taken<G> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = crate::clock::Instant::now();
+    let guard = lock();
+    let ns = began.elapsed().as_nanos() as u64;
+    let cell = &HELD[site as usize];
+    cell[0].fetch_add(1, Relaxed);
+    cell[1].fetch_add(ns, Relaxed);
+    cell[3].fetch_max(ns, Relaxed);
+    Taken {
+        guard,
+        site,
+        since: crate::clock::Instant::now(),
+    }
+}
+
+/// The guards' lock since the last line, by who took it: per frame, the
+/// longest wait and hold as they were.
+pub(crate) fn guard_lock_line(frames: f64) {
+    use std::fmt::Write;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut by = String::new();
+    for (site, name) in SITES.iter().enumerate() {
+        let n = HELD[site].each_ref().map(|c| c.swap(0, Relaxed) as f64);
+        if n[0] == 0.0 {
+            continue;
+        }
+        let _ = write!(
+            by,
+            "; {name} {:.1} {:.2} {:.2} ({:.1} {:.1})",
+            n[0] / frames,
+            n[1] / 1e6 / frames,
+            n[2] / 1e6 / frames,
+            n[3] / 1e6,
+            n[4] / 1e6,
+        );
+    }
+    let f = FAULT_PARTS.each_ref().map(|c| c.swap(0, Relaxed) as f64);
+    let m = crate::um::lazy::make_times().map(|n| n as f64);
+    tracing::info!(
+        "the guards' lock per frame, by who takes it: takings, ms waiting for it, ms holding it (the longest wait and the longest hold, ms){by}; \
+         the faults: {:.2} ms waiting for their blocks' claims under the lock (longest {:.1}), {:.2} ms making the page before it (longest {:.1}); \
+         pages made by anyone {:.1}: {:.2} ms waiting for the memory's lock (longest {:.1}), {:.2} ms in the driver's mapping (longest {:.1})",
+        f[0] / 1e6 / frames,
+        f[1] / 1e6,
+        f[2] / 1e6 / frames,
+        f[3] / 1e6,
+        m[0] / frames,
+        m[1] / 1e6 / frames,
+        m[2] / 1e6,
+        m[3] / 1e6 / frames,
+        m[4] / 1e6,
     );
 }
 
@@ -1542,17 +1692,31 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 
 fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
     let block = at / BLOCK;
+    // The page is made before the lock is taken, with no claim held: the
+    // driver's mapping call takes up to 39 ms on a drive, and every taker of
+    // the lock waited behind it (run `play-20261203-172854`). What matters
+    // is that the look at the block's guard below comes after the making,
+    // under the block's claim: who guards a page that is still to be made
+    // notes it guarded without changing its protection, under that claim or
+    // with the lock alone, so either the page was made before their look
+    // and they protect it, or their note is there for the look below, which
+    // opens it. Between the making and that look the page can be written
+    // while it is noted guarded and clean, as it could before for the length
+    // of a few instructions; the opening then makes it written.
+    let making = crate::clock::Instant::now();
+    let made = make && crate::um::lazy::materialize(at);
+    if make {
+        fault_part(1, making);
+    }
     let began = crate::clock::Instant::now();
-    let g = guards_shared();
+    let g = guards_shared(Site::Fault);
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
     let mut views: Vec<usize> = vec![block];
-    let mut made = false;
     loop {
+        let claiming = crate::clock::Instant::now();
         let _claims = Claims::wait_for(&views);
-        if make && !made {
-            made = crate::um::lazy::materialize(at);
-        }
+        fault_part(0, claiming);
         if !g.protected.contains(block) {
             return (0, waited, made);
         }
@@ -1585,37 +1749,110 @@ fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
     }
 }
 
+/// Since the last frame line, in microseconds: the longest first touch of
+/// lazy title memory ([`touched`], the faulting thread's wait), and the
+/// longest making of the pages after one ([`make_ahead`]).
+pub(crate) static TOUCH_LONGEST_US: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Makes the lazy page of title memory at `at`, after a fault there of the
+/// code at `rip`: whether it was made.
+fn touch(at: usize, rip: usize) -> bool {
+    let (opened, _, made) = open_touched(at, true);
+    if opened != 0 {
+        crate::inplace::texture_write(at / BLOCK * BLOCK, BLOCK, "cpu fault");
+        crate::port_descriptors::faulted(at, rip);
+    }
+    made
+}
+
 fn touched(at: usize, rip: usize) -> bool {
-    let touch = |at: usize| {
-        let (opened, _, made) = open_touched(at, true);
-        if opened != 0 {
-            crate::inplace::texture_write(at / BLOCK * BLOCK, BLOCK, "cpu fault");
-            crate::port_descriptors::faulted(at, rip);
-        }
-        made
-    };
-    if !touch(at) {
+    let began = crate::clock::Instant::now();
+    if !touch(at, rip) {
         return false;
     }
     crate::um::lazy::touched(rip);
-    let page = at / BLOCK * BLOCK;
-    let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
-    let mut ahead = 0;
-    for next in (page + BLOCK..page + run).step_by(BLOCK) {
-        if crate::um::lazy::pending(next) && !crate::um::residency::watched(next) && touch(next) {
-            ahead += 1;
-        }
-    }
-    crate::um::lazy::touched_ahead(ahead);
+    make_ahead(at / BLOCK * BLOCK, rip);
+    TOUCH_LONGEST_US[0].fetch_max(
+        began.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     true
+}
+
+/// The pages after `page`, where the title's code at `rip` first touched
+/// lazy memory, made on a thread of their own: it reads on from there.
+/// Made in the fault, up to 15 of them, the faulting thread waited 30 to 52
+/// ms in nearly every 5 s (run `play-20261201-230507`) [inference: the
+/// pages made ahead, not the first]. A page the title reaches first it
+/// makes itself, as any first touch. Left out when 256 such asks wait.
+fn make_ahead(page: usize, rip: usize) {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    static AHEAD: std::sync::OnceLock<Option<SyncSender<(usize, usize)>>> =
+        std::sync::OnceLock::new();
+    let Some(sender) = AHEAD.get_or_init(|| {
+        let (sender, receiver) = sync_channel::<(usize, usize)>(256);
+        std::thread::Builder::new()
+            .name("lazy title memory ahead".into())
+            .spawn(move || {
+                while let Ok((page, rip)) = receiver.recv() {
+                    let began = crate::clock::Instant::now();
+                    let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
+                    let mut ahead = 0;
+                    for next in (page + BLOCK..page + run).step_by(BLOCK) {
+                        if crate::um::lazy::pending(next)
+                            && !crate::um::residency::watched(next)
+                            && touch(next, rip)
+                        {
+                            ahead += 1;
+                        }
+                    }
+                    crate::um::lazy::touched_ahead(ahead);
+                    TOUCH_LONGEST_US[1].fetch_max(
+                        began.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            })
+            .ok()?;
+        Some(sender)
+    }) else {
+        return;
+    };
+    let _ = sender.try_send((page, rip));
+}
+
+pub(crate) fn is_protected(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    PROTECTED.any(first, last)
 }
 
 pub(crate) fn retire(at: usize) -> bool {
     const K64: usize = 64 << 10;
     let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
-    let g = guards_shared();
+    let g = guards_shared(Site::Retire);
     if PROTECTED.any(first, last) || g.kernel.iter().any(|&(a, b)| a < last && first < b) {
         return false;
+    }
+    crate::um::lazy::retire(at)
+}
+
+/// Like [`retire`], for one-time promotion of demand-VRAM chunks: also retires
+/// pages guarded by write-watch (`PROTECTED`) under their block claims so
+/// watched textures in `1w`/`5w` do not permanently block promotion. Still
+/// defers while a kernel read/write (`g.kernel`) is active on the page.
+pub(crate) fn retire_guarded(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    let g = guards_shared(Site::Retire);
+    if g.kernel.iter().any(|&(a, b)| a < last && first < b) {
+        return false;
+    }
+    if PROTECTED.any(first, last) {
+        let blocks: Vec<usize> = (first..last).collect();
+        let _claims = Claims::wait_for(&blocks);
+        return crate::um::lazy::retire(at);
     }
     crate::um::lazy::retire(at)
 }
@@ -1644,7 +1881,7 @@ pub(crate) fn written_through(at: usize, len: usize) {
 fn publish(pages: &[usize]) {
     // A block's claim while its bit is set: a fault opening it meanwhile
     // clears the bit after this sets it, never before.
-    let g = guards_shared();
+    let g = guards_shared(Site::Publish);
     for &page in pages {
         let _claim = Claims::wait_for(&[page]);
         if g.clean.contains(page) || g.held.contains(page) {
@@ -1707,7 +1944,8 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let g = guards();
+    crate::descriptor::host::remapped(at, len);
+    let g = guards(Site::Allocated);
     let blocks: Vec<usize> = g
         .held
         .range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK))
@@ -1725,7 +1963,7 @@ pub(crate) fn look_at_holes() {
     const PARTS: usize = 100;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards_shared();
+        let g = guards_shared(Site::Holes);
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g
             .held
@@ -1746,7 +1984,7 @@ pub(crate) fn look_at_holes() {
         if block >= until {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
-            let g = guards();
+            let g = guards(Site::Holes);
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -1804,20 +2042,20 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+fn guards_timed(site: Site) -> Taken<std::sync::RwLockWriteGuard<'static, Guards>> {
     #[cfg(feature = "diagnostics")]
     let started = crate::clock::Instant::now();
-    let g = guards();
+    let g = guards(site);
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
     g
 }
 
 /// [`guards_shared`], the wait for it counted.
-fn guards_timed_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
+fn guards_timed_shared(site: Site) -> Taken<std::sync::RwLockReadGuard<'static, Guards>> {
     #[cfg(feature = "diagnostics")]
     let started = crate::clock::Instant::now();
-    let g = guards_shared();
+    let g = guards_shared(site);
     #[cfg(feature = "diagnostics")]
     tally(7, started.elapsed().as_nanos() as u64);
     g
@@ -2021,20 +2259,24 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
-    }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+fn guards(site: Site) -> Taken<std::sync::RwLockWriteGuard<'static, Guards>> {
+    taken(site, || {
+        if let Ok(g) = GUARDS.try_write() {
+            return g;
+        }
+        waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    })
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
-fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_read() {
-        return g;
-    }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+fn guards_shared(site: Site) -> Taken<std::sync::RwLockReadGuard<'static, Guards>> {
+    taken(site, || {
+        if let Ok(g) = GUARDS.try_read() {
+            return g;
+        }
+        waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    })
 }
 
 /// A page's number, spread.
@@ -2075,7 +2317,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let known = PROTECTED.any(first, first + 1) || {
         // (Renderer port #6: shared, a look only.)
         let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-        of(&guards_timed_shared())
+        of(&guards_timed_shared(Site::Look))
     };
     if !known && !is_view(start, end) {
         return None;
@@ -2099,7 +2341,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
         // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = of(&guards_timed_shared());
+        let unsure = of(&guards_timed_shared(Site::Look));
         match unsure {
             Some(unsure) => unsure,
             None => {
@@ -2157,7 +2399,7 @@ fn guard_shared(
     const PER_HOLD: usize = 256;
     for part in came.chunks(PER_HOLD) {
         // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
+        let mut g = guards_timed(Site::Came);
         for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
@@ -2165,7 +2407,7 @@ fn guard_shared(
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
+    let g = guards_timed_shared(Site::Refresh);
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
@@ -2602,7 +2844,7 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
+        let g = guards_timed(Site::Writing);
         let opened = open(&g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
@@ -2634,7 +2876,7 @@ pub fn reading(at: usize, len: usize) {
     if !saw_pending {
         return;
     }
-    let g = guards_timed();
+    let g = guards_timed(Site::Reading);
     crate::um::lazy::each_pending(at, len, |page| {
         made += u64::from(crate::um::lazy::materialize(page));
     });
@@ -2663,7 +2905,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     });
     {
-        let mut g = guards_timed();
+        let mut g = guards_timed(Site::KernelWriting);
         crate::um::lazy::each_pending(at, len, |page| {
             made += u64::from(crate::um::lazy::materialize(page));
         });
@@ -2690,7 +2932,7 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
+        let mut g = guards(Site::KernelDone);
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
         }
@@ -2705,7 +2947,7 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     let first = at / BLOCK;
     let last = end.div_ceil(BLOCK);
     if PROTECTED.any(first, last) {
-        let g = guards();
+        let g = guards(Site::CardWrote);
         if g.aliased.range(first..last).next().is_none() {
             for block in g.protected.range(first..last) {
                 BESIDE.set(block);
@@ -2724,6 +2966,243 @@ pub fn stream_completed(at: usize, len: usize) {
     }
     writing(at, len);
     crate::inplace::texture_write(at, len, "storage");
+    crate::descriptor::host::reused_heads(at, len);
+}
+
+static COMING_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COMING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMING_SPANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static COMING_RECENT: Mutex<([(usize, usize, u64); 64], usize)> =
+    Mutex::new(([(0, 0, 0); 64], 0));
+static COMING_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static QUEUED_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUEUED_SPANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static QUEUED_PHYS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUEUED_PHYS: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Guard held from DirectStorage `Submit` until the request finishes writing
+/// ([`title_memory_queued`] / [`title_memory_queued_physical`]). Texture
+/// uploads check [`queued`] so they defer instead of publishing stale recycled
+/// or all-zero pages while a DirectStorage read for those exact bytes is still
+/// sitting in the queue or running.
+pub struct Queued {
+    va: Vec<(usize, usize)>,
+    phys: Vec<(usize, u64, u64)>,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        if !self.va.is_empty() {
+            let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            for range in &self.va {
+                if let Some(pos) = spans.iter().position(|r| r == range) {
+                    spans.swap_remove(pos);
+                }
+            }
+            QUEUED_ACTIVE.fetch_sub(self.va.len(), std::sync::atomic::Ordering::Release);
+        }
+        if !self.phys.is_empty() {
+            let mut spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+            for range in &self.phys {
+                if let Some(pos) = spans.iter().position(|r| r == range) {
+                    spans.swap_remove(pos);
+                }
+            }
+            QUEUED_PHYS_ACTIVE.fetch_sub(self.phys.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Marks exact virtual byte `ranges` `(at, len)` as queued for a DirectStorage
+/// write until the returned guard is dropped.
+pub fn title_memory_queued(ranges: &[(usize, usize)]) -> Queued {
+    use std::sync::atomic::Ordering;
+    let va: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at, at.saturating_add(len)))
+        .collect();
+    if !va.is_empty() {
+        let mut spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        spans.extend_from_slice(&va);
+        QUEUED_ACTIVE.fetch_add(va.len(), Ordering::Release);
+        drop(spans);
+        crate::descriptor::host::reused_heads_batch(ranges);
+    }
+    Queued {
+        va,
+        phys: Vec::new(),
+    }
+}
+
+/// Marks exact physical byte spans `(section, byte_start, byte_end)` as queued
+/// for a DirectStorage write until the returned guard is dropped (covering both
+/// already-mapped views and views mapped after `Submit`). Also notifies any
+/// currently-mapped virtual ranges `shown` so stale same-VA slots are unmade.
+pub fn title_memory_queued_physical(
+    phys_ranges: &[(usize, u64, u64)],
+    shown: &[(usize, usize)],
+) -> Queued {
+    use std::sync::atomic::Ordering;
+    let phys: Vec<(usize, u64, u64)> = phys_ranges
+        .iter()
+        .copied()
+        .filter(|&(_, lo, hi)| hi > lo)
+        .collect();
+    if !phys.is_empty() {
+        let mut spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+        spans.extend_from_slice(&phys);
+        QUEUED_PHYS_ACTIVE.fetch_add(phys.len(), Ordering::Release);
+        drop(spans);
+    }
+    if !shown.is_empty() {
+        crate::descriptor::host::reused_heads_batch(shown);
+    }
+    Queued {
+        va: Vec::new(),
+        phys,
+    }
+}
+
+/// Whether a submitted DirectStorage read is queued or running for any byte of
+/// `[start, end)` (checked byte-exactly against both virtual destinations and
+/// physical `PAGE_DESTINATION` section spans).
+pub(crate) fn queued(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end {
+        return false;
+    }
+    let has_va = QUEUED_ACTIVE.load(Acquire) != 0;
+    let has_phys = QUEUED_PHYS_ACTIVE.load(Acquire) != 0;
+    if !has_va && !has_phys {
+        return false;
+    }
+    if has_va {
+        let spans = QUEUED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        if spans.iter().any(|&(s, e)| s < end && e > start) {
+            return true;
+        }
+    }
+    if has_phys {
+        let runs = crate::inplace::mapped_physical_runs(start, end);
+        if !runs.is_empty() {
+            let spans = QUEUED_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+            if runs.iter().any(|&(sec, lo, hi)| {
+                spans
+                    .iter()
+                    .any(|&(qsec, qlo, qhi)| qsec == sec && qlo < hi && qhi > lo)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Guard held while DirectStorage is actively writing bytes into title memory
+/// ranges ([`title_memory_coming`]). Texture uploads check [`coming`] /
+/// [`coming_since`] so they never hash, detile, and publish half-written data.
+pub struct Coming(Vec<(usize, usize)>);
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(pos) = spans.iter().position(|r| r == range) {
+                spans.swap_remove(pos);
+            }
+        }
+        COMING_ACTIVE.fetch_sub(self.0.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Marks `ranges` `(at, len)` as actively being written by DirectStorage until
+/// the returned guard is dropped.
+pub fn title_memory_coming(ranges: &[(usize, usize)]) -> Coming {
+    use std::sync::atomic::Ordering;
+    let pages: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    if !pages.is_empty() {
+        {
+            let mut spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            spans.extend_from_slice(&pages);
+            COMING_ACTIVE.fetch_add(pages.len(), Ordering::Release);
+        }
+        let mut recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = COMING_SEQ.load(Ordering::Relaxed) + 1;
+        for &(first, last) in &pages {
+            let slot = recent.1;
+            recent.0[slot] = (first, last, seq);
+            recent.1 = (slot + 1) & 63;
+        }
+        COMING_SEQ.store(seq, Ordering::Release);
+    }
+    Coming(pages)
+}
+
+/// Whether DirectStorage is actively writing into any 64 KiB page of `[start, end)`.
+pub(crate) fn coming(start: usize, end: usize) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end || COMING_ACTIVE.load(Acquire) == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let spans = COMING_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.iter().any(|&(f, l)| f < last && l > first)
+}
+
+/// Snapshot of the DirectStorage write sequence taken before reading texture memory.
+pub(crate) fn coming_seq() -> u64 {
+    COMING_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether DirectStorage is currently writing `[start, end)` or started a write
+/// overlapping `[start, end)` after `before` ([`coming_seq`]).
+pub(crate) fn coming_since(start: usize, end: usize, before: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end {
+        return false;
+    }
+    if coming(start, end) {
+        return true;
+    }
+    let now = COMING_SEQ.load(Acquire);
+    if now == before {
+        return false;
+    }
+    if now.saturating_sub(before) > 64 {
+        return true;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let recent = COMING_RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent
+        .0
+        .iter()
+        .any(|&(f, l, seq)| seq > before && f < last && l > first)
+}
+
+/// Whether texture uploads defer when DirectStorage is concurrently writing
+/// into their title memory (`VICTORY_COMING_WAITS`; on by default, `0` off).
+pub(crate) fn coming_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_WAITS").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn note_coming_deferred() {
+    let n = COMING_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            deferred = n,
+            "texture uploads deferred during concurrent DirectStorage writes (VICTORY_COMING_WAITS)"
+        );
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -2745,7 +3224,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let g = guards();
+    let g = guards(Site::ViewsMapped);
     let blocks: Vec<usize> = ranges
         .iter()
         .flat_map(|&(at, n)| {
@@ -2754,6 +3233,39 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
                 .collect::<Vec<_>>()
         })
         .collect();
+    #[cfg(feature = "diagnostics")]
+    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    unguard(&g, &blocks);
+}
+
+pub(crate) fn views_mapped_batch(mapped: &[(usize, u64, usize)]) {
+    if mapped.is_empty() {
+        return;
+    }
+    let mut protected_ranges: Vec<(usize, usize)> = Vec::new();
+    for &(section, offset, len) in mapped {
+        let ranges = crate::inplace::views_of_section(section, offset, len);
+        if ranges
+            .iter()
+            .any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)))
+        {
+            protected_ranges.extend(ranges);
+        }
+    }
+    if protected_ranges.is_empty() {
+        return;
+    }
+    let g = guards(Site::ViewsMapped);
+    let mut blocks: Vec<usize> = protected_ranges
+        .iter()
+        .flat_map(|&(at, n)| {
+            g.protected
+                .range(at / BLOCK..(at + n).div_ceil(BLOCK))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
@@ -2771,7 +3283,7 @@ impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+            guards(Site::Remapped).changing.clear();
         }
     }
 }
@@ -2864,6 +3376,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         at,
         at.saturating_add(len),
     );
+    crate::descriptor::host::reused_heads(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -2899,8 +3412,149 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
+/// The runtime finished inserting the new views (`title_memory_view`) or
+/// committing pages in `[at, at + len)`: wake placed texture slots covering
+/// the range now that `inplace::VIEWS` holds them.
+pub fn title_memory_views_ready(at: usize, len: usize) {
+    if len != 0 {
+        crate::descriptor::host::remapped(at, len);
+    }
+}
+
+/// Batched [`title_memory_unmapping`] for a group of non-overlapping `(at, len)`
+/// ranges (used by `xmem::bind::apply`): acquires `texback`, `descriptor::host`,
+/// `inplace::VIEWS`, and `watch::GUARDS` once for the entire group instead of
+/// once per ~1.4-page run.
+pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    crate::texback::remapped_batch(ranges);
+    for &(at, len) in ranges {
+        if len != 0 {
+            forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        }
+    }
+    crate::descriptor::host::remapped_batch(ranges);
+    crate::inplace::views_gone_batch(ranges);
+    crate::inplace::title_memory_freeing_batch(ranges);
+    let mut g = guards(Site::Changed);
+    let changing = CHANGING.get().0;
+    let mut set_changing = false;
+    let mut absent_blocks = Vec::new();
+    let mut foreign_blocks = Vec::new();
+    let mut aliased_blocks = Vec::new();
+    let mut prot_blocks = Vec::new();
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / BLOCK;
+        let last = at.saturating_add(len).div_ceil(BLOCK);
+        absent_blocks.extend(g.absent.range(first..last));
+        foreign_blocks.extend(g.foreign.range(first..last).copied());
+        aliased_blocks.extend(g.aliased.range(first..last));
+        prot_blocks.extend(g.protected.range(first..last));
+        if changing {
+            set_changing = true;
+            match g.changing.last_mut() {
+                Some(before) if before.1 == first => before.1 = last,
+                _ => g.changing.push((first, last)),
+            }
+        }
+    }
+    if set_changing {
+        CHANGING.set((true, true));
+    }
+    for block in absent_blocks {
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    for block in foreign_blocks {
+        g.foreign.remove(&block);
+    }
+    for block in aliased_blocks {
+        g.aliased.remove(block);
+    }
+    for block in prot_blocks {
+        g.protected.remove(block);
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+        PROTECTED.clear(block);
+    }
+}
+
+/// Batched post-bind registration for `xmem::bind::apply`: performs
+/// `title_memory_remapped`, `title_memory_view`, and `title_memory_views_ready`
+/// for every `(at, len, section, offset, was_open)` run under one lock per
+/// subsystem (skipping redundant `views_gone`/`freeing` on `Replace` runs that
+/// were just cleared by [`title_memory_unmapping_batch`]).
+pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let all_ranges: Vec<(usize, usize)> = runs.iter().map(|&(at, len, ..)| (at, len)).collect();
+    let open_ranges: Vec<(usize, usize)> = runs
+        .iter()
+        .filter(|&&(_, _, _, _, was_open)| was_open)
+        .map(|&(at, len, ..)| (at, len))
+        .collect();
+    if !open_ranges.is_empty() {
+        crate::texback::remapped_batch(&open_ranges);
+        crate::inplace::views_gone_batch(&open_ranges);
+        crate::inplace::title_memory_freeing_batch(&open_ranges);
+    }
+    {
+        let mut g = guards(Site::Changed);
+        let mut absent_blocks = Vec::new();
+        let mut foreign_blocks = Vec::new();
+        let mut aliased_blocks = Vec::new();
+        for &(at, len) in &all_ranges {
+            if len == 0 {
+                continue;
+            }
+            let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+            absent_blocks.extend(g.absent.range(range.clone()));
+            foreign_blocks.extend(g.foreign.range(range.clone()).copied());
+            aliased_blocks.extend(g.aliased.range(range));
+        }
+        for block in absent_blocks {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+        }
+        for block in foreign_blocks {
+            g.foreign.remove(&block);
+        }
+        for block in aliased_blocks {
+            g.aliased.remove(block);
+        }
+        for &(at, len) in &all_ranges {
+            if len != 0 {
+                open(&g, at, at.saturating_add(len));
+            }
+        }
+    }
+    let view_runs: Vec<(usize, usize, usize, u64)> = runs
+        .iter()
+        .map(|&(at, len, section, offset, _)| (at, len, section, offset))
+        .collect();
+    let notify = crate::inplace::views_insert_batch(&view_runs);
+    if !notify.is_empty() {
+        views_mapped_batch(&notify);
+    }
+    // Notify placed texture slots once every view in this batch is populated
+    // in `inplace::VIEWS`.
+    crate::descriptor::host::remapped_batch(&all_ranges);
+    crate::descriptor::host::reused_heads_batch(&all_ranges);
+}
+
 pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
+        crate::descriptor::host::remapped(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(
@@ -2908,7 +3562,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
             allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1),
         );
     }
-    let mut g = guards();
+    let mut g = guards(Site::Freed);
     let first = at / BLOCK;
     let noted = [
         g.protected.range(first..).next(),
@@ -2975,7 +3629,10 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+fn title_memory_changed(
+    at: usize,
+    len: usize,
+) -> Taken<std::sync::RwLockWriteGuard<'static, Guards>> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -2983,7 +3640,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
+    let mut g = guards(Site::Changed);
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
@@ -3022,7 +3679,13 @@ pub(crate) fn install() {
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])
-            && touched(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+            && {
+                crate::um::residency::faulted(
+                    r.ExceptionInformation[1],
+                    r.ExceptionInformation[0] == WRITE,
+                );
+                touched(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+            }
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -3460,7 +4123,7 @@ mod tests {
             assert!(written.contains(&(p / PAGE + 1, now)));
             assert!(written.iter().all(|w| w.0 == p / PAGE + 1 || w.1 < now));
         }
-        assert!(!guards().held.contains(p / BLOCK + 1));
+        assert!(!guards(Site::Test).held.contains(p / BLOCK + 1));
         drop(writing);
         ask();
         assert!((0..3).all(known) == holes);
@@ -3468,12 +4131,12 @@ mod tests {
             let _changing = title_memory_remapping();
             title_memory_unmapping(p, BLOCK);
             ask();
-            assert!(!known(0) && !guards().held.contains(p / BLOCK));
+            assert!(!known(0) && !guards(Site::Test).held.contains(p / BLOCK));
         }
         ask();
         assert!((0..3).all(known) == holes);
         title_memory_freed(p, BLOCK);
-        assert!(!known(0) && !guards().held.contains(p / BLOCK));
+        assert!(!known(0) && !guards(Site::Test).held.contains(p / BLOCK));
         title_memory_unmapping(p, 3 * BLOCK);
         // SAFETY: our placeholders.
         unsafe {
@@ -3510,14 +4173,14 @@ mod tests {
         title_memory_unmapping(at, BLOCK);
         assert!(writes(at, at + BLOCK, true).is_some());
         {
-            let g = guards();
+            let g = guards(Site::Test);
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
         drop(changing);
-        assert!(!guards().left_alone(at / BLOCK));
+        assert!(!guards(Site::Test).left_alone(at / BLOCK));
     }
 
     /// Memory at an address where blocks were guarded or absent is not
@@ -3581,7 +4244,7 @@ mod tests {
                 "copied every time"
             );
             as_made();
-            let g = guards();
+            let g = guards(Site::Test);
             assert!(
                 holes
                     .iter()
@@ -3605,7 +4268,7 @@ mod tests {
     fn freed_memory_leaves_no_notes() {
         let p = placeholder(3);
         let noted = |block: usize| {
-            let g = guards();
+            let g = guards(Site::Test);
             let block = p / BLOCK + block;
             g.protected.contains(block) || g.clean.contains(block) || g.absent.contains(block)
         };
@@ -3982,16 +4645,12 @@ mod tests {
     }
 
     /// The section of [`two_views`] is closed and its views unmapped; the
-    /// guard is told they are gone first, as the runtime tells it
-    /// ([`title_memory_unmapping`]). Told only of a remapping, the blocks
-    /// stayed known as views ([`VIEWS`]): memory the next test was given at
-    /// the address was not asked about, as view memory the kernel would
-    /// refuse.
+    /// guard is told they are gone first.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
-            title_memory_unmapping(view, bytes);
+            title_memory_remapped(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -4285,7 +4944,7 @@ mod tests {
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
         assert!(
-            !guards().clean.contains(one / BLOCK),
+            !guards(Site::Test).clean.contains(one / BLOCK),
             "its other views stay writable, so it is not covered and not clean"
         );
         assert!(writable(two), "another view of it is left alone");
@@ -5211,5 +5870,81 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn coming_since_catches_in_flight_and_completed_overlapping_writes() {
+        let base = 0x7_0000_0000usize;
+        let other = 0x7_1000_0000usize;
+        let before = coming_seq();
+        assert!(!coming(base, base + PAGE));
+        assert!(!coming_since(base, base + PAGE, before));
+
+        let guard = title_memory_coming(&[(base, PAGE)]);
+        assert!(coming(base, base + PAGE));
+        assert!(coming_since(base, base + PAGE, before));
+        assert!(!coming(other, other + PAGE));
+        assert!(!coming_since(other, other + PAGE, before));
+        drop(guard);
+
+        assert!(!coming(base, base + PAGE));
+        assert!(
+            coming_since(base, base + PAGE, before),
+            "must catch write that finished during read"
+        );
+        assert!(
+            !coming_since(other, other + PAGE, before),
+            "unrelated range must not false-trigger"
+        );
+
+        let after = coming_seq();
+        assert!(!coming_since(base, base + PAGE, after));
+    }
+
+    #[test]
+    fn title_memory_queued_tracks_and_releases_pages() {
+        let base = 0x7_2000_0000usize;
+        let other = 0x7_3000_0000usize;
+        assert!(!queued(base, base + PAGE));
+
+        let g1 = title_memory_queued(&[(base, 2 * PAGE)]);
+        assert!(queued(base, base + 4096));
+        assert!(queued(base + PAGE, base + 2 * PAGE));
+        assert!(!queued(other, other + PAGE));
+
+        // Nested/overlapping guard keeps the range active until all guards drop.
+        let g2 = title_memory_queued(&[(base, 2 * PAGE)]);
+        drop(g1);
+        assert!(queued(base, base + PAGE));
+        drop(g2);
+        assert!(!queued(base, base + 2 * PAGE));
+    }
+
+    #[test]
+    fn title_memory_queued_is_byte_exact_and_tracks_physical_views() {
+        let base = 0x7_4000_0000usize;
+        // Two small textures sharing one 64 KiB page do not collide.
+        let g = title_memory_queued(&[(base, 4096)]);
+        assert!(queued(base, base + 4096));
+        assert!(queued(base + 2048, base + 8192));
+        assert!(
+            !queued(base + 4096, base + 8192),
+            "sibling texture in the same 64 KiB page must not be deferred"
+        );
+        drop(g);
+        assert!(!queued(base, base + 4096));
+
+        // Physical-page queued span submitted BEFORE the VA view is mapped still
+        // catches reads once the view is bound to those physical bytes.
+        let section = 0x5555_1234usize;
+        let va = 0x7_4100_0000usize;
+        let gp = title_memory_queued_physical(&[(section, 0, 4096)], &[]);
+        assert!(!queued(va, va + 4096));
+        crate::inplace::title_memory_view(va, PAGE, section, 0);
+        assert!(queued(va, va + 4096));
+        assert!(!queued(va + 4096, va + 8192));
+        drop(gp);
+        assert!(!queued(va, va + 4096));
+        crate::inplace::views_gone(va, PAGE);
     }
 }

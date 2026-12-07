@@ -1,0 +1,144 @@
+name: Xmemlauncher Flatpak Release
+
+# Builds the single-file `xmemlauncher-x86_64.flatpak` bundle and publishes it to the
+# rolling `xmemlauncher-latest` GitHub Release so `./install-launcher.sh` only needs
+# `flatpak` (no `flatpak-builder` and no GNOME SDK).
+on:
+  push:
+    branches: [main, rdna2-3]
+    paths:
+      - 'launcher/**'
+      - 'install-launcher.sh'
+      - '.github/workflows/xmemlauncher-release.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: xmemlauncher-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Launcher unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check install-launcher.sh syntax
+        run: bash -n install-launcher.sh
+
+      - name: Run unit tests
+        run: PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
+
+  bundle:
+    name: Build Flatpak bundle (x86_64)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+      volumes:
+        - flatpak-installation:/var/lib/flatpak
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build single-file Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: launcher/flatpak/io.github.tim_van_oudheusden.Xmemlauncher.json
+          bundle: xmemlauncher-x86_64.flatpak
+          artifact-name: xmemlauncher-flatpak-x86_64
+          arch: x86_64
+          branch: stable
+          repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
+          cache: false
+
+      - name: Generate SHA-256 checksum
+        run: |
+          sha256sum xmemlauncher-x86_64.flatpak > xmemlauncher-x86_64.flatpak.sha256
+          cat xmemlauncher-x86_64.flatpak.sha256
+
+      - name: Upload checksum artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmemlauncher-flatpak-checksum
+          path: xmemlauncher-x86_64.flatpak.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish xmemlauncher-latest GitHub Release
+    needs: bundle
+    if: github.repository == 'lobomfz/VIctory-xmem' || github.repository == 'Tim-van-Oudheusden/VIctory-xmem-RDNA3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xmemlauncher-flatpak-x86_64
+          path: dist
+
+      - name: Download checksum artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xmemlauncher-flatpak-checksum
+          path: dist
+
+      - name: Verify checksum before publishing
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum -c xmemlauncher-x86_64.flatpak.sha256
+
+      - name: Create or update xmemlauncher-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          TAG="xmemlauncher-latest"
+          TITLE="Xmemlauncher (Latest Flatpak Bundle)"
+          NOTES=$(cat <<EOF
+          Prebuilt single-file Flatpak bundle for **Xmemlauncher** (\`io.github.tim_van_oudheusden.Xmemlauncher\`, branch \`stable\`), built from commit \`${SHA}\`.
+
+          ### Install / Update (no \`flatpak-builder\` needed)
+          From your \`VIctory-xmem\` checkout:
+          \`\`\`sh
+          ./install-launcher.sh
+          \`\`\`
+
+          Or install the bundle directly:
+          \`\`\`sh
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y xmemlauncher-x86_64.flatpak
+          \`\`\`
+
+          Only \`flatpak\` and the \`org.gnome.Platform//51\` runtime from Flathub are required.
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "$SHA"
+            gh release upload "$TAG" \
+              dist/xmemlauncher-x86_64.flatpak \
+              dist/xmemlauncher-x86_64.flatpak.sha256 \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/xmemlauncher-x86_64.flatpak \
+              dist/xmemlauncher-x86_64.flatpak.sha256 \
+              --repo "${{ github.repository }}" \
+              --target "$SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi

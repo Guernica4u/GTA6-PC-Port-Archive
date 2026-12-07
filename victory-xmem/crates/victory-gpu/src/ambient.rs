@@ -137,8 +137,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
+/// (The depth plane's view: `(0, 464)` is the stencil plane, which read as
+/// depth put every point at the far plane with no normals, creases or places.)
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
-pub(crate) const DEPTH: (u8, u32) = (0, 464);
+pub(crate) const DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
@@ -460,6 +462,10 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define BINS 32
+// Where in `stats` (256 bytes; bytes 0..16 belong to `lightprobe`) the scale
+// of the cells as they are now to the slow mean is (`mean`, `gather`).
+#define SCALE_AT 200
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -477,6 +483,27 @@ RWStructuredBuffer<float4> points : register(u2);
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The octave of a brightness among BINS (0: black, below 2^-16).
+uint octave(float l) {
+    return l < exp2(-16.0) ? 0u : uint(clamp(floor(log2(l)) + 17.0, 1.0, BINS - 1.0));
+}
+
+// The brightness below which that share of what was tallied by octaves is,
+// within the octave by the share below it (the lowest is black).
+float quantile(uint bins[BINS], float share) {
+    uint all = 0u;
+    for (uint i = 0u; i < BINS; i++) all += bins[i];
+    float middle = float(all) * share, before = 0.0;
+    for (uint j = 0u; j < BINS; j++) {
+        float n = float(bins[j]);
+        if (n > 0.0 && before + n >= middle) {
+            return j == 0u ? 0.0 : exp2(float(j) - 17.0 + saturate((middle - before) / n));
+        }
+        before += n;
+    }
+    return 0.0;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -503,21 +530,63 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared uint gs_bins[BINS];
+groupshared float gs_cap;
+groupshared float3 gs_part[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
+    // A few bright cells (a lit sign, a lamp, a bright window coming into view)
+    // do not lift the light everywhere: no cell counts for more than the tenth
+    // brightest of them or four times the middle one, whichever is more; what
+    // it has above that it keeps for its surroundings alone (`gather`), as the
+    // share above it in its fourth part.
+    if (gi < BINS) gs_bins[gi] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = gi; i < CELLS; i += 64u) {
+        uint ignored;
+        InterlockedAdd(gs_bins[octave(dot(cells[i].rgb, LUMA))], 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        uint bins[BINS];
+        for (uint o = 0u; o < BINS; o++) bins[o] = gs_bins[o];
+        gs_cap = max(max(quantile(bins, 0.9), 4.0 * quantile(bins, 0.5)), 1e-6);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float cap = gs_cap;
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    for (uint j = gi; j < CELLS; j += 64u) {
+        float3 c = cells[j].rgb;
+        float l = dot(c, LUMA);
+        float k = l > cap ? cap / l : 1.0;
+        cells[j] = float4(c * k, 1.0 / k);
+        sum += c * k;
+    }
+    gs_part[gi] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint d = 32u; d > 0u; d >>= 1u) {
+        if (gi < d) gs_part[gi] += gs_part[gi + d];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi != 0u) return;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    float3 now = gs_part[0] / CELLS;
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    // Rises are followed four times slower than falls: night lights coming into
+    // view do not pump the scene.
+    float share = a > b ? 1.0 - pow(max(1.0 - follow, 1e-6), 0.25) : follow;
     // Its fourth part: seconds since the light around last jumped (from
     // 0.001; 0: nothing kept yet).
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
+    cells[CELLS] = float4(slow, age);
+    // The cells as they are now, brighter than the slow mean, are scaled down
+    // to it (`gather`): the light rises as the slow mean does, and falls at once.
+    stats.Store(SCALE_AT, asuint(min(1.0, max(dot(slow, LUMA), 1e-9) / a)));
 }
 #endif
 
@@ -532,31 +601,52 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_pos[64];
+groupshared float4 gs_col[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    bool valid = at.x < PX && at.y < PY;
+    uint2 qp = min(at.xy, uint2(PX - 1, PY - 1));
+    float3 p = seen(int2((float2(qp) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64u) {
+        gs_pos[gi] = cells[CELLS + 1 + base + gi];
+        gs_col[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0; k < 64u; k++) {
+                float4 c = gs_pos[k];
+                float4 cell = gs_col[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                // What a bright cell has above the others' (`mean`) lights only what
+                // is near it (capped at 4x excess so single bright signs don't blow out
+                // adjacent surfaces).
+                float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * r2 / (dd + r2));
+                float w = c.w / (dd + r2);
+                float3 dir = d / sqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
+    // Scaled to the slow mean while the light rises (`mean`; 0: not yet written).
+    float scale = asfloat(stats.Load(SCALE_AT));
+    scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
     whole = max(whole, 1e-6);
-    light /= whole;
     toward /= whole;
+    whole /= scale;
+    light /= whole;
     uint at0 = (at.y * PX + at.x) * 3;
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
@@ -722,11 +812,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 48.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = 8;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -902,13 +992,25 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        ..Default::default()
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+fn uav_barrier(list: &HostList) {
+    match list.list.precise() {
+        Some(p) => {
+            let (ran, dirty) = list.since_wait();
+            let stages = ((ran | dirty) & crate::waits::SHADERS) | crate::waits::COMPUTE;
+            // SAFETY: an open list.
+            unsafe { crate::waits::record(p, &crate::waits::after(stages)) };
+            list.waited_mem(stages);
+        }
+        None => {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            };
+            // SAFETY: an open list; the barrier names no resource.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            list.waited_mem(crate::waits::SHADERS);
+        }
+    }
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -1016,7 +1118,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -1027,7 +1129,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            list.ran(crate::waits::COMPUTE);
+            uav_barrier(list);
         };
         match role {
             Role::Radiance => {
@@ -1037,7 +1140,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Miss => {
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, 20, 12, 1);
                 run(
                     surface,
                     views.size[0].div_ceil(8),
@@ -1061,7 +1164,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 20, 12, 1);
                 }
                 run(
                     surface,

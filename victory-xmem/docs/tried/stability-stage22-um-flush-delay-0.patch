@@ -1,0 +1,43 @@
+# Stage 22 tried & reverted: RADV_UM_FLUSH_DELAY=0 (disable AMDGPU_VM_DELAY_UPDATE in radv_amdgpu_um_flush)
+#
+# Result on 6m 1440p run.conf RT downtown (20261206-200725-rt-conf vs Stage 21 20261206-194011-rt-conf):
+# - Disabling AMDGPU_VM_DELAY_UPDATE eliminated slow cs_submit on ip=0 (92 -> 5),
+#   but removed kernel amdgpu_vm_bo_update batching so each GEM_VA ioctl submitted an
+#   individual SDMA PTE update job: slow um_flush exploded 35 (1.35 s) -> 170 (8.42 s, max 242.7 ms),
+#   injecting 292 slow frames >= 47.62 ms and adding +1.0 ms gpu_wait_ms from SDMA vm->last_update
+#   waits (avg 32.3 -> 31.6 fps, 1% low 17.6 -> 16.5 fps).
+# Reverted to um->flush_delay = true in radv_amdgpu_bo.c.
+--- a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -1390,12 +1390,23 @@ radv_amdgpu_um_flush_range_budget(struct radv_amdgpu_winsys *ws, struct radv_amd
+    return at;
+ }
+ 
++static bool
++radv_um_flush_delay_enabled(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("RADV_UM_FLUSH_DELAY");
++      mode = (env && env[0] && env[0] != '0') ? 1 : 0;
++   }
++   return mode != 0;
++}
++
+ void
+ radv_amdgpu_um_flush(struct radv_amdgpu_winsys *ws)
+ {
+    struct radv_amdgpu_um *um = ws->um;
+ 
+    if (!um || !p_atomic_read(&um->dirty_count))
+       return;
+ 
++   const bool flush_delay = radv_um_flush_delay_enabled();
+    const int64_t flush_begin = os_time_get_nano();
+@@ -1437,7 +1448,7 @@ radv_amdgpu_um_flush(struct radv_amdgpu_winsys *ws)
+       uint64_t bytes_budget = 64ull << 16;
+       unsigned ops_budget = 64;
+       uint32_t done_idx = 0;
+-      um->flush_delay = true;
++      um->flush_delay = flush_delay;
+       um->flush_ops = pending;

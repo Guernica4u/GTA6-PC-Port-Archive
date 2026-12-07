@@ -5,8 +5,11 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(windows)]
-#[path = "fsr_4k.rs"]
-mod fsr_4k;
+#[path = "fsr.rs"]
+mod fsr;
+#[cfg(windows)]
+#[path = "hooks.rs"]
+mod hooks;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -48,11 +51,8 @@ fn series_s_output(asked: Option<&str>) -> std::result::Result<Option<String>, S
         .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
     match size {
         Some((w, h)) if w > largest_w || h > largest_h => Err(format!(
-            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes ({largest_w}x{largest_h}).\n\
-             The title's display buffers come from a block it sizes for 1080p, so at {asked} it\n\
-             stops at its own check while it starts (usually as an exception, or a black window).\n\
-             Use VICTORY_OUTPUT={largest_w}x{largest_h} (or 1280x720) with the Series S profile,\n\
-             or CONSOLE=series-x for {asked}."
+            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes \
+             ({largest_w}x{largest_h}): the title stops at its own check while it starts"
         )),
         _ => Ok(None),
     }
@@ -108,9 +108,7 @@ pub fn run(
                     unsafe { std::env::set_var("VICTORY_OUTPUT", &size) };
                 }
                 Ok(None) => {}
-                // Refused rather than carried on: the title would stop at its
-                // own check while it starts, which reads as a crash.
-                Err(why) => anyhow::bail!("{why}"),
+                Err(why) => eprintln!("VIctory: {why}"),
             }
         }
     }
@@ -118,26 +116,29 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     victory_core::menu::clear_attention();
-    let mut fsr = fsr_4k::FsrPreset::requested()?;
+    let mut fsr = fsr::FsrPreset::requested()?;
     // A switch that can't work here is turned off for this run, and the menu
     // marks it, instead of the game not starting.
     if fsr.is_some() && !matches!(console, Console::SeriesX) {
         victory_core::menu::needs_attention(
-            "VICTORY_FSR_4K",
+            "VICTORY_FSR",
             "FSR 4 needs the Series X profile (CONSOLE=series-x)",
         );
         // SAFETY: nothing else is running yet; the title has not started.
-        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        unsafe { std::env::set_var("VICTORY_FSR", "0") };
         fsr = None;
     } else if fsr.is_some() && cfg.fidelityfx_dir.is_none() {
         victory_core::menu::needs_attention(
-            "VICTORY_FSR_4K",
+            "VICTORY_FSR",
             "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
         );
         // SAFETY: as above.
-        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        unsafe { std::env::set_var("VICTORY_FSR", "0") };
         fsr = None;
     }
+    // With FSR the output size is the only resolution switch kept
+    // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
+    let fsr_output = fsr.and_then(|_| victory_loader::resolution::asked_output());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -152,11 +153,9 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
-    let fsr = fsr
-        .map(|preset| fsr_4k::requested_output().map(|output| (preset, output)))
-        .transpose()?;
-    let image = if let Some((preset, output)) = fsr {
-        fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
+    let image = if let Some(preset) = fsr {
+        let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
+        fsr::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
@@ -164,15 +163,7 @@ pub fn run(
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
-        let [width, height] = output;
-        let display_mode = format!("{width}x{height}");
-        let cache_mode = if output == fsr_4k::STOCK_OUTPUT {
-            "4k"
-        } else {
-            &display_mode
-        };
-        // 4: the driver's ML generator, on the direct path only (3.x direct if it is unavailable).
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
             match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
                 Ok(dll) => println!("frame gen      {dll}"),
                 Err(why) => eprintln!("VIctory: no frame generation: {why}"),
@@ -180,8 +171,8 @@ pub fn run(
         }
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{cache_mode}-sdr", preset.name()))?;
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
@@ -393,22 +384,18 @@ pub fn run(
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). FSR's own patch has the
+    // upscaler's sites: only the output size goes with it.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe {
-            match fsr {
-                None => victory_loader::resolution::apply_asked(image.base(), size),
-                Some((_, fsr_4k::STOCK_OUTPUT)) => {
-                    victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
-                }
-                Some(_) => {
-                    victory_loader::resolution::apply_prepared_ui_defaults(image.base(), size)
-                }
-            }
-        };
+        match fsr {
+            None => unsafe { victory_loader::resolution::apply_asked(image.base(), size) },
+            Some(_) => unsafe {
+                victory_loader::resolution::apply_output(image.base(), size, fsr_output)
+            },
+        }
     }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
@@ -441,6 +428,7 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        hooks::install(&hash, image.base());
     }
     // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
     // without it): the game's script tick hooked to take the player along.
@@ -455,7 +443,21 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    #[cfg(windows)]
+    victory_hle::modules::kernel::report_host_aborts();
+    #[cfg(windows)]
+    victory_hle::modules::placement::start();
+    victory_loader::set_before_thread_shutdown(|| {
+        victory_loader::dualsense::shutdown();
+        victory_hle::known_pipelines::flush();
+    });
+    struct DualSenseGuard;
+    impl Drop for DualSenseGuard {
+        fn drop(&mut self) {
+            victory_loader::dualsense::shutdown();
+        }
+    }
+    let _dualsense_guard = DualSenseGuard;
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     #[cfg(windows)]
     hang_watch();
@@ -474,6 +476,11 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
+    #[cfg(windows)]
+    let main = unsafe {
+        Arc::new(image).spawn_main_with(dlls, victory_hle::modules::placement::title_thread)?
+    };
+    #[cfg(not(windows))]
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()
@@ -925,15 +932,5 @@ mod series_s_output_tests {
         for asked in ["2560x1440", "3840x2160"] {
             assert!(series_s_output(Some(asked)).is_err(), "{asked}");
         }
-    }
-
-    /// The refusal says what to do about it: the size to use on this profile,
-    /// and the profile to use for the size that was asked for.
-    #[test]
-    fn a_refusal_names_the_way_out() {
-        let why = series_s_output(Some("2560x1440")).unwrap_err();
-        assert!(why.contains("VICTORY_OUTPUT=1920x1080"), "{why}");
-        assert!(why.contains("CONSOLE=series-x"), "{why}");
-        assert!(why.contains("stops at its own check"), "{why}");
     }
 }

@@ -16,9 +16,19 @@ else
   if (( code != 0 )); then crashes="yes, the game crashed or was killed (exit code $code); see local/run/last.log"
   else crashes="none seen (the game was closed before the time was up)"; fi
 fi
-fsr="FSR (FSR 4), on Quality"
-if grep -q '^VICTORY_FSR_4K=' "$root/local/attention" 2>/dev/null; then
-  fsr="INVALID RUN: FSR 4 was turned off ($(sed -n 's/^VICTORY_FSR_4K=//p' "$root/local/attention"))"
+if [ "${BENCH_USE_CONF:-0}" = 1 ]; then
+  fsr="FSR (FSR 4), ${VICTORY_FSR:-off}"
+  render_desc="${VICTORY_OUTPUT:-run.conf} (run.conf settings)"
+  fps_header="== Frame rate (${VICTORY_OUTPUT:-run.conf}) =="
+  notes_res="FSR 4 ${VICTORY_FSR:-off}, ${VICTORY_OUTPUT:-run.conf} (run.conf)"
+else
+  fsr="FSR (FSR 4), on Quality"
+  render_desc="2560x1440 upscaled to a 3840x2160 output"
+  fps_header="== Frame rate (at a 4K output) =="
+  notes_res="FSR 4 Quality, 1440p to 4K"
+fi
+if grep -q '^VICTORY_FSR=' "$root/local/attention" 2>/dev/null; then
+  fsr="INVALID RUN: FSR 4 was turned off ($(sed -n 's/^VICTORY_FSR=//p' "$root/local/attention"))"
 fi
 if [ -f "$dir/screenshot.png" ]; then shot="$dir/screenshot.png (${s[width]:-?}x${s[height]:-?})"
 else shot="none saved: take one in the world at 4K with the panel showing"; fi
@@ -63,6 +73,11 @@ else
   route_display="none (free roam)"
   banner=""
 fi
+if [ "${BENCH_USE_CONF:-0}" = 1 ]; then
+  conf_note="CUSTOM SETTINGS (BENCH_USE_CONF=1): run.conf settings used; not for PortWatch 4K submission."
+  banner="${banner:+$banner
+}$conf_note"
+fi
 cat > "$dir/bench_results.txt" <<TXT
 PortWatch Lab report: https://portwatch-vi.xyz/lab/#report
 Copy each answer into the form. Lines marked "you:" are for you to answer.
@@ -79,7 +94,7 @@ Version:  ${version:-you: git log -1 in the build folder}
 
 == Your settings ==
 Upscaler:     $fsr
-Render:       2560x1440 upscaled to a 3840x2160 output
+Render:       $render_desc
 Ray tracing:  $([ "$rt" = rt ] && echo On || echo Off)
 Route:        $route_display
 Route status: ${s[route_status]:-not applicable}
@@ -93,7 +108,7 @@ you: Doesn't start / Exe runs / First frame / Main menu / In the world / Playabl
 Time played:  $played
 Crashes:      $crashes
 
-== Frame rate (at a 4K output) ==
+$fps_header
 Average:      $(get average)
 Lowest:       $(get lowest)    (slowest whole second)
 Highest:      $(get highest)    (quickest whole second)
@@ -116,6 +131,6 @@ Screenshot:   $shot
               you: post it in #evidence on PortWatch's Fluxer; the bot reacts to a 4K image. Right-click your
               message -> Copy message link, and paste that into "Screenshot link".
               The game draws its own 3840x2160 output, so no gamescope was used, whatever the screen's size.
-Notes:        $([ "$rt" = rt ] && echo "RT on" || echo "RT off") benchmark run of VIctory-xmem ${version}: average $(get average) fps, 1% low $(get low_1pct) fps over $(get seconds) s. FSR 4 Quality, 1440p to 4K, no frame generation, intro movies skipped.
+Notes:        $([ "$rt" = rt ] && echo "RT on" || echo "RT off") benchmark run of VIctory-xmem ${version}: average $(get average) fps, 1% low $(get low_1pct) fps over $(get seconds) s. ${notes_res}, no frame generation, intro movies skipped.
 TXT
 echo "Benchmark results: $dir/bench_results.txt"

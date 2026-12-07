@@ -40,9 +40,98 @@ use crate::shadow::Shadow;
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and those run on the compute
+/// copy shader instead of `CopyBufferRegion`.
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether aligned non-overlapping placed buffer copies up to 4 MiB use a
+/// compute copy shader instead of `CopyBufferRegion` (`VICTORY_PLACE_COMPUTE_COPY=0`
+/// disables; on by default). Avoids `VK_ACCESS_2_TRANSFER_WRITE_BIT` CB/DB/CB_META
+/// EOP flushes and same-buffer intermediate copies.
+fn place_compute_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PLACE_COMPUTE_COPY").is_none_or(|v| v != "0")
+    })
+}
+
+/// Largest placed buffer copy handled by the compute copy shader (4 MiB; well
+/// within the 65,535-group X dispatch limit at 64 threads × 16 bytes/thread).
+const COMPUTE_COPY_MAX: usize = 4 << 20;
+
+const COMPUTE_COPY_HLSL: &str = r#"
+#define RS "SRV(t0), UAV(u0), RootConstants(num32BitConstants=3, b0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+cbuffer Args : register(b0) { uint src_off; uint dst_off; uint dwords; };
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint tid : SV_DispatchThreadID) {
+    uint vecs = dwords >> 2;
+    if (tid < vecs) {
+        uint o = tid << 4;
+        dst.Store4(dst_off + o, src.Load4(src_off + o));
+    }
+    if (tid == vecs) {
+        uint tail = vecs << 2;
+        for (uint i = tail; i < dwords; ++i) {
+            uint o = i << 2;
+            dst.Store(dst_off + o, src.Load(src_off + o));
+        }
+    }
+}
+"#;
+
+struct ComputeCopyPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and PSOs are immutable and free-threaded.
+unsafe impl Send for ComputeCopyPass {}
+unsafe impl Sync for ComputeCopyPass {}
+
+fn compute_copy_pass(host: &Host) -> Option<&'static ComputeCopyPass> {
+    static PASS: OnceLock<Option<ComputeCopyPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(
+            COMPUTE_COPY_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
+        // SAFETY: `code` lives across both calls and contains the embedded root signature.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            name(&pso, || "victory: placed buffer compute copy".into());
+            Some(ComputeCopyPass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+/// Outcome of [`HostList::place_copy`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaceCopy {
+    /// Not placed in the list; caller should defer to submission.
+    Deferred,
+    /// Placed via `CopyBufferRegion` (title compute root/PSO untouched).
+    Copy,
+    /// Placed via compute copy shader (title compute root/PSO clobbered).
+    Compute,
+}
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -154,13 +243,9 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Everything recorded so far is done, and seen, before what follows.
-///
-/// # Safety
-/// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+fn enhanced_barriers(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
-    let enhanced = *ENHANCED.get_or_init(|| {
+    *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         // SAFETY: a feature structure of its size.
         let known = unsafe {
@@ -171,10 +256,18 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
             )
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
-    });
+    })
+}
+
+/// Everything recorded so far is done, and seen, before what follows.
+///
+/// # Safety
+/// An open list.
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    super::HOST_BARRIERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if enhanced_barriers(host) && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -213,6 +306,255 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
     }
 }
 
+/// Narrow buffer-only barrier before a placed `CopyBufferRegion`. Never flushes
+/// Helper to emit one or two `D3D12_BUFFER_BARRIER`s via Enhanced Barriers so
+/// vkd3d emits `VkBufferMemoryBarrier2` (letting RADV skip CB/DB/L2 drains).
+///
+/// # Safety
+/// An open list; live borrowed buffer pointers (never released by the barrier).
+unsafe fn buffer_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+    first: &ID3D12Resource,
+    second: Option<&ID3D12Resource>,
+) {
+    let make = |res: &ID3D12Resource| D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: borrowed pointer; `Barrier` never releases it.
+        pResource: unsafe { std::mem::transmute_copy(res) },
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let mut barriers = [make(first), make(second.unwrap_or(first))];
+    let count = if second.is_some_and(|s| s.as_raw() != first.as_raw()) {
+        2
+    } else {
+        1
+    };
+    unsafe {
+        list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: count,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_mut_ptr(),
+            },
+        }]);
+    }
+    // Prevent `Drop` on the borrowed `Option<ID3D12Resource>` handles.
+    for b in barriers {
+        std::mem::forget(b.pResource);
+    }
+}
+
+/// Narrow buffer-only barrier before a placed `CopyBufferRegion` (or
+/// `place_source`): emits `D3D12_BARRIER_TYPE_BUFFER` (`VkBufferMemoryBarrier2`)
+/// targeting the copied buffers so RADV skips CB/DB/L2 drains.
+///
+/// # Safety
+/// An open list; live buffers.
+unsafe fn wait_before_copy(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    ran: u8,
+    dirty: u8,
+    first: &ID3D12Resource,
+    second: Option<&ID3D12Resource>,
+) {
+    if enhanced_barriers(host)
+        && crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let mut sync_before = if (ran | dirty) & crate::waits::DRAWS != 0 {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_INDEX_INPUT
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        } else {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        };
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        if (ran | dirty) & crate::waits::COPIES != 0 {
+            sync_before |= D3D12_BARRIER_SYNC_COPY;
+        }
+        if dirty & crate::waits::COPIES != 0 {
+            access_before |= D3D12_BARRIER_ACCESS_COPY_DEST;
+        }
+        unsafe {
+            buffer_barriers(
+                &list7,
+                sync_before,
+                D3D12_BARRIER_SYNC_COPY,
+                access_before,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+                first,
+                second,
+            );
+        }
+        return;
+    }
+    unsafe { wait_for_all(host, list) };
+}
+
+/// Narrow `COPY -> COPY` buffer barrier between the two halves of a same-buffer
+/// copy (`from -> between`, then `between -> to`).
+///
+/// # Safety
+/// An open list; live buffer.
+unsafe fn wait_copy_to_copy(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    between: &ID3D12Resource,
+) {
+    if enhanced_barriers(host)
+        && crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        unsafe {
+            buffer_barriers(
+                &list7,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+                between,
+                None,
+            );
+        }
+        return;
+    }
+    unsafe { wait_for_all(host, list) };
+}
+
+/// Narrow buffer-only barrier after a placed `CopyBufferRegion`: drains only
+/// `COPY` (not active graphics/compute shaders) and makes the copied buffer
+/// bytes visible to every buffer consumer via `VkBufferMemoryBarrier2`.
+///
+/// # Safety
+/// An open list; live destination buffer.
+unsafe fn wait_after_copy(host: &Host, list: &ID3D12GraphicsCommandList, dst: &ID3D12Resource) {
+    if enhanced_barriers(host)
+        && crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        unsafe {
+            buffer_barriers(
+                &list7,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                    | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                dst,
+                None,
+            );
+        }
+        return;
+    }
+    unsafe { wait_for_all(host, list) };
+}
+
+/// Narrow buffer-only barrier before a placed compute-copy dispatch: syncs
+/// prior shader (and any prior copy) writes into compute SRV/UAV access without
+/// touching CB/DB.
+///
+/// # Safety
+/// An open list; live buffers.
+unsafe fn wait_before_compute_copy(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    ran: u8,
+    dirty: u8,
+    first: &ID3D12Resource,
+    second: Option<&ID3D12Resource>,
+) {
+    if enhanced_barriers(host)
+        && crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        let mut sync_before = if (ran | dirty) & crate::waits::DRAWS != 0 {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_INDEX_INPUT
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        } else {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        };
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        if (ran | dirty) & crate::waits::COPIES != 0 {
+            sync_before |= D3D12_BARRIER_SYNC_COPY;
+        }
+        if dirty & crate::waits::COPIES != 0 {
+            access_before |= D3D12_BARRIER_ACCESS_COPY_DEST;
+        }
+        unsafe {
+            buffer_barriers(
+                &list7,
+                sync_before,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                access_before,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                first,
+                second,
+            );
+        }
+        return;
+    }
+    unsafe { wait_for_all(host, list) };
+}
+
+/// Narrow buffer-only barrier after a placed compute-copy dispatch: drains only
+/// `COMPUTE_SHADING` with `UNORDERED_ACCESS` via `VkBufferMemoryBarrier2`.
+///
+/// # Safety
+/// An open list; live destination buffer.
+unsafe fn wait_after_compute_copy(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+) {
+    if enhanced_barriers(host)
+        && crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        unsafe {
+            buffer_barriers(
+                &list7,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                    | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
+                dst,
+                None,
+            );
+        }
+        return;
+    }
+    unsafe { wait_for_all(host, list) };
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -226,16 +568,17 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 
 impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
-    /// the list (see the file). `false` if it is to be done at submission.
-    pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+    /// the list (see the file). [`PlaceCopy::Deferred`] if it is to be done at
+    /// submission.
+    pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> PlaceCopy {
         let Some(host) = host() else {
-            return false;
+            return PlaceCopy::Deferred;
         };
         let placed = crate::um::placeable(dst as u64, len as u64)
             .then(|| crate::shadow::find(dst as u64, len as u64).filter(|s| s.in_place()))
             .flatten();
         let Some(to) = placed.or_else(|| crate::shadow::peek(dst as u64, len as u64)) else {
-            return false;
+            return PlaceCopy::Deferred;
         };
         let card_only = to.in_place();
         let own = shaders_own(src, len);
@@ -243,58 +586,107 @@ impl HostList {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
                 Some(scratch) => Some(scratch),
-                None => return false,
+                None => return PlaceCopy::Deferred,
             },
-            None => return false,
+            None => return PlaceCopy::Deferred,
         };
         let at = to.offset(dst as u64);
+        #[cfg(feature = "diagnostics")]
+        let _port = super::rtstamps::port(|| &self.list, "port: placed copy");
         // What the title's CPU wrote around and under it so far goes first.
         if !card_only {
             to.refresh(self, dst as u64, len as u64);
         }
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
-        match (&own, &scratch) {
+        let (src_buf, src_offset): (&ID3D12Resource, u64) = match (&own, &scratch) {
             (Some(from), _) => {
                 if !from.in_place() {
                     from.refresh(self, src as u64, len as u64);
                 }
-                let offset = from.offset(src as u64);
-                if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
-                        return false;
-                    };
-                    unsafe {
-                        self.list
-                            .CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(
-                            &between,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
-                        wait_for_all(host, &self.list);
-                        self.list
-                            .CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
-                    }
-                } else {
-                    unsafe {
-                        self.list
-                            .CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64)
-                    };
-                }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+                self.keep(&from.buffer);
+                (&from.buffer, from.offset(src as u64))
             }
-            (None, Some((from, offset, _))) => unsafe {
+            (None, Some((from, offset, _))) => (from, *offset),
+            (None, None) => return PlaceCopy::Deferred,
+        };
+        let same_buf = src_buf.as_raw() == to.buffer.as_raw();
+        let len_u64 = len as u64;
+        let non_overlapping =
+            !same_buf || src_offset + len_u64 <= at || at + len_u64 <= src_offset;
+        let self_copy = same_buf && src_offset == at;
+        let use_compute = !self_copy
+            && place_compute_copy()
+            && enhanced_barriers(host)
+            && crate::waits::precise()
+            && non_overlapping
+            && len > 0
+            && len <= COMPUTE_COPY_MAX
+            && (len & 3) == 0
+            && (src_offset & 3) == 0
+            && (at & 3) == 0;
+        let (ran, dirty) = self.since_wait();
+        let outcome = if self_copy {
+            PlaceCopy::Copy
+        } else if use_compute && let Some(pass) = compute_copy_pass(host) {
+            // SAFETY: open list; live buffers with 16-byte-aligned base VAs and
+            // 4-byte-aligned offsets/lengths; `pass` lives for `'static`.
+            unsafe {
+                wait_before_compute_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf));
+                let src_base = src_buf.GetGPUVirtualAddress() + (src_offset & !15);
+                let dst_base = to.buffer.GetGPUVirtualAddress() + (at & !15);
+                let dwords = (len / 4) as u32;
+                let args = [(src_offset & 15) as u32, (at & 15) as u32, dwords];
+                let groups = ((dwords >> 2) + 1).div_ceil(64);
+                self.list.SetComputeRootSignature(&pass.root);
+                self.list.SetPipelineState(&pass.pso);
+                self.list.SetComputeRootShaderResourceView(0, src_base);
+                self.list.SetComputeRootUnorderedAccessView(1, dst_base);
                 self.list
-                    .CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
-            (None, None) => return false,
+                    .SetComputeRoot32BitConstants(2, 3, args.as_ptr().cast(), 0);
+                self.list.Dispatch(groups, 1, 1);
+            }
+            self.ran(crate::waits::COMPUTE);
+            // SAFETY: open list.
+            unsafe { wait_after_compute_copy(host, &self.list, &to.buffer) };
+            self.waited_buf_mem_for(crate::waits::COMPUTE, crate::waits::SHADERS);
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            PlaceCopy::Compute
+        } else {
+            // SAFETY (both): an open list; live buffers (the list holds the
+            // copies and its scratch memory), ranges inside them.
+            unsafe { wait_before_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf)) };
+            if same_buf {
+                let Some(between) = self.between(host, len_u64) else {
+                    return PlaceCopy::Deferred;
+                };
+                unsafe {
+                    self.list
+                        .CopyBufferRegion(&between, 0, src_buf, src_offset, len_u64);
+                    self.list.ResourceBarrier(&[transition(
+                        &between,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    wait_copy_to_copy(host, &self.list, &between);
+                    self.list
+                        .CopyBufferRegion(&to.buffer, at, &between, 0, len_u64);
+                }
+            } else {
+                unsafe {
+                    self.list
+                        .CopyBufferRegion(&to.buffer, at, src_buf, src_offset, len_u64);
+                }
+            }
+            self.ran(crate::waits::COPIES);
+            unsafe { wait_after_copy(host, &self.list, &to.buffer) };
+            self.waited_mem(crate::waits::COPIES);
+            PlaceCopy::Copy
+        };
+        if own.is_some() {
+            STATS[2].fetch_add(1, Ordering::Relaxed);
         }
-        unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        STATS[1].fetch_add(len_u64, Ordering::Relaxed);
+        to.gpu_writes(self, dst as u64, len_u64);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -308,7 +700,7 @@ impl HostList {
             deferred.title_written();
         }
         self.changed_something();
-        true
+        outcome
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
@@ -322,9 +714,10 @@ impl HostList {
             from.refresh(self, src as u64, len as u64);
         }
         STATS[3].fetch_add(1, Ordering::Relaxed);
+        let (ran, dirty) = self.since_wait();
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
+            wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
             self.list.CopyBufferRegion(
                 &between,
                 0,
@@ -337,14 +730,16 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            wait_for_all(host, &self.list);
         }
+        self.ran(crate::waits::COPIES);
         Some(between)
     }
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let alloc = len.next_multiple_of(1 << 16);
+        let buffer =
+            crate::card_pool::buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)

@@ -114,6 +114,7 @@ fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Syn
     let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
     phase.stage = Stage::Done;
     r.watching.store(false, Ordering::SeqCst);
+    super::sleep::hold(false);
     r.arm(false);
     let held = std::mem::take(&mut *lock(&r.held));
     drop(held);
@@ -172,6 +173,7 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
                 Ok(false) => {}
                 Ok(true) => {
                     r.watching.store(false, Ordering::SeqCst);
+                    super::sleep::hold(false);
                     r.arm(false);
                     if let Stage::Capturing(c) = std::mem::replace(&mut phase.stage, Stage::Done) {
                         finished = Some((c, std::mem::take(&mut *lock(&r.held))));
@@ -380,6 +382,7 @@ impl Capture {
     fn start(&mut self, r: &Recorder) -> Result<(), Fault> {
         self.began = Instant::now();
         r.watching.store(true, Ordering::SeqCst);
+        super::sleep::hold(true);
         self.started = true;
         self.worker.idle()?;
         for w in &mut self.others {

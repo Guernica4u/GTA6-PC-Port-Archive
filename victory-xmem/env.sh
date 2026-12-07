@@ -7,6 +7,7 @@ export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
 export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
 export MESA_SHADER_CACHE_DIR=$state/mesa-cache
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-32G}
 export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
 
 # Auto-detect Proton (matches the tested Proton-CachyOS / GE-Proton setup) unless
@@ -17,10 +18,11 @@ if [ -n "${PROTON:-}" ]; then
   PROTON_DIR="$PROTON"
   if [ "${USE_SYSTEM_WINE:-0}" = 1 ]; then export WINEPREFIX=$state/prefix-proton; fi
 elif [ "${USE_SYSTEM_WINE:-0}" != 1 ]; then
+  # GE-Proton builds newest first: a plain glob puts GE-Proton11-15 before 11-16.
+  mapfile -t ge < <(printf '%s\n' "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* | sort -rV)
   for cand in \
     /usr/share/steam/compatibilitytools.d/proton-cachyos-slr \
-    "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
-    "$HOME/.local/share/Steam/compatibilitytools.d/Proton-GE Latest"\
+    "${ge[@]}" \
     "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
     "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
     if [ -x "$cand/files/bin/wine" ]; then

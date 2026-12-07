@@ -408,7 +408,7 @@ mod host {
 
     /// How a pad's reports are read.
     enum Reader {
-        Sony(Sony),
+        Sony(Sony, bool),
         /// The axes present (index in X..Rz) and their ranges.
         Generic {
             preparsed: Preparsed,
@@ -421,7 +421,17 @@ mod host {
     impl Reader {
         fn read(&self, report: &mut [u8]) -> Option<PadState> {
             match self {
-                Reader::Sony(pad) => sony_report(*pad, report),
+                Reader::Sony(pad, is_dongle) => {
+                    if *is_dongle
+                        && *pad == Sony::DualShock4
+                        && report.len() >= 32
+                        && report[0] == 0x01
+                        && report[31] & 0x04 != 0
+                    {
+                        return None;
+                    }
+                    sony_report(*pad, report)
+                }
                 Reader::Generic {
                     preparsed,
                     axes,
@@ -493,10 +503,10 @@ mod host {
     }
 
     /// The HID pads found so far, in the order they were connected.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub(in super::super) struct Pads {
         pads: Arc<Mutex<Vec<Arc<Pad>>>>,
-        started: AtomicBool,
+        started: Arc<AtomicBool>,
     }
 
     impl Pads {
@@ -539,7 +549,20 @@ mod host {
             if *last == (low, high) {
                 return;
             }
+            let was_active = *last != (0, 0);
             *last = (low, high);
+            // When DualSense 4-ch USB audio haptics are active, only write
+            // rumble reports when motors are non-zero (or once to stop them),
+            // avoiding compatible-vibration packets that mute audio actuators.
+            if *sony == Sony::DualSense
+                && !*bluetooth
+                && low == 0
+                && high == 0
+                && !was_active
+                && victory_loader::haptics::is_active()
+            {
+                return;
+            }
             let report = sony_rumble(*sony, *bluetooth, *length, low, high);
             let mut written = 0;
             // SAFETY: the report outlives the call; a failed write (the pad
@@ -637,9 +660,10 @@ mod host {
                         HidD_GetFeature(read.0, feature.as_mut_ptr().cast(), feature.len() as u32)
                     };
                 }
+                let is_dongle = attributes.ProductID == 0x0BA0;
                 let output = Handle::open(path, GENERIC_READ | GENERIC_WRITE)
                     .map(|h| (sony, h, bluetooth, usize::from(caps.OutputReportByteLength)));
-                (Reader::Sony(sony), output)
+                (Reader::Sony(sony, is_dongle), output)
             }
             None => {
                 let mut values =
@@ -685,7 +709,7 @@ mod host {
             vendor = format_args!("{:04x}", attributes.VendorID),
             product = format_args!("{:04x}", attributes.ProductID),
             kind = match &reader {
-                Reader::Sony(s) => format!("{s:?}"),
+                Reader::Sony(s, _) => format!("{s:?}"),
                 Reader::Generic { .. } => "generic".into(),
             },
             "HID pad connected"
@@ -731,8 +755,20 @@ mod host {
             if !ok || got == 0 {
                 break;
             }
-            if let Some(state) = reader.read(&mut report[..got as usize]) {
-                *super::super::lock(&pad.state) = Some(state);
+            match reader.read(&mut report[..got as usize]) {
+                Some(state) => *super::super::lock(&pad.state) = Some(state),
+                None => {
+                    // Sony USB wireless adapter (0x0BA0) reports bit 2 of byte 31
+                    // when no DualShock 4 is paired; clear state so it does not
+                    // claim a controller slot while unpaired.
+                    if matches!(reader, Reader::Sony(Sony::DualShock4, true))
+                        && got as usize >= 32
+                        && report[0] == 0x01
+                        && report[31] & 0x04 != 0
+                    {
+                        *super::super::lock(&pad.state) = None;
+                    }
+                }
             }
         }
         pad.connected.store(false, Ordering::Relaxed);

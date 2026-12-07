@@ -1,0 +1,16 @@
+# Corrections
+
+Correction log for agent work in this repository. Append one line per correction round (tab-separated): ISO date |
+what went wrong | correction + where it is encoded.
+
+Format: `YYYY-MM-DD\t<behaviour>\t<correction (file:rule)>`
+2026-12-02	switched the main checkout to another branch, with uncommitted work in a stash, to build a baseline	a baseline is built in a detached git worktree beside the repository; the main checkout stays on the branch under test (AGENTS.md: Test)
+2026-12-02	took the baseline for a batch of picks from a commit that already held an earlier batch, and called the failures it showed "known"	the baseline is the commit before every batch in question; until it is run, report failures as "not from this change" (AGENTS.md: Test)
+2026-12-02	built a change on an unmeasured guess about which pages move (filled once), then recorded a cause for "no page moved" without reading the decision in the log and the code; both were wrong	mark what is not measured or read in source as [inference], and read the log line or the code that decides before recording a cause (AGENTS.md: How a change goes)
+2026-12-02	proposed a next run that left four other settings changed and called it the commits "by themselves"	one run answers one question: the comparison is the run before with one thing changed (AGENTS.md: How a change goes, 1)
+2026-12-02	deleted 75 GB of old pipeline folders on the game's disk while the game was compiling for a measured run	nothing else builds, deletes or copies on that disk until the game has closed (AGENTS.md: A measured run, 1)
+2026-12-02	long output of run.sh warm and shaders reached the context	their output goes to a file; take the exit code and the summary lines only (AGENTS.md: A measured run)
+2026-12-02	asked the user for a measured run after each small step of one item (five runs in a row for the texture pass, its guards and their diagnostics)	a large item is planned for two or three measured runs in all, each of a stage that stands by itself; the rest is settled by reading, tests, the harness or logs already there (AGENTS.md: How a change goes, 7)
+2026-12-02	reported that written_to_shown rose over three runs (41, 45, 68 ms from 32.5); the rise was the last 5 s line of two runs, taken after the game went to its menu	a texture_late figure is the difference from the go mark to the last line of play, lines in the menu left out, with the intervals over 50 ms named (AGENTS.md: A measured run, 6)
+2026-12-02	added a counter and asked for a session twice (queue waits, then fence events) before reading how the title orders its queues: both read 0, the title uses value waits recorded in its lists	before a counter that needs a session, read in source which call the title makes and find its trace in a log already there (the first 12 value waits are logged in every run); one session for a question (AGENTS.md: How a change goes, 7)
+2026-12-03	wrote the expected figures of a change to the root view's stretch (issue 20) without reading the record's runs that had shrunk the same stretch (64 MB, 16 MB: a tenth fewer pages, stalls unchanged), and closed a todo naming the card test without running it	before the expectation, read every run in the record that changed the same thing; a check a todo names is run or said to be skipped (AGENTS.md: Start here; How a change goes, 2 and 3)

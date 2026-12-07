@@ -8,6 +8,7 @@
 //! code does read, and adds to the array pointer) is set to 0.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
@@ -24,6 +25,17 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The OS static TLS index assigned to the main title image, once redirected.
+static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The OS static TLS index assigned to the title image (`None` if 0 or not yet redirected).
+pub fn title_tls_index() -> Option<u32> {
+    match TITLE_INDEX.load(Ordering::Acquire) {
+        u32::MAX => None,
+        index => Some(index),
+    }
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +50,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, Ordering::Release);
     if index == 0 {
         return Ok(0);
     }
@@ -141,10 +154,17 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
 /// title code calls into it for the life of the process.
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_block(base, size, 4096)
+}
+
+/// `len` zeroed, writable bytes within `rel32` reach of `[base, base + size)`.
+/// Leaked: title code references it for the life of the process.
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
+    let len = len.max(1);
     // The search spans 1 GiB each side, so every call site stays in reach.
-    if size >= 1 << 30 {
-        bail!("image too large for TLS thunks within rel32 reach");
+    if size >= 1 << 30 || len >= 1 << 30 {
+        bail!("image or block too large for allocation within rel32 reach");
     }
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
@@ -157,7 +177,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -167,7 +187,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             }
         }
     }
-    bail!("no free page near the image for TLS thunks")
+    bail!("no free region near the image for near allocation")
 }
 
 #[cfg(test)]

@@ -373,7 +373,7 @@ pub fn keys(dir: &Path) -> Vec<String> {
     warm_catalog(dir).0
 }
 
-pub const SHADOW_REVISION: &str = "shadow-bounds-1+cull-write-pages-1+cascade-tile-u32-1";
+pub const SHADOW_REVISION: &str = "shadow-bounds-1+cull-write-pages-1";
 
 pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
     let mut keys = Vec::new();
@@ -394,7 +394,6 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
                 .any(|shader| {
                     victory_shader::emit::shadow_mask::applies_to_hash(&shader[1..])
                         || victory_shader::emit::write_pages::applies_to_hash(&shader[1..])
-                        || victory_shader::emit::cascade_tiles::applies_to_hash(&shader[1..])
                 })
         {
             revised.insert(n);
@@ -405,6 +404,13 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
 
 pub fn artifacts(dir: &Path) -> HashSet<String> {
     super::prepared::inventory(dir)
+}
+
+/// The folders of pipelines prepared under other keys than this build's,
+/// the newest first: what `victory warm` may remove once every pipeline of
+/// this key is on disk (`VICTORY_CACHE_PRUNE=1`).
+pub fn other_sets(dir: &Path) -> Vec<std::path::PathBuf> {
+    super::prepared::others(dir)
 }
 
 pub fn seed_compute(bytes: &[u8]) -> Option<String> {
@@ -515,21 +521,7 @@ pub fn seed_passes(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Worker thread count for [`repair_shaders`]: explicit `--jobs`, else
-/// `VICTORY_WARM_JOBS`, else logical CPUs (clamped to `1..=16`).
-///
-/// Unlike [`super::prepared::jobs`] (which budgets 768 MiB per child pipeline
-/// compiler process and can collapse to 1 inside `systemd-run -p MemoryMax=...`
-/// cgroups), shader translation runs on lightweight in-process threads.
-fn repair_workers_from(jobs: Option<usize>, env_jobs: Option<&str>, cpus: usize) -> usize {
-    let explicit = jobs.or_else(|| env_jobs.and_then(|v| v.trim().parse::<usize>().ok()));
-    match explicit {
-        Some(n) => n.clamp(1, 64),
-        None => cpus.clamp(1, 16),
-    }
-}
-
-pub fn repair_shaders(dir: &Path, jobs: Option<usize>) -> std::io::Result<()> {
+pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let build = crate::shader_cache::translation();
     let data = std::fs::read(dir.join(SHADERS))?;
@@ -550,14 +542,8 @@ pub fn repair_shaders(dir: &Path, jobs: Option<usize>) -> std::io::Result<()> {
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
-    let env_jobs = std::env::var("VICTORY_WARM_JOBS").ok();
-    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let threads = repair_workers_from(jobs, env_jobs.as_deref(), cpus).min(ranges.len());
-    if threads == 0 {
-        return Ok(());
-    }
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
+        let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -679,7 +665,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let key: String = entry.iter().take(16).map(|b| format!("{b:02x}")).collect();
         let made = super::prepared::with(&key, || {
             parse(entry, &mut read)
-                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), false))
         })
         .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
@@ -970,20 +956,5 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
-    }
-
-    #[test]
-    fn repair_workers_honors_jobs_then_env_then_cpus() {
-        // Explicit --jobs wins over VICTORY_WARM_JOBS and CPU count.
-        assert_eq!(repair_workers_from(Some(8), Some("2"), 16), 8);
-        assert_eq!(repair_workers_from(Some(0), None, 16), 1);
-        assert_eq!(repair_workers_from(Some(128), None, 16), 64);
-        // VICTORY_WARM_JOBS used when --jobs is omitted.
-        assert_eq!(repair_workers_from(None, Some(" 6 "), 16), 6);
-        assert_eq!(repair_workers_from(None, Some("bad"), 12), 12);
-        // Default uses logical CPUs clamped to 1..=16 (not the 768 MiB/proc RAM cap).
-        assert_eq!(repair_workers_from(None, None, 16), 16);
-        assert_eq!(repair_workers_from(None, None, 32), 16);
-        assert_eq!(repair_workers_from(None, None, 0), 1);
     }
 }

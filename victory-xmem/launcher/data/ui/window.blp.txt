@@ -1,0 +1,211 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $VictoryLauncherWindow: Adw.ApplicationWindow {
+  title: "Xmemlauncher";
+  default-width: 1160;
+  default-height: 780;
+  width-request: 380;
+  height-request: 360;
+
+  Adw.Breakpoint {
+    condition ("max-width: 680sp")
+
+    setters {
+      split_view.collapsed: true;
+      sidebar.mode: page;
+    }
+  }
+
+  content: Adw.ToastOverlay toast_overlay {
+    Adw.NavigationSplitView split_view {
+      min-sidebar-width: 210;
+      max-sidebar-width: 260;
+      sidebar-width-fraction: 0.21;
+
+      sidebar: Adw.NavigationPage {
+        title: "Xmemlauncher";
+
+        Adw.ToolbarView {
+          [top]
+          Adw.HeaderBar {
+            [end]
+            MenuButton primary_menu_button {
+              primary: true;
+              icon-name: "open-menu-symbolic";
+              tooltip-text: "Main Menu";
+              menu-model: primary_menu;
+            }
+          }
+
+          content: Adw.Sidebar sidebar {
+            activated => $on_sidebar_activated();
+
+            Adw.SidebarSection {
+              title: "Game";
+
+              Adw.SidebarItem dashboard_item {
+                title: "Play & Status";
+                icon-name: "media-playback-start-symbolic";
+              }
+
+              Adw.SidebarItem settings_item {
+                title: "Game Settings";
+                icon-name: "preferences-system-symbolic";
+              }
+
+              Adw.SidebarItem gamescope_item {
+                title: "Gamescope";
+                icon-name: "video-display-symbolic";
+              }
+            }
+
+            Adw.SidebarSection {
+              title: "Maintenance";
+
+              Adw.SidebarItem prepare_item {
+                title: "Prepare & Build";
+                icon-name: "system-run-symbolic";
+              }
+
+              Adw.SidebarItem cache_item {
+                title: "Shader & Pipeline Cache";
+                icon-name: "drive-harddisk-symbolic";
+              }
+
+              Adw.SidebarItem hardware_item {
+                title: "Hardware & Tuning";
+                icon-name: "computer-symbolic";
+              }
+            }
+          };
+        }
+      };
+
+      content: Adw.NavigationPage content_page {
+        title: "Play & Status";
+
+        Adw.ToolbarView {
+          [top]
+          Adw.HeaderBar {
+            [start]
+            Box status_pill_box {
+              spacing: 6;
+              valign: center;
+
+              Label running_badge {
+                label: "Stopped";
+                valign: center;
+
+                styles [
+                  "status-pill",
+                  "pill-neutral",
+                  "caption-heading",
+                ]
+              }
+            }
+
+            [end]
+            Button refresh_button {
+              icon-name: "view-refresh-symbolic";
+              tooltip-text: "Refresh Status (Ctrl+R)";
+              action-name: "win.refresh";
+            }
+          }
+
+          [top]
+          Adw.Banner host_access_banner {
+            title: "Host command access is unavailable — Flatpak needs --talk-name=org.freedesktop.Flatpak.";
+            revealed: false;
+          }
+
+          [top]
+          Adw.Banner update_banner {
+            revealed: false;
+            button-label: "Update Details";
+            button-clicked => $on_update_banner_clicked();
+          }
+
+          [top]
+          Adw.Banner launcher_update_banner {
+            revealed: false;
+            button-label: "Update";
+            button-clicked => $on_launcher_update_clicked();
+          }
+
+          [top]
+          Adw.Banner hardware_banner {
+            revealed: false;
+            button-label: "Review Recommendations";
+            button-clicked => $on_hardware_banner_clicked();
+          }
+
+          content: Stack content_stack {
+            transition-type: crossfade;
+
+            StackPage {
+              name: "dashboard";
+              child: Box dashboard_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "settings";
+              child: Box settings_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "gamescope";
+              child: Box gamescope_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "prepare";
+              child: Box prepare_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "cache";
+              child: Box cache_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "hardware";
+              child: Box hardware_slot {
+                orientation: vertical;
+              };
+            }
+          };
+        }
+      };
+    }
+  };
+}
+
+menu primary_menu {
+  section {
+    item ("_Select Repository Folder…", "win.choose-repo")
+    item ("_Open Saves & Profile Folder", "win.open-profile-dir")
+    item ("_Check for Updates", "win.check-updates")
+    item ("_Reload run.conf", "win.reload-conf")
+  }
+
+  section {
+    item ("Create _Diagnostic Report", "win.diagnostic-report")
+    item ("_Report a Problem on GitHub", "win.report-issue")
+  }
+
+  section {
+    item ("_Keyboard Shortcuts", "app.shortcuts")
+    item ("_About Xmemlauncher", "app.about")
+  }
+}

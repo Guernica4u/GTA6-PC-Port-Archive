@@ -1,0 +1,120 @@
+commit e53f3cb2eb15c93cfcdbf56e9830a325261ab4ef
+Author: Tim-van-Oudheusden <timvanoudheusden@protonmail.com>
+Date:   Sun Dec 6 03:02:31 2026 +0100
+
+    perf(um): promote one-shot unpacked static BLASes as read-only replicas
+    
+    Shorten WRITTEN_TICKS from 150 (30-60 s) to 5 (1-2 s), reset hits when a
+    previously non-written page first enters WRITTEN, and require sustained
+    heat (WRITTEN_WARM = 12, 2.4 s > 2 * WRITTEN_TICKS) before moving a
+    card_written page whole to VRAM.
+    
+    One-shot unpacked static BLASes in Pool 15 now clear WRITTEN within 1-2 s
+    and promote as zero-stall read-only VRAM replicas (copy_up), keeping their
+    DDR5 RAM frame for CPU / picked_textures while serving ray traversal from
+    VRAM, whereas continuously GPU-written dynamic TLAS/BLAS/scratch stay marked
+    and promote whole after 2.4 s.
+
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 1a244b1..64fb2ae 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -119,8 +119,22 @@ static WRITTEN: [[AtomicU64; PAGES / 64]; 2] =
+     [const { [const { AtomicU64::new(0) }; PAGES / 64] }; 2];
+ static WRITTEN_NOW: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// Ticks of a round of [`WRITTEN`]: 30 s.
+-const WRITTEN_TICKS: u64 = 150;
++/// Ticks of a round of [`WRITTEN`]: 1 s (1–2 s window across two rounds).
++/// Continuously GPU-written dynamic TLAS/scratch stay marked across every
++/// rotation, while one-shot unpacked static BLASes in Pool 15 clear within
++/// 1–2 s and promote as zero-stall read-only VRAM replicas (`copy_up`) instead
++/// of moving whole and forcing PCIe BAR reads / `DOWN_TOUCHED` faults.
++const WRITTEN_TICKS: u64 = 5;
++
++/// Sustained heat ticks (`2.4 s > 2 * WRITTEN_TICKS`) required before a
++/// `card_written` page moves whole to VRAM, so one-shot unpacked BLASes wait
++/// out `WRITTEN` and take zero-stall replicas while continuously written
++/// dynamic structures still promote whole.
++const WRITTEN_WARM: u8 = 12;
++
++fn written_page_ready(flags: u8, hits: u8, card_written: bool) -> bool {
++    !card_written || (flags & STRIKES == 0 && hits >= WRITTEN_WARM)
++}
+ 
+ /// Whether a page that goes to the card gets a copy there and keeps its own
+ /// frame in memory, where the CPU and the pool window stay (on unless
+@@ -250,7 +264,9 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
+     if !ACTIVE.load(Ordering::Relaxed) {
+         return;
+     }
+-    let now = &WRITTEN[WRITTEN_NOW.load(Ordering::Relaxed) & 1];
++    let now_idx = WRITTEN_NOW.load(Ordering::Relaxed) & 1;
++    let now = &WRITTEN[now_idx];
++    let prev = &WRITTEN[1 - now_idx];
+     let mut taken: Vec<(Arc<Paged>, usize)> = Vec::new();
+     let mut raw: Vec<(u64, usize, u64)> = Vec::new();
+     for &(start, end) in ranges {
+@@ -262,8 +278,23 @@ pub(crate) fn card_writes(ranges: &[(usize, usize)]) {
+             let low = if word == first / 64 { first % 64 } else { 0 };
+             let high = if word == last / 64 { last % 64 } else { 63 };
+             let mask = (u64::MAX << low) & (u64::MAX >> (63 - high));
+-            if now[word].load(Ordering::Relaxed) & mask != mask {
+-                now[word].fetch_or(mask, Ordering::Relaxed);
++            let had = now[word].load(Ordering::Relaxed);
++            if had & mask != mask {
++                let was = now[word].fetch_or(mask, Ordering::Relaxed)
++                    | prev[word].load(Ordering::Relaxed);
++                // First GPU write to previously non-written pages: reset `hits`
++                // so a hot texture page reused for a one-shot BLAS unpack waits
++                // out `WRITTEN` for a zero-stall replica instead of moving whole.
++                let mut fresh = mask & !was;
++                while fresh != 0 {
++                    let page = word * 64 + fresh.trailing_zeros() as usize;
++                    fresh &= fresh - 1;
++                    if let Some((id, index)) = forward(page)
++                        && let Some(paged) = pool(id).filter(|p| index < p.pages())
++                    {
++                        paged.hits[index].store(0, Ordering::Relaxed);
++                    }
++                }
+             }
+             let mut copied = COPIED[word].load(Ordering::Relaxed) & mask;
+             while copied != 0 {
+@@ -1242,8 +1273,10 @@ fn tick(ticks: u64) {
+                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
+                 // 553 such pages going up in two minutes (run
+                 // `play-20261202-203523`). One the CPU came back to stays
+-                // in memory.
+-                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
++                // in memory, and a freshly GPU-written page waits `WRITTEN_WARM`
++                // ticks (> 2 * WRITTEN_TICKS) so one-shot unpacked BLASes clear
++                // `WRITTEN` and promote as zero-stall replicas instead of whole.
++                if copies() && !written_page_ready(flags, hits, card_written(paged, index)) {
+                     hot[HOT_WRITTEN] += 1;
+                     continue;
+                 }
+@@ -1862,7 +1895,22 @@ pub(super) fn line() -> Option<String> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{K64, ON_CARD, RETIRED, SETTLED, coalesce_collapse_runs, settled_strikes};
++    use super::{
++        K64, ON_CARD, RETIRED, SETTLED, WRITTEN_TICKS, WRITTEN_WARM, coalesce_collapse_runs,
++        settled_strikes, written_page_ready,
++    };
++
++    #[test]
++    fn written_page_waits_past_written_window_before_whole_move() {
++        // WRITTEN_WARM must exceed 2 * WRITTEN_TICKS so one-shot unpacked BLASes
++        // clear WRITTEN and promote as zero-stall replicas instead of whole.
++        assert!(u64::from(WRITTEN_WARM) > 2 * WRITTEN_TICKS);
++        assert!(written_page_ready(0, 2, false));
++        assert!(written_page_ready(0x10, 2, false));
++        assert!(!written_page_ready(0, WRITTEN_WARM - 1, true));
++        assert!(written_page_ready(0, WRITTEN_WARM, true));
++        assert!(!written_page_ready(0x10, WRITTEN_WARM, true));
++    }
+ 
+     #[test]
+     fn four_strikes_settle_a_page_in_ram() {

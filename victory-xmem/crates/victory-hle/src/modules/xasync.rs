@@ -104,6 +104,8 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(false),
@@ -173,6 +175,8 @@ impl Pool {
     }
 
     fn work(&self) {
+        #[cfg(windows)]
+        super::placement::title_thread();
         let mut state = lock(&self.state);
         loop {
             while state.0.is_empty() {

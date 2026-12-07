@@ -43,34 +43,39 @@ VICTORY_PILLARBOX=
 # FSR 4 to the output size (needs ./setup.sh fsr4).
 # choices: quality|balanced|performance
 # label: FSR 4 upscaling
-VICTORY_FSR_4K=
+VICTORY_FSR=
 
 # FSR 4 for the title's own upscaling, any profile.
 # label: FSR 4 for the game's upscaler
 VICTORY_FSR_HOST=
 
-# AMD frame generation on top of FSR 4. 4: experimental ML frame generation
-# (FSR FG 4.x from the driver), direct only; RDNA 4, run ./setup.sh win11
-# once, and ./setup.sh fsr4 with GE-Proton 11, Proton-EM 10.0-33+ or
-# proton-cachyos installed (its amdxc64.dll). Otherwise 4 falls back to the
-# built-in 3.x generator, direct.
-# choices: 0|1|4
+# FSR RCAS sharpening strength (0.0: off, up to 1.0).
+# choices: 0.0|0.2|0.4|0.6|0.8|1.0
+# label: FSR sharpening
+VICTORY_FSR_SHARPNESS=0.0
+
+# AMD frame generation on top of FSR 4. Set it together with
+# VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
+# without them the interface glitches and fewer frames are rendered.
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=
 
 # With frame generation: without AMD's proxy swap chain, on VIctory's own
-# queue; the real frame is shown half a frame after the generated one. Always on with 4.
+# queue; the real frame is shown half a frame after the generated one. Set it
+# whenever frame generation is on (the proxy renders a quarter fewer frames).
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
-# Separate 4K HUD plane, including with host FSR.
+# Separate 4K HUD plane, including with host FSR. Set it whenever frame
+# generation is on: without it the interface glitches.
 # choices: 3840x2160
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
 # HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
-# Decided at start; needs an HDR display shown through gamescope --hdr-enabled
-# (xmem.sh hdr). Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+# Decided at start; needs an HDR display and a surface that presents HDR
+# (e.g. gamescope --hdr-enabled), else the frame goes out as SDR.
+# Peak brightness told to the game: VICTORY_HDR_NITS (1000).
 # label: HDR output
 VICTORY_HDR=
 
@@ -210,83 +215,37 @@ VICTORY_FRAME_INTERVAL_MS=
 # label: Streaming memory size
 VICTORY_TILE_HEAP_MB=
 
+# Emptied texture staging blocks kept in RAM for 2 min, in MiB (0 to 2560).
+# Unset: 0 on hosts with 18 GiB RAM or less, 2560 above that.
+# choices: 0|256|512|1024|2560
+# label: Staging memory linger (MiB)
+VICTORY_STAGING_LINGER_MB=
+
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
 # choices: 2048|4096|8192|12288
 # label: RAM left for the system
 KEEP_FREE=8192
 
-# Maximum swap in MiB for this run's scope; 0 disables swap for the scope.
-# choices: 0|2048|4096|6144|8192|12288
-# label: Maximum swap
-SWAP_MAX_MB=2048
-
 # Title memory paging (0: memory stays where it starts, RAM or card).
 # label: Memory paging (RAM and VRAM)
 VICTORY_PAGES=
-
-# Paging interval in ms.
-# choices: 200|400|800
-# label: Paging interval
-VICTORY_PAGE_PASS_MS=400
-
-# Paging pass budget in MiB.
-# choices: 16|32|64|128
-# label: Paging amount per pass
-VICTORY_PAGE_MOVE_MB=32
-
-# Free VRAM kept unallocated by paged title memory promotions, in MiB (384 to 2048; default 768).
-# choices: 384|512|768|1024
-# label: Paging VRAM reserve (MiB)
-VICTORY_PAGE_RESERVE_MB=
-
-# Adjust the paging budget using migration time and present intervals.
-# label: Adaptive paging
-VICTORY_PAGE_ADAPTIVE=
 
 # Also move to the card pages it was only shown, never read hot.
 # label: Page memory only shown
 VICTORY_PAGES_SEEN=
 
-# Drain occupied texture blocks under VRAM pressure.
+# Drain occupied sparse texture blocks so fragmented 64 MiB heaps return to VRAM (0: off).
 # label: Compact texture memory
-VICTORY_POOL_MOVE=
-
-# How title memory on the card is read: 0 by the CPU itself, 1 by the card's
-# copies; unset, by copies only where the CPU reads it under 1000 MB/s.
-# label: Video memory read mode
-VICTORY_CARD_PULL=
-
-# Group GPU readback of title memory up to 16 MiB (0: 4 MiB copies).
-# label: Batched video memory reads
-VICTORY_CARD_PULL_BATCH=1
-
-# Stop a play run before the card driver's GTT limit on 16 GB APUs: one run
-# whose driver memory reaches the guard line is stopped instead of freezing
-# the desktop. Off by default.
-# label: GPU memory freeze guard
-VICTORY_GPU_GUARD=
-
-# Steam Deck name for VICTORY_GPU_GUARD: either one enables the guard.
-# label: Steam Deck guard
-VICTORY_STEAMDECK=
-
-# GTT percentage at which the guard stops the run (85 by default).
-# choices: 80|85|90
-# label: Guard stop level
-VICTORY_GPU_GUARD_PERCENT=
-
-# RAM-pressure "full" percentage over 10 s that stops the run (40 by default).
-# choices: 20|30|40|50
-# label: RAM pressure stop level
-VICTORY_RAM_GUARD_STALL=
-
-# Submit behind in-flight cross-queue fences instead of draining on the CPU.
-# label: Late fence submission
-VICTORY_LATE_FENCE=
+VICTORY_POOL_MOVE=1
 
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=
+
+# Drop the finest 1 or 2 streamed texture mip bands to reduce VRAM use (0: full detail).
+# choices: 0|1|2
+# label: Texture mip drop
+VICTORY_MIP_DROP=0
 
 # Keep individual GPU-written mips through deferred uploads.
 # label: Keep GPU-written mips
@@ -307,32 +266,35 @@ VICTORY_WARM_JOBS=
 # label: Sync prepared pipelines
 VICTORY_WARM_SYNC=
 
-# A submission's joined parts go to the queue in one call (fewer kernel
-# submissions a frame). Experimental; needs enhanced barriers.
-# label: Joined GPU submissions
-VICTORY_PARTS_ONE_CALL=
-
 # Keep host command allocators instead of making them again for age, while
 # the card's memory is within its budget. Experimental.
 # label: Keep command memory
 VICTORY_KEEP_HOST_BUFFERS=
 
-# With submissions sent ahead (frame generation), the once-a-second sweep waits
-# for the card to drain every 1.5 s, as before. Off: it runs behind flights.
-# label: Drain the card for the sweep
-VICTORY_SWEEP_SETTLE=
+# Join ready submissions across console queues (Direct and Compute) into one
+# ExecuteCommandLists batch (0: off, one queue at a time). Can hurt frame rate
+# badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups.
+# label: Cross-queue submission join
+VICTORY_CROSS_QUEUE_JOIN=1
+
+# CPU thread placement: fast binds title threads to the fastest / largest-L3
+# cores on hybrid or dual-CCD CPUs and passes masks through on uniform CPUs;
+# free drops all title affinity masks; title maps Xbox cores 0-13 on >=14-core CPUs.
+# choices: fast|free|title
+# label: CPU thread placement
+VICTORY_CORES=fast
 
 # Shaders find a texture's view at the places its record carries instead of
-# hashing its key; 2: typed buffers too. Experimental; shaders are prepared
-# again once after a change.
-# choices: 1|2
+# hashing its key; 0: off, 2: typed buffers too. Shaders are prepared again
+# once after a change.
+# choices: 0|1|2
 # label: Faster texture lookup
-VICTORY_RECORD_PLACES=
+VICTORY_RECORD_PLACES=1
 
 # Shaders read raw buffers (constant buffers among them) by their record
-# alone. Experimental; shaders are prepared again once after a change.
+# alone (0: off). Shaders are prepared again once after a change.
 # label: Faster buffer lookup
-VICTORY_RECORD_RANGES=
+VICTORY_RECORD_RANGES=1
 
 # Uniform descriptor selection for guest loads with an address proven the same
 # for the whole dispatch. Experimental.
@@ -344,11 +306,6 @@ VICTORY_UNIFORM_GUEST_LOADS=
 # label: Grouped memory loads
 VICTORY_CLUSTER_GUEST_LOADS=
 
-# Keep buffer copy bounds up to date as descriptor slots change, instead of
-# folding them all again. Experimental.
-# label: Buffer bounds index
-VICTORY_HEAP_SPAN_INDEX=
-
 # Decoration bakes: prepare only their named textures when the layout is fully
 # recognized. Experimental.
 # label: Lighter decoration bakes
@@ -358,10 +315,6 @@ VICTORY_BAKE_SOURCES_ONLY=
 # ahead of need. Experimental.
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
-
-# Experimental: reuse immutable page-directory lookups across provably in-page offsets.
-# label: Reuse guest page lookups
-VICTORY_REUSE_GUEST_PAGES=0
 
 # group: Misc
 
@@ -414,11 +367,6 @@ VICTORY_LOG=info
 # Log time spent in Present and DXGI display timestamps.
 # label: Log present timing
 VICTORY_PRESENT_TIMING=
-
-# How many frames of 50 ms or more get a "long frame" line in the run log.
-# choices: 5000|50000
-# label: Long-frame lines
-VICTORY_LONG_FRAMES=50000
 
 # group: Menu
 

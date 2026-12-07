@@ -1030,7 +1030,7 @@ fn half(h: u16) -> f32 {
     );
     let v = match exp {
         0 => man * 2f32.powi(-24),
-        31 => f32::INFINITY,
+        31 => if man != 0.0 { f32::NAN } else { f32::INFINITY },
         e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
     };
     if sign == 1 { -v } else { v }
@@ -1042,7 +1042,7 @@ fn small_float(bits: u32, man: u32) -> f32 {
     let (exp, m) = ((bits >> man) & 0x1f, (bits & ((1 << man) - 1)) as f32);
     match exp {
         0 => m / (1 << man) as f32 * 2f32.powi(-14),
-        31 => f32::INFINITY,
+        31 => if m != 0.0 { f32::NAN } else { f32::INFINITY },
         e => (1.0 + m / (1 << man) as f32) * 2f32.powi(e as i32 - 15),
     }
 }

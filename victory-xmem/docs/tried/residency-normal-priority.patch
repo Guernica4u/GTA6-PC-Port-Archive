@@ -1,0 +1,22 @@
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 92e9a35..9c299cc 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -929,11 +929,13 @@ fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
+     runs
+ }
+ 
++/// At the priority of the threads of a frame, not below it: its driver
++/// calls hold the reservation of the title's card addresses, which every
++/// buffer made, closed or mapped takes. Below normal it was taken off the
++/// processor in the middle of such a call 17 times in 128 s, for 200 to
++/// 640 ms, with threads of a frame waiting behind it for up to 240 ms
++/// (trace of 2026-12-03, run `play-20261203-181929`).
+ fn govern() {
+-    use windows_sys::Win32::System::Threading::{
+-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+-    };
+-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+     let mut ticks = 0u64;
+     loop {
+         std::thread::sleep(TICK);

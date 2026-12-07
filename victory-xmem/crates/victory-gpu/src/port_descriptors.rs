@@ -118,6 +118,7 @@ pub(crate) fn let_go(start: u64) {
     if adopted.as_ref().is_some_and(|a| a.start == start) {
         MARKS.len.store(0, Release);
         *adopted = None;
+        crate::records::heap_gone(start);
         tracing::info!(
             start = format_args!("{start:#x}"),
             "renderer port 2: the marked view heap went"

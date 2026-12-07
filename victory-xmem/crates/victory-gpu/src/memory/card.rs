@@ -115,6 +115,9 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
     let batching =
         *BATCH.get_or_init(|| std::env::var_os("VICTORY_BVH_ARENA_BATCH").is_none_or(|v| v != "0"));
     let mut batch = batch::Batch::default();
+    let precise = crate::waits::precise()
+        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+        .flatten();
     unsafe {
         list.SetComputeRootSignature(&k.0);
         list.SetPipelineState(&k.1);
@@ -124,7 +127,16 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
         // (also in the second, previous-content half of that allocation).
         for (i, j) in jobs.iter().enumerate() {
             if !batching || batch.push(j.dst.as_raw() as usize, j.args[0], j.args[1]) || i == 0 {
-                list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                if let Some(list7) = precise.as_ref() {
+                    let b = if i == 0 {
+                        crate::waits::after_scoped(crate::waits::SHADERS, crate::waits::COMPUTE, true)
+                    } else {
+                        crate::waits::COMPUTE_UAV
+                    };
+                    crate::waits::record_buffer(list7, &j.dst, &b);
+                } else {
+                    list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+                }
             }
             list.SetComputeRootShaderResourceView(0, j.src.GetGPUVirtualAddress() + j.offset);
             list.SetComputeRootUnorderedAccessView(1, j.dst.GetGPUVirtualAddress());
@@ -133,6 +145,10 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
             host.keep(&j.src);
             host.keep(&j.dst);
         }
-        list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+        if let Some(list7) = precise.as_ref() {
+            crate::waits::record_buffer(list7, &jobs[0].dst, &crate::waits::COMPUTE_TO_ALL_UAV);
+        } else {
+            list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+        }
     }
 }

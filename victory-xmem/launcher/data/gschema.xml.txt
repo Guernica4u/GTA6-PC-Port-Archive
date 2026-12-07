@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="@APP_ID@.State" path="@PREFIX_PATH@/State/">
+    <key name="width" type="i">
+      <default>1160</default>
+      <summary>Main window width</summary>
+    </key>
+    <key name="height" type="i">
+      <default>780</default>
+      <summary>Main window height</summary>
+    </key>
+    <key name="is-maximized" type="b">
+      <default>false</default>
+      <summary>Whether the main window is maximized</summary>
+    </key>
+    <key name="last-section" type="s">
+      <default>'dashboard'</default>
+      <summary>Last open sidebar section</summary>
+    </key>
+  </schema>
+</schemalist>

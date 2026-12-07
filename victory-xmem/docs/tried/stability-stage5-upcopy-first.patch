@@ -1,0 +1,47 @@
+# Stage 5 residency experiment (reverted): UpCopy-first queue ordering + WARM_WRITTEN=25 + WHOLE_MOST=64
+#
+# Measured in 20261206-123044-rt-conf (1440p run.conf RT, 330 s downtown):
+#   avg 30.4 fps (-0.8 vs Stage 4 31.2), 1% low 13.6, lowest 13.7, highest 52.7, VRAM 12.5 GB.
+#
+# Why reverted:
+# - Prioritizing zero-stall UpCopy replicas (MOST=768, COPY_BATCH=128) ahead of UpWhole promoted
+#   37,825 streaming Pool 15 pages that DirectStorage promptly overwrote, exploding window_written
+#   collapses 8x (4,207 -> 33,730, up to 994 takings / 10 s, 1,464 ms um->lock wait, 103.7 ms hold).
+# - Simultaneously raising WARM_WRITTEN (8 -> 25) and capping UpWhole (WHOLE_MOST=64) starved
+#   genuinely persistent card_written buffers/BVHs: Pool 7 HOT_CARD dropped 5.6x (938k -> 168k),
+#   Pool 15 on-card VRAM dropped 756 -> 470 MB (-286 MB), and RT structure pages on card dropped
+#   18.6M -> 15.6M.
+#
+# Kept from Stage 5: BATCH=16 for whole moves (reduced median touch_wait 40.1 -> 30.8 ms) and
+# RETIRES=128 with watch::is_protected skip.
+
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -14,13 +14,14 @@
+-const WARM_WRITTEN: u8 = 8;
++const WARM_WRITTEN: u8 = 25;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+-const MOST: usize = 512;
++const MOST: usize = 768;
++const WHOLE_MOST: usize = 64;
+ const RETIRES: usize = 128;
+@@ -1360,7 +1361,12 @@
+             hot[HOT_UP] += 1;
+             if wave {
+-                up.push(Move { id: *id, index, weight: hits });
++                let m = Move { id: *id, index, weight: hits };
++                if copies() && !card_written(paged, index) {
++                    up_copy.push(m);
++                } else {
++                    up_whole.push(m);
++                }
+             }
+@@ -1487,3 +1487,3 @@
+     items.extend(down_items);
+-    items.extend(up_whole_items);
+     items.extend(up_copy_items);
++    items.extend(up_whole_items);

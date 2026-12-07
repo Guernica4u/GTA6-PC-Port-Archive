@@ -175,6 +175,7 @@ pub(crate) extern "system" fn GetProcAddress(module: *mut c_void, name: *const u
             ordinal = name as usize,
             "GetProcAddress by ordinal"
         );
+        host::set_last_error(ERROR_PROC_NOT_FOUND);
         return std::ptr::null_mut();
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
@@ -183,6 +184,7 @@ pub(crate) extern "system" fn GetProcAddress(module: *mut c_void, name: *const u
         Some(e) => e.address as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            host::set_last_error(ERROR_PROC_NOT_FOUND);
             std::ptr::null_mut()
         }
     }
@@ -420,6 +422,48 @@ pub(crate) extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// Logs where the host C runtime's `abort` was called from (`SIGABRT` / exit
+/// code 3, which bypasses SEH/VEH under Proton).
+#[cfg(windows)]
+pub fn report_host_aborts() {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn on_abort(_: i32) {
+        let mut frames = [std::ptr::null_mut(); 40];
+        // SAFETY: fills at most `frames.len()` return addresses.
+        let n = unsafe {
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        let stack: Vec<_> = frames[..usize::from(n)]
+            .iter()
+            .map(|&f| victory_loader::locate(f as usize))
+            .collect();
+        let thread = std::thread::current();
+        victory_loader::log_crash(&format!(
+            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+            thread.id(),
+            thread.name().unwrap_or("unnamed"),
+            stack.join(" < ")
+        ));
+    }
+    const SIGABRT: i32 = 22;
+    // SAFETY: C runtime `signal` with matching handler signature.
+    unsafe { signal(SIGABRT, on_abort) };
+}
+
+/// `_register_thread_local_exe_atexit_callback`: taken as a no-op so the host
+/// C runtime never terminates on a second EXE TLS atexit registration.
+pub(crate) extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
+
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -435,6 +479,7 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(__p___argc),
             hle_export!(__p___argv),
+            hle_export!(_register_thread_local_exe_atexit_callback),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),

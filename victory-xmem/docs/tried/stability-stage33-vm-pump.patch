@@ -1,0 +1,457 @@
+# Stage 33 tried & reverted: background amdgpu_vm pump thread in radv_amdgpu_bo.c
+#
+# Result on 6m 1440p run.conf RT downtown (20261207-012605-rt-conf vs Stage 32 20261207-011245-rt-conf):
+# - Background thread pumped ~15k-27k GEM_VA ops/10s via 500-925 low-priority COMPUTE NOP submits/10s,
+#   which eliminated slow cs_submit in the isolated um card test (47.6 ms -> 0), but in real gameplay
+#   saturated the kernel SDMA PTE ring and contended on um->flush_lock and vm->root.bo->resv:
+#   um_flush jumped 28 (730 ms) -> 75 (2,145 ms), bo_create hit 280.8 ms, cs_submit ip=0 max hit 279.2 ms,
+#   over45 rose 581 -> 649, over60 rose 83 -> 102, avg 32.1 -> 31.4 fps, 1% low 17.2 -> 16.7 fps.
+# Reverted cleanly.
+diff --git a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
+--- a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
++++ b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
+@@ -186,6 +186,22 @@
+    /* Of the maps with CPU access, with lock held: ns taking copies on the card away and the longest, ns in mmap
+     * and the longest. */
+    uint64_t map_ns[4];
++   /* Background VM pump: drains um->dirty incrementally in bounded chunks while the GPU renders so GFX cs_submit
++    * never stalls 40-150 ms in amdgpu_cs_vm_handling(). */
++   pthread_t vm_pump_thread;
++   pthread_mutex_t vm_pump_mtx;
++   pthread_cond_t vm_pump_cv;
++   struct radv_amdgpu_winsys *vm_pump_ws;
++   uint32_t vm_pump_ctx;
++   uint32_t vm_pump_ib_handle;
++   uint32_t *vm_pump_ib;
++   uint64_t vm_pump_ib_va;
++   amdgpu_va_handle vm_pump_ib_va_handle;
++   uint32_t vm_pump_ib_dw;
++   uint32_t vm_pump_started;
++   uint32_t vm_pump_stop;
++   uint32_t vm_pump_failed;
++   uint32_t gfx_submitting;
+ };
+ 
+ struct radv_amdgpu_winsys {
+diff --git a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+--- a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -17,6 +17,7 @@
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <pthread.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ #include "drm-uapi/amdgpu_drm.h"
+@@ -548,6 +549,8 @@
+    return um;
+ }
+ 
++static void radv_amdgpu_um_pump_stop(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um);
++
+ void
+ radv_amdgpu_um_release(struct radv_amdgpu_winsys *ws)
+ {
+@@ -557,6 +560,8 @@
+ 
+    if (!um)
+       return;
++
++   radv_amdgpu_um_pump_stop(ws, um);
+ 
+    simple_mtx_lock(&radv_amdgpu_um_mutex);
+    last = !--um->refcount;
+@@ -1394,16 +1399,59 @@
+    return at;
+ }
+ 
+-void
+-radv_amdgpu_um_flush(struct radv_amdgpu_winsys *ws)
++static bool
++radv_amdgpu_um_pump_enabled(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("RADV_UM_VM_PUMP");
++      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++   }
++   return mode != 0;
++}
++
++static uint32_t
++radv_amdgpu_um_pump_batch_ops(void)
++{
++   static uint32_t ops = 0;
++   if (!ops) {
++      const char *env = getenv("RADV_UM_VM_PUMP_OPS");
++      uint32_t v = env ? (uint32_t)strtoul(env, NULL, 10) : 128u;
++      if (v < 32u)
++         v = 32u;
++      if (v > 1024u)
++         v = 1024u;
++      ops = v;
++   }
++   return ops;
++}
++
++static void
++radv_amdgpu_um_pump_kick(struct radv_amdgpu_um *um)
++{
++   if (p_atomic_read(&um->vm_pump_started) && pthread_mutex_trylock(&um->vm_pump_mtx) == 0) {
++      pthread_cond_signal(&um->vm_pump_cv);
++      pthread_mutex_unlock(&um->vm_pump_mtx);
++   }
++}
++
++static uint32_t
++radv_amdgpu_um_flush_inner(struct radv_amdgpu_winsys *ws, uint32_t max_ops, bool try_only)
+ {
+    struct radv_amdgpu_um *um = ws->um;
+ 
+    if (!um || !p_atomic_read(&um->dirty_count))
+-      return;
++      return 0;
++
++   if (try_only && (p_atomic_read(&um->flush_in_progress) || p_atomic_read(&um->gfx_submitting)))
++      return 0;
+ 
+    const int64_t flush_begin = os_time_get_nano();
+    simple_mtx_lock(&um->flush_lock);
++   if (try_only && p_atomic_read(&um->gfx_submitting)) {
++      simple_mtx_unlock(&um->flush_lock);
++      return 0;
++   }
+    p_atomic_set(&um->flush_in_progress, 1);
+    const int64_t lock_got = os_time_get_nano();
+    uint32_t dirty_in = 0, chunks = 0, ops_total = 0;
+@@ -1414,6 +1462,10 @@
+    bool report_locks = false;
+    const uint32_t zero_handle = um->zero_bo ? radv_amdgpu_winsys_bo(um->zero_bo)->bo_handle : 0;
+    for (;;) {
++      if (try_only && p_atomic_read(&um->gfx_submitting))
++         break;
++      if (max_ops && ops_total >= max_ops)
++         break;
+       struct radv_amdgpu_um_va_op pending[128];
+       radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_FLUSH);
+       const uint32_t count = um->dirty_count;
+@@ -1440,14 +1492,14 @@
+        * pending[128] so a single multi-mirror show never falls back to a locked
+        * ioctl), then release um->lock BEFORE executing DRM_AMDGPU_GEM_VA ioctls. */
+       uint64_t bytes_budget = 64ull << 16;
+-      unsigned ops_budget = 64;
++      unsigned ops_budget = max_ops ? MIN2(64u, max_ops - ops_total) : 64u;
+       uint32_t done_idx = 0;
+       um->flush_delay = true;
+       um->flush_ops = pending;
+       um->flush_ops_count = 0;
+       um->flush_ops_cap = ARRAY_SIZE(pending);
+       while (done_idx < merged && bytes_budget > 0 && ops_budget > 0 &&
+-             um->flush_ops_count < 64) {
++             um->flush_ops_count < ops_budget) {
+          const uint64_t s = um->dirty[done_idx].start;
+          const uint64_t e = um->dirty[done_idx].end;
+          const uint64_t next_at = radv_amdgpu_um_flush_range_budget(ws, um, s, e, &bytes_budget, &ops_budget);
+@@ -1503,14 +1555,248 @@
+    simple_mtx_unlock(&um->flush_lock);
+    if (report_locks)
+       radv_amdgpu_um_lock_report(um);
+-   const uint64_t total_ns = os_time_get_nano() - flush_begin;
+-   if (total_ns >= 10000000ull) {
+-      fprintf(stderr,
+-              "radv/amdgpu: slow um_flush %.1f ms (wait_flush=%.1f ms chunks=%u ops=%u va_sum=%.1f ms va_max=%.1f ms "
+-              "op=%u sz=%" PRIu64 " zero=%u dirty_in=%u)\n",
+-              total_ns * 1e-6, (lock_got - flush_begin) * 1e-6, chunks, ops_total, va_sum_ns * 1e-6, va_max_ns * 1e-6,
+-              max_op, max_sz, (unsigned)max_zero, dirty_in);
+-   }
++   if (!try_only) {
++      const uint64_t total_ns = os_time_get_nano() - flush_begin;
++      if (total_ns >= 10000000ull) {
++         fprintf(stderr,
++                 "radv/amdgpu: slow um_flush %.1f ms (wait_flush=%.1f ms chunks=%u ops=%u va_sum=%.1f ms va_max=%.1f ms "
++                 "op=%u sz=%" PRIu64 " zero=%u dirty_in=%u)\n",
++                 total_ns * 1e-6, (lock_got - flush_begin) * 1e-6, chunks, ops_total, va_sum_ns * 1e-6, va_max_ns * 1e-6,
++                 max_op, max_sz, (unsigned)max_zero, dirty_in);
++      }
++   }
++   return ops_total;
++}
++
++static void
++radv_amdgpu_um_pump_submit_nop(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um)
++{
++   struct drm_amdgpu_cs_chunk chunks[2];
++   struct drm_amdgpu_cs_chunk_ib chunk_ib = {0};
++   struct drm_amdgpu_bo_list_in bo_list_in = {0};
++   struct drm_amdgpu_bo_list_entry stack_handles[64];
++   struct drm_amdgpu_bo_list_entry *handles = NULL;
++   unsigned num_handles = 0;
++   unsigned num_chunks = 1;
++   uint64_t seq = 0;
++   bool held_bo_lock = false;
++
++   chunk_ib.va_start = um->vm_pump_ib_va;
++   chunk_ib.ib_bytes = um->vm_pump_ib_dw * 4;
++   chunk_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
++   chunks[0].chunk_id = AMDGPU_CHUNK_ID_IB;
++   chunks[0].length_dw = sizeof(chunk_ib) / 4;
++   chunks[0].chunk_data = (uintptr_t)&chunk_ib;
++
++   if (p_atomic_read(&um->bo_count) > 0) {
++      u_rwlock_rdlock(&um->bo_lock);
++      const unsigned cap = um->bo_count;
++      handles = cap <= ARRAY_SIZE(stack_handles) ? stack_handles : malloc(cap * sizeof(*handles));
++      if (handles)
++         num_handles = radv_amdgpu_um_copy_bos(ws, handles, 0, cap);
++      if (num_handles > 0) {
++         bo_list_in.operation = ~0u;
++         bo_list_in.list_handle = ~0u;
++         bo_list_in.bo_number = num_handles;
++         bo_list_in.bo_info_size = sizeof(struct drm_amdgpu_bo_list_entry);
++         bo_list_in.bo_info_ptr = (uint64_t)(uintptr_t)handles;
++         chunks[1].chunk_id = AMDGPU_CHUNK_ID_BO_HANDLES;
++         chunks[1].length_dw = sizeof(bo_list_in) / 4;
++         chunks[1].chunk_data = (uintptr_t)&bo_list_in;
++         num_chunks = 2;
++         held_bo_lock = true;
++      } else {
++         u_rwlock_rdunlock(&um->bo_lock);
++      }
++   }
++
++   ac_drm_cs_submit_raw2(ws->dev, um->vm_pump_ctx, 0, num_chunks, chunks, &seq);
++
++   if (held_bo_lock)
++      u_rwlock_rdunlock(&um->bo_lock);
++   if (handles && handles != stack_handles)
++      free(handles);
++}
++
++static void *
++radv_amdgpu_um_pump_main(void *arg)
++{
++   struct radv_amdgpu_um *um = arg;
++   struct radv_amdgpu_winsys *ws = um->vm_pump_ws;
++   const uint32_t batch_ops = radv_amdgpu_um_pump_batch_ops();
++   uint64_t batches = 0, ops_sum = 0, submit_ns = 0, max_ns = 0;
++   int64_t last_report = os_time_get_nano();
++
++   while (!p_atomic_read(&um->vm_pump_stop)) {
++      if (!p_atomic_read(&um->dirty_count)) {
++         struct timespec ts;
++         clock_gettime(CLOCK_REALTIME, &ts);
++         ts.tv_nsec += 5000000;
++         if (ts.tv_nsec >= 1000000000l) {
++            ts.tv_sec += 1;
++            ts.tv_nsec -= 1000000000l;
++         }
++         pthread_mutex_lock(&um->vm_pump_mtx);
++         if (!p_atomic_read(&um->vm_pump_stop) && !p_atomic_read(&um->dirty_count))
++            pthread_cond_timedwait(&um->vm_pump_cv, &um->vm_pump_mtx, &ts);
++         pthread_mutex_unlock(&um->vm_pump_mtx);
++         continue;
++      }
++
++      if (p_atomic_read(&um->gfx_submitting)) {
++         os_time_sleep(200);
++         continue;
++      }
++
++      const uint32_t ops = radv_amdgpu_um_flush_inner(ws, batch_ops, true);
++      if (!ops) {
++         if (p_atomic_read(&um->dirty_count))
++            os_time_sleep(200);
++         continue;
++      }
++
++      if (!p_atomic_read(&um->gfx_submitting)) {
++         const int64_t t0 = os_time_get_nano();
++         radv_amdgpu_um_pump_submit_nop(ws, um);
++         const uint64_t dt = os_time_get_nano() - t0;
++         batches++;
++         ops_sum += ops;
++         submit_ns += dt;
++         if (dt > max_ns)
++            max_ns = dt;
++         const int64_t now = os_time_get_nano();
++         if (now - last_report >= 10000000000ll) {
++            fprintf(stderr, "radv/amdgpu: vm_pump: batches=%" PRIu64 " ops=%" PRIu64 " submit_ms=%.1f max_ms=%.1f\n",
++                    batches, ops_sum, submit_ns * 1e-6, max_ns * 1e-6);
++            batches = ops_sum = submit_ns = max_ns = 0;
++            last_report = now;
++         }
++      }
++   }
++   return NULL;
++}
++
++static void
++radv_amdgpu_um_pump_ensure(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um)
++{
++   if (p_atomic_read(&um->vm_pump_started) || p_atomic_read(&um->vm_pump_failed) || !um->arena_count ||
++       ws->info.gfx_level < GFX9 || !radv_amdgpu_um_pump_enabled())
++      return;
++
++   simple_mtx_lock(&radv_amdgpu_um_mutex);
++   if (um->vm_pump_started || um->vm_pump_failed) {
++      simple_mtx_unlock(&radv_amdgpu_um_mutex);
++      return;
++   }
++   union drm_amdgpu_gem_create create = {0};
++   union drm_amdgpu_gem_mmap map = {0};
++   uint32_t ctx = 0;
++   uint32_t *ib = MAP_FAILED;
++   uint64_t ib_va = 0;
++   amdgpu_va_handle ib_va_handle = NULL;
++
++   create.in.bo_size = 4096;
++   create.in.alignment = 4096;
++   create.in.domains = AMDGPU_GEM_DOMAIN_GTT;
++   create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
++   if (ac_drm_cs_ctx_create2(ws->dev, AMDGPU_CTX_PRIORITY_LOW, &ctx))
++      goto fail;
++   if (drm_ioctl_write_read(ws->fd, DRM_AMDGPU_GEM_CREATE, &create, sizeof(create)))
++      goto fail_ctx;
++   map.in.handle = create.out.handle;
++   if (!drm_ioctl_write_read(ws->fd, DRM_AMDGPU_GEM_MMAP, &map, sizeof(map)))
++      ib = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ws->fd, map.out.addr_ptr);
++   if (ib == MAP_FAILED)
++      goto fail_bo;
++   if (ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, 4096, 4096, 0, &ib_va, &ib_va_handle,
++                             AMDGPU_VA_RANGE_HIGH))
++      goto fail_map;
++   if (radv_amdgpu_bo_va_op(ws, create.out.handle, 0, 4096, ib_va, 0, 0, AMDGPU_VA_OP_MAP))
++      goto fail_va;
++
++   const uint32_t dw = MAX2(8u, ws->info.ip[AMD_IP_COMPUTE].ib_pad_dw_mask + 1u);
++   for (uint32_t i = 0; i < dw; i++)
++      ib[i] = PKT3_NOP_PAD;
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++
++   pthread_mutex_init(&um->vm_pump_mtx, NULL);
++   pthread_cond_init(&um->vm_pump_cv, NULL);
++   um->vm_pump_ws = ws;
++   um->vm_pump_ctx = ctx;
++   um->vm_pump_ib_handle = create.out.handle;
++   um->vm_pump_ib = ib;
++   um->vm_pump_ib_va = ib_va;
++   um->vm_pump_ib_va_handle = ib_va_handle;
++   um->vm_pump_ib_dw = dw;
++   p_atomic_set(&um->vm_pump_stop, 0);
++   if (pthread_create(&um->vm_pump_thread, NULL, radv_amdgpu_um_pump_main, um) != 0) {
++      pthread_cond_destroy(&um->vm_pump_cv);
++      pthread_mutex_destroy(&um->vm_pump_mtx);
++      um->vm_pump_ws = NULL;
++      goto fail_ib_map;
++   }
++   p_atomic_set(&um->vm_pump_started, 1);
++   simple_mtx_unlock(&radv_amdgpu_um_mutex);
++   return;
++
++fail_ib_map:
++   radv_amdgpu_bo_va_op(ws, create.out.handle, 0, 4096, ib_va, 0, 0, AMDGPU_VA_OP_UNMAP);
++fail_va:
++   ac_drm_va_range_free(ib_va_handle);
++fail_map:
++   munmap(ib, 4096);
++fail_bo:
++   radv_amdgpu_um_page_close(ws, create.out.handle);
++fail_ctx:
++   ac_drm_cs_ctx_free(ws->dev, ctx);
++fail:
++   p_atomic_set(&um->vm_pump_failed, 1);
++   simple_mtx_unlock(&radv_amdgpu_um_mutex);
++}
++
++static void
++radv_amdgpu_um_pump_stop(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um)
++{
++   pthread_t th;
++   bool was_started = false;
++
++   simple_mtx_lock(&radv_amdgpu_um_mutex);
++   if (um->vm_pump_started && um->vm_pump_ws == ws) {
++      was_started = true;
++      th = um->vm_pump_thread;
++      p_atomic_set(&um->vm_pump_stop, 1);
++      p_atomic_set(&um->vm_pump_started, 0);
++   }
++   simple_mtx_unlock(&radv_amdgpu_um_mutex);
++
++   if (!was_started)
++      return;
++
++   pthread_mutex_lock(&um->vm_pump_mtx);
++   pthread_cond_signal(&um->vm_pump_cv);
++   pthread_mutex_unlock(&um->vm_pump_mtx);
++   pthread_join(th, NULL);
++
++   munmap(um->vm_pump_ib, 4096);
++   radv_amdgpu_bo_va_op(ws, um->vm_pump_ib_handle, 0, 4096, um->vm_pump_ib_va, 0, 0, AMDGPU_VA_OP_UNMAP);
++   ac_drm_va_range_free(um->vm_pump_ib_va_handle);
++   radv_amdgpu_um_page_close(ws, um->vm_pump_ib_handle);
++   ac_drm_cs_ctx_free(ws->dev, um->vm_pump_ctx);
++   pthread_cond_destroy(&um->vm_pump_cv);
++   pthread_mutex_destroy(&um->vm_pump_mtx);
++   um->vm_pump_ws = NULL;
++}
++
++void
++radv_amdgpu_um_flush(struct radv_amdgpu_winsys *ws)
++{
++   struct radv_amdgpu_um *um = ws->um;
++
++   if (!um)
++      return;
++   if (!p_atomic_read(&um->vm_pump_started) && um->arena_count)
++      radv_amdgpu_um_pump_ensure(ws, um);
++   radv_amdgpu_um_flush_inner(ws, 0, false);
+ }
+ 
+ void
+@@ -2627,7 +2913,10 @@
+          return VK_ERROR_MEMORY_MAP_FAILED;
+       radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_OTHER);
+       radv_amdgpu_um_reveal(ws, um, start, start + size);
++      const bool dirty = um->dirty_count != 0;
+       radv_amdgpu_um_unlock(um);
++      if (dirty)
++         radv_amdgpu_um_pump_kick(um);
+       return VK_SUCCESS;
+    }
+ 
+@@ -2830,7 +3119,10 @@
+       }
+    }
+ 
++   const bool kick_pump = alias->card && um->dirty_count != 0;
+    radv_amdgpu_um_unlock(um);
++   if (kick_pump)
++      radv_amdgpu_um_pump_kick(um);
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+--- a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -1351,6 +1351,9 @@
+     * so they do not enter amdgpu_cs_vm_handling() mid-flush and stall GEM_VA on
+     * vm->root.bo->resv for 35-55 ms.
+     */
++   const bool track_gfx = submit->cs_count > 0 && submit->ip_type == AMD_IP_GFX && ws->um != NULL;
++   if (track_gfx)
++      p_atomic_inc(&ws->um->gfx_submitting);
+    if (submit->cs_count > 0) {
+       if (submit->ip_type == AMD_IP_GFX)
+          radv_amdgpu_um_flush(ws);
+@@ -1436,6 +1439,9 @@
+          postamble_cs, postamble_count, submit->uses_shadow_regs, submit->secure);
+    }
+ 
++   if (track_gfx)
++      p_atomic_dec(&ws->um->gfx_submitting);
++
+ out:
+    STACK_ARRAY_FINISH(wait_points);
+    STACK_ARRAY_FINISH(wait_syncobj);

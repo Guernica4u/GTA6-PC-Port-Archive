@@ -1,0 +1,52 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.ShortcutsDialog shortcuts_dialog {
+  Adw.ShortcutsSection {
+    title: "General";
+
+    Adw.ShortcutsItem {
+      title: "Main Menu";
+      accelerator: "F10";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Refresh Status";
+      accelerator: "<Control>r";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Check for Updates";
+      accelerator: "<Control>u";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Keyboard Shortcuts";
+      accelerator: "<Control>question";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Quit";
+      accelerator: "<Control>q";
+    }
+  }
+
+  Adw.ShortcutsSection {
+    title: "Game & Settings";
+
+    Adw.ShortcutsItem {
+      title: "Start or Stop Game";
+      accelerator: "<Control>p";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Search Settings";
+      accelerator: "<Control>f";
+    }
+
+    Adw.ShortcutsItem {
+      title: "Save Settings to run.conf";
+      accelerator: "<Control>s";
+    }
+  }
+}

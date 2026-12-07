@@ -1,0 +1,284 @@
+--- a/crates/victory-gpu/src/um/lazy.rs
++++ b/crates/victory-gpu/src/um/lazy.rs
+@@ -29,9 +29,9 @@
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+ static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+-/// Bumped before `ONWARD` invalidations in [`span_added`] and [`released`] so
+-/// a concurrent [`want_onward`] that read a stale [`super::reach`] never
+-/// permanently poisons `ONWARD`.
++/// Bumped before `ONWARD` invalidations in [`span_added`], [`released`], and
++/// [`notify_hidden_bind`] so a concurrent [`want_onward`] that read a stale
++/// [`super::reach`] or `TABLE` state never permanently poisons `ONWARD`.
+ static SPAN_EPOCH: AtomicU64 = AtomicU64::new(0);
+ 
+ const BINDS: usize = 0;
+@@ -266,6 +266,96 @@
+     }
+ }
+ 
++/// Reveals a contiguous run of `count <= 64` candidate pages starting at
++/// `start` in ascending lock order, batching adjacent `BOUND && !EAGER && !SEEN`
++/// pages into one `um.reveal()` call.
++fn reveal_run(start: usize, count_pages: usize, who: Who) {
++    if count_pages == 0 {
++        return;
++    }
++    let mut entries = [0u64; 64];
++    for (i, slot) in entries[..count_pages].iter_mut().enumerate() {
++        *slot = lock(start + i);
++    }
++    let mut i = 0;
++    while i < count_pages {
++        if entries[i] & (BOUND | EAGER | SEEN) != BOUND {
++            unlock(start + i, entries[i]);
++            i += 1;
++            continue;
++        }
++        let run_start = i;
++        while i < count_pages && entries[i] & (BOUND | EAGER | SEEN) == BOUND {
++            i += 1;
++        }
++        let n = i - run_start;
++        let base_page = start + run_start;
++        let shown = get().is_some_and(|um| um.reveal(base_page << 16, n * K64));
++        for k in 0..n {
++            let page = base_page + k;
++            if FIRST[page].load(Ordering::Relaxed) == 0 {
++                FIRST[page].store(who as u8, Ordering::Relaxed);
++            }
++            let entry = entries[run_start + k];
++            unlock(page, if shown { entry | SEEN } else { entry });
++        }
++        if shown {
++            count(SEEN_LATER, n as u64);
++            count(NOW_SEEN, n as u64);
++        } else if COUNTS[NOT_REVEALED].fetch_add(n as u64, Ordering::Relaxed) < 8 {
++            tracing::warn!(
++                at = format_args!("{:#x}", base_page << 16),
++                pages = n,
++                "lazy pages: a page the card is to read could not be shown to it"
++            );
++        }
++    }
++}
++
++/// Reveals currently mapped (`BOUND && !EAGER && !SEEN`) pages in `[at, at + len)`
++/// without stamping `WANT` onto unmapped holes. Newly bound `HIDDEN` pages later
++/// invalidate `ONWARD` via [`notify_hidden_bind`] so still-live root buffers
++/// re-scan and reveal them before their next draw, while recycled streaming VA
++/// ranges (textures, unused blocks) avoid multi-thousand-op eager `GEM_VA` bursts.
++fn reveal_mapped_onward(at: usize, len: usize, who: Who) {
++    if len == 0 || at >= SPACE.1 {
++        return;
++    }
++    let end = at.saturating_add(len).min(SPACE.1);
++    let mut addr = at & !(K64 - 1);
++    let mut run_start = 0usize;
++    let mut run_len = 0usize;
++    while addr < end {
++        if !marked(addr) {
++            if run_len != 0 {
++                reveal_run(run_start, run_len, who);
++                run_len = 0;
++            }
++            addr = (addr / CELL + 1) * CELL;
++            continue;
++        }
++        let page = addr >> 16;
++        let seen = TABLE[page].load(Ordering::Acquire);
++        if seen & BUSY != 0 || seen & (BOUND | EAGER | SEEN) == BOUND {
++            if run_len == 0 {
++                run_start = page;
++            }
++            run_len += 1;
++            if run_len == 64 {
++                reveal_run(run_start, run_len, who);
++                run_len = 0;
++            }
++        } else if run_len != 0 {
++            reveal_run(run_start, run_len, who);
++            run_len = 0;
++        }
++        addr += K64;
++    }
++    if run_len != 0 {
++        reveal_run(run_start, run_len, who);
++    }
++}
++
+ /// How far onward of a root view's address the card is taken to read, in
+ /// bytes: `VICTORY_ONWARD_MB`, 64 without it (1024 is what it was). With 64
+ /// the user saw all of a walk and a drive but the text of some signs, which
+@@ -312,7 +402,7 @@
+     let page_end = (at & !(K64 - 1)).saturating_add(K64);
+     let limit = page_end.saturating_add(onward());
+     let end = reached.min(limit);
+-    want_as(at, end.saturating_sub(at).max(CELL - at % CELL), who);
++    reveal_mapped_onward(at, end.saturating_sub(at).max(CELL - at % CELL), who);
+     // Never memoize when `reach` returned 0 (mirrors empty or span not yet
+     // registered) or if spans changed concurrently.
+     if reached > at && SPAN_EPOCH.load(Ordering::SeqCst) == epoch {
+@@ -338,6 +428,21 @@
+     }
+ }
+ 
++/// Invalidates `ONWARD` memoization within `onward() + K64` bytes below a newly
++/// bound `HIDDEN` range `[at, at + len)` after `TABLE` entries are unlocked, so
++/// any still-live root buffer covering the range re-scans and reveals the new
++/// pages before its next draw.
++fn notify_hidden_bind(at: usize, len: usize) {
++    if len == 0 || at >= SPACE.1 {
++        return;
++    }
++    SPAN_EPOCH.fetch_add(1, Ordering::SeqCst);
++    clear_onward_range(
++        at.saturating_sub(onward().saturating_add(K64)),
++        at.saturating_add(len),
++    );
++}
++
+ /// Clears `ONWARD` memoization bits within `onward()` bytes before and across
+ /// a newly registered span `[at, at + len)`, so root views whose prior
+ /// `want_onward` stopped at the old span boundary will reveal the newly
+@@ -678,6 +783,7 @@
+     }
+     let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
+     let mut ok = true;
++    let mut any_hidden = false;
+     let mut k = 0;
+     while k < was.len() {
+         let (touched, seen) = kind(k);
+@@ -688,6 +794,9 @@
+         let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { HIDDEN };
+         let shown = super::map(id, from, n * K64, base, protection);
+         if shown {
++            if !seen {
++                any_hidden = true;
++            }
+             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
+             let now = crate::host::now_ms() as u32;
+             for page in first + k..first + k + n {
+@@ -749,6 +858,9 @@
+         ok &= shown;
+         k += n;
+     }
++    if any_hidden {
++        notify_hidden_bind(at, len);
++    }
+     count(BINDS, was.len() as u64);
+     Some(ok)
+ }
+@@ -1595,9 +1707,20 @@
+             let mask = !(1u64 << (page % 64));
+             WANT[page / 64].fetch_and(mask, Ordering::SeqCst);
+             ONWARD[page / 64].fetch_and(mask, Ordering::SeqCst);
++            TABLE[page].store(0, Ordering::SeqCst);
++            FIRST[page].store(0, Ordering::SeqCst);
+         }
+     }
+ 
++    fn set_bound_page(addr: usize) {
++        mark(addr & !(K64 - 1), K64);
++        TABLE[addr >> 16].store(BOUND, Ordering::SeqCst);
++    }
++
++    fn visited(addr: usize) -> bool {
++        FIRST[addr >> 16].load(Ordering::Acquire) != 0
++    }
++
+     fn wanted(addr: usize) -> bool {
+         let page = addr >> 16;
+         WANT[page / 64].load(Ordering::Acquire) & (1u64 << (page % 64)) != 0
+@@ -1613,13 +1736,19 @@
+         let base = SPACE.1 - (384 << 20);
+         let span = onward() + 2 * CELL;
+         clear_test_bits(base, span);
++        set_bound_page(base);
++        set_bound_page(base + onward());
+         want_onward_with(base, Who::Root, |_| 0);
+         assert!(!onward_cached(base));
+-        assert!(wanted(base));
+-        // Once reach reports the span, the whole onward range is marked and memoized.
++        assert!(visited(base));
++        assert!(!visited(base + onward()));
++        assert!(!wanted(base));
++        // Once reach reports the span, mapped pages in the onward range are visited and ONWARD is memoized,
++        // without stamping WANT onto unmapped holes.
+         want_onward_with(base, Who::Root, |_| (base + span) as u64);
+         assert!(onward_cached(base));
+-        assert!(wanted(base + onward()));
++        assert!(visited(base + onward()));
++        assert!(!wanted(base + CELL));
+         clear_test_bits(base, span);
+     }
+ 
+@@ -1628,12 +1757,15 @@
+         let base = SPACE.1 - (320 << 20);
+         let span = onward() + 2 * K64;
+         clear_test_bits(base, span);
++        set_bound_page(base + onward());
++        set_bound_page(base + 0xF000 + onward() - 1);
+         // Unaligned call at base + 0 covers through (base + K64) + onward(),
+         // including the boundary page that base + 0xF000 + onward() lands in.
+         want_onward_with(base, Who::Root, |_| (base + span) as u64);
+         assert!(onward_cached(base));
+-        assert!(wanted(base + onward()));
+-        assert!(wanted(base + 0xF000 + onward() - 1));
++        assert!(visited(base + onward()));
++        assert!(visited(base + 0xF000 + onward() - 1));
++        assert!(!wanted(base + K64));
+         clear_test_bits(base, span);
+     }
+ 
+@@ -1642,6 +1774,7 @@
+         let base = SPACE.1 - (256 << 20);
+         let span = onward() + 2 * CELL;
+         clear_test_bits(base, span);
++        set_bound_page(base + CELL);
+         // Simulate a span arriving between reading `reach` and memoizing `ONWARD`.
+         want_onward_with(base, Who::Root, |_| {
+             let old_end = (base + CELL) as u64;
+@@ -1649,10 +1782,10 @@
+             old_end
+         });
+         assert!(!onward_cached(base));
+-        // Next call sees the expanded span and reveals it.
++        // Next call sees the expanded span and visits its mapped page.
+         want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
+         assert!(onward_cached(base));
+-        assert!(wanted(base + CELL));
++        assert!(visited(base + CELL));
+         clear_test_bits(base, span);
+     }
+ 
+@@ -1674,4 +1807,29 @@
+         assert!(!onward_cached(base));
+         clear_test_bits(base, span);
+     }
++
++    #[test]
++    fn hidden_bind_invalidates_prior_onward_and_never_poisons_want() {
++        let base = SPACE.1 - (128 << 20);
++        let span = 3 * CELL;
++        clear_test_bits(base, span);
++        // Root-onward caches ONWARD[base] without stamping WANT onto unmapped holes.
++        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
++        assert!(onward_cached(base));
++        assert!(!wanted(base + CELL));
++        assert!(!visited(base + CELL));
++        // A new hidden page bound at base + CELL invalidates ONWARD[base] so the
++        // next root-onward call visits and reveals it; explicit WANT stays untouched.
++        want_as(base + CELL + K64, K64, Who::Record);
++        assert!(wanted(base + CELL + K64));
++        set_bound_page(base + CELL);
++        notify_hidden_bind(base + CELL, K64);
++        assert!(!onward_cached(base));
++        assert!(!wanted(base + CELL));
++        assert!(wanted(base + CELL + K64));
++        want_onward_with(base, Who::Root, |_| (base + 2 * CELL) as u64);
++        assert!(onward_cached(base));
++        assert!(visited(base + CELL));
++        clear_test_bits(base, span);
++    }
+ }

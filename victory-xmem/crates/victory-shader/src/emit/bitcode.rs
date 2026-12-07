@@ -180,14 +180,6 @@ pub(crate) enum Term {
 
 #[cfg(test)]
 impl Module {
-    pub(crate) fn test_live_pure_loads(&self) -> usize {
-        self.blocks
-            .iter()
-            .flat_map(|b| &b.body)
-            .filter(|id| self.pure_loads.contains(id))
-            .count()
-    }
-
     pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
         let V::Inst(i) = call else { return None };
         let Op::Call(_, args) = &self.insts[i as usize].op else {
@@ -250,6 +242,10 @@ pub(crate) struct Module {
     /// Loads from immutable runtime tables (e.g. `records` metadata) that are
     /// pure for the whole run of the shader.
     pure_loads: std::collections::HashSet<u32>,
+    /// Calls that carry `dx.precise` ([`Module::mark_precise`]), and the
+    /// node they carry (`!{i32 1}`), made with the first.
+    precise: std::collections::HashSet<u32>,
+    precise_md: Option<Md>,
 }
 
 impl Module {
@@ -425,6 +421,22 @@ impl Module {
         }
     }
 
+    /// Attaches `dx.precise` to the call `v`: its result is to be computed
+    /// as written. dxil-spirv then marks what it makes of the call
+    /// `NoContraction` (`opcodes/dxil/dxil_arithmetic.cpp`), and for a
+    /// multiply-add Mesa keeps one fused instruction with one rounding where
+    /// it would split a contractable one into a multiply and an add
+    /// (`nir_opt_algebraic.py`, `ffma_weak`).
+    pub(crate) fn mark_precise(&mut self, v: V) {
+        let V::Inst(i) = v else { return };
+        if self.precise_md.is_none() {
+            let one = self.i32(1);
+            let one = self.md_value(one);
+            self.precise_md = Some(self.md_node(vec![Some(one)]));
+        }
+        self.precise.insert(i);
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
@@ -518,19 +530,7 @@ impl Module {
         let Op::Bin(op, a, b) = self.insts[i as usize].op else {
             return (0, 0);
         };
-        let k = if let Some(k) = integer(b) {
-            k
-        } else if op == Bin::Shl {
-            // The console lowering masks a shift count before shifting.
-            // An inline shift is still constant before folding that mask.
-            let (bits, k) = self.low_bits_of(b, depth - 1);
-            if bits != 32 {
-                return (0, 0);
-            }
-            k
-        } else {
-            return (0, 0);
-        };
+        let Some(k) = integer(b) else { return (0, 0) };
         let (bits, low) = self.low_bits_of(a, depth - 1);
         match op {
             Bin::And => (bits.max(k.trailing_zeros()), low & k),
@@ -1049,6 +1049,8 @@ impl Module {
             "dereferenceable_or_null",
         ]
         .into_iter()
+        // Only in a module that uses it: the others stay as they were.
+        .chain(self.precise_md.map(|_| "dx.precise"))
         .enumerate()
         {
             let mut r = vec![id as u64];
@@ -1071,6 +1073,10 @@ impl Module {
         let mut inst_id = base;
         // The operands of variable-length records, reused across them.
         let mut r: Vec<u64> = Vec::new();
+        // Every instruction of the function counts, void ones and
+        // terminators too: what a metadata attachment names its call by.
+        let mut nth = 0u64;
+        let mut precise: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -1134,7 +1140,12 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                if self.precise.contains(&i) {
+                    precise.push(nth);
+                }
+                nth += 1;
             }
+            nth += 1;
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(t)]),
@@ -1144,6 +1155,15 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+        }
+        if let Some(node) = self.precise_md.filter(|_| !precise.is_empty()) {
+            // The kind after the fourteen LLVM declares (the list above).
+            const DX_PRECISE: u64 = 14;
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for at in precise {
+                w.record(11, &[at, DX_PRECISE, u64::from(node.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1158,6 +1178,7 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.

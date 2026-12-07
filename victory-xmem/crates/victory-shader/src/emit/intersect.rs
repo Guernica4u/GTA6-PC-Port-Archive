@@ -150,19 +150,8 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_float(v))
             .collect();
-        // `VICTORY_RAY_EXTENT_MAX`: the extent no longer than the ceiling
-        // (`dx.op.binary` FMin 36), on both forms of the test.
-        let extent = match crate::emit::ray_extent_max() {
-            0 => f[0],
-            bits => {
-                let ceiling = self.s.m.f32(bits);
-                let f32t = self.s.t.f32;
-                self.s
-                    .op(self.cur, "binary.f32", Attr::ReadNone, f32t, 36, &[f[0], ceiling])
-            }
-        };
         let ray = Ray {
-            extent,
+            extent: f[0],
             origin: [f[1], f[2], f[3]],
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
@@ -308,10 +297,6 @@ impl<'a> Lower<'a> {
             let mut words = vec![lane, visit, pointer, self.as_int(ray.extent)];
             words.extend(results.iter().map(|r| r.0));
             words.extend(raw);
-            words.extend(match at {
-                NodeAt::Memory { low, high, .. } => [low, high],
-                NodeAt::Buffer { .. } => [zero, zero],
-            });
             for (k, w) in words.into_iter().enumerate() {
                 self.loop_probe_store_at(RING, slot, RING_WORDS, k as u32, w);
             }
@@ -549,7 +534,8 @@ impl<'a> Lower<'a> {
     /// number into the biased pointer base, with a zero-based, full-range
     /// BVH descriptor (matching RADV). A node outside what the card holds, or
     /// past what the title's descriptor spans (`last`), is given a pointer of
-    /// kind 7, which returns no child.
+    /// kind 7, which returns no child (and missing triangles normalize to
+    /// `[+Inf, 0, 0, 0]` via `card_result`).
     fn bvh_hardware(&mut self, number: V, last: V, kind: V, sort: bool, ray: &Ray) -> [V; 4] {
         use crate::emit::USER_MEMORY_CARD;
         let card: [V; 4] =
@@ -862,7 +848,10 @@ impl<'a> Lower<'a> {
         let missed = self.s.m.select(c, facing_away, near, far);
         let t = self.s.m.select(c, hit, t, missed);
         let weight = |l: &mut Self, n: V| {
-            let (first, second) = (l.s.m.cmp(c, pred::EQ, n, k0), l.s.m.cmp(c, pred::EQ, n, k1));
+            let (first, second) = (
+                l.s.m.cmp(c, pred::EQ, n, k0),
+                l.s.m.cmp(c, pred::EQ, n, k1),
+            );
             let rest = l.s.m.select(c, second, v, w);
             l.s.m.select(c, first, u, rest)
         };

@@ -122,6 +122,10 @@ struct List {
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
     borrow_recording: bool,
+    /// True when this recording called `sync_wait` (`0x420`): re-submitted
+    /// setup lists without a `Reset` keep emitting a global UAV barrier.
+    #[cfg(windows)]
+    syncs: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -155,7 +159,27 @@ pub(crate) fn with_state(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    let Some(list) = host_list(this) else { return };
+    with_state_on(host_list(this), this, f);
+}
+
+/// As [`with_state`], for a call that only changes what the next draw or
+/// dispatch binds, which records nothing until then: not counted as a title
+/// call ([`crate::host::HostList::title_call`]), so an indirect execution
+/// held back may still be joined if the binding stays as it was
+/// ([`crate::indirect::merge`]).
+#[cfg(windows)]
+fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
+    with_state_on(host_list_held(this), this, |_, s| f(s));
+}
+
+/// As [`with_state`], with `list`, the host list of `this` as it was taken.
+#[cfg(windows)]
+fn with_state_on(
+    list: Option<&crate::host::HostList>,
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    let Some(list) = list else { return };
     #[cfg(feature = "diagnostics")]
     let started = crate::clock::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -165,9 +189,22 @@ pub(crate) fn with_state(
     crate::copystat::recorded(started);
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU, for a call
+/// that may record into it or change what draws see: counted as a title
+/// call ([`crate::host::HostList::title_call`]).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_held(this)?;
+    list.title_call();
+    Some(list)
+}
+
+/// As [`host_list`], not counted as a title call: for an indirect
+/// execution, which may join the one held back
+/// ([`crate::indirect::merge`]), and for calls that only change the binding
+/// ([`with_binding`]).
+#[cfg(windows)]
+fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -183,7 +220,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
-    _state: crate::draw::State,
+    _state: Option<crate::draw::State>,
 }
 
 #[cfg(windows)]
@@ -196,7 +233,9 @@ impl Detached {
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        if let Some(state) = &mut self._state {
+            state.tables_done();
+        }
     }
 }
 
@@ -220,12 +259,26 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
-/// The most host lists kept idle (128 were too few: flights land several at a
-/// time, so lists were thrown away and others made in the same frame, with
-/// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep between them.
+/// The most host lists kept idle (sized for 512 lists in flight landing in
+/// bursts without dropping and recreating hundreds of allocators/sec), and the
+/// most upload memory they may keep between them.
 #[cfg(windows)]
-pub(crate) const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (1536, 512 << 20);
+
+/// Cleared draw states of recycled lists, keeping their internal vector and
+/// hash-map capacities so detached lists do not re-grow them every recording.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =
@@ -240,7 +293,7 @@ pub(crate) fn idle_pool() -> (u64, u64) {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -249,10 +302,22 @@ fn fresh_list() -> Option<crate::host::HostList> {
         }
         taken
     };
-    match idle {
+    let list = match idle {
         Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
-    }
+    }?;
+    list.for_title(kind);
+    Some(list)
+}
+
+#[cfg(windows)]
+fn record_sync_barrier(host: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    // SAFETY: the same layout; no resource named.
+    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    // SAFETY: an open list.
+    unsafe { host.list.barriers(&[barrier]) };
+    host.waited_mem(crate::waits::SHADERS);
 }
 
 #[cfg(windows)]
@@ -262,7 +327,10 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     {
         return Some(recorded);
     }
-    let empty = fresh_list()?;
+    let empty = fresh_list(list.kind)?;
+    if list.syncs {
+        record_sync_barrier(&empty);
+    }
     empty.close();
     if list.borrow_recording {
         Some(empty)
@@ -287,7 +355,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     ) in lists.into_iter().enumerate()
     {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
+        if let Some(mut state) = _state {
+            state.reset(std::ptr::null());
+            let mut spares = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            if spares.len() < IDLE_MOST.0 {
+                spares.push(state);
+            }
+        }
         drop(_uploads);
         if !ran.contains(&i)
             || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
@@ -356,7 +430,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -368,6 +442,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    let open = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -386,6 +461,7 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        crate::query::take_over(host, open);
     }
 }
 
@@ -449,7 +525,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -459,7 +538,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     Detached {
                         host: part.host,
                         _uploads: Vec::new(),
-                        _state: Default::default(),
+                        _state: None,
                     },
                 )
             })
@@ -469,7 +548,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
         let mut last = None;
@@ -515,8 +594,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -525,7 +606,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Detached {
                 host,
                 _uploads: uploads,
-                _state: state,
+                _state: Some(state),
             },
         ));
     }
@@ -634,7 +715,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         host: crate::host::host()
             .filter(|_| !thin)
             .and_then(|h| match h.new_list() {
-                Ok(list) => Some(list),
+                Ok(list) => {
+                    list.for_title(kind);
+                    Some(list)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "no host command list");
                     None
@@ -643,8 +727,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         borrow_recording: false,
         #[cfg(windows)]
+        syncs: false,
+        #[cfg(windows)]
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = spare_state();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -714,8 +800,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.syncs = false;
         if list.borrow_recording && list.host.is_none() {
-            list.host = fresh_list();
+            list.host = fresh_list(list.kind);
             if list.host.is_none() {
                 crate::host::fail(format_args!("no command list for the next recording"));
             }
@@ -815,6 +902,99 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Host barriers with one transition per resource (AnyXboxX #290, Vertex
+/// cd1d6f91). Whole-texture state tracking turns per-subresource
+/// transitions into whole-resource ones; D3D12 forbids two transitions of
+/// one subresource in one call and transitions to the state a resource is
+/// in. Several transitions of one resource become one, from the first
+/// state to the last; a round trip from and to unordered access becomes an
+/// unordered access wait on it, any other round trip is dropped.
+#[cfg(windows)]
+fn collapse_into(
+    translated: impl Iterator<Item = Barrier>,
+    stack: &mut [Barrier; 16],
+    overflow: &mut Vec<Barrier>,
+) -> usize {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let mut len = 0usize;
+    for t in translated {
+        if t.kind == 0 && t.flags == 0 {
+            let cur = if overflow.is_empty() {
+                &mut stack[..len]
+            } else {
+                overflow.as_mut_slice()
+            };
+            if let Some(existing) = cur
+                .iter_mut()
+                .find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
+            {
+                existing.last = t.last;
+                continue;
+            }
+        }
+        if overflow.is_empty() && len < stack.len() {
+            stack[len] = t;
+            len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.extend_from_slice(&stack[..len]);
+            }
+            overflow.push(t);
+        }
+    }
+    let mut i = 0;
+    loop {
+        let cur_len = if overflow.is_empty() {
+            len
+        } else {
+            overflow.len()
+        };
+        if i >= cur_len {
+            break;
+        }
+        let b = if overflow.is_empty() {
+            stack[i]
+        } else {
+            overflow[i]
+        };
+        if b.kind == 0 && b.flags == 0 && (b.second >> 32) as u32 == b.last as u32 {
+            let cur: &[Barrier] = if overflow.is_empty() {
+                &stack[..len]
+            } else {
+                overflow.as_slice()
+            };
+            let has_uav = cur
+                .iter()
+                .any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first));
+            if b.last as u32 == UNORDERED_ACCESS && !has_uav {
+                let rep = Barrier {
+                    kind: 2,
+                    flags: 0,
+                    first: b.first,
+                    second: 0,
+                    last: 0,
+                };
+                if overflow.is_empty() {
+                    stack[i] = rep;
+                } else {
+                    overflow[i] = rep;
+                }
+                i += 1;
+                continue;
+            }
+            if overflow.is_empty() {
+                stack.copy_within(i + 1..len, i);
+                len -= 1;
+            } else {
+                overflow.remove(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    len
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -828,35 +1008,52 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut stack = [UAV_BARRIER; 16];
         let mut overflow = Vec::new();
-        let mut len = 0usize;
-        let mut push = |b: Barrier| {
+        let mut had_non_buf_uav = false;
+        let mut buf_uav = false;
+        let mut buf_after_states = 0u64;
+        let mut buf_needs_pfp = false;
+        let mut len = collapse_into(
+            barriers.iter().filter_map(|b| {
+                if b.kind != 1
+                    && !b.first.is_null()
+                    && crate::resource::buffer_bytes(b.first).is_some()
+                {
+                    buf_uav = true;
+                    if b.kind == 0 {
+                        if b.last == 0 {
+                            buf_needs_pfp = true;
+                        } else {
+                            buf_after_states |= b.last;
+                        }
+                    } else {
+                        buf_after_states |= 0x8;
+                    }
+                } else if !had_non_buf_uav && b.kind == 2 {
+                    had_non_buf_uav = true;
+                }
+                host_barrier(list, b)
+            }),
+            &mut stack,
+            &mut overflow,
+        );
+        // Buffers have host copies, not resources the barrier can name:
+        // emit a precise buffer-scoped barrier when Enhanced Barriers are
+        // available (avoiding global `l2_wb_pending` and needless PFP sync),
+        // falling back to legacy `UAV_BARRIER` otherwise.
+        let use_precise_buf = buf_uav
+            && !had_non_buf_uav
+            && crate::waits::precise()
+            && list.list.precise().is_some();
+        if buf_uav && !had_non_buf_uav && !use_precise_buf {
             if overflow.is_empty() && len < stack.len() {
-                stack[len] = b;
+                stack[len] = UAV_BARRIER;
                 len += 1;
             } else {
                 if overflow.is_empty() {
                     overflow.extend_from_slice(&stack[..len]);
                 }
-                overflow.push(b);
+                overflow.push(UAV_BARRIER);
             }
-        };
-        let mut buf_uav = false;
-        for b in barriers {
-            if let Some(hb) = host_barrier(list, b) {
-                push(hb);
-            }
-            if !buf_uav
-                && b.kind != 1
-                && !b.first.is_null()
-                && crate::resource::buffer_bytes(b.first).is_some()
-            {
-                buf_uav = true;
-            }
-        }
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if buf_uav {
-            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -865,6 +1062,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         } else {
             &overflow
         };
+        // As recorded below: every shader waited for. A transition to the
+        // indirect-argument state names arguments final.
+        #[cfg(feature = "diagnostics")]
+        if !host.is_empty() || use_precise_buf {
+            const INDIRECT_ARGUMENT: u64 = 0x200;
+            crate::host::rtstamps::barrier(
+                list.list.key(),
+                crate::waits::SHADERS,
+                barriers
+                    .iter()
+                    .any(|b| b.kind == 0 && b.last & INDIRECT_ARGUMENT != 0),
+            );
+        }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
@@ -878,6 +1088,46 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
+            if had_non_buf_uav || (buf_uav && !use_precise_buf) {
+                list.waited_mem(crate::waits::SHADERS);
+            }
+        }
+        if use_precise_buf && let Some(precise) = list.list.precise() {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let need_indirect = buf_needs_pfp || (buf_after_states & 0x200) != 0;
+            let need_index = buf_needs_pfp || (buf_after_states & 0x2) != 0;
+            let mut sync_after =
+                D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0;
+            let mut access_after = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
+            if need_indirect {
+                sync_after |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
+                access_after |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
+            }
+            if need_index {
+                sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+                access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+            }
+            let b = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(
+                    D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0,
+                ),
+                SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+                AccessBefore: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                        | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+                ),
+                AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+            };
+            // SAFETY: open command list with Enhanced Barriers supported.
+            unsafe { crate::waits::record_buffer_or_global(precise, &b) };
+            list.waited_buf_mem_for(crate::waits::SHADERS, crate::waits::SHADERS);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
     }
     0
@@ -921,10 +1171,19 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
-    } else {
-        list.defer_copy(to, from, len);
+    match list.place_copy(to as usize, from as usize, len) {
+        crate::host::PlaceCopy::Copy => with_state(this, |_, state| state.copied(false)),
+        crate::host::PlaceCopy::Compute => with_state(this, |_, state| state.copied(true)),
+        crate::host::PlaceCopy::Deferred => {
+            if crate::memory::is_size_slot(from as u64, len as u64) {
+                // Out of a BVH compacted-size slot without a GPU-side placed copy:
+                // defer until after the list runs so it reads the builder's new answer
+                // instead of the stale previous structure's size.
+                list.defer_write(to, crate::queue::Written::CopyOf(from as usize), len);
+            } else {
+                list.defer_copy(to, from, len);
+            }
+        }
     }
 }
 
@@ -978,12 +1237,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
-        crate::resource::want_level(src, 0);
         if let (Some(to), Some(from)) = (
-            crate::resource::copy_target(dst),
+            crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
-            let to = &to.texture;
             if unlike(dst, src) {
                 return;
             }
@@ -1007,6 +1264,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
+            // (Which of it, before it counts as copied into: an upload
+            // asked for on another thread from then on finds both.)
+            list.note_gpu_written(dst, None);
+            crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1019,14 +1280,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            list.note_gpu_written(dst, None);
-            crate::texture::host_written(dst);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            list.ran(crate::waits::COPIES);
             // As for a region copy: every level.
             twin_copies(list, dst, None);
             #[cfg(feature = "diagnostics")]
@@ -1081,7 +1341,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::copy_target(dst.resource) else {
+        let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels into a
             // host buffer of ours; once it has run they go to the title's
             // buffer (`HostList::defer_read_back`). The title reads two tiny
@@ -1117,15 +1377,6 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        if dst.kind == FOOTPRINT {
-            return;
-        }
-        let Some(dst_sub) =
-            crate::resource::host_subresource(dst.resource, &to, dst.footprint.offset as u32)
-        else {
-            return;
-        };
-        let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
         }
@@ -1165,17 +1416,17 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some((texture, src_sub)) =
-                source_subresource(src.resource, src.footprint.offset as u32)
-            else {
+            let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
-            let texture = &texture.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw() && src_sub == dst_sub;
+            same = texture.as_raw() == to.as_raw()
+                && src.kind != FOOTPRINT
+                && dst.kind != FOOTPRINT
+                && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1184,11 +1435,6 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
-            from.footprint.offset = u64::from(src_sub);
-        }
-        if same {
-            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1223,12 +1469,15 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
-        list.note_gpu_written(dst.resource, Some(dst_sub));
+        list.note_gpu_written(dst.resource, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        if same {
+            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
-        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1266,29 +1515,15 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.ran(crate::waits::COPIES);
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
-        twin_copies(list, dst.resource, Some(dst_sub));
+        twin_copies(list, dst.resource, Some(dst.footprint.offset as u32));
         #[cfg(feature = "diagnostics")]
         crate::capture::trace(list, &[dst.resource as usize], &[], "after-copy");
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
-}
-
-#[cfg(windows)]
-fn source_subresource(
-    this: This,
-    sub: u32,
-) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
-    let copy = crate::resource::host_copy(this)?;
-    if let Some(index) = crate::resource::host_subresource(this, &copy, sub) {
-        return Some((copy, index));
-    }
-    crate::resource::want_level(this, 0);
-    let copy = crate::resource::host_copy(this)?;
-    let index = crate::resource::host_subresource(this, &copy, sub)?;
-    Some((copy, index))
 }
 
 /// After `list` copied into title texture `dst` (subresource `sub` of its
@@ -1352,9 +1587,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
-        .ok_or("no host texture subresource")?;
-    let texture = &texture.texture;
+    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1365,7 +1598,6 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
-    from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1390,6 +1622,7 @@ fn read_back(
             host_box,
         )
     };
+    list.ran(crate::waits::COPIES);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1418,11 +1651,10 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some((from, src_sub))) = (
-            crate::resource::copy_target(dst),
-            source_subresource(src, src_sub),
+        && let (Some(to), Some(from)) = (
+            crate::resource::host_resource(dst),
+            crate::resource::host_resource(src),
         )
-        && let Some(dst_sub) = crate::resource::host_subresource(dst, &to, dst_sub)
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
@@ -1432,46 +1664,36 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) || (to.texture.as_raw() == from.texture.as_raw() && dst_sub == src_sub)
-        {
+        if unlike(dst, src) {
             return;
         }
-        let (to, from) = (&to.texture, &from.texture);
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
+        list.note_gpu_written(dst, Some(dst_sub));
+        crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
-        let resolved = unsafe {
+        unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) {
                 a.Format
             } else {
                 DXGI_FORMAT(format as i32)
             };
-            let dimensions = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
-                              sub: u32| {
-                let mip = sub % u32::from(d.MipLevels.max(1));
-                (
-                    d.Width.checked_shr(mip).unwrap_or(0).max(1),
-                    d.Height.checked_shr(mip).unwrap_or(0).max(1),
-                )
-            };
-            let (a, b) = (dimensions(&a, dst_sub), dimensions(&b, src_sub));
-            if a == b {
+            if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-                true
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.0.min(b.0) as i32,
-                    bottom: a.1.min(b.1) as i32,
+                    right: a.Width.min(b.Width) as i32,
+                    bottom: a.Height.min(b.Height) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -1484,16 +1706,9 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
-                true
-            } else {
-                false
             }
-        };
-        if resolved {
-            list.note_gpu_written(dst, Some(dst_sub));
-            crate::texture::host_written(dst);
-            twin_copies(list, dst, Some(dst_sub));
         }
+        list.ran(crate::waits::COPIES | crate::waits::DRAWS_PIXEL);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1536,12 +1751,7 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| {
-            format!(
-                "clear target {:?} to {color:?} rects {count}",
-                record.resource
-            )
-        });
+        list.note_op(|| format!("clear target {:?} to {color:?} rects {count}", record.resource));
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -1555,6 +1765,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.ran(crate::waits::DRAWS_PIXEL);
         // A clear writes the target too: the phone camera's photo may only be
         // cleared before a copy or a draw, and its pixels must reach title
         // memory all the same.
@@ -1613,6 +1824,7 @@ extern "system" fn clear_dsv(
                 rects,
             )
         };
+        list.ran(crate::waits::DRAWS_PIXEL);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1627,9 +1839,16 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
-            return;
+        match list.place_copy(dst as usize, src as usize, len) {
+            crate::host::PlaceCopy::Copy => {
+                with_state(this, |_, state| state.copied(false));
+                return;
+            }
+            crate::host::PlaceCopy::Compute => {
+                with_state(this, |_, state| state.copied(true));
+                return;
+            }
+            crate::host::PlaceCopy::Deferred => {}
         }
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
@@ -1660,35 +1879,68 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: occlusion queries run on the host
+/// (`crate::query`).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some(host) = host_list(this) {
+        crate::query::begin(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`, likewise.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if let Some(host) = host_list(this) {
+        crate::query::end(host, heap, kind, index);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// each query's result into the buffer once the list has run. Occlusion
+/// counts (0) of an occlusion heap come from the host GPU (`crate::query`);
+/// timestamps (type 2) are the GPU clock then; occlusion counts of an
+/// unowned heap say a million samples passed and binary occlusion (1)
+/// visible, so nothing is culled by a query.
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
 ) {
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
+    use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, OLD, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
+        let Some(end) = offset.checked_add(at.len() as u64 * 8) else {
+            return;
+        };
+        if end > size {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.queries().hold(answers);
+        }
+        #[cfg(not(windows))]
+        let _ = answers;
+        for (i, &from) in at.iter().enumerate() {
+            // SAFETY: inside the buffer, checked above.
+            let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
+            defer_write(this, to as u64, Written::Answer(from), 8);
+        }
+        return;
+    }
     let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
+        OCCLUSION => (Written::Value(OLD), 8),
         BINARY => (Written::Value(1), 8),
         TIMESTAMP => (Written::GpuTimestamp, 8),
         PIPELINE_STATISTICS => (Written::Value(0), 88),
@@ -1725,53 +1977,73 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_binding(this, |state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
 
-/// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. The host orders
-/// nothing between dispatches by itself: what shaders wrote is waited for
-/// here as at the title's barriers (the ray-tracing structure builder has
-/// no other wait between its stages).
-/// (Arguments may be what earlier shaders wrote from here on:
-/// `State::synced`.)
-extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+/// Pipeline syncs: cache write-back/invalidate (slot 129, vt+0x418 on newer
+/// lists) and wait for earlier work (slot 130, vt+0x420).
+///
+/// The cache action records nothing when the console BVH builder is off (host
+/// barriers already make shader memory visible); when the builder runs we keep
+/// the UAV barrier because its stages have no other barrier between them.
+extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
-    {
-        with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-        if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            #[cfg(feature = "diagnostics")]
-            crate::waits::count(crate::waits::Count::Syncs);
-            #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> =
-                    std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-            }
-            // SAFETY: the same layout; no resource named.
-            let barrier =
-                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.barriers(&[barrier]) };
-        }
+    if crate::pipeline::builder_runs() {
+        sync_uav(this, flags, control, address, size);
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// Wait for earlier work (slot 130, vt+0x420): a global UAV barrier.
+///
+/// An enhanced `ALL -> ALL / COMMON -> COMMON` global barrier lowers on RADV
+/// to full EOP CB/DB + L2 flushes; the UAV barrier matches the baseline path
+/// while `sync_cache` (`0x418`) remains a no-op when the BVH builder is off.
+extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(windows)]
+    {
+        if !this.is_null() {
+            // SAFETY: one of our lists, recorded by one thread at a time.
+            unsafe { (*this.cast_mut().cast::<List>()).syncs = true };
+        }
+        sync_uav(this, flags, control, address, size);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, flags, control, address, size);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_sync(flags: u32, control: u32, address: u64, size: u64) {
+    crate::waits::count(crate::waits::Count::Syncs);
+    // The shapes of the title's calls, each once.
+    static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let shape = (flags, control, address == 0);
+    if seen.len() < 64 && !seen.contains(&shape) {
+        seen.push(shape);
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            control = format_args!("{control:#x}"),
+            address = format_args!("{address:#x}"),
+            size = format_args!("{size:#x}"),
+            "a pipeline sync"
+        );
+    }
+    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+}
+
+#[cfg(windows)]
+fn sync_uav(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+    if let Some(list) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        note_sync(flags, control, address, size);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (flags, control, address, size);
+        record_sync_barrier(list);
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -1802,12 +2074,11 @@ impl Upload {
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    // Both arguments are 32-bit in the console ABI; reading them as u64 picks
+    // up garbage upper register halves.
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1837,7 +2108,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_binding, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1880,17 +2151,20 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        with_binding(this, |s| s.set_quad_mask(mask));
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_binding(this, |s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_binding(this, |s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_binding(this, |s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_binding(this, |s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1898,7 +2172,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_binding(this, |s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1907,7 +2181,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_binding(this, |s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -1918,20 +2192,20 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        with_binding(this, |s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        with_binding(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_binding(this, |s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1939,7 +2213,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        with_binding(this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -1956,21 +2230,31 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let mut expanded = [0u64; 8];
-        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            let n = (count as usize).min(expanded.len());
-            for (i, slot) in expanded[..n].iter_mut().enumerate() {
-                *slot = first + 128 * i as u64;
-            }
-            &expanded[..n]
-        } else {
-            items(handles, count)
-        };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, handles, depth));
+        if count <= 8 {
+            let mut stack = [0u64; 8];
+            let n = if handles.is_null() { 0 } else { count as usize };
+            if one_range != 0 && n > 0 {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                for (i, slot) in stack[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * i as u64;
+                }
+            } else if n > 0 {
+                stack[..n].copy_from_slice(items(handles, count));
+            }
+            with_state(this, |list, s| s.set_targets(list, &stack[..n], depth));
+            return;
+        }
+        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+        } else {
+            items(handles, count).to_vec()
+        };
+        with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2053,6 +2337,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as quad_mask;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2185,10 +2470,14 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
-        with_state(this, |list, s| {
+        with_state_on(host_list_held(this), this, |list, s| {
+            list.mark_indirect();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        if let Some(list) = host_list_held(this) {
+            crate::query::drawn(list, false);
+        }
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2317,11 +2606,76 @@ impl ValueWait {
     }
 }
 
+/// The kind of list that wrote a value at each address last (bottom of the
+/// pipe), for [`VALUES`].
+static VALUE_WRITERS: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the last [`value_counts`]: waits for a memory value recorded in a
+/// direct list for a value a direct list wrote last, a compute list, no list
+/// known; the same three for waits in a compute list; values written at the
+/// bottom of the pipe by direct lists and by compute lists. The title orders
+/// its queues with these (no queue wait and no fence event in two runs,
+/// `play-20261202-211919` and `-212949`): a wait in a direct list for a
+/// value of a compute list is work the draws stand behind.
+static VALUES: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+const COMPUTE_LIST: u32 = 2;
+
+pub(crate) fn value_counts() -> [u64; 8] {
+    std::array::from_fn(|i| VALUES[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn kind_of(this: This) -> Option<u32> {
+    // SAFETY: the title passes one of our lists.
+    (!this.is_null()).then(|| unsafe { (*this.cast::<List>()).kind })
+}
+
+fn count_value_wait(this: This, address: u64) {
+    let Some(kind) = kind_of(this) else {
+        return;
+    };
+    let writer = VALUE_WRITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(at, _)| *at == address)
+        .map(|&(_, kind)| kind);
+    let by = match writer {
+        Some(COMPUTE_LIST) => 1,
+        Some(_) => 0,
+        None => 2,
+    };
+    VALUES[usize::from(kind == COMPUTE_LIST) * 3 + by]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn count_value_write(this: This, address: u64) {
+    let Some(kind) = kind_of(this) else {
+        return;
+    };
+    VALUES[6 + usize::from(kind == COMPUTE_LIST)]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut writers = VALUE_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    match writers.iter_mut().find(|(at, _)| *at == address) {
+        Some(known) => known.1 = kind,
+        None => {
+            // (The title's values are a few places used again every frame;
+            // should they not be, the table starts over.)
+            if writers.len() >= 4096 {
+                writers.clear();
+            }
+            writers.push((address, kind));
+        }
+    }
+}
+
 /// The waits lists recorded since their last reset, by list.
 #[cfg(not(windows))]
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    count_value_wait(this, address);
     let wait = ValueWait {
         address,
         comparison,
@@ -2382,7 +2736,20 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
             None
         };
         #[cfg(feature = "diagnostics")]
-        crate::waits::count_groups(asked, precise.is_some());
+        {
+            crate::waits::count_groups(asked, precise.is_some());
+            // As recorded below: a list without precise barriers waits for
+            // every shader at each group.
+            crate::host::rtstamps::barrier(
+                list.list.key(),
+                if precise.is_some() {
+                    asked.stages()
+                } else {
+                    crate::waits::SHADERS
+                },
+                asked.finals(),
+            );
+        }
         if precise.is_some() && asked.stages() == 0 {
             return;
         }
@@ -2390,14 +2757,78 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         match precise {
             Some(precise) => {
-                with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                let after = asked.after_stages();
+                let (ran, dirty) = list.since_wait_for(after);
+                let buf_only = !asked.has_non_buffer();
+                let eff_dirty = if buf_only {
+                    dirty
+                } else {
+                    dirty | list.since_tex_wait_for(after)
+                };
+                let ask_all = asked.stages();
+                let ask_war = asked.war();
+                let ask_writes = asked.writes();
+                let need_mem = ask_writes & eff_dirty;
+                let need_war = ask_war & ran;
+                let flush_rb = asked.rb_before() && list.rb_dirty();
+                with_state(this, |_, state| {
+                    state.group_synced(ask_all, need_mem, asked.finals())
+                });
+                if need_mem == 0 && !flush_rb && need_war == 0 {
+                    // Nothing in the requested stages ran (for WAR) or left dirty UAV/RB caches (for RAW).
+                    crate::waits::count_opt(crate::waits::OPT_SKIPPED);
+                } else if need_mem == 0 && !flush_rb {
+                    // Pure WAR (or no prior UAV/RB writes in the requested stages):
+                    // execution-only barrier without L0/L1/L2 flush or invalidation.
+                    // Keep `dirty` intact for any subsequent RAW barrier.
+                    crate::waits::count_opt(crate::waits::OPT_WAR);
+                    if after != crate::waits::SHADERS {
+                        crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
+                    }
+                    unsafe {
+                        crate::waits::record(
+                            precise,
+                            &crate::waits::after_war_barrier(need_war, after, asked),
+                        )
+                    };
+                    list.waited_exec_for(need_war, after);
+                } else {
+                    let stages = need_mem | need_war;
+                    crate::waits::count_opt(if stages != ask_all {
+                        crate::waits::OPT_NARROWED
+                    } else {
+                        crate::waits::OPT_RAW
+                    });
+                    if after != crate::waits::SHADERS {
+                        crate::waits::count_opt(crate::waits::OPT_NARROW_AFTER);
+                    }
+                    let barrier = crate::waits::after_barrier(
+                        stages,
+                        after,
+                        asked.after_writes(),
+                        asked,
+                        flush_rb,
+                    );
+                    if buf_only && !flush_rb && !asked.rb_after() {
+                        crate::waits::count_opt(crate::waits::OPT_BUF_RAW);
+                        unsafe { crate::waits::record_buffer_or_global(precise, &barrier) };
+                        list.waited_buf_mem_for(stages, after);
+                    } else {
+                        unsafe { crate::waits::record(precise, &barrier) };
+                        list.waited_mem_for(stages, after);
+                        if flush_rb {
+                            list.waited_rb();
+                        }
+                    }
+                }
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));
+                crate::waits::count_opt(crate::waits::OPT_UNNAMED);
                 let barrier =
                     unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 unsafe { list.list.barriers(&[barrier]) };
+                list.waited_mem(crate::waits::SHADERS);
             }
         }
     }
@@ -2436,6 +2867,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// to there, as on the console: every such write would end a host list, and
 /// each part be a submission of its own.
 fn value_written(this: This, address: u64, value: u64) {
+    count_value_write(this, address);
     #[cfg(windows)]
     {
         if address == 0 || this.is_null() {
@@ -2528,15 +2960,15 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    // Pipeline syncs: cache action (0x418) and wait for earlier work (0x420).
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -2553,12 +2985,11 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
+/// quad sample mask (16 sample-enable bits per pixel of a 2x2 quad), cleared
+/// on the next pipeline set.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

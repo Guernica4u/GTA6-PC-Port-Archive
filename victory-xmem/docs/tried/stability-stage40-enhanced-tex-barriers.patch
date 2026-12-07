@@ -1,0 +1,1365 @@
+# Stage 40: Enhanced Texture Barriers (prelude, settle, ensure_state, list::barrier,
+# CreateCommittedResource3 initial layout, vkd3d unified-layout RAR/WAR + enhanced copy
+# tracking, RADV color/depth TRANSFER_WRITE split + TRANSFER_READ GL2 coherency).
+#
+# Measured on 6m downtown 1440p run.conf RT (20261207-051508-rt-conf) vs Stage 39b:
+#   avg 32.3 -> 33.0 (draws 6845 -> 6387; draw-binned 6-8k 32.2 -> 30.3, 8-10k 27.9 -> 26.4)
+#   1% low 18.6 -> 18.0, lowest 21.6 -> 20.6, preparing_ms 4.49 -> 4.99 (+0.50 ms)
+#   flushes/frame: cb_eop 204.4 -> 205.4, db_eop 153.0 -> 149.2, inv_l2 231.4 -> 232.3,
+#     img_cb 296.0 -> 319.4, img_wb 60.9 -> 46.5 (-23.6%)
+#   slow cs_submit: 72 (2.11 s) -> 123 (4.25 s); slow bo_: 14 -> 20
+# Reverted: Enhanced texture barriers added CPU prep & IB size overhead (triggering
+# more 640 KiB IB BO grow/destroy stalls) without reducing cb_eop/inv_l2.
+
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1364,6 +1364,98 @@
+             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+         );
+     }
++
++    #[test]
++    fn texture_barrier_parts_cover_common_rar_war_and_raw() {
++        const RT: u32 = 0x4;
++        const UAV: u32 = 0x8;
++        const DEPTH_WRITE: u32 = 0x10;
++        const DEPTH_READ: u32 = 0x20;
++        const SRV_PS: u32 = 0x80;
++        const SRV: u32 = 0x40 | 0x80;
++        const COPY_DEST: u32 = 0x400;
++        const COPY_SOURCE: u32 = 0x800;
++
++        // Same state produces no barrier.
++        assert_eq!(texture_barrier_parts(0, SRV, SRV), None);
++
++        // COMMON -> SRV on plain sampled texture: no RT/DS/UAV sync or access.
++        let (sb, sa, ab, aa, lb, la) = texture_barrier_parts(0, 0, SRV).unwrap();
++        assert_eq!(
++            sb,
++            D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0)
++        );
++        assert_eq!(sa, D3D12_BARRIER_SYNC_ALL_SHADING);
++        assert_eq!(ab, D3D12_BARRIER_ACCESS_COPY_DEST);
++        assert_eq!(aa, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_COMMON);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
++
++        // COMMON -> RT on RT+UAV texture: includes UAV write in AccessBefore, still no CB/DB in before.
++        let (sb, sa, ab, aa, lb, la) = texture_barrier_parts(0x1 | 0x4, 0, RT).unwrap();
++        assert_eq!(
++            sb,
++            D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0)
++        );
++        assert_eq!(sa, D3D12_BARRIER_SYNC_RENDER_TARGET);
++        assert_eq!(
++            ab,
++            D3D12_BARRIER_ACCESS(
++                D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
++            )
++        );
++        assert_eq!(aa, D3D12_BARRIER_ACCESS_RENDER_TARGET);
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_COMMON);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
++
++        // Pure READ -> READ (DEPTH_READ -> DEPTH_READ | SRV): AccessBefore is NO_ACCESS.
++        let (sb, sa, ab, aa, lb, la) =
++            texture_barrier_parts(0x2, DEPTH_READ, DEPTH_READ | SRV).unwrap();
++        assert_eq!(sb, D3D12_BARRIER_SYNC_DEPTH_STENCIL);
++        assert_eq!(
++            sa,
++            D3D12_BARRIER_SYNC(
++                D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0
++            )
++        );
++        assert_eq!(ab, D3D12_BARRIER_ACCESS_NO_ACCESS);
++        assert_eq!(
++            aa,
++            D3D12_BARRIER_ACCESS(
++                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
++            )
++        );
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_GENERIC_READ);
++
++        // Pure WAR (SRV_PS -> COPY_DEST): AccessBefore is NO_ACCESS, SyncBefore is PIXEL_SHADING.
++        let (sb, sa, ab, aa, lb, la) = texture_barrier_parts(0, SRV_PS, COPY_DEST).unwrap();
++        assert_eq!(sb, D3D12_BARRIER_SYNC_PIXEL_SHADING);
++        assert_eq!(sa, D3D12_BARRIER_SYNC_COPY);
++        assert_eq!(ab, D3D12_BARRIER_ACCESS_NO_ACCESS);
++        assert_eq!(aa, D3D12_BARRIER_ACCESS_COPY_DEST);
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_COPY_DEST);
++
++        // RAW (DEPTH_WRITE -> COPY_SOURCE): AccessBefore is DEPTH_STENCIL_WRITE only.
++        let (sb, sa, ab, aa, lb, la) =
++            texture_barrier_parts(0x2, DEPTH_WRITE, COPY_SOURCE).unwrap();
++        assert_eq!(sb, D3D12_BARRIER_SYNC_DEPTH_STENCIL);
++        assert_eq!(sa, D3D12_BARRIER_SYNC_COPY);
++        assert_eq!(ab, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE);
++        assert_eq!(aa, D3D12_BARRIER_ACCESS_COPY_SOURCE);
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
++
++        // RAW (UAV -> RT): SyncBefore ALL_SHADING, AccessBefore UNORDERED_ACCESS.
++        let (sb, sa, ab, aa, lb, la) = texture_barrier_parts(0x1 | 0x4, UAV, RT).unwrap();
++        assert_eq!(sb, D3D12_BARRIER_SYNC_ALL_SHADING);
++        assert_eq!(sa, D3D12_BARRIER_SYNC_RENDER_TARGET);
++        assert_eq!(ab, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
++        assert_eq!(aa, D3D12_BARRIER_ACCESS_RENDER_TARGET);
++        assert_eq!(lb, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
++        assert_eq!(la, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
++    }
+ }
+ 
+ #[inline]
+@@ -1743,6 +1835,7 @@
+ struct Pooled {
+     allocator: Aged,
+     list: ID3D12GraphicsCommandList,
++    list7: Option<ID3D12GraphicsCommandList7>,
+     fence: u64,
+     sent: u64,
+ }
+@@ -1771,11 +1864,15 @@
+         return Some(pooled);
+     }
+     let (allocator, list) = host.make_prelude()?;
++    let list7 = crate::waits::precise()
++        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
++        .flatten();
+     PRELUDE_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+     PRELUDE_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+     Some(Pooled {
+         allocator: (allocator, now_ms()),
+         list,
++        list7,
+         fence: 0,
+         sent: 0,
+     })
+@@ -1855,23 +1952,25 @@
+     JOINTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+ }
+ 
+-fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, pure_compute_before: bool) {
++fn record_joint(
++    host: &Host,
++    list: &ID3D12GraphicsCommandList,
++    list7: Option<&ID3D12GraphicsCommandList7>,
++    pure_compute_before: bool,
++) {
+     #[cfg(feature = "diagnostics")]
+     let _port = rtstamps::port(|| list, "port: joint");
+     // Only when the preceding part ran compute lists with zero
+     // copies/resolves/clears: emit pure `waits::after(COMPUTE)`
+     // (0.439 us, no TRANSFER_WRITE_BIT CB/DB EOP flush), letting
+     // earlier draws keep running.
+-    let precise = pure_compute_before
+-        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+-        .flatten()
+-        .filter(|_| crate::waits::precise());
++    let precise = pure_compute_before.then_some(list7).flatten();
+     match precise {
+         Some(precise) => {
+             JOINTS_COMPUTE.fetch_add(1, Ordering::Relaxed);
+             // SAFETY: open command list; precise global barrier.
+             unsafe {
+-                crate::waits::record(&precise, &crate::waits::after(crate::waits::COMPUTE));
++                crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
+             }
+         }
+         None => unsafe { place::wait_for_all(host, list) },
+@@ -1884,7 +1983,7 @@
+     // (`take_prelude`), reset on its own allocator.
+     let recorded = unsafe {
+         taken.list.Reset(&taken.allocator.0, None).and_then(|()| {
+-            record_joint(host, &taken.list, pure_compute_before);
++            record_joint(host, &taken.list, taken.list7.as_ref(), pure_compute_before);
+             #[cfg(feature = "diagnostics")]
+             rtstamps::close(&taken.list);
+             taken.list.Close()
+@@ -5713,17 +5812,21 @@
+     /// Moves a title texture's host copy to `wanted` (a host state) in this
+     /// list: the host texture and the state it leaves, if that is a change.
+     /// The list's first use of a texture records nothing: its prelude brings
+-    /// the texture there at submission.
++    /// the texture there at submission. Returns `(texture, flags, before, after)`
++    /// where `after` is legalized for `flags`.
+     pub(crate) fn transition(
+         &self,
+         resource: crate::object::This,
+         wanted: u32,
+-    ) -> Option<(&'static ID3D12Resource, u32)> {
++    ) -> Option<(&'static ID3D12Resource, u32, u32, u32)> {
+         let copy = crate::resource::host_copy(resource)?;
++        let flags = copy.flags();
++        let after = legal_for(flags, wanted);
+         // SAFETY: as in `crate::resource::host_resource`; the list's states
+         // hold the copy from here on.
+         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+-        self.move_copy(copy, wanted).map(|before| (texture, before))
++        self.move_copy(copy, wanted)
++            .map(|before| (texture, flags, before, after))
+     }
+ 
+     /// As [`HostList::transition`], for a host copy that outlives its title resource.
+@@ -5785,13 +5888,8 @@
+         };
+         drop(states);
+         if let Some(before) = before {
+-            let barrier = transition(
+-                &copy.texture,
+-                D3D12_RESOURCE_STATES(before as i32),
+-                D3D12_RESOURCE_STATES(wanted as i32),
+-            );
+             // SAFETY: an open list and a live texture.
+-            unsafe { self.list.ResourceBarrier(&[barrier]) };
++            unsafe { record_texture_transition(&self.list, &copy.texture, copy.flags(), before, wanted) };
+         }
+     }
+ 
+@@ -6062,7 +6160,6 @@
+     ) -> Option<ID3D12CommandList> {
+         const COPY_DEST: u32 = 0x400;
+         const COPY_SOURCE: u32 = 0x800;
+-        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+         // The copies (depth texture, twin, whether into the twin); the
+         // sides are then as this list leaves them.
+@@ -6090,8 +6187,8 @@
+         // newly allocated pooled texture; skipping `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`
+         // avoids full `ALL_COMMANDS` GPU drains and RTAS-batch flushes in vkd3d
+         // on every direct-queue texture upload (matching `texture::ahead`).
+-        let mut to_copy = Vec::new();
+-        let mut barriers = Vec::new();
++        let mut to_copy: Vec<(&ID3D12Resource, u32, u32, u32)> = Vec::new();
++        let mut barriers: Vec<(&ID3D12Resource, u32, u32, u32)> = Vec::new();
+         let mut copying = std::collections::HashMap::new();
+         for (depth, twin, colour) in &syncs {
+             let (from, to) = if *colour {
+@@ -6102,19 +6199,12 @@
+             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                 let key = std::sync::Arc::as_ptr(texture) as usize;
+                 let real = texture.state.load(Ordering::Relaxed);
++                let flags = texture.flags();
+                 copying.insert(key, state);
+                 if real != state {
+-                    to_copy.push(transition(
+-                        &texture.texture,
+-                        host_state(real),
+-                        host_state(state),
+-                    ));
++                    to_copy.push((&texture.texture, flags, real, state));
+                     if !states.contains_key(&key) {
+-                        barriers.push(transition(
+-                            &texture.texture,
+-                            host_state(state),
+-                            host_state(real),
+-                        ));
++                        barriers.push((&texture.texture, flags, state, real));
+                     }
+                 }
+             }
+@@ -6127,18 +6217,11 @@
+                 .copied()
+                 .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+             if real != COPY_DEST {
+-                to_copy.push(transition(
+-                    &copy.texture,
+-                    host_state(real),
+-                    host_state(COPY_DEST),
+-                ));
++                let flags = copy.flags();
++                to_copy.push((&copy.texture, flags, real, COPY_DEST));
+                 copying.insert(key, COPY_DEST);
+                 if !states.contains_key(&key) {
+-                    barriers.push(transition(
+-                        &copy.texture,
+-                        host_state(COPY_DEST),
+-                        host_state(real),
+-                    ));
++                    barriers.push((&copy.texture, flags, COPY_DEST, real));
+                 }
+             } else {
+                 copying.insert(key, COPY_DEST);
+@@ -6147,8 +6230,7 @@
+         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+             let real = copy.state.swap(*last, Ordering::Relaxed);
+             let real = copying.get(key).copied().unwrap_or(real);
+-            (real != *first)
+-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
++            (real != *first).then(|| (&copy.texture, copy.flags(), real, *first))
+         }));
+         let arena = if self.arena_uses.load(Ordering::Acquire) {
+             crate::memory::card::take()
+@@ -6168,10 +6250,12 @@
+         }
+         // SAFETY: the prelude is not executing (every submission is waited
+         // for); the textures are live.
+-        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
++        let record = |allocator: &ID3D12CommandAllocator,
++                      list: &ID3D12GraphicsCommandList,
++                      list7: Option<&ID3D12GraphicsCommandList7>| unsafe {
+             list.Reset(allocator, None).and_then(|()| {
+                 if let Some(pure_compute_before) = joint_before {
+-                    record_joint(host, list, pure_compute_before);
++                    record_joint(host, list, list7, pure_compute_before);
+                 }
+                 {
+                     #[cfg(feature = "diagnostics")]
+@@ -6180,7 +6264,7 @@
+                         .flatten();
+                     HOST_BARRIERS[2].fetch_add(to_copy.len() as u64, Ordering::Relaxed);
+                     if !to_copy.is_empty() {
+-                        list.ResourceBarrier(&to_copy);
++                        record_texture_barriers(list, list7, &to_copy);
+                     }
+                 }
+                 for (depth, twin, colour) in &syncs {
+@@ -6200,7 +6284,7 @@
+                     #[cfg(feature = "diagnostics")]
+                     let _port = rtstamps::port(|| list, "port: prelude barriers after");
+                     HOST_BARRIERS[2].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+-                    list.ResourceBarrier(&barriers);
++                    record_texture_barriers(list, list7, &barriers);
+                 }
+                 #[cfg(feature = "diagnostics")]
+                 rtstamps::close(list);
+@@ -6210,7 +6294,7 @@
+         let Some(taken) = take_prelude(host) else {
+             fail(format_args!("no host list for a state prelude"));
+         };
+-        if let Err(e) = record(&taken.allocator.0, &taken.list) {
++        if let Err(e) = record(&taken.allocator.0, &taken.list, taken.list7.as_ref()) {
+             fail(format_args!("a host state prelude did not record ({e})"));
+         }
+         let out = taken.list.cast().ok();
+@@ -10581,6 +10665,339 @@
+     }
+ }
+ 
++/// Maps a legalized legacy host texture state to its exact `D3D12_BARRIER_LAYOUT`.
++pub(crate) fn barrier_layout(state: u32) -> D3D12_BARRIER_LAYOUT {
++    const RENDER_TARGET: u32 = 0x4;
++    const UNORDERED_ACCESS: u32 = 0x8;
++    const DEPTH_WRITE: u32 = 0x10;
++    const DEPTH_READ: u32 = 0x20;
++    const NON_PIXEL_SRV: u32 = 0x40;
++    const PIXEL_SRV: u32 = 0x80;
++    const SRV: u32 = NON_PIXEL_SRV | PIXEL_SRV;
++    const COPY_DEST: u32 = 0x400;
++    const COPY_SOURCE: u32 = 0x800;
++    const RESOLVE_DEST: u32 = 0x1000;
++    const RESOLVE_SOURCE: u32 = 0x2000;
++    const SHADING_RATE_SOURCE: u32 = 0x100_0000;
++    const READ_STATES: u32 =
++        DEPTH_READ | SRV | COPY_SOURCE | RESOLVE_SOURCE | SHADING_RATE_SOURCE;
++    match state {
++        0 => D3D12_BARRIER_LAYOUT_COMMON,
++        RENDER_TARGET => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
++        UNORDERED_ACCESS => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
++        DEPTH_WRITE => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
++        DEPTH_READ => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
++        COPY_DEST => D3D12_BARRIER_LAYOUT_COPY_DEST,
++        COPY_SOURCE => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
++        RESOLVE_DEST => D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
++        RESOLVE_SOURCE => D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE,
++        SHADING_RATE_SOURCE => D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
++        s if s & SRV != 0 && s & !SRV == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
++        s if s & !READ_STATES == 0 => D3D12_BARRIER_LAYOUT_GENERIC_READ,
++        _ => D3D12_BARRIER_LAYOUT_COMMON,
++    }
++}
++
++/// Maps a texture state transition `(flags, before, after)` to Enhanced Barrier
++/// `(SyncBefore, SyncAfter, AccessBefore, AccessAfter, LayoutBefore, LayoutAfter)`:
++/// - `COMMON` (`0`) narrows to the legal non-RT/non-DS promotion scopes (`COPY`
++///   + shader scopes allowed by `flags`) instead of `ALL_COMMANDS`.
++/// - Strictly read-only `before` states use `AccessBefore = NO_ACCESS` so
++///   unified-layout RAR barriers elide completely and WAR barriers emit
++///   execution-only synchronization without cache invalidations.
++pub(crate) fn texture_barrier_parts(
++    flags: u32,
++    before: u32,
++    after: u32,
++) -> Option<(
++    D3D12_BARRIER_SYNC,
++    D3D12_BARRIER_SYNC,
++    D3D12_BARRIER_ACCESS,
++    D3D12_BARRIER_ACCESS,
++    D3D12_BARRIER_LAYOUT,
++    D3D12_BARRIER_LAYOUT,
++)> {
++    const RENDER_TARGET: u32 = 0x4;
++    const UNORDERED_ACCESS: u32 = 0x8;
++    const DEPTH_WRITE: u32 = 0x10;
++    const DEPTH_READ: u32 = 0x20;
++    const NON_PIXEL_SRV: u32 = 0x40;
++    const PIXEL_SRV: u32 = 0x80;
++    const SRV: u32 = NON_PIXEL_SRV | PIXEL_SRV;
++    const COPY_DEST: u32 = 0x400;
++    const COPY_SOURCE: u32 = 0x800;
++    const RESOLVE_DEST: u32 = 0x1000;
++    const RESOLVE_SOURCE: u32 = 0x2000;
++    const SHADING_RATE_SOURCE: u32 = 0x100_0000;
++    const READ_STATES: u32 =
++        DEPTH_READ | SRV | COPY_SOURCE | RESOLVE_SOURCE | SHADING_RATE_SOURCE;
++    const ALLOW_UAV: u32 = 0x4;
++    const DENY_SRV: u32 = 0x8;
++
++    if before == after {
++        return None;
++    }
++
++    let state_sync = |s: u32| -> D3D12_BARRIER_SYNC {
++        if s == 0 {
++            let mut sync = D3D12_BARRIER_SYNC_COPY.0;
++            if flags & DENY_SRV == 0 || flags & ALLOW_UAV != 0 {
++                sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0;
++            }
++            return D3D12_BARRIER_SYNC(sync);
++        }
++        let mut sync = 0;
++        if s & RENDER_TARGET != 0 {
++            sync |= D3D12_BARRIER_SYNC_RENDER_TARGET.0;
++        }
++        if s & UNORDERED_ACCESS != 0 {
++            sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0;
++        }
++        if s & (DEPTH_WRITE | DEPTH_READ) != 0 {
++            sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
++        }
++        if s & SRV == SRV {
++            sync |= D3D12_BARRIER_SYNC_ALL_SHADING.0;
++        } else {
++            if s & NON_PIXEL_SRV != 0 {
++                sync |= D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0;
++            }
++            if s & PIXEL_SRV != 0 {
++                sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
++            }
++        }
++        if s & (COPY_DEST | COPY_SOURCE) != 0 {
++            sync |= D3D12_BARRIER_SYNC_COPY.0;
++        }
++        if s & (RESOLVE_DEST | RESOLVE_SOURCE) != 0 {
++            sync |= D3D12_BARRIER_SYNC_RESOLVE.0;
++        }
++        if s & SHADING_RATE_SOURCE != 0 {
++            sync |= D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
++        }
++        if sync == 0 {
++            D3D12_BARRIER_SYNC_ALL
++        } else {
++            D3D12_BARRIER_SYNC(sync)
++        }
++    };
++
++    let access_before = if before == 0 {
++        let mut acc = D3D12_BARRIER_ACCESS_COPY_DEST.0;
++        if flags & ALLOW_UAV != 0 {
++            acc |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
++        }
++        D3D12_BARRIER_ACCESS(acc)
++    } else if before & !READ_STATES == 0 {
++        D3D12_BARRIER_ACCESS_NO_ACCESS
++    } else {
++        let mut acc = 0;
++        if before & RENDER_TARGET != 0 {
++            acc |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0;
++        }
++        if before & UNORDERED_ACCESS != 0 {
++            acc |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
++        }
++        if before & DEPTH_WRITE != 0 {
++            acc |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
++        }
++        if before & COPY_DEST != 0 {
++            acc |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
++        }
++        if before & RESOLVE_DEST != 0 {
++            acc |= D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
++        }
++        if acc == 0 {
++            D3D12_BARRIER_ACCESS_COMMON
++        } else {
++            D3D12_BARRIER_ACCESS(acc)
++        }
++    };
++
++    let access_after = if after == 0 {
++        let mut acc = D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
++        if flags & DENY_SRV == 0 {
++            acc |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
++        }
++        if flags & ALLOW_UAV != 0 {
++            acc |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
++        }
++        D3D12_BARRIER_ACCESS(acc)
++    } else {
++        let mut acc = 0;
++        if after & RENDER_TARGET != 0 {
++            acc |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0;
++        }
++        if after & UNORDERED_ACCESS != 0 {
++            acc |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
++        }
++        if after & DEPTH_WRITE != 0 {
++            acc |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
++                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0;
++        }
++        if after & DEPTH_READ != 0 {
++            acc |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0;
++        }
++        if after & SRV != 0 {
++            acc |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
++        }
++        if after & COPY_DEST != 0 {
++            acc |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
++        }
++        if after & COPY_SOURCE != 0 {
++            acc |= D3D12_BARRIER_ACCESS_COPY_SOURCE.0;
++        }
++        if after & RESOLVE_DEST != 0 {
++            acc |= D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
++        }
++        if after & RESOLVE_SOURCE != 0 {
++            acc |= D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0;
++        }
++        if after & SHADING_RATE_SOURCE != 0 {
++            acc |= D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0;
++        }
++        if acc == 0 {
++            D3D12_BARRIER_ACCESS_COMMON
++        } else {
++            D3D12_BARRIER_ACCESS(acc)
++        }
++    };
++
++    Some((
++        state_sync(before),
++        state_sync(after),
++        access_before,
++        access_after,
++        barrier_layout(before),
++        barrier_layout(after),
++    ))
++}
++
++/// Builds a `D3D12_TEXTURE_BARRIER` from a borrowed raw `ID3D12Resource` pointer.
++///
++/// # Safety
++/// `raw` must be a valid non-null `ID3D12Resource` interface pointer that outlives
++/// the barrier call.
++pub(crate) unsafe fn texture_barrier_raw(
++    raw: *const std::ffi::c_void,
++    flags: u32,
++    before: u32,
++    after: u32,
++) -> Option<D3D12_TEXTURE_BARRIER> {
++    let (sync_before, sync_after, access_before, access_after, layout_before, layout_after) =
++        texture_barrier_parts(flags, before, after)?;
++    Some(D3D12_TEXTURE_BARRIER {
++        SyncBefore: sync_before,
++        SyncAfter: sync_after,
++        AccessBefore: access_before,
++        AccessAfter: access_after,
++        LayoutBefore: layout_before,
++        LayoutAfter: layout_after,
++        // SAFETY: borrowed COM pointer; `ManuallyDrop` never releases it.
++        pResource: unsafe { std::mem::transmute_copy(&raw) },
++        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
++            IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++            NumMipLevels: 0,
++            FirstArraySlice: 0,
++            NumArraySlices: 0,
++            FirstPlane: 0,
++            NumPlanes: 0,
++        },
++        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++    })
++}
++
++pub(crate) fn texture_barrier(
++    resource: &ID3D12Resource,
++    flags: u32,
++    before: u32,
++    after: u32,
++) -> Option<D3D12_TEXTURE_BARRIER> {
++    // SAFETY: `resource` is a valid live `ID3D12Resource`.
++    unsafe { texture_barrier_raw(resource.as_raw(), flags, before, after) }
++}
++
++/// Records a single texture transition via Enhanced Barriers when available,
++/// falling back to legacy `ResourceBarrier`.
++///
++/// # Safety
++/// `list` must be open and `texture` must be alive until execution finishes.
++pub(crate) unsafe fn record_texture_transition(
++    list: &rec::Rec,
++    texture: &ID3D12Resource,
++    flags: u32,
++    before: u32,
++    after: u32,
++) {
++    if before == after {
++        return;
++    }
++    if let Some(list7) = list.precise()
++        && let Some(tb) = texture_barrier(texture, flags, before, after)
++    {
++        unsafe {
++            list7.Barrier(&[D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_TEXTURE,
++                NumBarriers: 1,
++                Anonymous: D3D12_BARRIER_GROUP_0 {
++                    pTextureBarriers: &tb,
++                },
++            }]);
++        }
++        return;
++    }
++    let barrier = transition(
++        texture,
++        D3D12_RESOURCE_STATES(before as i32),
++        D3D12_RESOURCE_STATES(after as i32),
++    );
++    unsafe { list.barriers(&[barrier]) };
++}
++
++/// Records a slice of texture transitions on a raw `ID3D12GraphicsCommandList`
++/// via Enhanced Barriers when `list7` is available, else legacy `ResourceBarrier`.
++///
++/// # Safety
++/// `list` must be open and all referenced textures must be alive.
++unsafe fn record_texture_barriers(
++    list: &ID3D12GraphicsCommandList,
++    list7: Option<&ID3D12GraphicsCommandList7>,
++    transitions: &[(&ID3D12Resource, u32, u32, u32)],
++) {
++    if transitions.is_empty() {
++        return;
++    }
++    if let Some(list7) = list7 {
++        let enhanced: Vec<D3D12_TEXTURE_BARRIER> = transitions
++            .iter()
++            .filter_map(|&(tex, flags, before, after)| texture_barrier(tex, flags, before, after))
++            .collect();
++        if !enhanced.is_empty() {
++            unsafe {
++                list7.Barrier(&[D3D12_BARRIER_GROUP {
++                    Type: D3D12_BARRIER_TYPE_TEXTURE,
++                    NumBarriers: enhanced.len() as u32,
++                    Anonymous: D3D12_BARRIER_GROUP_0 {
++                        pTextureBarriers: enhanced.as_ptr(),
++                    },
++                }]);
++            }
++        }
++        return;
++    }
++    let legacy: Vec<D3D12_RESOURCE_BARRIER> = transitions
++        .iter()
++        .map(|&(tex, _, before, after)| {
++            transition(
++                tex,
++                D3D12_RESOURCE_STATES(before as i32),
++                D3D12_RESOURCE_STATES(after as i32),
++            )
++        })
++        .collect();
++    unsafe { list.ResourceBarrier(&legacy) };
++}
++
+ /// A window of the given client size, owned by its own message thread.
+ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
+     let (sender, receiver) = std::sync::mpsc::channel();
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -4532,14 +4532,17 @@
+                     Flags: base_desc.Flags,
+                     SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                 };
++                let init_state =
++                    crate::host::legal_for(d.flags, crate::host::texture_state(state));
++                let init_layout = crate::host::barrier_layout(init_state);
+                 // SAFETY: valid D3D12_RESOURCE_DESC1 and castable format slice;
+-                // InitialLayout is COMMON (state 0), matching override_state.
++                // InitialLayout matches `override_state` (`init_state`).
+                 let res = unsafe {
+                     device10.CreateCommittedResource3(
+                         &heap,
+                         crate::host::not_resident(),
+                         &desc1,
+-                        D3D12_BARRIER_LAYOUT_COMMON,
++                        init_layout,
+                         clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                         None,
+                         Some(&formats),
+@@ -4549,7 +4552,7 @@
+                 if res.is_ok() && texture.is_some() {
+                     applied_casts = formats.iter().map(|f| f.0 as u32).collect();
+                     castable_r9g9b9e5 = wants_r9g9b9e5 && applied_casts.contains(&67);
+-                    override_state = Some(0);
++                    override_state = Some(init_state);
+                     tried_cast = Some(Ok(()));
+                 } else {
+                     texture = None;
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -836,10 +836,11 @@
+     last: u64,
+ }
+ 
+-/// The barrier on host resources, or `None` if it names a resource the host
+-/// GPU does not have (buffers so far).
++/// The barrier on host resources (paired with the target texture's resource
++/// flags for transitions), or `None` if it names a resource the host GPU does
++/// not have (buffers so far).
+ #[cfg(windows)]
+-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
++fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<(Barrier, u32)> {
+     use windows::core::Interface;
+     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+     match b.kind {
+@@ -852,42 +853,51 @@
+             // shortcut: whole resources, from the state the list tracked
+             // (`HostList::transition`); subresources are not told apart.
+             let wanted = crate::host::texture_state(b.last as u32);
+-            let (texture, before) = list.transition(b.first, wanted)?;
+-            Some(Barrier {
+-                kind: 0,
+-                flags: 0,
+-                first: texture.as_raw().cast_const().cast(),
+-                second: 0xffff_ffff | (u64::from(before) << 32),
+-                last: u64::from(crate::host::legal_state(texture, wanted)),
+-            })
+-        }
+-        1 => Some(Barrier {
+-            first: if b.first.is_null() {
+-                b.first
+-            } else {
+-                host(b.first)?
+-            },
+-            second: if b.second == 0 {
+-                0
+-            } else {
+-                host(b.second as This)? as u64
++            let (texture, res_flags, before, after) = list.transition(b.first, wanted)?;
++            Some((
++                Barrier {
++                    kind: 0,
++                    flags: 0,
++                    first: texture.as_raw().cast_const().cast(),
++                    second: 0xffff_ffff | (u64::from(before) << 32),
++                    last: u64::from(after),
++                },
++                res_flags,
++            ))
++        }
++        1 => Some((
++            Barrier {
++                first: if b.first.is_null() {
++                    b.first
++                } else {
++                    host(b.first)?
++                },
++                second: if b.second == 0 {
++                    0
++                } else {
++                    host(b.second as This)? as u64
++                },
++                ..*b
+             },
+-            ..*b
+-        }),
+-        2 => Some(Barrier {
+-            first: if b.first.is_null() {
+-                b.first
+-            } else {
+-                // A depth texture's unordered access is its colour twin's
+-                // (the host gives the depth texture none): the barrier is
+-                // on the texture shaders write.
+-                match crate::resource::twin_resource(b.first) {
+-                    Some(twin) => twin.as_raw().cast_const().cast(),
+-                    None => host(b.first)?,
+-                }
++            0,
++        )),
++        2 => Some((
++            Barrier {
++                first: if b.first.is_null() {
++                    b.first
++                } else {
++                    // A depth texture's unordered access is its colour twin's
++                    // (the host gives the depth texture none): the barrier is
++                    // on the texture shaders write.
++                    match crate::resource::twin_resource(b.first) {
++                        Some(twin) => twin.as_raw().cast_const().cast(),
++                        None => host(b.first)?,
++                    }
++                },
++                ..*b
+             },
+-            ..*b
+-        }),
++            0,
++        )),
+         _ => None,
+     }
+ }
+@@ -911,35 +921,35 @@
+ /// unordered access wait on it, any other round trip is dropped.
+ #[cfg(windows)]
+ fn collapse_into(
+-    translated: impl Iterator<Item = Barrier>,
+-    stack: &mut [Barrier; 16],
+-    overflow: &mut Vec<Barrier>,
++    translated: impl Iterator<Item = (Barrier, u32)>,
++    stack: &mut [(Barrier, u32); 16],
++    overflow: &mut Vec<(Barrier, u32)>,
+ ) -> usize {
+     const UNORDERED_ACCESS: u32 = 0x8;
+     let mut len = 0usize;
+-    for t in translated {
++    for (t, rf) in translated {
+         if t.kind == 0 && t.flags == 0 {
+             let cur = if overflow.is_empty() {
+                 &mut stack[..len]
+             } else {
+                 overflow.as_mut_slice()
+             };
+-            if let Some(existing) = cur
++            if let Some((existing, _)) = cur
+                 .iter_mut()
+-                .find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
++                .find(|(h, _)| h.kind == 0 && h.flags == 0 && h.first == t.first)
+             {
+                 existing.last = t.last;
+                 continue;
+             }
+         }
+         if overflow.is_empty() && len < stack.len() {
+-            stack[len] = t;
++            stack[len] = (t, rf);
+             len += 1;
+         } else {
+             if overflow.is_empty() {
+                 overflow.extend_from_slice(&stack[..len]);
+             }
+-            overflow.push(t);
++            overflow.push((t, rf));
+         }
+     }
+     let mut i = 0;
+@@ -953,27 +963,30 @@
+             break;
+         }
+         let b = if overflow.is_empty() {
+-            stack[i]
++            stack[i].0
+         } else {
+-            overflow[i]
++            overflow[i].0
+         };
+         if b.kind == 0 && b.flags == 0 && (b.second >> 32) as u32 == b.last as u32 {
+-            let cur: &[Barrier] = if overflow.is_empty() {
++            let cur: &[(Barrier, u32)] = if overflow.is_empty() {
+                 &stack[..len]
+             } else {
+                 overflow.as_slice()
+             };
+             let has_uav = cur
+                 .iter()
+-                .any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first));
++                .any(|(h, _)| h.kind == 2 && (h.first.is_null() || h.first == b.first));
+             if b.last as u32 == UNORDERED_ACCESS && !has_uav {
+-                let rep = Barrier {
+-                    kind: 2,
+-                    flags: 0,
+-                    first: b.first,
+-                    second: 0,
+-                    last: 0,
+-                };
++                let rep = (
++                    Barrier {
++                        kind: 2,
++                        flags: 0,
++                        first: b.first,
++                        second: 0,
++                        last: 0,
++                    },
++                    0,
++                );
+                 if overflow.is_empty() {
+                     stack[i] = rep;
+                 } else {
+@@ -1006,7 +1019,7 @@
+         }
+         // SAFETY: the title passes `count` barriers.
+         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+-        let mut stack = [UAV_BARRIER; 16];
++        let mut stack = [(UAV_BARRIER, 0u32); 16];
+         let mut overflow = Vec::new();
+         let mut had_uav = false;
+         let mut buf_uav = false;
+@@ -1031,18 +1044,18 @@
+         // a barrier on one waits for every shader write before it.
+         if buf_uav {
+             if overflow.is_empty() && len < stack.len() {
+-                stack[len] = UAV_BARRIER;
++                stack[len] = (UAV_BARRIER, 0);
+                 len += 1;
+             } else {
+                 if overflow.is_empty() {
+                     overflow.extend_from_slice(&stack[..len]);
+                 }
+-                overflow.push(UAV_BARRIER);
++                overflow.push((UAV_BARRIER, 0));
+             }
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+         }
+-        let host: &[Barrier] = if overflow.is_empty() {
++        let host: &[(Barrier, u32)] = if overflow.is_empty() {
+             &stack[..len]
+         } else {
+             &overflow
+@@ -1061,18 +1074,122 @@
+             );
+         }
+         if !host.is_empty() {
+-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+-            // SAFETY: the same layout; borrowed resource pointers, never
+-            // released through this slice.
+-            let host = unsafe {
+-                std::slice::from_raw_parts(
+-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+-                    host.len(),
+-                )
+-            };
+-            // SAFETY: an open list and live resources.
+-            unsafe { list.list.barriers(host) };
++            use windows::Win32::Graphics::Direct3D12::*;
++            let has_aliasing = host.iter().any(|(b, _)| b.kind == 1);
++            if !has_aliasing
++                && let Some(list7) = list.list.precise()
++            {
++                let mut tex: Vec<D3D12_TEXTURE_BARRIER> = Vec::with_capacity(host.len());
++                let mut global_uav = false;
++                for &(b, res_flags) in host {
++                    match b.kind {
++                        0 => {
++                            let before = (b.second >> 32) as u32;
++                            let after = b.last as u32;
++                            // SAFETY: live host texture pointer borrowed from `list.states`.
++                            if let Some(tb) = unsafe {
++                                crate::host::texture_barrier_raw(
++                                    b.first.cast(),
++                                    res_flags,
++                                    before,
++                                    after,
++                                )
++                            } {
++                                tex.push(tb);
++                            }
++                        }
++                        2 => {
++                            if b.first.is_null() {
++                                global_uav = true;
++                            } else {
++                                tex.push(D3D12_TEXTURE_BARRIER {
++                                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
++                                    SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
++                                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
++                                    AccessAfter: D3D12_BARRIER_ACCESS(
++                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
++                                            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
++                                    ),
++                                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
++                                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
++                                    // SAFETY: live host texture pointer borrowed from resource map.
++                                    pResource: unsafe { std::mem::transmute_copy(&b.first) },
++                                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
++                                        IndexOrFirstMipLevel:
++                                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                        NumMipLevels: 0,
++                                        FirstArraySlice: 0,
++                                        NumArraySlices: 0,
++                                        FirstPlane: 0,
++                                        NumPlanes: 0,
++                                    },
++                                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++                                });
++                            }
++                        }
++                        _ => {}
++                    }
++                }
++                let global = D3D12_GLOBAL_BARRIER {
++                    SyncBefore: D3D12_BARRIER_SYNC(
++                        D3D12_BARRIER_SYNC_ALL_SHADING.0
++                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
++                    ),
++                    SyncAfter: D3D12_BARRIER_SYNC(
++                        D3D12_BARRIER_SYNC_ALL_SHADING.0
++                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
++                    ),
++                    AccessBefore: D3D12_BARRIER_ACCESS(
++                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
++                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
++                    ),
++                    AccessAfter: D3D12_BARRIER_ACCESS(
++                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
++                            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
++                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
++                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
++                    ),
++                };
++                let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
++                let mut n = 0;
++                if !tex.is_empty() {
++                    groups[n] = D3D12_BARRIER_GROUP {
++                        Type: D3D12_BARRIER_TYPE_TEXTURE,
++                        NumBarriers: tex.len() as u32,
++                        Anonymous: D3D12_BARRIER_GROUP_0 {
++                            pTextureBarriers: tex.as_ptr(),
++                        },
++                    };
++                    n += 1;
++                }
++                if global_uav {
++                    groups[n] = D3D12_BARRIER_GROUP {
++                        Type: D3D12_BARRIER_TYPE_GLOBAL,
++                        NumBarriers: 1,
++                        Anonymous: D3D12_BARRIER_GROUP_0 {
++                            pGlobalBarriers: &global,
++                        },
++                    };
++                    n += 1;
++                }
++                if n > 0 {
++                    // SAFETY: an open list and live borrowed resources.
++                    unsafe { list7.Barrier(&groups[..n]) };
++                }
++            } else {
++                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
++                let legacy: Vec<Barrier> = host.iter().map(|&(b, _)| b).collect();
++                // SAFETY: the same layout; borrowed resource pointers, never
++                // released through this slice.
++                let legacy = unsafe {
++                    std::slice::from_raw_parts(
++                        legacy.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
++                        legacy.len(),
++                    )
++                };
++                // SAFETY: an open list and live resources.
++                unsafe { list.list.barriers(legacy) };
++            }
+             if had_uav {
+                 list.waited_mem(crate::waits::SHADERS);
+             }
+@@ -1084,13 +1201,12 @@
+ /// Moves a title texture's host copy to `state` in the list, if needed.
+ #[cfg(windows)]
+ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+-    if let Some((texture, before)) = list.transition(resource, state) {
+-        let state = crate::host::legal_state(texture, state);
+-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
++    if let Some((texture, flags, before, after)) = list.transition(resource, state) {
+         // SAFETY: an open list and a live texture (the list's states hold
+         // it).
+-        unsafe { list.list.barriers(&[barrier]) };
++        unsafe {
++            crate::host::record_texture_transition(&list.list, texture, flags, before, after);
++        }
+     }
+ }
+ 
+@@ -1703,13 +1819,9 @@
+         let rtv = host.rtv(Some(texture), record.desc().as_ref());
+         // SAFETY: an open list, a fresh view of a live texture.
+         unsafe {
+-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+-                list.list.ResourceBarrier(&[crate::host::transition(
+-                    texture,
+-                    State(before as i32),
+-                    State(RENDER_TARGET as i32),
+-                )]);
++            if let Some((_, flags, before, after)) = list.transition(record.resource, RENDER_TARGET)
++            {
++                crate::host::record_texture_transition(&list.list, texture, flags, before, after);
+             }
+             list.list.ClearRenderTargetView(rtv, color, rects);
+         }
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -324,15 +324,11 @@
+     // shows as a change of state.
+     let before = list
+         .transition(source, COPY_SOURCE)
+-        .map(|(texture, before)| {
+-            let state = crate::host::legal_state(texture, COPY_SOURCE);
+-            let barrier = crate::host::transition(
+-                texture,
+-                D3D12_RESOURCE_STATES(before as i32),
+-                D3D12_RESOURCE_STATES(state as i32),
+-            );
++        .map(|(texture, flags, before, after)| {
+             // SAFETY: an open list and a live texture.
+-            unsafe { list.list.ResourceBarrier(&[barrier]) };
++            unsafe {
++                crate::host::record_texture_transition(&list.list, texture, flags, before, after);
++            }
+             before
+         });
+     if !new_source && before.is_none() {
+--- a/deps/vkd3d/libs/vkd3d/command.c
++++ b/deps/vkd3d/libs/vkd3d/command.c
+@@ -23023,12 +23023,103 @@
+     }
+ }
+ 
++static bool d3d12_enhanced_texture_barrier_is_noop_rar(struct d3d12_command_list *list,
++        const D3D12_TEXTURE_BARRIER *barrier)
++{
++    const D3D12_BARRIER_ACCESS write_access =
++            D3D12_BARRIER_ACCESS_RENDER_TARGET |
++            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
++            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
++            D3D12_BARRIER_ACCESS_STREAM_OUTPUT |
++            D3D12_BARRIER_ACCESS_COPY_DEST |
++            D3D12_BARRIER_ACCESS_RESOLVE_DEST |
++            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
++    struct d3d12_resource *resource;
++
++    if (!d3d12_device_supports_unified_layouts(list->device))
++        return false;
++    if (!barrier->pResource)
++        return false;
++    if (barrier->LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
++            barrier->LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED)
++        return false;
++    if (barrier->SyncBefore == D3D12_BARRIER_SYNC_NONE ||
++            barrier->SyncBefore == D3D12_BARRIER_SYNC_SPLIT ||
++            barrier->SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
++        return false;
++    if (barrier->AccessBefore != D3D12_BARRIER_ACCESS_NO_ACCESS)
++        return false;
++    if (barrier->AccessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS &&
++            (barrier->AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (barrier->AccessAfter & write_access)))
++        return false;
++    if (list->deferred_clear_count)
++        return false;
++
++    resource = impl_from_ID3D12Resource(barrier->pResource);
++    if (!resource || !d3d12_resource_is_texture(resource))
++        return false;
++    if (!(resource->flags & VKD3D_RESOURCE_GENERAL_LAYOUT))
++        return false;
++    if (resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
++        return false;
++    if (vkd3d_atomic_uint32_load_explicit(&resource->initial_layout_transition, vkd3d_memory_order_relaxed))
++        return false;
++
++    return true;
++}
++
++static void d3d12_command_list_merge_copy_tracking_texture_barrier(struct d3d12_command_list *list,
++        struct d3d12_resource *resource, const D3D12_TEXTURE_BARRIER *barrier,
++        struct d3d12_command_list_barrier_batch *batch)
++{
++    D3D12_GLOBAL_BARRIER global_barrier;
++    bool decayed_image = false;
++    unsigned int i;
++
++    if (barrier->AccessBefore != D3D12_BARRIER_ACCESS_NO_ACCESS &&
++            (barrier->AccessBefore == D3D12_BARRIER_ACCESS_COMMON ||
++             (barrier->AccessBefore & (D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST))))
++    {
++        bool covers_all = barrier->Subresources.NumMipLevels == 0 &&
++                barrier->Subresources.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        struct d3d12_tracked_texture_copy *copies = list->transfer_batch.tracked_copy_textures;
++
++        for (i = 0; i < list->transfer_batch.tracked_copy_texture_count; )
++        {
++            if (copies[i].vk_image == resource->res.vk_image &&
++                    (covers_all || (barrier->Subresources.NumMipLevels == 0 &&
++                     barrier->Subresources.IndexOrFirstMipLevel == copies[i].subresource_index)))
++            {
++                copies[i] = copies[--list->transfer_batch.tracked_copy_texture_count];
++                decayed_image = true;
++            }
++            else
++            {
++                i++;
++            }
++        }
++    }
++
++    if (list->transfer_batch.tracked_copy_buffer_count == 0 && list->transfer_batch.tracked_copy_texture_count == 0)
++        list->transfer_batch.vk_stages = 0;
++    else if (list->transfer_batch.tracked_copy_texture_count == 0)
++        list->transfer_batch.vk_stages &= ~VK_PIPELINE_STAGE_2_RESOLVE_BIT;
++
++    if (decayed_image)
++        return;
++
++    global_barrier.SyncBefore = barrier->SyncBefore;
++    global_barrier.SyncAfter = barrier->SyncAfter;
++    global_barrier.AccessBefore = barrier->AccessBefore;
++    global_barrier.AccessAfter = barrier->AccessAfter;
++    d3d12_command_list_merge_copy_tracking_global_barrier(list, &global_barrier, batch);
++}
++
+ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_command_list *list,
+         struct d3d12_command_list_barrier_batch *batch, const D3D12_TEXTURE_BARRIER *barrier)
+ {
+     VkImageSubresourceLayers vk_subresource_layers;
+     VkImageMemoryBarrier2 vk_transition;
+-    D3D12_GLOBAL_BARRIER global_barrier;
+     struct d3d12_resource *resource;
+     uint32_t dsv_decay_mask = 0;
+     bool discarding_transition;
+@@ -23102,11 +23193,7 @@
+      * There shouldn't be much of a concern to flushing clears here since it's per-resource. */
+     d3d12_command_list_flush_clears(list, resource, NULL);
+ 
+-    global_barrier.SyncBefore = barrier->SyncBefore;
+-    global_barrier.SyncAfter = barrier->SyncAfter;
+-    global_barrier.AccessBefore = barrier->AccessBefore;
+-    global_barrier.AccessAfter = barrier->AccessAfter;
+-    d3d12_command_list_merge_copy_tracking_global_barrier(list, &global_barrier, batch);
++    d3d12_command_list_merge_copy_tracking_texture_barrier(list, resource, barrier, batch);
+ 
+     vk_transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+     vk_transition.pNext = NULL;
+@@ -23188,6 +23275,50 @@
+     if (barrier->LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED && !(barrier->Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD))
+         FIXME_ONCE("Transitioning away from UNDEFINED, but there is no DISCARD flag. Uncertain what is expected here. vkd3d-proton will force a discard.\n");
+ 
++    if (d3d12_device_supports_unified_layouts(list->device) &&
++            vk_transition.oldLayout == vk_transition.newLayout &&
++            vk_transition.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
++            barrier->SyncBefore != D3D12_BARRIER_SYNC_NONE &&
++            barrier->SyncBefore != D3D12_BARRIER_SYNC_SPLIT &&
++            barrier->SyncBefore != D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW &&
++            barrier->AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS &&
++            vk_transition.srcAccessMask == 0)
++    {
++        const VkAccessFlags2 write_access =
++                VK_ACCESS_2_MEMORY_WRITE_BIT |
++                VK_ACCESS_2_SHADER_WRITE_BIT |
++                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
++                VK_ACCESS_2_TRANSFER_WRITE_BIT |
++                VK_ACCESS_2_HOST_WRITE_BIT |
++                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
++                VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
++                VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
++                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
++
++        if (!(vk_transition.dstAccessMask & write_access))
++        {
++            /* Pure same-layout read-after-read barrier: no writes and no layout change. */
++            d3d12_command_list_track_resource_usage(list, resource, true);
++            return;
++        }
++
++        /* Pure same-layout write-after-read (WAR) barrier: execution dependency only.
++         * Keep attachment-write bits on UAV-capable images so non-coherent RBs flush
++         * any prior deferred shader L2 writes before binding as an attachment. */
++        if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++        {
++            vk_transition.dstAccessMask &=
++                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++        }
++        else
++        {
++            vk_transition.dstAccessMask = 0;
++        }
++    }
++
+     d3d12_command_list_barrier_batch_add_layout_transition(list, batch, &vk_transition);
+ 
+     discarding_transition = vk_transition.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+@@ -23227,8 +23358,13 @@
+                 break;
+ 
+             case D3D12_BARRIER_TYPE_TEXTURE:
+-                /* Textures are a bit more complex with layouts. Never assume noop barriers here. */
+-                return false;
++            {
++                const D3D12_TEXTURE_BARRIER *texture_barriers = pBarrierGroups[i].pTextureBarriers;
++                for (j = 0; j < count; j++)
++                    if (!d3d12_enhanced_texture_barrier_is_noop_rar(list, &texture_barriers[j]))
++                        return false;
++                break;
++            }
+ 
+             default:
+                 break;
+--- a/deps/mesa/src/amd/vulkan/radv_cmd_buffer.c
++++ b/deps/mesa/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8116,11 +8116,18 @@
+        * barriers.
+        */
+       if (!is_buffer && (!image || radv_image_is_renderable(pdev, image))) {
+-         flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB;
+-         if (has_CB_meta)
+-            flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
+-         if (pdev->info.gfx_level < GFX10 && has_DB_meta)
+-            flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
++         const bool is_ds =
++            image && (image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
++         if (!image || !is_ds) {
++            flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
++            if (has_CB_meta)
++               flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
++         }
++         if (!image || is_ds) {
++            flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
++            if (pdev->info.gfx_level < GFX10 && has_DB_meta)
++               flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
++         }
+       }
+ 
+       if (!image_is_coherent) {
+@@ -8235,12 +8242,13 @@
+                        VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+       }
+ 
+-      /* On GFX10.3-11.5, CP DMA, compute copies, and SDMA all connect to GL2
+-       * coherently (radv_queue.c), so buffer and non-renderable image transfers
+-       * read/write through GL2 without needing WB_L2. */
+-      if (pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level < GFX12 &&
+-          (is_buffer || (image && !radv_image_is_renderable(pdev, image)))) {
+-         through_l2 |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++      /* On GFX10.3-11.5, CP DMA, compute copies, FS/CS image-copy texture reads,
++       * and SDMA all read through GL2 coherently (radv_queue.c / radv_meta_copy.c);
++       * buffer and non-renderable image transfer writes also go through GL2. */
++      if (pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level < GFX12) {
++         through_l2 |= VK_ACCESS_2_TRANSFER_READ_BIT;
++         if (is_buffer || (image && !radv_image_is_renderable(pdev, image)))
++            through_l2 |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+       }
+ 
+       /* On tcc_rb_non_coherent GPUs, CB/DB RBs bypass GL2 coherency and must
+@@ -8407,9 +8415,10 @@
+                        VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+       }
+ 
+-      if (pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level < GFX12 &&
+-          (is_buffer || (image && !radv_image_is_renderable(pdev, image)))) {
+-         through_l2 |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++      if (pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level < GFX12) {
++         through_l2 |= VK_ACCESS_2_TRANSFER_READ_BIT;
++         if (is_buffer || (image && !radv_image_is_renderable(pdev, image)))
++            through_l2 |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+       }
+ 
+       if (cmd_buffer->state.l2_wb_pending && pdev->info.tcc_rb_non_coherent &&

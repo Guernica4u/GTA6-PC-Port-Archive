@@ -35,6 +35,11 @@ const PIPELINE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+#[cfg(windows)]
+pub fn feed_watchdog_at(at: usize) {
+    make::feed_watchdog_at(at);
+}
+
 #[repr(C)]
 pub(crate) struct Bytecode {
     code: *const u8,
@@ -73,6 +78,9 @@ pub(crate) struct Shader {
     pub(crate) bake: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Quad sample mask variant of a pixel shader, made lazily on first use.
+    #[cfg(windows)]
+    quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -139,6 +147,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     && crate::draw::BAKE_PIXEL_SHADERS.contains(&&full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                quad: OnceLock::new(),
             })
         })
         .clone()
@@ -155,6 +165,9 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader's code can store to any UAV (buffer or image,
+    /// [`stores_any_uav`]); true when its code is not known.
+    pub(crate) writes_uav: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
 }
@@ -168,7 +181,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, false)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -207,13 +220,74 @@ impl Shader {
             })
             .as_ref()
     }
+
+    /// A pixel shader's quad sample mask variant (`translate_quad_masked`),
+    /// made lazily on first use.
+    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        self.quad
+            .get_or_init(|| {
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let done = {
+                    let _translation =
+                        crate::timeline::span("pipeline: translate a quad-mask shader");
+                    translate(&self.container, true)
+                };
+                match &done {
+                    Ok(t) => tracing::debug!(
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        "quad mask variant shader translated"
+                    ),
+                    Err(e) => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant shader does not translate; draws with a quad mask are drawn whole"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+}
+
+/// Synthesised pixel stage for the quad mask variant of a depth/stencil-only
+/// pipeline (no title pixel shader).
+#[cfg(windows)]
+pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+    let host = match victory_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(Translated {
+        host,
+        threads: None,
+        used: Vec::new(),
+        tables: crate::draw::TablePlan::new(&[], &[]),
+        stores: false,
+        writes_uav: false,
+        stores_by_address: false,
+    }));
+    Some(Arc::new(Shader {
+        stage: "pixel",
+        hash: format!("{}-quad-mask", first.hash),
+        material_fields: None,
+        container: Vec::new(),
+        ambient: None,
+        probe: None,
+        bake: false,
+        translated,
+        quad: OnceLock::new(),
+    }))
 }
 
 #[cfg(windows)]
-impl Shader {}
-
-#[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -222,8 +296,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
             Some(cs.threads)
@@ -248,6 +327,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         used,
         tables,
         stores,
+        writes_uav,
         stores_by_address,
     })
 }
@@ -415,6 +495,32 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Whether a console program can store to any UAV (buffer OR image/texture) or
+/// has undecodable / indirect-jump code. Used to skip flushing UAV caches on
+/// read-only shader stages during Enhanced Barrier narrowing (`waits.rs`).
+#[cfg(windows)]
+fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global
+            | Encoding::Mimg => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
 /// Whether a console program can store to memory through raw addresses
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
@@ -445,6 +551,9 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Quad sample mask variant of its host pipeline, queued lazily on first use.
+    #[cfg(windows)]
+    quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -457,17 +566,8 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 struct NativeGraphics {
     key: u64,
     state: victory_shader::native::RenderState,
-    fixed_triangle: bool,
-    variants: OnceLock<Box<NativeVariant>>,
-}
-
-// Each cell belongs to the title pipeline. A command list can borrow one
-// variant while another list adds or compiles a different target layout.
-#[cfg(windows)]
-struct NativeVariant {
-    bound: host::Bound,
-    made: Result<Arc<make::Pending>, &'static str>,
-    next: OnceLock<Box<NativeVariant>>,
+    made: OnceLock<(host::Bound, Result<Arc<make::Pending>, &'static str>)>,
+    other: std::sync::atomic::AtomicBool,
 }
 
 /// Stage names, in description order.
@@ -497,16 +597,32 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     if let Some(n) = &p.native {
-        return make::ready(n.variants.get()?.made.as_ref().ok()?);
+        return make::ready(n.made.get()?.1.as_ref().ok()?);
     }
     make::ready(&p.host)
+}
+
+/// The quad sample mask variant of a title pipeline's host pipeline, queued on
+/// a background worker on first use without stalling the calling frame.
+#[cfg(windows)]
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
 }
 
 #[cfg(windows)]
@@ -523,7 +639,6 @@ pub(crate) fn create_native_graphics(
     vertex: &[u8],
     pixel: Option<&[u8]>,
     state: victory_shader::native::RenderState,
-    fixed_triangle: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -539,12 +654,13 @@ pub(crate) fn create_native_graphics(
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        quad: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
             state,
-            fixed_triangle,
-            variants: OnceLock::new(),
+            made: OnceLock::new(),
+            other: std::sync::atomic::AtomicBool::new(false),
         })),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -553,78 +669,66 @@ pub(crate) fn create_native_graphics(
 }
 
 #[cfg(windows)]
-pub(crate) fn fixed_triangle(this: This) -> bool {
-    !this.is_null()
-        && pipeline(this)
-            .native
-            .as_ref()
-            .is_some_and(|n| n.fixed_triangle)
+pub(crate) fn is_native_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).native.is_some()
 }
 
 #[cfg(windows)]
-pub(crate) fn host_pipeline_for_draw<'a>(
-    this: This,
-    bound: &host::Bound,
-) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
-    }
+pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
     let p = pipeline(this);
-    let Some(n) = &p.native else {
-        return make::ready(&p.host);
-    };
-    let variant = n.variant(&p.shaders, bound);
-    make::ready(variant.made.as_ref().ok()?)
-}
-
-#[cfg(windows)]
-impl NativeGraphics {
-    fn variant(&self, shaders: &[Arc<Shader>], bound: &host::Bound) -> &NativeVariant {
-        let mut cell = &self.variants;
-        loop {
-            let variant = cell.get_or_init(|| {
-                Box::new(NativeVariant {
-                    bound: bound.clone(),
-                    made: self.make_variant(shaders, bound),
-                    next: OnceLock::new(),
-                })
-            });
-            if variant.bound == *bound {
-                return variant;
+    let Some(n) = &p.native else { return true };
+    let mut now = None;
+    let (first, made) = n.made.get_or_init(|| {
+        let b = bound();
+        now = Some(b.clone());
+        let made = host::GraphicsState::from_render_state(&n.state, &b).map(|g| {
+            let pending = Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g))));
+            make::early(&pending, false);
+            pending
+        });
+        match &made {
+            Ok(_) => {
+                crate::device::NATIVE_GRAPHICS[0]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    targets = ?b.targets.iter().map(|f| f.0).collect::<Vec<_>>(),
+                    depth = b.depth.0,
+                    samples = b.samples,
+                    topology = b.topology,
+                    "P.4: 0x1c8 pipeline 1c8_{:016x} started at its first draw",
+                    n.key
+                );
             }
-            cell = &variant.next;
-        }
-    }
-
-    fn make_variant(
-        &self,
-        shaders: &[Arc<Shader>],
-        bound: &host::Bound,
-    ) -> Result<Arc<make::Pending>, &'static str> {
-        use std::sync::atomic::Ordering;
-        let state =
-            host::GraphicsState::from_render_state(&self.state, bound).inspect_err(|why| {
-                crate::device::NATIVE_GRAPHICS[1].fetch_add(1, Ordering::Relaxed);
-                static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+            Err(why) => {
+                crate::device::NATIVE_GRAPHICS[1]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if !seen.contains(why) {
-                    seen.push(*why);
+                    seen.push(why);
                     tracing::warn!(
-                        key = format_args!("{:016x}", self.key),
-                        "0x1c8 target state refused: {why}"
+                        key = format_args!("{:016x}", n.key),
+                        "P.4: a 0x1c8 pipeline's state refused: {why} (logged once a reason)"
                     );
                 }
-            })?;
-        let pending = Arc::new(make::Pending::new(shaders.to_vec(), Some(Box::new(state))));
-        make::early(&pending, false);
-        crate::device::NATIVE_GRAPHICS[0].fetch_add(1, Ordering::Relaxed);
-        tracing::info!(
-            key = format_args!("{:016x}", self.key),
-            ?bound,
-            "queued native graphics variant"
-        );
-        Ok(pending)
+            }
+        }
+        (b, made)
+    });
+    if made.is_err() {
+        return false;
     }
+    let same = match now {
+        Some(_) => true,
+        None => *first == bound(),
+    };
+    if !same && !n.other.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            key = format_args!("{:016x}", n.key),
+            "P.4: a 0x1c8 pipeline drawn into other targets than at its first draw: those draws dropped"
+        );
+    }
+    same
 }
 
 /// Host pipelines queued and not made yet.
@@ -772,6 +876,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        quad: OnceLock::new(),
+        #[cfg(windows)]
         builder,
         #[cfg(windows)]
         native: None,
@@ -839,6 +945,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
+        quad: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),

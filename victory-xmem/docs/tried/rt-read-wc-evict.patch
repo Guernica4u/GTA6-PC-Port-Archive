@@ -1,0 +1,150 @@
+From 32fabaa6d15b9e16ef5390ee6cf995f031bf1eb7 Mon Sep 17 00:00:00 2001
+From: Tim-van-Oudheusden <timvanoudheusden@protonmail.com>
+Date: Sun, 6 Dec 2026 05:52:08 +0100
+Subject: [PATCH] perf(um): notify residency on read_wc, cool window writes,
+ and bound whole batches
+
+Stage 4 (29693b6) eliminated the RADV settle lock stall (2539.6 -> 0.0 ms) and lifted Pool 15 VRAM residency to 1,350 MB (gpu_wait 14.58 ms, 2nd half 13.06 ms), but BATCH=64 and uncooled Pool 15 texture pages raised >60 ms frames (290 -> 400) and >100 ms frames (13 -> 39).
+
+Fix both while keeping Pool 15 BVH recovery:
+- safecopy.rs: call residency::read_through inside read_wc (matching through()) so CPU texture reads of whole-VRAM pages actually signal residency.
+- residency.rs: iterate all pages in read_through, skip replicas (whose window stays in RAM), mark whole-VRAM pages TOUCHED, and cool card_written RAM pages being read by texture.rs; unconditionally cool hits and set quiet=PROBATION in window_written (even without a replica) so freshly streamed DirectStorage texture pages are not moved whole to VRAM before texture fingerprinting; restore BATCH=32 for whole moves (bounding touch_wait/settle/um.state()) with COPY_BATCH=64, WARM_WRITTEN=6, WRITTEN_SETTLED=2, MOST=384, RETIRES=64.
+---
+ crates/victory-gpu/src/safecopy.rs     |  1 +
+ crates/victory-gpu/src/um/residency.rs | 81 ++++++++++++++++----------
+ 2 files changed, 51 insertions(+), 31 deletions(-)
+
+diff --git a/crates/victory-gpu/src/safecopy.rs b/crates/victory-gpu/src/safecopy.rs
+index 09a016d..56738dd 100644
+--- a/crates/victory-gpu/src/safecopy.rs
++++ b/crates/victory-gpu/src/safecopy.rs
+@@ -203,6 +203,7 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
+             Piece::Plain => (src as usize + done, None),
+             Piece::Through(window) => {
+                 read_through(n);
++                crate::um::residency::read_through(src as usize + done, n);
+                 (window, Some(crate::um::hold_window(window, n)))
+             }
+             Piece::Hole => {
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index d1f1347..d805f08 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -11,16 +11,16 @@ const WHOLE: usize = 64 << 20;
+ const READ: usize = 4096;
+ const PROBATION: u8 = 10;
+ const WARM: u8 = 2;
+-/// Sustained GPU-read ticks (0.8 s) required before moving a `card_written`
+-/// page whole to VRAM: filters out 1-frame transient scratch/upload writes
+-/// while ramping live RT BVH pools quickly (`BATCH = 64`, `MOST = 512`).
+-const WARM_WRITTEN: u8 = 4;
++/// Sustained GPU-read ticks (1.2 s) required before moving a `card_written`
++/// page whole to VRAM: filters out transient scratch/streaming pages while
++/// keeping live RT BVH promotion fast (`BATCH = 32`, `MOST = 384`).
++const WARM_WRITTEN: u8 = 6;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+-const MOST: usize = 512;
+-const RETIRES: usize = 96;
++const MOST: usize = 384;
++const RETIRES: usize = 64;
+ const VIEWS: usize = 4;
+ const MOST_POOLS: usize = 255;
+ 
+@@ -387,15 +387,15 @@ pub fn window_written(window: usize, len: usize) {
+         .div_ceil(K64)
+         .min(paged.pages());
+     for index in first..end {
+-        if collapse(&paged, index, DOWN_WRITTEN) {
+-            // A page written through the pool window (e.g., DirectStorage
+-            // streaming into Pool 15) had its read-only replica revoked: cool
+-            // down its heat and hold it off the card for one probation window
+-            // so the residency mover does not immediately re-replicate it on
+-            // the next tick and ping-pong under `um->lock`.
+-            paged.hits[index].store(0, Ordering::Relaxed);
+-            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+-        }
++        collapse(&paged, index, DOWN_WRITTEN);
++        // Any page written through the pool window (e.g., DirectStorage
++        // streaming a texture into Pool 15) is about to be fingerprinted and
++        // uploaded by the CPU: cool its heat and hold it off the card for one
++        // probation window whether or not it held a replica, so residency does
++        // not promote freshly-streamed texture pages whole into VRAM right
++        // before `texture::fingerprint_blank` reads them.
++        paged.hits[index].store(0, Ordering::Relaxed);
++        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+         if let Some(cell) = paged.sums.get(index)
+             && paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0
+             && cell.swap(0, Ordering::AcqRel) != 0
+@@ -904,19 +904,39 @@ pub(super) fn touched(at: usize) {
+ }
+ 
+ pub(crate) fn read_through(at: usize, len: usize) {
+-    if len < READ || !ACTIVE.load(Ordering::Relaxed) {
++    if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
+         return;
+     }
+-    let Some((id, index)) = forward(at >> 16) else {
+-        return;
+-    };
+-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+-        return;
+-    };
+-    if !paged.combined.load(Ordering::Relaxed)
+-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
+-    {
+-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
++    let first = at >> 16;
++    let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
++    let mut held: Option<(usize, Arc<Paged>)> = None;
++    for page in first..=last {
++        let Some((id, index)) = forward(page) else {
++            continue;
++        };
++        if held.as_ref().is_none_or(|(of, _)| *of != id) {
++            held = pool(id).map(|paged| (id, paged));
++        }
++        let Some((_, paged)) = &held else {
++            continue;
++        };
++        if index >= paged.pages() || paged.combined.load(Ordering::Relaxed) {
++            continue;
++        }
++        // Replicas keep their own frame in RAM so CPU window reads stay at RAM
++        // speed; only non-replica (whole-VRAM) pages or card-written RAM pages
++        // about to be promoted whole need to be pulled back / cooled so texture
++        // fingerprinting does not stall on WC VRAM or MOVING whole batches.
++        if paged.rep[index].load(Ordering::Relaxed) != 0 {
++            continue;
++        }
++        let flags = paged.flags[index].load(Ordering::Relaxed);
++        if flags & (ON_CARD | TOUCHED) == ON_CARD {
++            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
++        } else if flags & ON_CARD == 0 && card_written(paged, index) {
++            paged.hits[index].store(0, Ordering::Relaxed);
++            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
++        }
+     }
+ }
+ 
+@@ -1336,11 +1356,10 @@ enum MoveKind {
+ }
+ 
+ /// Whole-move pages (`Down` and `UpWhole`) whose copies are waited for
+-/// together: 64 pages (4 MiB) doubles Pool 15 RT BVH promotion throughput and
+-/// halves full-GPU-draining RADV swap submits now that all RADV `um->lock`
+-/// syscall holds (`frames`, `settle`, `trim`, aperture `GEM_VA`, `mprotect`)
+-/// run outside `um->lock`.
+-const BATCH: usize = 64;
++/// together: keeping whole batches at 32 (2 MiB) bounds `touch_wait` (~31 ms),
++/// `settle` (~47 ms), `hold_window` texture stalls, and `um.state()` lock holds
++/// (~7 ms), while `COPY_BATCH = 64` batches zero-stall replicas.
++const BATCH: usize = 32;
+ 
+ /// Zero-stall replica promotion batch size (`UpCopy`): replicas never mark
+ /// pages `MOVING` and never block CPU touches, so 64 pages per copy submit
+-- 
+2.56.1
+

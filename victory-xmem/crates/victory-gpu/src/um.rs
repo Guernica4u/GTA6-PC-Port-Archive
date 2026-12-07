@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -10,10 +10,21 @@ use windows_sys::Win32::System::Memory as mem;
 use crate::inplace::Placed;
 
 mod cpu_reservation;
+pub(crate) mod demand;
 pub mod lazy;
 pub(crate) mod residency;
-pub use residency::window_on_card;
+pub use residency::window_written;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
+pub(crate) use residency::Reader;
+
+pub struct WindowHold(
+    #[allow(dead_code)] residency::WindowHold,
+    #[allow(dead_code)] demand::WindowHold,
+);
+
+pub fn hold_window(at: usize, len: usize) -> WindowHold {
+    WindowHold(residency::hold_window(at, len), demand::hold_window(at, len))
+}
 
 const K64: usize = 64 << 10;
 
@@ -49,6 +60,8 @@ const PAGED: u32 = 0x0800_0000;
 const PLACE: u32 = 0x0400_0000;
 const ON_CARD: u32 = 0x0200_0000;
 const USAGE: u32 = 0x0100_0000;
+const REPLICA: u32 = 0x0080_0000;
+const NOACCESS: u32 = 0x0040_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -197,6 +210,7 @@ struct Pool {
     vram: bool,
     paged: bool,
     card: bool,
+    demand: bool,
     memory: u64,
     window: usize,
     bytes: u64,
@@ -247,9 +261,76 @@ unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+/// CPU windows `[start, end)` of non-paged contiguous VRAM pools so
+/// [`window_on_card`] sees them even though `residency` only tracks paged pools.
+static STATIC_CARD_WINDOWS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Mirror of `State::spans` so [`reach`] on command-list recording threads
+/// reads registered spans without contending on `um.state()`.
+static SPANS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// VRAM headroom kept free for dynamic paged pools before static write-combined
+/// pools are pinned as contiguous non-paged VRAM (2 MiB huge pages).
+const STATIC_CARD_HEADROOM: u64 = 2 << 30;
+
+/// Whether dynamic 64 KiB page residency migration is enabled (`VICTORY_PAGES=1`).
+/// Off by default outside tests: static write-combined pools (`1w`/`5w`) stay on
+/// contiguous 2 MiB VRAM via `VICTORY_STATIC_VRAM`, while keeping physical pools
+/// contiguous eliminates `anchor_va` GPU stalls, CPU `touch_wait` stalls, and
+/// 64 KiB page-table fragmentation.
+pub(super) fn pages_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PAGES") {
+        Some(v) => v != "0",
+        None => cfg!(test),
+    })
+}
+
+fn static_vram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATIC_VRAM").is_none_or(|v| v != "0"))
+}
+
+fn static_window_add(window: usize, bytes: usize) {
+    if window == 0 || bytes == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((window, window.saturating_add(bytes)));
+}
+
+fn static_window_remove(window: usize) {
+    if window == 0 {
+        return;
+    }
+    STATIC_CARD_WINDOWS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(start, _)| start != window);
+}
+
+fn static_window_on_card(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    STATIC_CARD_WINDOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, stop)| at < stop && end > start)
+}
+
+/// Whether any page in `[at, at + len)` of a pool window currently resides on
+/// the card (either in a static contiguous VRAM pool or in a paged pool).
+pub fn window_on_card(at: usize, len: usize) -> bool {
+    static_window_on_card(at, len)
+        || residency::window_on_card(at, len)
+        || demand::window_on_card(at, len)
+}
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+/// What `VICTORY_TITLE_VRAM_MB` leaves the host at least, of what the CPU reaches.
+const CARD_KEPT_FOR_HOST_AT_LEAST: u64 = 4 << 30;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -374,8 +455,8 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     match MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) {
         0 => None,
         gpu => {
-            lazy::want(at as usize, len as usize);
-            residency::heat(at as usize, len as usize);
+            lazy::want(at as usize, len as usize, lazy::Who::Geometry);
+            residency::heat(at as usize, len as usize, Reader::Geometry);
             Some(gpu + (at - base))
         }
     }
@@ -386,7 +467,7 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         return None;
     }
     let found = mirror_over(at, len)?;
-    lazy::want(at as usize, len as usize);
+    lazy::want(at as usize, len as usize, lazy::Who::Mirror);
     Some(found)
 }
 
@@ -453,14 +534,25 @@ pub(crate) fn mirror_wanted() {
 }
 
 pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const REACH: usize = 0xE000_0000;
-    get()?;
-    let (lowest, highest) = if card {
-        (REACH, SPACE.1)
+    if card {
+        own_in(bytes, true, (REACH, SPACE.1))
     } else {
-        (SPACE.0, REACH)
-    };
+        own_in(bytes, false, (SPACE.0, REACH))
+    }
+}
+
+/// [`own`] on the card, where records' 32-bit locators reach it through the
+/// first mirror (`victory_shader::emit::RECORDS_SPACE` and up, the first
+/// mirror's stride).
+pub(crate) fn own_records_reach(bytes: usize) -> Option<usize> {
+    own_in(bytes, true, (SPACE.0, SPACE.0 + STRIDE))
+}
+
+/// [`own`] between `lowest` and `highest`.
+fn own_in(bytes: usize, card: bool, (lowest, highest): (usize, usize)) -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    get()?;
     let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: (highest - 1) as *mut c_void,
@@ -512,12 +604,29 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
+    // The formula gives a 20 GB card 8 GiB for the title;
+    // `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
+    let room = match std::env::var("VICTORY_TITLE_VRAM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(mb) => {
+            let room = mb
+                .saturating_mul(1 << 20)
+                .min(reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST))
+                .max(CARD_FOR_TITLE_AT_LEAST);
+            tracing::info!(
+                asked_mb = mb,
+                card_mb_for_title = room >> 20,
+                "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
+            );
+            room
+        }
+        None => reached
             .saturating_sub(CARD_KEPT_FOR_HOST)
             .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    };
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {
@@ -710,44 +819,24 @@ fn load() -> Option<Um> {
         card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
-    calibrate_reads(&um);
     Some(um)
-}
-
-/// Picks how the CPU reads title memory on the card (texture refreshes,
-/// copies of buffers): [`crate::safecopy::calibrate`] on 2 MiB of the
-/// card's memory, let go again.
-fn calibrate_reads(um: &Um) {
-    const BYTES: usize = 2 << 20;
-    let Some((kind, _)) = um.vram else {
-        return;
-    };
-    let Some((memory, window)) = um.memory_of(BYTES as u64, kind) else {
-        return;
-    };
-    // SAFETY: the mapping of the memory just made, ours alone until it is
-    // freed below.
-    let (plain, streaming) = unsafe {
-        std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
-        crate::safecopy::calibrate(window as *const u8, BYTES)
-    };
-    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
-    crate::pull::CARD_READ_MB_S.store(plain.max(streaming) as u64, Ordering::Relaxed);
-    tracing::info!(
-        rep_movsb_mb_s = format_args!("{plain:.0}"),
-        streaming_mb_s = format_args!("{streaming:.0}"),
-        "unified memory: the CPU reads the card's memory by {}",
-        if streaming > plain {
-            "streaming loads"
-        } else {
-            "rep movsb"
-        }
-    );
 }
 
 fn get() -> Option<&'static Um> {
     static UM: OnceLock<Option<Um>> = OnceLock::new();
     UM.get_or_init(load).as_ref()
+}
+
+pub(crate) fn active() -> bool {
+    get().is_some()
+}
+
+/// Whether any 64 KiB page in `[at, at + len)` is currently undergoing a
+/// residency whole move (`MOVING`): allows non-critical passes like
+/// `heap_textures` to defer a slot for one frame rather than blocking a
+/// command-recording thread on `touch_wait`.
+pub(crate) fn is_moving(at: usize, len: usize) -> bool {
+    lazy::any_moving(at, len) || residency::any_moving(at, len)
 }
 
 impl Um {
@@ -775,6 +864,10 @@ impl Um {
     }
 
     fn paged(&self, bytes: u64, card: bool) -> Option<usize> {
+        self.paged_grain(bytes, K64 as u64, card)
+    }
+
+    fn paged_grain(&self, bytes: u64, grain: u64, card: bool) -> Option<usize> {
         let alias = AliasInfo {
             kind: MEMORY_ALIAS_INFO_RADV,
             next: std::ptr::null(),
@@ -787,7 +880,7 @@ impl Um {
             next: (&raw const alias).cast(),
             flags: 0,
             memory: self.anchor,
-            offset: K64 as u64,
+            offset: grain,
             size: bytes,
         };
         let mut out = std::ptr::null_mut();
@@ -795,6 +888,7 @@ impl Um {
         if made != 0 || out.is_null() {
             tracing::warn!(
                 mb = bytes >> 20,
+                grain,
                 card,
                 result = made,
                 "unified memory: the driver gave no pool of pages"
@@ -821,24 +915,65 @@ impl Um {
         unsafe { (self.unmap2)(self.device, &info) };
     }
 
-    fn place(&self, window: usize, offset: u64, len: usize, card: bool, later: bool) -> bool {
+    /// A place call of the driver for `runs` (a pool's window, the offset
+    /// in it, the length), with what `protection` adds to it.
+    fn placing(&self, runs: &[[u64; 3]], protection: u32) -> bool {
         let alias = AliasInfo {
             kind: MEMORY_ALIAS_INFO_RADV,
             next: std::ptr::null(),
-            address: std::ptr::null_mut(),
-            size: window as u64,
-            protection: PLACE | if card { ON_CARD } else { 0 } | if later { HIDDEN } else { 0 },
+            address: runs.as_ptr().cast_mut().cast(),
+            size: runs.len() as u64,
+            protection: PLACE | protection,
         };
         let info = MapInfo {
             kind: MEMORY_MAP_INFO,
             next: (&raw const alias).cast(),
             flags: 0,
             memory: self.anchor,
-            offset,
-            size: len as u64,
+            offset: 0,
+            size: 0,
         };
         let mut out = std::ptr::null_mut();
         unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
+    }
+
+    /// Moves the pages of `runs` to the card or off it, their copies in one
+    /// submit of the driver; no run ends the moves placed so far
+    /// ([`Um::settle`]).
+    fn place_runs(&self, runs: &[[u64; 3]], card: bool, later: bool) -> bool {
+        self.placing(
+            runs,
+            if card { ON_CARD } else { 0 } | if later { HIDDEN } else { 0 },
+        )
+    }
+
+    /// Gives the pages of `runs` a copy on the card, which the card reads
+    /// from then on, in one submit of the driver ([`Um::settle`] waits for
+    /// it). Each page keeps its own frame, in memory: the CPU and the pool
+    /// window stay on it and wait for nothing. The copy is right only while
+    /// nobody writes the page; whoever is about to takes it away first
+    /// ([`Um::collapse_runs`]). Not for a page the card writes: the write
+    /// would not reach the page's own frame.
+    fn replicate_runs(&self, runs: &[[u64; 3]]) -> bool {
+        self.placing(runs, ON_CARD | REPLICA | HIDDEN)
+    }
+
+    /// Takes the copies on the card from the pages of `runs` that have one
+    /// ([`Um::replicate_runs`]): the card reads their own frames again, from
+    /// its next submission on. Nothing is copied or waited for, and no other
+    /// page moves.
+    fn collapse_runs(&self, runs: &[[u64; 3]]) -> bool {
+        self.placing(runs, REPLICA)
+    }
+
+    fn place(&self, window: usize, offset: u64, len: usize, card: bool, later: bool) -> bool {
+        self.place_runs(&[[window as u64, offset, len as u64]], card, later)
+    }
+
+    /// Ends the page moves placed so far ([`Um::place`] with `later`): waits
+    /// for their copies and gives the pool windows the pages' new frames.
+    fn settle(&self) -> bool {
+        self.place_runs(&[], false, false)
     }
 
     fn usage(&self) -> Option<(u64, u64)> {
@@ -865,7 +1000,7 @@ impl Um {
     fn paging(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+            if !pages_requested() {
                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
                 return false;
             }
@@ -888,7 +1023,7 @@ impl Um {
         let moved = self.place(window, 0, K64, true, false)
             && unsafe { (window as *const u64).read_volatile() } == MARK
             && self.place(window, 0, K64, false, true)
-            && self.place(0, 0, 0, false, false)
+            && self.settle()
             && unsafe { (window as *const u64).read_volatile() } == MARK
             && self.usage().is_some();
         self.paged_gone(window);
@@ -896,7 +1031,11 @@ impl Um {
     }
 
     fn free_pool(&self, pool: &Pool, id: usize) {
-        if pool.paged {
+        if pool.demand {
+            let card = demand::closed(id);
+            LIVE_VRAM.fetch_sub(card, Ordering::Relaxed);
+            self.paged_gone(pool.window);
+        } else if pool.paged {
             let card =
                 residency::closed(id).unwrap_or(if pool.card { pool.bytes } else { 0 });
             LIVE_VRAM.fetch_sub(card, Ordering::Relaxed);
@@ -904,9 +1043,21 @@ impl Um {
         } else {
             if pool.vram {
                 LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+                static_window_remove(pool.window);
             }
             unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
         }
+    }
+
+    fn static_card_room(&self, bytes: u64) -> bool {
+        let Some((_, room)) = self.vram else {
+            return false;
+        };
+        LIVE_VRAM
+            .load(Ordering::Relaxed)
+            .saturating_add(bytes)
+            .saturating_add(STATIC_CARD_HEADROOM)
+            <= room
     }
 
     fn card_room(&self, bytes: u64) -> bool {
@@ -1143,15 +1294,54 @@ pub fn require() {
     }
 }
 
+/// Whether pool `id` uses demand-promoted 2 MiB VRAM chunks (starts in RAM
+/// and promotes individual 2 MiB chunks to 2 MiB-aligned VRAM on GPU read).
+pub fn is_demand_pool(id: u32) -> bool {
+    let Some(um) = get() else {
+        return false;
+    };
+    um.state()
+        .pools
+        .get(id as usize)
+        .and_then(Option::as_ref)
+        .is_some_and(|p| p.demand)
+}
+
 pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let paged = paged && um.paging();
-    let (memory, window, vram) = if paged {
+    let use_demand = combined
+        && paged
+        && demand::on()
+        && bytes >= demand::MIN_POOL_BYTES
+        && bytes.is_multiple_of(K64 as u64)
+        && um.paging()
+        && um.vram.is_some();
+    let static_card =
+        !use_demand && combined && paged && static_vram_on() && um.static_card_room(bytes);
+    let (memory, window, vram, paged, is_demand) = if use_demand
+        && let Some(window) = um.paged_grain(bytes, demand::CHUNK_2M as u64, false)
+    {
+        tracing::info!(
+            mb = bytes >> 20,
+            "unified memory: write-combined pool backed by demand-promoted 2 MiB VRAM chunks (starts in RAM)"
+        );
+        (0, window, false, true, true)
+    } else if static_card && let Some((memory, window)) = um.card_memory(bytes) {
+        tracing::info!(
+            mb = bytes >> 20,
+            "unified memory: write-combined pool backed by contiguous VRAM (2 MiB pages)"
+        );
+        (memory, window, true, false, false)
+    } else if paged && um.paging() {
         let (window, card) = um.paged_memory(bytes, combined)?;
-        (0, window, card)
+        (0, window, card, true, false)
     } else {
-        um.memory(bytes, combined)?
+        let (memory, window, vram) = um.memory(bytes, combined)?;
+        (memory, window, vram, false, false)
     };
+    if vram && !paged {
+        static_window_add(window, bytes as usize);
+    }
     let mut state = um.state();
     let id = state
         .pools
@@ -1162,6 +1352,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         memory,
         window,
         paged,
+        demand: is_demand,
         bytes,
         vram: vram && !paged,
         card: vram && paged,
@@ -1175,14 +1366,24 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         state.pools[id] = pool;
     }
     STATS[if vram { 1 } else { 0 }].fetch_add(bytes, Ordering::Relaxed);
-    if paged && residency::takes(id, bytes) {
+    if is_demand {
+        demand::opened(id, window, bytes, demand::CHUNK_2M);
+    } else if paged && residency::takes(id, bytes) {
         residency::opened(id, window, bytes, vram, combined);
     }
-    lazy::pool_opened(id, window, bytes);
+    lazy::pool_opened_grain(
+        id,
+        memory,
+        paged,
+        window,
+        bytes,
+        if is_demand { demand::CHUNK_2M } else { K64 },
+    );
     tracing::debug!(
         id,
         kb = bytes >> 10,
         vram,
+        demand = is_demand,
         "unified memory: a pool of title memory in the card driver's own"
     );
     Some((id as u32, window))
@@ -1192,12 +1393,77 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let um = get()?;
     let mut state = um.state();
     let pool = state.pools.get_mut(id as usize)?.as_mut()?;
-    if pool.vram || pool.dead || pool.views != 0 {
+    if pool.vram || pool.demand || pool.dead || pool.views != 0 {
         return None;
     }
-    let bytes = pool.bytes;
-    if pool.paged {
+    let (paged, card, bytes) = (pool.paged, pool.card, pool.bytes);
+    if paged {
+        if !card
+            && demand::on()
+            && bytes >= demand::MIN_POOL_BYTES
+            && bytes.is_multiple_of(K64 as u64)
+            && um.vram.is_some()
+        {
+            let window = pool.window;
+            pool.demand = true;
+            drop(state);
+            residency::closed(id as usize);
+            demand::opened(id as usize, window, bytes, K64);
+            tracing::info!(
+                id,
+                mb = bytes >> 20,
+                "unified memory: a pool of physical pages uses demand-promoted 64 KiB VRAM pages (starts in RAM), the title maps it write-combined"
+            );
+            return Some(window);
+        }
+        if !card && static_vram_on() && um.static_card_room(bytes) {
+            drop(state);
+            if let Some((memory, window)) = um.card_memory(bytes) {
+                let mut state = um.state();
+                let Some(pool) = state
+                    .pools
+                    .get_mut(id as usize)
+                    .and_then(Option::as_mut)
+                    .filter(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+                else {
+                    drop(state);
+                    LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
+                    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+                    return None;
+                };
+                let old = std::mem::replace(&mut pool.window, window);
+                pool.memory = memory;
+                pool.paged = false;
+                pool.card = false;
+                pool.vram = true;
+                drop(state);
+                STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+                STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                let closed = lazy::pool_closing(id as usize);
+                residency::closed(id as usize);
+                um.paged_gone(old);
+                drop(closed);
+                static_window_add(window, bytes as usize);
+                lazy::pool_opened(id as usize, memory, false, window, bytes);
+                tracing::info!(
+                    id,
+                    mb = bytes >> 20,
+                    "unified memory: a pool of physical pages starts on the card as contiguous VRAM (2 MiB pages), the title maps it write-combined"
+                );
+                return Some(window);
+            }
+            state = um.state();
+            if !state
+                .pools
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+            {
+                return None;
+            }
+        }
         residency::combined(id as usize);
+        let pool = state.pools.get_mut(id as usize)?.as_mut()?;
         if pool.card || !um.card_room(bytes) {
             return None;
         }
@@ -1215,6 +1481,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
             return None;
         };
         let old = std::mem::replace(&mut pool.window, window);
+        let memory = pool.memory;
         pool.card = true;
         drop(state);
         STATS[0].fetch_sub(bytes, Ordering::Relaxed);
@@ -1227,7 +1494,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         if tracked {
             residency::opened(id as usize, window, bytes, true, true);
         }
-        lazy::pool_opened(id as usize, window, bytes);
+        lazy::pool_opened(id as usize, memory, true, window, bytes);
         tracing::info!(
             id,
             mb = bytes >> 20,
@@ -1237,6 +1504,7 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     }
     let (memory, window) = um.card_memory(bytes)?;
     let old = std::mem::replace(&mut pool.memory, memory);
+    pool.window = window;
     pool.vram = true;
     drop(state);
     STATS[0].fetch_sub(bytes, Ordering::Relaxed);
@@ -1244,7 +1512,8 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     let closed = lazy::pool_closing(id as usize);
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
-    lazy::pool_opened(id as usize, window, bytes);
+    static_window_add(window, bytes as usize);
+    lazy::pool_opened(id as usize, memory, false, window, bytes);
     tracing::info!(
         id,
         mb = bytes >> 20,
@@ -1281,6 +1550,13 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
     shown
 }
 
+fn close_pools(um: &Um, gone: Vec<(usize, Pool)>) {
+    for (id, pool) in gone {
+        let _closed = lazy::pool_closing(id);
+        um.free_pool(&pool, id);
+    }
+}
+
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let Some(um) = get() else {
         return false;
@@ -1295,10 +1571,21 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     let from = (pool.memory, if pool.paged { pool.window } else { 0 });
     let vram = pool.vram;
     let paged = pool.paged;
-    forget(um, &mut state, at, len);
+    let is_demand = pool.demand;
+    // Per-page hold serialized against residency moves/replicas without
+    // requiring residency to hold `um.state()` across slow driver calls.
+    let _alias_hold = if paged && !is_demand {
+        residency::alias_begin(id as usize, offset, len, protection & READ_WRITE != 0)
+    } else {
+        residency::WindowHold::empty()
+    };
+    let gone = forget(&mut state, at, len);
     state.touched(at, len);
     let shown = um.show_as(from, offset, len, at, protection);
     if !shown {
+        drop(_alias_hold);
+        drop(state);
+        close_pools(um, gone);
         crate::texture::ledger::hidden(at, len);
         return false;
     }
@@ -1312,7 +1599,9 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
             tracing::info!(start = at, bytes = len, physical = id, "IBS card map");
         }
     }
-    if paged {
+    if is_demand {
+        demand::shown(id as usize, offset, len, at);
+    } else if paged {
         residency::shown(id as usize, offset, len, at);
     }
     want_visible(&state, at, len);
@@ -1333,10 +1622,14 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
         }
     }
     STATS[2].fetch_add(1, Ordering::Relaxed);
+    drop(_alias_hold);
+    drop(state);
+    close_pools(um, gone);
     true
 }
 
-fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
+fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
+    let mut closed = Vec::new();
     let end = at + len;
     let first = state
         .views
@@ -1371,7 +1664,9 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
             continue;
         };
-        if pool.paged {
+        if pool.demand {
+            demand::hidden(id as usize, offset + (from - base) as u64, to - from, from);
+        } else if pool.paged {
             residency::hidden(id as usize, offset + (from - base) as u64, to - from, from);
         }
         if pool.vram {
@@ -1385,14 +1680,13 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
             card(pool);
         }
         pool.views = pool.views + pieces - 1;
-        if pool.dead && pool.views == 0 {
-            let gone = state.pools[id as usize].take();
-            let _closed = lazy::pool_closing(id as usize);
-            if let Some(pool) = gone {
-                um.free_pool(&pool, id as usize);
-            }
+        if pool.dead && pool.views == 0
+            && let Some(pool) = state.pools[id as usize].take()
+        {
+            closed.push((id as usize, pool));
         }
     }
+    closed
 }
 
 pub fn unalias(at: usize, len: usize) -> bool {
@@ -1402,7 +1696,9 @@ pub fn unalias(at: usize, len: usize) -> bool {
     let mut state = um.state();
     state.touched(at, len);
     let done = um.hide(at, len);
-    forget(um, &mut state, at, len);
+    let gone = forget(&mut state, at, len);
+    drop(state);
+    close_pools(um, gone);
     crate::texture::ledger::hidden(at, len);
     STATS[3].fetch_add(1, Ordering::Relaxed);
     done
@@ -1438,8 +1734,10 @@ pub fn span(at: usize, len: usize) {
     };
     let mut state = um.state();
     state.spans.insert(at, len);
+    SPANS.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
     recover(&state, at, len);
     drop(state);
+    lazy::span_added(at, len);
     tracing::debug!(
         at = format_args!("{at:#x}"),
         kb = len >> 10,
@@ -1458,6 +1756,7 @@ pub fn span_gone(at: usize) {
         gone = len;
     }
     if let Some(len) = state.spans.remove(&at) {
+        SPANS.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
         recover(&state, at, len);
         gone = gone.max(len);
     }
@@ -1591,6 +1890,14 @@ pub(crate) fn blind(start: usize, end: usize) -> bool {
     start < end && marked(&SHOWN, start, end - start).any(|shown| shown)
 }
 
+/// Whether RADV's `RADV_VUM_AUDIT=1` mode is active. When false (the normal
+/// `um->keep` path), `lazy::unbind` and `HIDDEN` binds perform zero GPUVM PTE
+/// updates, leaving existing `um->shown` mappings untouched.
+pub(crate) fn audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RADV_VUM_AUDIT").is_some_and(|v| v == "1"))
+}
+
 fn covered(state: &State, start: usize, end: usize) -> bool {
     if start < SPACE.0 || end > SPACE.1 || state.views.is_empty() {
         return false;
@@ -1606,15 +1913,12 @@ fn covered(state: &State, start: usize, end: usize) -> bool {
 }
 
 pub(crate) fn reach(at: u64) -> u64 {
-    let Some(um) = get() else {
-        return 0;
-    };
-    let state = um.state();
-    if state.mirrors.is_empty() {
+    if MIRRORED.load(Ordering::Acquire) == 0 {
         return 0;
     }
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
     let mut end = at as usize;
-    while let Some((&base, &len)) = state.spans.range(..=end).next_back() {
+    while let Some((&base, &len)) = spans.range(..=end).next_back() {
         if end >= base + len {
             break;
         }
@@ -1819,12 +2123,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     })
 }
 
-pub(crate) fn heat(at: u64, len: u64) {
-    residency::heat(at as usize, len as usize);
+pub(crate) fn heat(at: u64, len: u64, who: Reader) {
+    demand::want(at as usize, len as usize);
+    residency::heat(at as usize, len as usize, who);
 }
 
-pub(crate) fn heat_from(at: usize, len: usize) {
-    residency::heat(at, len.min(2 << 20));
+pub(crate) fn heat_from(at: usize, len: usize, who: Reader) {
+    demand::want(at, len.min(2 << 20));
+    residency::heat(at, len.min(2 << 20), who);
 }
 
 pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
@@ -1861,17 +2167,17 @@ pub(crate) fn line() -> Option<String> {
     if let Some(line) = residency::line() {
         tracing::info!("{line}");
     }
+    if let Some(line) = residency::touches_line() {
+        tracing::info!("{line}");
+    }
     if let Some(line) = residency::reads_line() {
         tracing::info!("{line}");
     }
-    // (No lock of ours is held here; the census takes the textures' table
-    // alone and lets it go before the pages are looked up.)
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(line) = residency::behind_line(&crate::resource::host_written_memory()) {
+    if let Some(line) = demand::line() {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1881,8 +2187,6 @@ pub(crate) fn line() -> Option<String> {
         s[6],
         s[7],
         VRAM_READ.load(Ordering::Relaxed) >> 20,
-        crate::pull::PULLED[0].load(Ordering::Relaxed) >> 20,
-        crate::pull::PULLED[1].load(Ordering::Relaxed) as f64 / 1e6,
         skipped >> 20,
         read >> 20
     ))
@@ -1891,33 +2195,658 @@ pub(crate) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+    use windows::core::Interface;
 
-    /// How fast the processor reads the card's memory each way
-    /// ([`crate::safecopy::calibrate`], on 4 MiB of it), and which way
-    /// [`calibrate_reads`] picked when the driver was loaded (ignored: a
-    /// measurement on the card).
+    /// Pages moved each way (128 MiB), and pages beside them never moved.
+    const MOVED: usize = 2048;
+    const BESIDE: usize = 4;
+    /// Pages moved in a copy of their own ahead of the rest.
+    const FIRST: usize = 16;
+
+    fn word(salt: u64, page: usize, i: usize) -> u64 {
+        salt << 56 ^ (page as u64) << 32 ^ (i as u64).wrapping_mul(0x9e37_79b9)
+    }
+
+    /// Writes `salt`'s words into `pages` of the memory at `at`.
+    fn fill(at: usize, pages: std::ops::Range<usize>, salt: u64) {
+        for page in pages {
+            let words = (at + page * K64) as *mut u64;
+            for i in 0..K64 / 8 {
+                // SAFETY: inside the pool's window.
+                unsafe { words.add(i).write_volatile(word(salt, page, i)) };
+            }
+        }
+    }
+
+    /// Of `bytes`, the pages from `first` on, those that do not hold `salt`'s words.
+    fn wrong(bytes: &[u8], first: usize, salt: u64) -> Vec<usize> {
+        bytes
+            .chunks_exact(K64)
+            .enumerate()
+            .filter(|(k, page)| {
+                page.chunks_exact(8).enumerate().any(|(i, w)| {
+                    u64::from_le_bytes(w.try_into().unwrap()) != word(salt, first + k, i)
+                })
+            })
+            .map(|(k, _)| first + k)
+            .collect()
+    }
+
+    /// `pages` of the memory at `at`, read by the CPU.
+    fn cpu(at: usize, pages: std::ops::Range<usize>) -> Vec<u8> {
+        let mut out = vec![0u8; pages.len() * K64];
+        // SAFETY: mapped memory of the test's own, read only.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (at + pages.start * K64) as *const u8,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        out
+    }
+
+    /// `len` bytes of title memory at `at`, read by the card: copied from the
+    /// mirror that shows them into a read-back buffer.
+    fn card(at: usize, len: usize) -> Vec<u8> {
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        let host = crate::host::host().expect("the D3D12 host");
+        let (mirror, offset) = mirror_at(at as u64, len as u64).expect("a mirror over the pages");
+        let back = host
+            .read_back_buffer(len as u64)
+            .expect("a read-back buffer");
+        // SAFETY: plain object creation and one copy between buffers that
+        // outlive the wait for it.
+        unsafe {
+            let device = &host.device;
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            list.CopyBufferRegion(&back, 0, &mirror, offset, len as u64);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
+            back.Unmap(0, None);
+            bytes
+        }
+    }
+
+    /// Title addresses of our own, under the first mirror.
+    fn title_range(bytes: usize) -> usize {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: SPACE.0 as *mut c_void,
+            HighestEndingAddress: (0xE000_0000usize - 1) as *mut c_void,
+            Alignment: CELL,
+        };
+        let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a fresh reservation where the parameter asks.
+        let at = unsafe {
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                bytes.next_multiple_of(CELL),
+                mem::MEM_RESERVE | mem::MEM_COMMIT,
+                mem::PAGE_READWRITE,
+                &mut parameter,
+                1,
+            )
+        } as usize;
+        assert_ne!(at, 0, "title addresses");
+        at
+    }
+
+    /// Pages of known bytes move from RAM to the card and back through the
+    /// unified memory layer ([`Um::place`], [`Um::settle`]); the bytes are
+    /// then the same seen by the CPU (pool window, title addresses) and read
+    /// by the card. A first read of other pages while the copies run does
+    /// not wait for them.
     #[test]
-    #[ignore]
-    fn card_read_speed() {
-        const BYTES: usize = 4 << 20;
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn pages_move_between_ram_and_card_with_their_bytes() {
         let Some(um) = get() else {
-            println!("no unified memory: not the RADV that setup.sh builds");
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
             return;
         };
-        let Some((kind, _)) = um.vram else {
-            println!("the card's memory is out of the processor's reach (resizable BAR off)");
-            return;
-        };
-        let (memory, window) = um.memory_of(BYTES as u64, kind).expect("card memory");
-        // SAFETY: the mapping of the memory just made, ours alone until it
-        // is freed below.
-        let (plain, streaming) = unsafe {
-            std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
-            crate::safecopy::calibrate(window as *const u8, BYTES)
-        };
-        unsafe { (um.free)(um.device, memory, std::ptr::null()) };
-        println!(
-            "the card's memory, four threads at once: rep movsb {plain:.0} MB/s, streaming loads {streaming:.0} MB/s"
+        assert!(um.paging(), "the driver does not move pages");
+        let all = MOVED + BESIDE;
+        let bytes = all * K64;
+        let (id, window) = pool(bytes as u64, false, true).expect("a pool of pages in RAM");
+        let at = title_range(bytes);
+        assert!(alias(id, 0, bytes, at), "the pool shown at title addresses");
+        span(at, bytes);
+        fill(window, 0..all, 1);
+        let vram = || um.usage().map_or(0, |(_, used)| used);
+
+        // Up. The pages beside are mapped again first: reading them faults.
+        let before = vram();
+        let beside = at + MOVED * K64;
+        assert!(alias(id, (MOVED * K64) as u64, BESIDE * K64, beside));
+        // The first pages move in a copy of their own, the rest after them.
+        let t = Instant::now();
+        assert!(
+            um.place(window, 0, FIRST * K64, true, true),
+            "first pages moved up"
         );
+        assert!(
+            um.place(
+                window,
+                (FIRST * K64) as u64,
+                (MOVED - FIRST) * K64,
+                true,
+                true
+            ),
+            "pages moved up"
+        );
+        let place_us = t.elapsed().as_micros();
+        // A CPU map and read of the first pages: the map waits for their own
+        // copy alone. The read is a first touch of new VRAM frames; it may
+        // wait for the kernel's clears of the frames made for the rest
+        // (KERNEL fences on the reservation all pages share) [inference].
+        let t = Instant::now();
+        assert!(alias(id, 0, FIRST * K64, at));
+        let map_us = t.elapsed().as_micros();
+        let first = cpu(at, 0..FIRST);
+        let first_us = t.elapsed().as_micros() - map_us;
+        let t = Instant::now();
+        let read = cpu(at, MOVED..all);
+        let read_us = t.elapsed().as_micros();
+        let t = Instant::now();
+        let moving = cpu(window, MOVED - 1..MOVED);
+        let moving_us = t.elapsed().as_micros();
+        let t = Instant::now();
+        assert!(um.settle(), "moves settled");
+        let settle_us = t.elapsed().as_micros();
+        let up_mb = vram().saturating_sub(before) >> 20;
+        println!(
+            "up: {MOVED} pages placed in {place_us} us; the first {FIRST} pages mapped in {map_us} us and read in {first_us} us; {BESIDE} other pages read in {read_us} us and a moving page through the pool window in {moving_us} us during the copies; the copies then took {settle_us} us more; the card's memory used {up_mb} MiB more"
+        );
+        assert_eq!(
+            wrong(&first, 0, 1),
+            Vec::<usize>::new(),
+            "the first pages, read after their copy"
+        );
+        assert!(
+            settle_us > map_us,
+            "the map of the first pages waited for the other pages' copies"
+        );
+        assert_eq!(
+            wrong(&read, MOVED, 1),
+            Vec::<usize>::new(),
+            "other pages read during the move"
+        );
+        assert_eq!(
+            wrong(&moving, MOVED - 1, 1),
+            Vec::<usize>::new(),
+            "a moving page read during its move"
+        );
+        assert!(
+            settle_us > read_us,
+            "the copies were done before the read of other pages ended: no evidence it did not wait"
+        );
+        assert!(
+            up_mb >= (MOVED * K64 >> 20) as u64 * 3 / 4,
+            "the pages are on the card"
+        );
+        let check = |salt_moved: u64, when: &str| {
+            let window_bytes = cpu(window, 0..all);
+            assert_eq!(
+                wrong(&window_bytes[..MOVED * K64], 0, salt_moved),
+                Vec::<usize>::new(),
+                "{when}: pool window"
+            );
+            assert_eq!(
+                wrong(&window_bytes[MOVED * K64..], MOVED, 1),
+                Vec::<usize>::new(),
+                "{when}: pool window beside"
+            );
+            // A map shows a page's frame of now.
+            assert!(alias(id, 0, bytes, at));
+            let title = cpu(at, 0..all);
+            assert_eq!(
+                wrong(&title[..MOVED * K64], 0, salt_moved),
+                Vec::<usize>::new(),
+                "{when}: title addresses"
+            );
+            let read = card(at, bytes);
+            assert_eq!(
+                wrong(&read[..MOVED * K64], 0, salt_moved),
+                Vec::<usize>::new(),
+                "{when}: read by the card"
+            );
+            assert_eq!(
+                wrong(&read[MOVED * K64..], MOVED, 1),
+                Vec::<usize>::new(),
+                "{when}: read by the card beside"
+            );
+        };
+        check(1, "up");
+
+        // Down, with new bytes written while on the card.
+        fill(window, 0..MOVED, 2);
+        let before = vram();
+        let t = Instant::now();
+        assert!(
+            um.place(window, 0, FIRST * K64, false, true),
+            "first pages moved down"
+        );
+        assert!(
+            um.place(
+                window,
+                (FIRST * K64) as u64,
+                (MOVED - FIRST) * K64,
+                false,
+                true
+            ),
+            "pages moved down"
+        );
+        let place_us = t.elapsed().as_micros();
+        // The first pages, mapped again and read by the CPU (first touches of
+        // RAM frames): this waits for their own copy, not for the others'.
+        let touched = Instant::now();
+        assert!(alias(id, 0, FIRST * K64, at));
+        let first = cpu(at, 0..FIRST);
+        let first_us = touched.elapsed().as_micros();
+        // Read by the card while the copies may still run: its submission
+        // carries the last copy as a dependency.
+        let read = Instant::now();
+        let during = card(at, MOVED * K64);
+        let during_us = read.elapsed().as_micros();
+        assert!(um.settle(), "moves settled");
+        let down_us = t.elapsed().as_micros();
+        assert_eq!(
+            wrong(&first, 0, 2),
+            Vec::<usize>::new(),
+            "down: the first pages, read after their copy"
+        );
+        assert_eq!(
+            wrong(&during, 0, 2),
+            Vec::<usize>::new(),
+            "down: read by the card during the move"
+        );
+        // (After `check` maps the title addresses again: until then they map
+        // the frames the pages left.)
+        check(2, "down");
+        let down_mb = before.saturating_sub(vram()) >> 20;
+        println!(
+            "down: {MOVED} pages placed in {place_us} us; the first {FIRST} pages mapped and read in {first_us} us; the card's read of all, waiting for the copies, {during_us} us; {down_us} us in all; the card's memory used {down_mb} MiB less"
+        );
+        assert!(
+            first_us < 5000 && first_us < during_us,
+            "down: the first pages waited for the other pages' copies"
+        );
+
+        // Scattered runs of two pools in one call: one copy submit for all,
+        // up and down again.
+        const OTHER: usize = 8;
+        let (other_id, other) = pool((OTHER * K64) as u64, false, true).expect("a second pool");
+        fill(other, 0..OTHER, 3);
+        let k = K64 as u64;
+        let runs = [
+            [window as u64, k, k],
+            [other as u64, 0, 2 * k],
+            [window as u64, 3 * k, 2 * k],
+            [other as u64, 5 * k, k],
+        ];
+        for (to_card, when) in [(true, "scattered up"), (false, "scattered down")] {
+            assert!(um.place_runs(&runs, to_card, true), "{when}: placed");
+            assert!(um.settle(), "{when}: settled");
+            check(2, when);
+            assert_eq!(
+                wrong(&cpu(other, 0..OTHER), 0, 3),
+                Vec::<usize>::new(),
+                "{when}: the second pool's window"
+            );
+        }
+        pool_gone(other_id);
+
+        assert!(unalias(at, bytes));
+        pool_gone(id);
+    }
+
+    /// Pages get a copy on the card and lose it ([`Um::replicate_runs`],
+    /// [`Um::collapse_runs`]): the card reads the copy, the CPU and the pool
+    /// window stay on the page's own frame without a wait, and what the CPU
+    /// writes after a copy was taken away is what the card reads.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn pages_get_a_copy_on_the_card_and_lose_it() {
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        assert!(um.paging(), "the driver does not move pages");
+        const PAGES: usize = 256;
+        const PART: usize = 16;
+        let bytes = PAGES * K64;
+        let (id, window) = pool(bytes as u64, false, true).expect("a pool of pages in RAM");
+        let at = title_range(bytes);
+        assert!(alias(id, 0, bytes, at), "the pool shown at title addresses");
+        span(at, bytes);
+        fill(window, 0..PAGES, 1);
+        let vram = || um.usage().map_or(0, |(_, used)| used);
+        let whole = [[window as u64, 0, bytes as u64]];
+        let part = |first: usize| [[window as u64, (first * K64) as u64, (PART * K64) as u64]];
+        let expect = |read: &[u8], salts: &[(std::ops::Range<usize>, u64)], when: &str| {
+            for (pages, salt) in salts {
+                assert_eq!(
+                    wrong(&read[pages.start * K64..pages.end * K64], pages.start, *salt),
+                    Vec::<usize>::new(),
+                    "{when}: pages {pages:?}"
+                );
+            }
+        };
+
+        // Up as copies. The window and the title addresses stay on the pages'
+        // own frames: read at once, while the copies run.
+        let before = vram();
+        let t = Instant::now();
+        assert!(um.replicate_runs(&whole), "pages given a copy on the card");
+        let place_us = t.elapsed().as_micros();
+        let t = Instant::now();
+        let through_window = cpu(window, 0..PAGES);
+        let read_us = t.elapsed().as_micros();
+        expect(&through_window, &[(0..PAGES, 1)], "up: the pool window during the copies");
+        // The first part is written through the window: its copies go first.
+        let t = Instant::now();
+        assert!(um.collapse_runs(&part(0)), "copies taken away");
+        let collapse_us = t.elapsed().as_micros();
+        fill(window, 0..PART, 2);
+        // The second part is mapped for the CPU, which the driver takes as
+        // about to be written, and written at its title addresses.
+        assert!(alias(id, (PART * K64) as u64, PART * K64, at + PART * K64));
+        fill(at, PART..2 * PART, 3);
+        let now = [(0..PART, 2), (PART..2 * PART, 3), (2 * PART..PAGES, 1)];
+        expect(&card(at, bytes), &now, "up: read by the card");
+        let t = Instant::now();
+        assert!(um.settle(), "copies settled");
+        let settle_us = t.elapsed().as_micros();
+        let up_mb = vram().saturating_sub(before) >> 20;
+        println!(
+            "copies: {PAGES} pages given one in {place_us} us; all read through the pool window in {read_us} us during the copies; {PART} copies taken away in {collapse_us} us; settle {settle_us} us; the card's memory used {up_mb} MiB more"
+        );
+        assert!(
+            up_mb >= (PAGES * K64 >> 20) as u64 * 3 / 4,
+            "the copies are on the card"
+        );
+        expect(&cpu(window, 0..PAGES), &now, "up: the pool window");
+
+        // Again for the pages that lost theirs: the new copies hold what the
+        // pages hold now, in frames the old copies left.
+        assert!(um.replicate_runs(&whole), "copies given again");
+        expect(&card(at, bytes), &now, "again: read by the card");
+        assert!(um.settle(), "copies settled");
+        // The card reads the copies, not the pages' own frames: a write for
+        // which no copy was taken away is not what the card reads.
+        fill(window, 2 * PART..3 * PART, 5);
+        expect(&card(at, bytes), &now, "again: the card reads its copies");
+
+        // Off the card as any page is asked off it: the copies go, nothing
+        // is copied, and what is written after is what the card reads.
+        assert!(um.place_runs(&whole, false, true), "pages asked off the card");
+        assert!(um.settle(), "settled");
+        fill(window, 2 * PART..3 * PART, 4);
+        let now = [
+            (0..PART, 2),
+            (PART..2 * PART, 3),
+            (2 * PART..3 * PART, 4),
+            (3 * PART..PAGES, 1),
+        ];
+        expect(&card(at, bytes), &now, "down: read by the card");
+        assert!(alias(id, 0, bytes, at));
+        expect(&cpu(at, 0..PAGES), &now, "down: title addresses");
+
+        assert!(unalias(at, bytes));
+        pool_gone(id);
+    }
+
+    /// Static write-combined pools (`1w` 2,199 MiB and `5w` 710 MiB) back with
+    /// contiguous VRAM allocations (2 MiB huge-page aligned) when card room has
+    /// headroom, report `window_on_card == true`, and round-trip bytes through
+    /// both the CPU alias and the GPU mirror.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn static_write_combined_pools_use_contiguous_vram() {
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        if !static_vram_on() || !um.static_card_room(2199 << 20) {
+            eprintln!("skipping: insufficient static VRAM headroom");
+            return;
+        }
+        // 1w-sized committed write-combined pool (2,199 MiB, odd MiB, 4 MiB VA aligned).
+        let big = 2199usize << 20;
+        let (id1, win1) = pool(big as u64, true, true).expect("2,199 MiB write-combined pool");
+        if demand::on() {
+            assert!(is_demand_pool(id1), "1w uses 2 MiB demand pool by default");
+            assert!(!window_on_card(win1, K64), "demand pool starts in RAM");
+        } else {
+            assert!(window_on_card(win1, K64), "1w window reported on card");
+        }
+        let at1 = {
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: 0x8_0000_0000usize as *mut c_void,
+                HighestEndingAddress: (SPACE.1 - 1) as *mut c_void,
+                Alignment: CELL,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            // SAFETY: fresh reservation inside SPACE with 4 MiB alignment, like `1w`.
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    big.next_multiple_of(CELL),
+                    mem::MEM_RESERVE | mem::MEM_COMMIT,
+                    mem::PAGE_READWRITE,
+                    &mut parameter,
+                    1,
+                )
+            } as usize;
+            assert_ne!(at, 0, "1w high title addresses");
+            at
+        };
+        if is_demand_pool(id1) {
+            assert_eq!(lazy::bind_committed(id1, 0, big, at1), Some(true), "1w lazy committed bind");
+        } else {
+            assert!(alias(id1, 0, big, at1), "1w aliased at title addresses");
+        }
+        span(at1, big);
+        // Verify first page and last page (crossing the 2 GiB mark and trailing 1 MiB).
+        fill(at1, 0..2, 7);
+        let tail = big / K64 - 2;
+        fill(at1, tail..tail + 2, 9);
+        if is_demand_pool(id1) {
+            demand::want(at1, 2 * K64);
+            demand::want(at1 + tail * K64, 2 * K64);
+            demand::flush();
+            assert!(window_on_card(win1, K64), "chunk 0 promoted to VRAM");
+            assert!(resident(at1, K64), "chunk 0 resident in VRAM_PTES");
+            assert!(!window_on_card(win1 + demand::CHUNK_2M, K64), "untouched chunk 1 stays in RAM");
+            assert!(!resident(at1 + demand::CHUNK_2M, K64), "untouched chunk 1 not in VRAM_PTES");
+        } else {
+            assert!(resident(at1, K64), "1w resident in VRAM_PTES");
+            assert!(dedicated_vram(at1, K64), "1w marked dedicated VRAM");
+        }
+        assert_eq!(wrong(&card(at1, 2 * K64), 0, 7), Vec::<usize>::new());
+        assert_eq!(
+            wrong(&card(at1 + tail * K64, 2 * K64), tail, 9),
+            Vec::<usize>::new()
+        );
+        // 5w-sized physical-page pool converted before first use via pool_to_card.
+        let phys = 710usize << 20;
+        let (id2, win2_ram) = pool(phys as u64, false, true).expect("710 MiB RAM paged pool");
+        assert!(!window_on_card(win2_ram, K64));
+        let win2 = pool_to_card(id2).expect("710 MiB pool_to_card VRAM");
+        if is_demand_pool(id2) {
+            assert!(!window_on_card(win2, K64), "5w demand pool starts in RAM");
+        } else {
+            assert!(window_on_card(win2, K64), "5w window reported on card");
+        }
+        let at2 = title_range(4 << 20);
+        assert!(alias(id2, 0, 4 << 20, at2), "5w aliased at title addresses");
+        span(at2, 4 << 20);
+        fill(win2, 0..2, 11);
+        assert_eq!(wrong(&card(at2, 2 * K64), 0, 11), Vec::<usize>::new());
+        assert!(unalias(at2, 4 << 20));
+        pool_gone(id2);
+        assert!(!window_on_card(win2, K64), "5w window removed after free");
+        if is_demand_pool(id1) {
+            assert_eq!(lazy::unbind(at1, big), Some(true));
+        } else {
+            assert!(unalias(at1, big));
+        }
+        pool_gone(id1);
+        assert!(!window_on_card(win1, K64), "1w window removed after free");
+    }
+
+    #[test]
+    #[ignore = "exercises 2 MiB demand-promoted UM pools live on the card"]
+    fn demand_2mib_pools_promote_and_preserve_bytes() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let Some(_um) = get() else {
+            eprintln!("no unified memory; skipped");
+            return;
+        };
+        assert!(demand::on(), "VICTORY_DEMAND_VRAM must be enabled");
+
+        // 1. Committed 1w-style 6 MiB pool (3 x 2 MiB chunks, MEM_WRITE_WATCH like xmem.rs).
+        let sz1 = 6usize << 20;
+        let (id1, win1) = pool(sz1 as u64, true, true).expect("6 MiB demand pool");
+        assert!(is_demand_pool(id1));
+        assert!(!window_on_card(win1, demand::CHUNK_2M));
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let at1 = {
+            let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: 0x9_0000_0000usize as *mut c_void,
+                HighestEndingAddress: (SPACE.1 - 1) as *mut c_void,
+                Alignment: CELL,
+            };
+            let mut param = mem::MEM_EXTENDED_PARAMETER::default();
+            param.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            param.Anonymous2.Pointer = (&raw mut req).cast();
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    sz1.next_multiple_of(CELL),
+                    mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                    mem::PAGE_READWRITE,
+                    &mut param,
+                    1,
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            at
+        };
+        assert_eq!(lazy::bind_committed(id1, 0, sz1, at1), Some(true));
+        span(at1, sz1);
+        // Materialize & write via CPU VEH into chunk 0 (pages 0..2) and chunk 2 (pages 64..66);
+        // leave chunk 1 completely cold.
+        fill(at1, 0..2, 21);
+        fill(at1, 64..66, 23);
+        // Promote chunks 0 and 2 to 2 MiB VRAM; chunk 1 stays in RAM.
+        demand::want(at1, 2 * K64);
+        demand::want(at1 + 64 * K64, 2 * K64);
+        demand::flush();
+        assert!(window_on_card(win1, demand::CHUNK_2M), "chunk 0 on card");
+        assert!(!window_on_card(win1 + demand::CHUNK_2M, demand::CHUNK_2M), "chunk 1 stays in RAM");
+        assert!(window_on_card(win1 + 2 * demand::CHUNK_2M, demand::CHUNK_2M), "chunk 2 on card");
+        assert!(resident(at1, K64) && dedicated_vram(at1, K64));
+        assert!(!resident(at1 + demand::CHUNK_2M, K64));
+        assert!(resident(at1 + 64 * K64, K64));
+        // Verify GPU reads exact CPU-written bytes after promotion.
+        assert_eq!(wrong(&card(at1, 2 * K64), 0, 21), Vec::<usize>::new());
+        assert_eq!(wrong(&card(at1 + 64 * K64, 2 * K64), 64, 23), Vec::<usize>::new());
+        // Verify post-promotion CPU re-materialization + writes reach the new VRAM frame.
+        fill(at1, 0..2, 29);
+        assert_eq!(wrong(&card(at1, 2 * K64), 0, 29), Vec::<usize>::new());
+        assert_eq!(lazy::unbind(at1, sz1), Some(true));
+        pool_gone(id1);
+
+        // 2. Physical-page 5w-style 4 MiB pool with 64 KiB demand promotion via placeholder + lazy::bind.
+        let sz2 = 4usize << 20;
+        let (id2, _) = pool(sz2 as u64, false, true).expect("4 MiB RAM pool");
+        let win2 = pool_to_card(id2).expect("4 MiB demand pool_to_card");
+        assert!(is_demand_pool(id2));
+        let at2 = {
+            let mut req = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: 0x9_4000_0000usize as *mut c_void,
+                HighestEndingAddress: (SPACE.1 - 1) as *mut c_void,
+                Alignment: CELL,
+            };
+            let mut param = mem::MEM_EXTENDED_PARAMETER::default();
+            param.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            param.Anonymous2.Pointer = (&raw mut req).cast();
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    CELL,
+                    mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER,
+                    mem::PAGE_NOACCESS,
+                    &mut param,
+                    1,
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            // Split two 64 KiB placeholder slots at at2 and at2 + 64 KiB.
+            unsafe {
+                assert_ne!(
+                    mem::VirtualFree(at as *mut c_void, K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER),
+                    0
+                );
+                assert_ne!(
+                    mem::VirtualFree((at + K64) as *mut c_void, K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER),
+                    0
+                );
+            }
+            at
+        };
+        span(at2, CELL);
+        lazy::reserved(at2, CELL);
+        // Bind arbitrary 64 KiB offsets inside 5w (offset 64 KiB and offset 2 MiB + 128 KiB).
+        assert_eq!(lazy::bind(id2, K64 as u64, K64, at2), Some(true));
+        assert_eq!(lazy::bind(id2, (demand::CHUNK_2M + 2 * K64) as u64, K64, at2 + K64), Some(true));
+        fill(at2, 0..1, 31);
+        fill(at2, 1..2, 33);
+        // Promote ONLY offset 64 KiB via lazy::want; neighbor offset 0 and offset 2 MiB+128K stay in RAM.
+        lazy::want(at2, K64, lazy::Who::Record);
+        demand::flush();
+        assert!(!window_on_card(win2, K64), "5w neighbor page 0 stays in RAM");
+        assert!(window_on_card(win2 + K64, K64), "5w page 1 promoted");
+        assert!(!window_on_card(win2 + demand::CHUNK_2M + 2 * K64, K64), "5w unrequested page stays in RAM");
+        assert_eq!(wrong(&card(at2, K64), 0, 31), Vec::<usize>::new());
+        // Post-promotion CPU write to offset 64 KiB reaches the new VRAM frame.
+        fill(at2, 0..1, 37);
+        assert_eq!(wrong(&card(at2, K64), 0, 37), Vec::<usize>::new());
+        // Reveal & verify second page in RAM still reads intact.
+        lazy::want(at2 + K64, K64, lazy::Who::Record);
+        assert_eq!(wrong(&card(at2 + K64, K64), 1, 33), Vec::<usize>::new());
+        assert_eq!(lazy::unbind(at2, 2 * K64), Some(true));
+        pool_gone(id2);
+        assert!(!window_on_card(win2, K64));
     }
 }

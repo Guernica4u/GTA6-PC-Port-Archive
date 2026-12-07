@@ -4,16 +4,23 @@ use super::*;
 enum Mode {
     Open,
     Replace,
+    Unchanged,
     Close,
     Empty,
 }
 
 fn mode(physical: &Physical, op: &Op) -> Mode {
-    match (physical.views.contains_key(&op.at), op.slice.is_some()) {
-        (true, true) => Mode::Replace,
-        (true, false) => Mode::Close,
-        (false, true) => Mode::Open,
-        (false, false) => Mode::Empty,
+    match (physical.views.get(&op.at), &op.slice) {
+        (Some(existing), Some(wanted))
+            if Arc::ptr_eq(&existing.section, &wanted.section)
+                && existing.index == wanted.index =>
+        {
+            Mode::Unchanged
+        }
+        (Some(_), Some(_)) => Mode::Replace,
+        (Some(_), None) => Mode::Close,
+        (None, Some(_)) => Mode::Open,
+        (None, None) => Mode::Empty,
     }
 }
 
@@ -28,63 +35,9 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
         }
 }
 
-fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
-    if mode == Mode::Empty {
-        return true;
-    }
-    let base = ops[0].at;
-    let len = ops.len() * PAGE;
-    if mode != Mode::Open {
-        victory_gpu::title_memory_unmapping(base, len);
-    }
-    let Some(first) = &ops[0].slice else {
-        let Some(gone) = victory_gpu::um::lazy::unbind(base, len) else {
-            return false;
-        };
-        for op in ops {
-            physical.views.remove(&op.at);
-        }
-        return gone;
-    };
-    first.section.settle(base);
-    match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
-        Some(true) => {}
-        _ => return false,
-    }
-    for op in ops {
-        let s = op.slice.as_ref().unwrap();
-        physical.views.insert(op.at, s.clone());
-    }
-    victory_gpu::title_memory_remapped(base, len);
-    for op in ops {
-        let s = op.slice.as_ref().unwrap();
-        victory_gpu::title_memory_view(
-            op.at,
-            PAGE,
-            s.section.handle as usize,
-            (s.index * PAGE) as u64,
-        );
-    }
-    static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let pages = CALLS[0].fetch_add(ops.len() as u64, Ordering::Relaxed) + ops.len() as u64;
-    if mode == Mode::Replace {
-        CALLS[2].fetch_add(ops.len() as u64, Ordering::Relaxed);
-    }
-    let runs = CALLS[1].fetch_add(1, Ordering::Relaxed) + 1;
-    if runs.is_power_of_two() {
-        tracing::info!(
-            pages,
-            runs,
-            replacements = CALLS[2].load(Ordering::Relaxed),
-            "lazy page binding runs"
-        );
-    }
-    true
-}
-
 pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
     let mut ops = ops.into_iter().peekable();
-    let mut ok = true;
+    let mut groups: Vec<(Vec<Op>, Mode)> = Vec::new();
     while let Some(first) = ops.next() {
         let kind = mode(physical, &first);
         let mut group = vec![first];
@@ -94,13 +47,113 @@ pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
         {
             group.push(ops.next().unwrap());
         }
-        if !run(physical, &group, kind) {
-            tracing::warn!(
-                at = format_args!("{:#x}", group[0].at),
-                pages = group.len(),
-                "the driver did not map pages in the table"
+        if kind != Mode::Empty && kind != Mode::Unchanged {
+            groups.push((group, kind));
+        }
+    }
+    if groups.is_empty() {
+        return true;
+    }
+
+    // Phase 1: unmap/clear watches & old views for all Replace/Close runs in
+    // one batched call per subsystem.
+    let unmap_ranges: Vec<(usize, usize)> = groups
+        .iter()
+        .filter(|&(_, kind)| *kind != Mode::Open)
+        .map(|(group, _)| (group[0].at, group.len() * PAGE))
+        .collect();
+    if !unmap_ranges.is_empty() {
+        victory_gpu::title_memory_unmapping_batch(&unmap_ranges);
+    }
+
+    // Phase 2: execute UM driver unbinds/binds and update `physical.views`.
+    let mut ok = true;
+    let mut mapped: Vec<(usize, usize, usize, u64, bool)> = Vec::new();
+    let mut total_pages = 0u64;
+    let mut total_runs = 0u64;
+    let mut total_replacements = 0u64;
+    for (group, kind) in &groups {
+        let base = group[0].at;
+        let len = group.len() * PAGE;
+        let Some(first) = &group[0].slice else {
+            match victory_gpu::um::lazy::unbind(base, len) {
+                Some(gone) => {
+                    for op in group {
+                        physical.views.remove(&op.at);
+                    }
+                    if !gone {
+                        tracing::warn!(
+                            at = format_args!("{base:#x}"),
+                            pages = group.len(),
+                            "the driver did not map pages in the table"
+                        );
+                        ok = false;
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        at = format_args!("{base:#x}"),
+                        pages = group.len(),
+                        "the driver did not map pages in the table"
+                    );
+                    ok = false;
+                }
+            }
+            continue;
+        };
+        first.section.settle(base);
+        match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base)
+        {
+            Some(true) => {
+                for op in group {
+                    let s = op.slice.as_ref().unwrap();
+                    physical.views.insert(op.at, s.clone());
+                }
+                mapped.push((
+                    base,
+                    len,
+                    first.section.handle as usize,
+                    (first.index * PAGE) as u64,
+                    *kind == Mode::Open,
+                ));
+                total_pages += group.len() as u64;
+                total_runs += 1;
+                if *kind == Mode::Replace {
+                    total_replacements += group.len() as u64;
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    at = format_args!("{base:#x}"),
+                    pages = group.len(),
+                    "the driver did not map pages in the table"
+                );
+                ok = false;
+            }
+        }
+    }
+
+    // Phase 3: register all newly mapped views, open guards, and wake placed
+    // texture slots in one batched pass.
+    if !mapped.is_empty() {
+        victory_gpu::title_memory_mapped_batch(&mapped);
+    }
+
+    if total_runs != 0 {
+        static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let pages = CALLS[0].fetch_add(total_pages, Ordering::Relaxed) + total_pages;
+        if total_replacements != 0 {
+            CALLS[2].fetch_add(total_replacements, Ordering::Relaxed);
+        }
+        let prev = CALLS[1].fetch_add(total_runs, Ordering::Relaxed);
+        let runs = prev + total_runs;
+        if prev.leading_zeros() != runs.leading_zeros() {
+            tracing::info!(
+                pages,
+                runs,
+                replacements = CALLS[2].load(Ordering::Relaxed),
+                "lazy page binding runs"
             );
-            ok = false;
         }
     }
     ok

@@ -347,7 +347,10 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0
+    if !found
+        || m.State != MEM_COMMIT
+        || m.Protect & windows_sys::Win32::System::Memory::PAGE_GUARD != 0
+        || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0
     {
         return None;
     }
@@ -412,15 +415,34 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
+            // Nothing to write back on PC: atomically patch to a short jump (`EB rel8`)
+            // when inside one 8-byte word, else NOP under the patch lock, and flush icache.
+            use std::sync::atomic::AtomicU64;
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
+            let word = rip & !7;
+            let shift = 8 * (rip - word);
+            let mut old = 0u32;
+            // SAFETY: the instruction's own bytes, made writable for the patch, restored, and flushed.
             unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                if shift <= 48
+                    && let Some(Ok(disp)) = len.checked_sub(2).map(i8::try_from)
+                    && VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0
+                {
+                    let jump = (0xeb | u64::from(disp as u8) << 8) << shift;
+                    let mask = 0xffffu64 << shift;
+                    let cell = AtomicU64::from_ptr(word as *mut u64);
+                    let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+                    VirtualProtect(word as *const _, 8, old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), rip as *const _, 2);
+                } else if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old)
+                    != 0
+                {
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
                     VirtualProtect(rip as *const _, len, old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), rip as *const _, len);
                 }
             }
         }

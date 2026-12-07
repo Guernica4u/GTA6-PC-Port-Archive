@@ -164,6 +164,12 @@ fn main() {
             .unwrap_or(p)
             .to_string_lossy()
             .replace('\\', "/");
+        // Single-shader hash rules are mixed into the cache key per container
+        // (`victory_shader::emit::by_hash::rule_key`) so editing one does not
+        // invalidate unrelated shaders.
+        if rel == "emit/by_hash.rs" || rel.starts_with("emit/by_hash/") {
+            continue;
+        }
         let text = code(&std::fs::read(p).unwrap_or_default());
         fnv(&mut state, rel.as_bytes());
         fnv(&mut state, &(text.len() as u64).to_le_bytes());

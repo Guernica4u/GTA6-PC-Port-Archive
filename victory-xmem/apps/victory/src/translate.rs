@@ -445,6 +445,7 @@ pub fn run(
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_hle::modules::d3d12x::track_shader_use();
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -521,7 +522,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         println!(
             "{refreshed} of {stale} translations an earlier build of the translator had cached translated again, {changed} came out different{}",
             if changed > 0 {
-                " (a change of the translator's output: victory_shader::TRANSLATOR_VERSION should have been bumped)"
+                " (a change of the translator's output: victory_shader::FORK_TRANSLATOR_REVISION should have been bumped)"
             } else {
                 ""
             }
@@ -531,7 +532,42 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     println!("{scan}");
+    // Only a pass over the game's shaders says what is not in use (25,790
+    // translate on the test machine); a pass over a few files does not.
+    if done.load(Ordering::Relaxed) >= 10_000 {
+        prune_translations();
+    }
     Ok(())
+}
+
+/// After a pass over the game's shaders: the translations it did not meet
+/// are of an earlier translator or of other settings, or of a shader that
+/// is not in the files passed over. Those last written 14 days ago and more
+/// are counted, and removed with `VICTORY_CACHE_PRUNE=1`. Nothing is removed
+/// unasked: a set of other settings that is still in use, or a shader met
+/// only in play, is translated again when it is next wanted.
+fn prune_translations() {
+    const OLD: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+    let unused = victory_hle::modules::d3d12x::unused_shaders(OLD);
+    if unused.is_empty() {
+        return;
+    }
+    let mb = unused.iter().map(|(_, bytes)| bytes).sum::<u64>() >> 20;
+    if std::env::var_os("VICTORY_CACHE_PRUNE").is_some_and(|v| v == "1") {
+        let removed = unused
+            .iter()
+            .filter(|(path, _)| std::fs::remove_file(path).is_ok())
+            .count();
+        println!(
+            "{removed} of {} translations of earlier translators or other settings removed, {mb} MB",
+            unused.len()
+        );
+    } else {
+        println!(
+            "{} translations ({mb} MB) are of earlier translators or other settings and 14 days old or more: VICTORY_CACHE_PRUNE=1 with this command removes them",
+            unused.len()
+        );
+    }
 }
 
 fn translate(

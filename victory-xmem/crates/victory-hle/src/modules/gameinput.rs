@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+mod hotplug;
 
 #[cfg(windows)]
 pub(super) mod mouse;
@@ -425,6 +426,12 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// Independent rumble writer callable off the poll thread without locking `Source`.
+type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+
+/// Bit 63 in `Hub::rumble[slot]`: a new motor-speed request awaits flushing.
+const RUMBLE_SET: u64 = 1 << 63;
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -433,12 +440,20 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Optional independent rumble handle used by the dedicated rumble thread.
+    fn rumbler(&self) -> Option<Rumbler> {
+        None
+    }
     /// Extra stand-in pad input from the mouse when `VICTORY_KBM_PC=1`.
     /// When `active` is false (a physical controller owns input), any active
     /// mouse-look capture must be released without warping the cursor.
     fn mouse_pad(&mut self, _active: bool) -> PadState {
         PadState::default()
     }
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_for(keys, pc_kbm())
 }
 
 fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
@@ -755,8 +770,6 @@ impl Steer {
 }
 
 struct State {
-    /// Whether to read host input and host input settings rather than injected pad samples.
-    read_host_input: bool,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -785,6 +798,15 @@ pub(crate) struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// Dedicated rumble writer used by the async rumble thread so `set_rumble`
+    /// never contends with `source`.
+    rumbler: Option<Mutex<Rumbler>>,
+    /// Pending motor speeds per pad slot (`RUMBLE_SET | (low << 16) | high`).
+    rumble: [AtomicU64; PADS],
+    /// Whether each host pad slot was connected on the latest poll.
+    connected_pads: [AtomicBool; PADS],
+    /// True once `Hub::start` spawns the background rumble thread.
+    async_rumble: AtomicBool,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
     state: Mutex<State>,
@@ -810,7 +832,8 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool, read_host_input: bool) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        let rumbler = source.rumbler().map(Mutex::new);
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -818,9 +841,12 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
+            rumbler,
+            rumble: [const { AtomicU64::new(0) }; PADS],
+            connected_pads: [const { AtomicBool::new(false) }; PADS],
+            async_rumble: AtomicBool::new(false),
             one_pad,
             state: Mutex::new(State {
-                read_host_input,
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -849,15 +875,46 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad(), true);
+        #[cfg(windows)]
+        hotplug::check();
+        let hub = Hub::new(source, one_pad());
+        hub.async_rumble.store(true, Ordering::Release);
         hub.poll();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(POLL);
-                hub.poll();
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("victory-gameinput-poll".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                super::placement::title_thread();
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.poll();
+                }
+            });
+        let _ = std::thread::Builder::new()
+            .name("victory-gameinput-rumble".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.flush_rumble();
+                }
+            });
         hub
+    }
+
+    /// Flushes any pending motor-speed requests queued by `set_rumble`.
+    fn flush_rumble(&self) {
+        for (slot, wanted) in self.rumble.iter().enumerate() {
+            let packed = wanted.swap(0, Ordering::AcqRel);
+            if packed & RUMBLE_SET != 0 {
+                let low = (packed >> 16) as u16;
+                let high = packed as u16;
+                if let Some(rumbler) = &self.rumbler {
+                    (lock(rumbler))(slot, low, high);
+                } else {
+                    lock(&self.source).rumble(slot, low, high);
+                }
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -874,6 +931,9 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
+        for (slot, pad) in pads.iter().enumerate() {
+            self.connected_pads[slot].store(pad.is_some(), Ordering::Relaxed);
+        }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
@@ -929,7 +989,7 @@ impl State {
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
-        let stand_in = if self.read_host_input && mouse::native_input() {
+        let stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
@@ -1029,21 +1089,16 @@ impl State {
                 }
             }
             with_held_axes(pad, victory_loader::keyboard_events::held_axes())
-        } else if self.read_host_input && mouse::enabled() {
+        } else if mouse::enabled() {
             self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
         } else {
-            self.steer.smooth(
-                merged(fallback_for(&keys, self.read_host_input && pc_kbm()), mouse),
-                now,
-                key_steer_ms(),
-            )
+            self.steer
+                .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
         };
         #[cfg(not(windows))]
-        let stand_in = self.steer.smooth(
-            merged(fallback_for(&keys, self.read_host_input && pc_kbm()), mouse),
-            now,
-            key_steer_ms(),
-        );
+        let stand_in = self
+            .steer
+            .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1537,7 +1592,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let one_pad = device.hub().one_pad;
+    let hub = device.hub();
+    let one_pad = hub.one_pad;
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
@@ -1548,16 +1604,19 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
+    let packed = RUMBLE_SET | (u64::from(speed(low)) << 16) | u64::from(speed(high));
     if one_pad {
-        // The one pad is every host pad.
+        // The one pad is every connected host pad.
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+            if hub.connected_pads[slot].load(Ordering::Relaxed) {
+                hub.rumble[slot].store(packed, Ordering::Release);
             }
         }
     } else {
-        source.rumble(device.index, speed(low), speed(high));
+        hub.rumble[device.index].store(packed, Ordering::Release);
+    }
+    if !hub.async_rumble.load(Ordering::Acquire) {
+        hub.flush_rumble();
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1762,13 +1821,42 @@ mod host {
         }
     }
 
-    #[derive(Default)]
+    /// Whether each XInput slot currently appears connected, updated by a
+    /// background 1 Hz empty-slot prober so the hot 125 Hz poll loop never
+    /// pays XInput's ~67 ms stall on disconnected slots.
+    static XINPUT_CONNECTED: [AtomicBool; PADS] = [
+        AtomicBool::new(true),
+        AtomicBool::new(true),
+        AtomicBool::new(true),
+        AtomicBool::new(true),
+    ];
+
+    fn start_xinput_probe() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-xinput-probe".into())
+                .spawn(|| loop {
+                    std::thread::sleep(EMPTY_SLOT_RECHECK);
+                    for (slot, connected) in XINPUT_CONNECTED.iter().enumerate() {
+                        if connected.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let mut state = XINPUT_STATE::default();
+                        // SAFETY: room for the state.
+                        if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
+                            connected.store(true, Ordering::Release);
+                        }
+                    }
+                });
+        });
+    }
+
     pub(super) struct Host {
-        empty_until: [Option<Instant>; PADS],
         /// Pads XInput does not list, and which of them sits in each slot
-        /// XInput leaves empty.
+        /// XInput leaves empty (`0` = none).
         hid: super::hid::Pads,
-        hid_slots: [Option<u64>; PADS],
+        hid_slots: Arc<[AtomicU64; PADS]>,
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
@@ -1776,6 +1864,23 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+    }
+
+    impl Default for Host {
+        fn default() -> Self {
+            start_xinput_probe();
+            Self {
+                hid: super::hid::Pads::default(),
+                hid_slots: Arc::new([const { AtomicU64::new(0) }; PADS]),
+                mouse_locked: false,
+                just_locked: false,
+                toggle_was_down: false,
+                anchor: (0, 0),
+                mouse_last_poll: None,
+                mouse_look: MouseLook::default(),
+                mouse_buttons: MouseButtons::default(),
+            }
+        }
     }
 
     impl Host {
@@ -1812,14 +1917,27 @@ mod host {
 
     impl Host {
         /// An XInput pad in this slot, or `None` while XInput leaves the
-        /// slot empty.
+        /// slot empty (empty slots are re-probed off the poll thread at 1 Hz).
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+            if !XINPUT_CONNECTED[slot].load(Ordering::Acquire) {
+                #[cfg(feature = "diagnostics")]
+                if slot == 0 && std::env::var_os("VICTORY_KEYS").is_some() {
+                    let mut pad = PadState::default();
+                    for vk in scripted() {
+                        if let Some(&(_, button)) =
+                            super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                        {
+                            pad.buttons |= button;
+                        }
+                    }
+                    return Some(pad);
+                }
                 return None;
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                XINPUT_CONNECTED[slot].store(false, Ordering::Release);
                 // A scripted run with no pad gets a host pad in slot 0: the
                 // title's account screen does not take the stand-in's A.
                 #[cfg(feature = "diagnostics")]
@@ -1834,10 +1952,8 @@ mod host {
                     }
                     return Some(pad);
                 }
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
             }
-            self.empty_until[slot] = None;
             Some(convert(&state.Gamepad))
         }
 
@@ -1845,14 +1961,19 @@ mod host {
         /// connected, else the oldest one in no slot yet.
         fn hid(&mut self, slot: usize) -> Option<PadState> {
             let connected = self.hid.connected();
-            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+            let current = self.hid_slots[slot].load(Ordering::Relaxed);
+            let kept = (current != 0)
+                .then_some(current)
+                .filter(|id| connected.iter().any(|(c, _)| c == id));
             let id = kept.or_else(|| {
-                connected
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .find(|id| !self.hid_slots.contains(&Some(*id)))
+                connected.iter().map(|&(id, _)| id).find(|id| {
+                    !self
+                        .hid_slots
+                        .iter()
+                        .any(|s| s.load(Ordering::Relaxed) == *id)
+                })
             });
-            self.hid_slots[slot] = id;
+            self.hid_slots[slot].store(id.unwrap_or(0), Ordering::Release);
             connected
                 .into_iter()
                 .find(|&(c, _)| Some(c) == id)
@@ -1867,7 +1988,7 @@ mod host {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
-                    self.hid_slots[slot] = None;
+                    self.hid_slots[slot].store(0, Ordering::Release);
                     pad
                 }
                 None => self.hid(slot)?,
@@ -1940,15 +2061,37 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
-            if let Some(id) = self.hid_slots[slot] {
+            if XINPUT_CONNECTED[slot].load(Ordering::Acquire) {
+                let speeds = XINPUT_VIBRATION {
+                    wLeftMotorSpeed: low,
+                    wRightMotorSpeed: high,
+                };
+                // SAFETY: a valid vibration; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &speeds) };
+            }
+            let id = self.hid_slots[slot].load(Ordering::Acquire);
+            if id != 0 {
                 self.hid.rumble(id, low, high);
             }
+        }
+
+        fn rumbler(&self) -> Option<Rumbler> {
+            let hid = self.hid.clone();
+            let hid_slots = Arc::clone(&self.hid_slots);
+            Some(Box::new(move |slot, low, high| {
+                if XINPUT_CONNECTED[slot].load(Ordering::Acquire) {
+                    let speeds = XINPUT_VIBRATION {
+                        wLeftMotorSpeed: low,
+                        wRightMotorSpeed: high,
+                    };
+                    // SAFETY: a valid vibration; an empty slot just fails.
+                    unsafe { XInputSetState(slot as u32, &speeds) };
+                }
+                let id = hid_slots[slot].load(Ordering::Acquire);
+                if id != 0 {
+                    hid.rumble(id, low, high);
+                }
+            }))
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
@@ -2285,7 +2428,7 @@ mod tests {
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad, false);
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
     }
@@ -2467,25 +2610,6 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
-    }
-
-    #[test]
-    fn fake_source_does_not_read_the_host_input_mode() {
-        let (hub, host) = fake_with(true);
-        assert!(!hub.state().read_host_input);
-        {
-            let mut host = host.lock().unwrap();
-            host.keys = vec![key(b'W')];
-            host.mouse = PadState {
-                right_x: 0.5,
-                ..Default::default()
-            };
-        }
-        hub.poll();
-        let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        let got = pad(reading);
-        assert_eq!((got.left_y, got.right_x), (1.0, 0.5));
-        release(reading);
     }
 
     #[test]

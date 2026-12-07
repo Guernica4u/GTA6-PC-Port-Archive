@@ -1,20 +1,20 @@
 # Starts the title on Windows with the settings this fork is played with.
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Fsr4K        PC FidelityFX 4.1.2 (quality, balanced or performance), to 3840x2160 or -More @{VICTORY_OUTPUT='2560x1440'}
+# -Fsr          PC FidelityFX 4.1.2 to the output size, VICTORY_OUTPUT (quality, balanced or performance)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
 $settings = @{ VICTORY_D3D12_DRED = 'light' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr) { $settings.VICTORY_FSR = $Fsr.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

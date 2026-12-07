@@ -113,6 +113,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// `RootType::Other` code of a user-data dword the host sets for a draw's quad
+/// sample mask variant: bit `(x & 1) | (y & 1) << 1` enables the pixel at that
+/// position in its 2x2 quad; clear bits are killed at entry (`kill_by_quad_mask`).
+pub const USER_QUAD_MASK: u32 = 0x10B;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
@@ -129,6 +133,12 @@ pub const RECORDS_SHAPES: u32 = 1 << 22;
 pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
+/// The row of the records' table after its entries and shapes: where the
+/// host keeps a copy of the title's view heap on the card ([`records_copy`]).
+/// Words: the heap's first byte as a record locator (title address less
+/// [`RECORDS_SPACE`]), the heap's bytes (0: no copy, records are read in
+/// title memory), the copy's first byte as a locator, and 0.
+pub const RECORDS_COPY_ROW: u32 = RECORDS_ENTRIES + RECORDS_SHAPES;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
 pub(crate) const RECORD_PLACE_MIX: [u32; 6] = [
     0x9E37_79B1,
@@ -170,10 +180,10 @@ pub fn record_place_offsets(first: u32, second: u32) -> [u32; 2] {
 /// their slots at the places the record carries ([`RECORD_PLACES_AT`]), not
 /// at places hashed from the key again (some 16 scalar instructions less for
 /// each one a program resolves, every wave).
-/// - unset or `0`: none.
-/// - `1`: textures. The same slot either way where the record was written
-///   by the host or copied whole, as a console texture descriptor (eight
-///   dwords) always is.
+/// - unset or `1` (default): textures. The same slot either way where the
+///   record was written by the host or copied whole, as a console texture
+///   descriptor (eight dwords) always is.
+/// - `0`: none (hash every key's places).
 /// - `2`: every view found by its slot, typed buffers too (whose console
 ///   descriptors are four dwords: a title copying only those would leave the
 ///   places of the record that was there before, and the view read nothing).
@@ -187,9 +197,9 @@ pub fn records_carry_places() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
         match crate::envs::var("VICTORY_RECORD_PLACES").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
+            Some("0") => 0,
             Some("2") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
@@ -226,16 +236,16 @@ pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u3
 }
 
 /// `VICTORY_RECORD_RANGES`: whether programs read the buffers they read as
-/// raw bytes through their records without the host's table of ranges:
-/// constant buffer views by the address and size their records name,
-/// other buffer views by the range the host wrote into their records
-/// ([`record_range_words`]). Spares every such buffer a dependent load (the
-/// table's row, between the record's and the view's) and some 15 scalar
-/// instructions. A record whose words 4 to 7 do not hold its own range
-/// (copied by halves, which a title never did that we know of) reads as an
-/// empty view. Typed buffers then hash their key's places at any
-/// [`records_carry_places`] level: a buffer's record carries its range
-/// where the places would be.
+/// raw bytes through their records without the host's table of ranges (on by
+/// default; set `VICTORY_RECORD_RANGES=0` to disable): constant buffer views
+/// by the address and size their records name, other buffer views by the
+/// range the host wrote into their records ([`record_range_words`]). Spares
+/// every such buffer a dependent load (the table's row, between the record's
+/// and the view's) and some 15 scalar instructions. A record whose words 4 to
+/// 7 do not hold its own range (copied by halves, which a title never did
+/// that we know of) reads as an empty view. Typed buffers then hash their
+/// key's places at any [`records_carry_places`] level: a buffer's record
+/// carries its range where the places would be.
 ///
 /// Part of the translation: the shader cache keys on it.
 pub fn records_carry_ranges() -> bool {
@@ -247,7 +257,9 @@ pub fn records_carry_ranges() -> bool {
     *ON.get_or_init(|| {
         crate::envs::var("VICTORY_RECORD_RANGES")
             .ok()
-            .is_some_and(|v| v.trim() == "1")
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
     })
 }
 
@@ -282,6 +294,20 @@ pub fn records() -> u32 {
     }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static RECORDS_COPY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host may keep a copy of the title's view
+/// heap on the card: records are read through [`RECORDS_COPY_ROW`].
+pub fn set_records_copy(on: bool) {
+    RECORDS_COPY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether records are read through the copy row ([`set_records_copy`]).
+pub fn records_copy() -> bool {
+    RECORDS_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`RootType::Other`] user words the host fills with the console address
 /// of the bound view heap's (and sampler heap's) first descriptor, low 32
 /// bits: a descriptor the code loads through an address it read from memory
@@ -426,6 +452,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Shared memory declared by the title's header, in dwords, before lowering
+    /// appends internal exchange/counter dwords (`VICTORY_LDS_BOUNDS`).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -481,6 +510,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -779,6 +809,37 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
+    /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
+    /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
+    /// read from input element `position` (`SV_Position`, the pixel's centre).
+    /// A killed pixel goes on as a helper of its quad: it writes no target,
+    /// no depth or stencil and stores nothing.
+    pub(crate) fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        use super::bitcode::{Bin, Cast, pred};
+        self.inputs[position].usage |= 0b11;
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            let args = [
+                s.m.i32(position as u32),
+                s.m.i32(0),
+                s.m.i8(col),
+                s.m.undef(s.t.i32),
+            ];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let y = self.m.bin(block, Bin::Shl, y, one);
+        let bit = self.m.bin(block, Bin::Or, x, y);
+        let shifted = self.m.bin(block, Bin::LShr, mask, bit);
+        let keep = self.m.bin(block, Bin::And, shifted, one);
+        let zero = self.m.i32(0);
+        let kill = self.m.cmp(block, pred::EQ, keep, zero);
+        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
@@ -827,10 +888,6 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
-        }
-        #[cfg(test)]
-        if super::TEST_DIRECTORY_LOADS.get().is_some() {
-            super::TEST_DIRECTORY_LOADS.set(Some(self.m.test_live_pure_loads()));
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views

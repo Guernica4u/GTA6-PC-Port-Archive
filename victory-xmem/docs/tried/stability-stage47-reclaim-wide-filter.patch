@@ -1,0 +1,31 @@
+# Stage 47 tried & partially reverted: always-on UM reclaim + wide indirect clamp tables + RADV COMMON access filter + list.rs need_tex
+#
+# Result on 6m 1440p run.conf RT downtown (20261207-085106-rt-conf vs Stage 46 20261207-081417-rt-conf):
+# - 1% low: 20.1 -> 20.0 fps (p99 49.81 -> 50.12 ms), avg 32.8 -> 33.4 (draws 6801 -> 6544),
+#   lowest 23.2 -> 21.5 fps, draw-normalized fit@6500 regressed 30.43 -> 31.08 ms (+0.65 ms),
+#   fit@8500 regressed 34.35 -> 35.42 ms (+1.07 ms), gpu_wait_ms rose 16.44 -> 17.04 ms.
+# - What worked: um->reclaim reclaimed 363,653 stale shown mappings and cut slow cs_submit 28 -> 18
+#   (eliminating all um_ops 581..844 stalls; slow_cs frames in top-110 dropped 32 -> 24).
+# - What regressed / had zero effect:
+#   1. Running um->reclaim on EVERY quiet submit (including dirty_count == 0) emitted 71,439
+#      zero_bo REPLACE spans (~216/s = ~6.5/frame), adding extra GPU VM TLB invalidations and
+#      BOOKKEEP-synced SDMA clears on clean submits (+0.60 ms gpu_wait_ms, 5 new small slow cs_submit).
+#      Fixed in Stage 48 by piggybacking reclaim ONLY onto submits already flushing um->dirty
+#      (dirty_count > 0 && ops_total < 48 && reclaim_count >= 16).
+#   2. VICTORY_INDIRECT_BATCH_WIDE=1 (1024-job scan tables) cut clamp batches only 18% (129 -> 105),
+#      below the 25% break-even for the 1024-thread scan workgroup (2.3 us -> 3.2 us per pass). Reverted.
+#   3. RADV resource-kind access filter for D3D12_RESOURCE_STATE_COMMON moved img_wb (1318 -> 1436/s)
+#      and img_cb (7268 -> 7318/s) by 0%: remaining image flushes are on real renderable STORAGE images. Reverted.
+#   4. list.rs need_tex check moved buf-only barriers by 0% (469 -> 462/f). Reverted.
+#   5. Zero-cost slow_list opcode histogram proved 100% of non-slow_cs 30-78 ms slow_list stalls
+#      (including 17-call DRAW=1 and 62-call DISPATCH=10 lists) matched texture::ahead::listed()
+#      blocking on LANDED (43 waits, 195 ms avg queue latency) because steal_from refused jobs
+#      with non-empty job.then callbacks -> fixed in Stage 48.
+#
+# Reverted hunks (summary):
+# - crates/victory-gpu/src/indirect/batch.rs: VICTORY_INDIRECT_BATCH_WIDE reverted to opt-in (== "1")
+# - crates/victory-gpu/src/list.rs: groups_asked reverted to `if buf_only`
+# - deps/mesa/src/amd/vulkan/radv_cmd_buffer.c: radv_filter_{src,dst}_access_for_resource & radv_dst_needs_l2_wb
+#   umbrella/vendor filter reverted to Stage 44 exact form
+# - deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c: allow_local_bo reverted 12 MiB -> 4 MiB;
+#   um->reclaim changed from always-on (dirty_count == 0) to piggybacked on dirty submits only

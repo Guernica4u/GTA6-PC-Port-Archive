@@ -14,6 +14,7 @@
 //! Nielk1's TriggerEffectGenerator); the effects themselves are the ones the
 //! PS5 build passes to `scePadSetTriggerEffect`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// A trigger effect, as the title describes it (the PS5 build's modes).
@@ -282,13 +283,21 @@ fn sony_id(uevent: &str) -> Option<(Kind, bool)> {
     }
     let kind = match product {
         0x0ce6 | 0x0df2 => Kind::DualSense,
-        0x05c4 | 0x09cc => Kind::DualShock4,
+        0x05c4 | 0x09cc | 0x0ba0 => Kind::DualShock4,
         _ => return None,
     };
     Some((kind, bus == 0x0005))
 }
 
-/// The first DualSense or DualShock 4 connected.
+/// Numeric index of `hidrawN` so `hidraw2` sorts before `hidraw10`.
+fn hidraw_index(name: &str) -> u32 {
+    name.strip_prefix("hidraw")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// The first DualSense or DualShock 4 connected (preferring DualSense over DS4,
+/// and numeric hidraw order).
 pub fn find() -> Option<Device> {
     let mut found: Vec<(String, Kind, bool)> = std::fs::read_dir(r"Z:\sys\class\hidraw")
         .ok()?
@@ -301,7 +310,13 @@ pub fn find() -> Option<Device> {
             Some((name, kind, bluetooth))
         })
         .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.sort_by_key(|(name, kind, _)| {
+        let rank = match kind {
+            Kind::DualSense => 0u8,
+            Kind::DualShock4 => 1u8,
+        };
+        (rank, hidraw_index(name))
+    });
     found
         .into_iter()
         .next()
@@ -321,13 +336,41 @@ static WANTED: Mutex<(Output, bool)> = Mutex::new((
     true,
 ));
 static CHANGED: Condvar = Condvar::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Asks for `out` to be shown; written by the output thread when it changed.
 pub fn show(out: Output) {
+    if STOPPING.load(Ordering::Acquire) {
+        return;
+    }
     let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
     if wanted.0 != out {
         *wanted = (out, false);
         CHANGED.notify_one();
+    }
+}
+
+/// Writes a reset report (default blue light bar, triggers off) directly to the
+/// pad on exit so stiff triggers and custom LED colors do not linger after the
+/// game closes. Safe to call even if `start()` was never invoked.
+pub fn shutdown() {
+    if !STARTED.load(Ordering::Acquire) || STOPPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    CHANGED.notify_all();
+    let reset = Output {
+        triggers: [Some(Trigger::Off), Some(Trigger::Off)],
+        light_bar: Some(LIGHT_BAR_DEFAULT),
+    };
+    if let Some((d, mut file)) = open() {
+        use std::io::Write;
+        let _ = match (d.kind, d.bluetooth) {
+            (Kind::DualSense, true) => file.write_all(&bluetooth_report(&reset, 0)),
+            (Kind::DualSense, false) => file.write_all(&usb_report(&reset)),
+            (Kind::DualShock4, true) => file.write_all(&dualshock4_bluetooth_report(&reset)),
+            (Kind::DualShock4, false) => file.write_all(&dualshock4_usb_report(&reset)),
+        };
     }
 }
 
@@ -356,6 +399,9 @@ fn open() -> Option<(Device, std::fs::File)> {
 /// the controller at start, and again when it is plugged in later or a write
 /// fails.
 pub fn start() {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let spawned = std::thread::Builder::new().name("victory-sony-pad".into()).spawn(|| {
         use std::io::Write;
         let mut device = open();
@@ -364,10 +410,10 @@ pub fn start() {
         if announced {
             tracing::warn!("Sony pad: none found under /sys/class/hidraw; light bar and trigger effects are not shown");
         }
-        loop {
+        while !STOPPING.load(Ordering::Acquire) {
             let out = {
                 let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
-                while wanted.1 {
+                while wanted.1 && !STOPPING.load(Ordering::Acquire) {
                     if device.is_none() {
                         let (next, timeout) = CHANGED
                             .wait_timeout(wanted, RETRY)
@@ -379,6 +425,9 @@ pub fn start() {
                     } else {
                         wanted = CHANGED.wait(wanted).unwrap_or_else(|e| e.into_inner());
                     }
+                }
+                if STOPPING.load(Ordering::Acquire) {
+                    break;
                 }
                 wanted.1 = true;
                 wanted.0
@@ -528,7 +577,12 @@ mod tests {
             sony_id("HID_ID=0005:0000054C:000009CC"),
             Some((Kind::DualShock4, true))
         );
+        assert_eq!(
+            sony_id("HID_ID=0003:0000054C:00000BA0"),
+            Some((Kind::DualShock4, false))
+        );
         assert_eq!(sony_id("HID_ID=0003:0000046D:0000C08B"), None);
+        assert!(hidraw_index("hidraw2") < hidraw_index("hidraw10"));
     }
 
     #[test]

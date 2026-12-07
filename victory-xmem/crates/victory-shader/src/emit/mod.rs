@@ -92,6 +92,8 @@ pub mod host;
 mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+pub mod by_hash;
+mod counted;
 mod lower;
 mod node_probe;
 mod own_bits;
@@ -106,7 +108,6 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
-pub mod cascade_tiles;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -131,8 +132,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
-    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, hdr_clamp_on, host_bvh, host_settings, lds_bounds_on, quad_guard_on,
+    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
@@ -143,15 +144,16 @@ pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
     RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
-    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
+    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_COPY_ROW, RECORDS_ENTRIES, RECORDS_REVISION,
+    RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS,
+    USER_MEMORY_CARD, USER_QUAD_MASK, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
-    record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
-    set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
+    record_range_words, records_carry_places, records_carry_ranges, records_copy, set_raw_views,
+    set_record_twins, set_records, set_records_copy, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -223,22 +225,6 @@ pub(crate) fn builder_bounds() -> bool {
 pub fn uniform_guest_loads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
-    }
-
-/// A ceiling on the extent of every ray the title's node tests take
-/// (`VICTORY_RAY_EXTENT_MAX`, a positive finite float in the title's own
-/// units; unset, 0 or anything else: no ceiling), as the bits of an f32, 0
-/// for none. Shorter rays visit fewer nodes; what lay farther is missed (sky
-/// light leaks where far geometry shaded it). The host translation cache
-/// keys on it when set.
-pub fn ray_extent_max() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        crate::envs::var_os("VICTORY_RAY_EXTENT_MAX")
-            .and_then(|v| v.to_str()?.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map_or(0, f32::to_bits)
-    })
 }
 
 /// Group consecutive guest loads only where their page and guard are proven.
@@ -251,21 +237,9 @@ pub fn cluster_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
-/// Share guest page-directory entries across proven in-page offsets.
-pub fn reuse_guest_pages() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_REUSE_GUEST_PAGES.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envs::var_os("VICTORY_REUSE_GUEST_PAGES").is_some_and(|v| v == "1"))
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_REUSE_GUEST_PAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static TEST_DIRECTORY_LOADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -564,6 +538,57 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// [`translate`] of a pixel program's container, as the variant that takes the
+/// quad sample mask: the program begins by killing every pixel whose bit of the
+/// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
+/// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
+pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate(container))
+}
+
+/// The pixel stage of the quad mask variant of a pipeline that has none (depth or
+/// stencil only): it reads the position the first stage writes (`first`, its
+/// translation's container, at the same row of its signature), kills the pixels
+/// whose bit of the [`USER_QUAD_MASK`] dword is clear and writes no target.
+pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(first)?;
+    let outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    let mut position = outputs
+        .into_iter()
+        .find(|e| e.kind == 3)
+        .ok_or(ShaderError::Malformed(
+            "a first stage that writes no position",
+        ))?;
+    position.interp = 4;
+    position.usage = 0;
+    let mut s = shader::Shader::new(true);
+    s.inputs = vec![position];
+    let b = s.entry;
+    let mask = s.user_word(0);
+    s.kill_by_quad_mask(b, 0, mask);
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Ps,
+        dxil: s.finish(),
+        user_data: vec![UserData {
+            index: 0,
+            slot: 0,
+            root: RootType::Other(USER_QUAD_MASK),
+            dword: 0,
+        }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+    })
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -595,6 +620,33 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// [`emit`] with the same second tries as [`translate`] (first halves of
 /// interpolations as pairs, mask operations on numbers), for tools that
 /// run the stages themselves.
+/// Whether a pixel program's depth and stencil tests come before it runs
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12): not for one that
+/// exports depth, stencil, a sample mask or coverage, which the test needs.
+fn tests_before(io: &crate::native::StageIo, outputs: &[container::SigElement]) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
+    matches!(
+        io,
+        crate::native::StageIo::Ps { db_shader_control, .. }
+            if db_shader_control & DEPTH_BEFORE_SHADER != 0
+                && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
+    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
+}
+
+/// Whether every pixel program whose stage data asks for the depth and
+/// stencil tests before it runs is declared so on the host
+/// (ForceEarlyDepthStencil). Without it a host tests after any program that
+/// writes an unordered view, and what the test would have refused has
+/// written by then: the title's `PS_AlphaPrepass` put a window's depth and
+/// motion over the character in front of it, and the temporal passes smeared
+/// the character in the window's shape. `VICTORY_EARLY_DEPTH=0`: only the
+/// cell-window prepass, as before. Part of the shader cache's key.
+fn early_depth_everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
 pub fn emit_with_retries(
     c: &Container,
     native: &NativeProgram,
@@ -985,18 +1037,13 @@ fn emit_program(
     };
     // The cell-window prepass must test depth before the shader runs.
     // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
+    // (VI-BR-PORT 34ceddaa and ed21d00d). `VICTORY_EARLY_DEPTH=0` limits the
+    // early test to that program, as before.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
-    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
-    const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
-    let early_depth = matches!(
-        &native.io,
-        crate::native::StageIo::Ps { db_shader_control, .. }
-            if db_shader_control & DEPTH_BEFORE_SHADER != 0
-                && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
-    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    let early_depth = tests_before(&native.io, &outputs)
+        && (early_depth_everywhere()
+            || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     glass_dither::set(glass_dither::applies_to(c.bytes));
     glass_dirt::set(glass_dirt::applies_to(c.bytes));
     let l = lower::lower_with_exits(
@@ -1018,7 +1065,6 @@ fn emit_program(
         early_depth,
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
-        cascade_tiles::applies_to(c.bytes),
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1352,14 +1398,18 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(
+            usual,
+            63 | super::bitcode::opt::FIXED,
+            "the default passes include FIXED and omit WIDE and DOM_LOADS"
+        );
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(
-            parse_shader_opt(Some("191")),
+            parse_shader_opt(Some("447")),
             usual | super::bitcode::opt::DOM_LOADS
         );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
@@ -1380,6 +1430,100 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` becomes the entry's
+    /// ForceEarlyDepthStencil (bit 3 of its ShaderFlags), which dxil.dll,
+    /// where there is one, accepts. `0x1450` is the title's `PS_AlphaPrepass`
+    /// (tests first, kills, runs even if it colours nothing), `0x50` one that
+    /// kills and tests as the hardware likes.
+    #[test]
+    fn tests_before_the_program_are_declared() {
+        let el = |name: &str, kind| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: if kind == 16 { 4 } else { 1 },
+            usage: 15,
+            half: false,
+        };
+        let io = |db_shader_control| StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            patches: vec![],
+            formats: None,
+        };
+        let target = [el("SV_Target", 16)];
+        for (control, want) in [
+            (0x1450, true),
+            (0x1010, true),
+            (0x50, false),
+            (0x10, false),
+            (0x200, false),
+            (0x70, false),
+            // depth, stencil, mask or coverage exported: the test needs them
+            (0x1001, false),
+            (0x1004, false),
+            (0x1100, false),
+        ] {
+            assert_eq!(
+                super::tests_before(&io(control), &target),
+                want,
+                "{control:#x}"
+            );
+        }
+        // What the test is of comes out of the program.
+        for kind in [14, 17, 18, 19, 20] {
+            assert!(!super::tests_before(&io(0x1050), &[el("SV_Depth", kind)]));
+        }
+        assert!(!super::tests_before(&StageIo::None, &target));
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let flags_of = |control| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 2,
+                layout: vec![],
+                used: vec![],
+                io: io(control),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let osg1 = container::signature(&target, false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            out.dxil
+        };
+        assert_ne!(
+            flags_of(0x1450),
+            flags_of(0x50),
+            "the flag is in the module"
+        );
+        assert_eq!(
+            flags_of(0x10),
+            flags_of(0x50),
+            "and nothing else of the state is"
+        );
+    }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
     /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose

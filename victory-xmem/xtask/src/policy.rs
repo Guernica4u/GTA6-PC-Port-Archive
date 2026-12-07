@@ -32,13 +32,17 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-APACHE",
 ];
 
-const PORTABLE_GPU_SOURCE_ROOT: &str = "tools/benchmark-suite/portable-gpu/";
-
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23)",
+    ),
+    (
+        "docs/brand/readme-banner.svg",
+        "the README's banner: GitHub shows an image only from a file with an image's extension, and this one is text, an SVG that docs/brand/source/gen.py writes (owner's decision, 2026-12-06)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -153,13 +157,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    // The portable Vulkan runner and its original shader fixtures are text
-    // sources. They still go through all of the content checks below.
-    let portable_gpu_source = path.starts_with(PORTABLE_GPU_SOURCE_ROOT)
-        && (name == "CMakeLists.txt"
-            || matches!(ext.as_deref(), Some("cpp" | "comp" | "mesh" | "frag")));
     let allowed = ALLOWED_NAMES.contains(&name)
-        || portable_gpu_source
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -252,34 +250,6 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
-    }
-
-    #[test]
-    fn portable_gpu_source_types_are_scoped_and_checked() {
-        let root = super::PORTABLE_GPU_SOURCE_ROOT;
-        for path in [
-            "CMakeLists.txt",
-            "src/main.cpp",
-            "nextgen/fixtures/test.comp",
-            "nextgen/fixtures/test.mesh",
-            "nextgen/fixtures/test.frag",
-        ] {
-            assert!(check(&format!("{root}{path}"), b"// original source").is_empty());
-        }
-        assert!(!check("tools/unrelated.cpp", b"// source").is_empty());
-        assert!(
-            !check(
-                "tools/benchmark-suite/portable-gpu-copy/test.comp",
-                b"// source"
-            )
-            .is_empty()
-        );
-        assert!(!check(&format!("{root}fixture.spv"), b"generated shader").is_empty());
-        assert!(!check(&format!("{root}fixture.comp"), b"DXBC\0").is_empty());
-        let encoded = format!("// {}", "AB".repeat(300));
-        assert!(!check(&format!("{root}fixture.comp"), encoded.as_bytes()).is_empty());
-        let oversized = vec![b' '; super::MAX_FILE_SIZE + 1];
-        assert!(!check(&format!("{root}fixture.comp"), &oversized).is_empty());
     }
 
     #[test]

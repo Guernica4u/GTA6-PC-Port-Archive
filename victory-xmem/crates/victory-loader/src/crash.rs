@@ -10,15 +10,18 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
-use std::ptr::null_mut;
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    EXCEPTION_IN_PAGE_ERROR, EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION,
+    EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -29,6 +32,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -124,6 +128,7 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    ensure_unwind_guard_installed();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -534,52 +539,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
-    // Diagnostics, `VICTORY_PARK_ABORT=<offset in hex>`: a thread of the title
-    // that writes to address 0 at that offset of the module it runs in sleeps
-    // for good instead of the exception going on. The title's watchdog ends
-    // the process this way about 30 s into a `VICTORY_RECORD` capture, which
-    // holds one frame for minutes (#441); parked, the capture finishes and the
-    // title carries on. Off unless set.
-    // SAFETY: the system passes valid exception pointers.
-    unsafe {
-        let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-            && record.ExceptionInformation[0] == 1
-            && record.ExceptionInformation[1] == 0
-            && let Some(rva) = park_rva()
-        {
-            let at = record.ExceptionAddress as usize;
-            let mut module: HMODULE = null_mut();
-            let found = GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                at as *const u16,
-                &mut module,
-            ) != 0;
-            if found && at.wrapping_sub(module as usize) == rva {
-                eprintln!(
-                    "VIctory: the title's abort at +{rva:#x} is parked (VICTORY_PARK_ABORT): its thread sleeps from here on"
-                );
-                loop {
-                    windows_sys::Win32::System::Threading::Sleep(u32::MAX);
-                }
-            }
-        }
-    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
     }
     EXCEPTION_CONTINUE_SEARCH
-}
-
-fn park_rva() -> Option<usize> {
-    static RVA: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *RVA.get_or_init(|| {
-        let text = std::env::var("VICTORY_PARK_ABORT").ok()?;
-        usize::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
-    })
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -747,46 +712,629 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
+/// Recovery target written by [`victory_try_call_guarded`] on the current
+/// thread's stack so [`unwind_fault_guard`] can recover cleanly from an access
+/// violation inside a diagnostic stack walk without terminating the process.
+#[repr(C)]
+struct UnwindRecovery {
+    rsp: u64,
+    rip: u64,
+}
+
+thread_local! {
+    static UNWIND_RECOVERY: Cell<*const UnwindRecovery> = const { Cell::new(null()) };
+}
+
+core::arch::global_asm!(
+    ".text",
+    ".globl victory_try_call_guarded",
+    ".seh_proc victory_try_call_guarded",
+    "victory_try_call_guarded:",
+    "    push rbx",
+    "    .seh_pushreg rbx",
+    "    push rbp",
+    "    .seh_pushreg rbp",
+    "    push rdi",
+    "    .seh_pushreg rdi",
+    "    push rsi",
+    "    .seh_pushreg rsi",
+    "    push r12",
+    "    .seh_pushreg r12",
+    "    push r13",
+    "    .seh_pushreg r13",
+    "    push r14",
+    "    .seh_pushreg r14",
+    "    push r15",
+    "    .seh_pushreg r15",
+    "    sub rsp, 0xc8",
+    "    .seh_stackalloc 0xc8",
+    "    movaps [rsp + 0x20], xmm6",
+    "    .seh_savexmm xmm6, 0x20",
+    "    movaps [rsp + 0x30], xmm7",
+    "    .seh_savexmm xmm7, 0x30",
+    "    movaps [rsp + 0x40], xmm8",
+    "    .seh_savexmm xmm8, 0x40",
+    "    movaps [rsp + 0x50], xmm9",
+    "    .seh_savexmm xmm9, 0x50",
+    "    movaps [rsp + 0x60], xmm10",
+    "    .seh_savexmm xmm10, 0x60",
+    "    movaps [rsp + 0x70], xmm11",
+    "    .seh_savexmm xmm11, 0x70",
+    "    movaps [rsp + 0x80], xmm12",
+    "    .seh_savexmm xmm12, 0x80",
+    "    movaps [rsp + 0x90], xmm13",
+    "    .seh_savexmm xmm13, 0x90",
+    "    movaps [rsp + 0xa0], xmm14",
+    "    .seh_savexmm xmm14, 0xa0",
+    "    movaps [rsp + 0xb0], xmm15",
+    "    .seh_savexmm xmm15, 0xb0",
+    "    .seh_endprologue",
+    "    mov rbx, r8",
+    "    mov [rbx], rsp",
+    "    lea rax, [rip + 2f]",
+    "    mov [rbx + 8], rax",
+    "    mov rax, rcx",
+    "    mov rcx, rdx",
+    "    call rax",
+    "    mov qword ptr [rbx + 8], 0",
+    "    mov eax, 1",
+    "    jmp 3f",
+    "2:",
+    "    xor eax, eax",
+    "3:",
+    "    movaps xmm6,  [rsp + 0x20]",
+    "    movaps xmm7,  [rsp + 0x30]",
+    "    movaps xmm8,  [rsp + 0x40]",
+    "    movaps xmm9,  [rsp + 0x50]",
+    "    movaps xmm10, [rsp + 0x60]",
+    "    movaps xmm11, [rsp + 0x70]",
+    "    movaps xmm12, [rsp + 0x80]",
+    "    movaps xmm13, [rsp + 0x90]",
+    "    movaps xmm14, [rsp + 0xa0]",
+    "    movaps xmm15, [rsp + 0xb0]",
+    "    add rsp, 0xc8",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rsi",
+    "    pop rdi",
+    "    pop rbp",
+    "    pop rbx",
+    "    ret",
+    ".seh_endproc",
+);
+
+unsafe extern "system" {
+    fn victory_try_call_guarded(
+        f: unsafe extern "system" fn(*mut c_void),
+        arg: *mut c_void,
+        recovery: *mut UnwindRecovery,
+    ) -> u8;
+}
+
+unsafe extern "system" fn unwind_fault_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes valid exception pointers.
+    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    if code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let rec = UNWIND_RECOVERY.with(Cell::get);
+    if rec.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: `rec` points to the active `UnwindRecovery` on this thread's stack.
+    let (rsp, rip) = unsafe { ((*rec).rsp, (*rec).rip) };
+    if rsp == 0 || rip == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Disarm before resuming so a fault during recovery cannot loop.
+    UNWIND_RECOVERY.with(|c| c.set(null()));
+    // SAFETY: redirects this thread's context back to `victory_try_call_guarded`'s
+    // fault landing pad, which restores every Win64 callee-saved register.
+    unsafe {
+        let context = &mut *(*info).ContextRecord;
+        context.Rsp = rsp;
+        context.Rip = rip;
+        context.EFlags &= !0x400; // clear DF per Win64 ABI
+    }
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Installs the first-chance unwind fault guard once. Call before suspending
+/// another thread so `AddVectoredExceptionHandler` never takes ntdll's VEH lock
+/// while a sibling thread is suspended.
+pub(crate) fn ensure_unwind_guard_installed() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `unwind_fault_guard` only inspects a const-initialized TLS cell
+    // and redirects this thread's own recovery context on AV / in-page error.
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(unwind_fault_guard));
+    });
+}
+
+/// Calls `f(arg)` under [`unwind_fault_guard`], returning `true` if `f`
+/// returned normally and `false` if it triggered an access violation or
+/// in-page error. `f` must not hold any lock or heap allocation across a
+/// potential fault, and must not unwind via Rust panics.
+unsafe fn try_call_guarded(f: unsafe extern "system" fn(*mut c_void), arg: *mut c_void) -> bool {
+    ensure_unwind_guard_installed();
+    let mut recovery = UnwindRecovery { rsp: 0, rip: 0 };
+    struct Reset(*const UnwindRecovery);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNWIND_RECOVERY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = UNWIND_RECOVERY.with(|c| c.replace(&raw const recovery));
+    let _reset = Reset(prev);
+    // SAFETY: `recovery` lives on this stack frame for the whole call.
+    unsafe { victory_try_call_guarded(f, arg, &raw mut recovery) != 0 }
+}
+
+/// Reads `(low, high)` stack limits (`StackLimit`, `StackBase`) from a thread's
+/// `TEB`/`NT_TIB` under the fault guard, returning `None` if the TEB cannot be
+/// read or holds invalid bounds.
+pub(crate) unsafe fn read_teb_stack_limits(teb: *const usize) -> Option<(usize, usize)> {
+    #[repr(C)]
+    struct Args {
+        teb: *const usize,
+        low: usize,
+        high: usize,
+    }
+    unsafe extern "system" fn read_it(raw: *mut c_void) {
+        // SAFETY: `raw` is `&mut Args`; reads are guarded by `try_call_guarded`.
+        unsafe {
+            let a = &mut *raw.cast::<Args>();
+            a.high = a.teb.add(1).read();
+            a.low = a.teb.add(2).read();
+        }
+    }
+    if teb.is_null() {
+        return None;
+    }
+    let mut args = Args {
+        teb,
+        low: 0,
+        high: 0,
+    };
+    // SAFETY: `read_it` reads only two pointer-sized fields and holds no locks.
+    let ok = unsafe { try_call_guarded(read_it, (&raw mut args).cast()) };
+    (ok && args.low != 0 && args.low < args.high).then_some((args.low, args.high))
+}
+
+/// Reads one `u64` from `addr` under the fault guard.
+unsafe fn read_u64_guarded(addr: usize) -> Option<u64> {
+    #[repr(C)]
+    struct Args {
+        addr: usize,
+        value: u64,
+    }
+    unsafe extern "system" fn read_it(raw: *mut c_void) {
+        // SAFETY: `raw` is `&mut Args`; read is guarded by `try_call_guarded`.
+        unsafe {
+            let a = &mut *raw.cast::<Args>();
+            a.value = (a.addr as *const u64).read();
+        }
+    }
+    let mut args = Args { addr, value: 0 };
+    // SAFETY: `read_it` performs a single guarded load and holds no locks.
+    let ok = unsafe { try_call_guarded(read_it, (&raw mut args).cast()) };
+    ok.then_some(args.value)
+}
+
+/// Returns whether `[addr, addr + size)` lies entirely inside the thread's
+/// stack `[low, high)`.
+fn in_stack(addr: u64, size: usize, low: usize, high: usize) -> bool {
+    if low == 0 || low >= high {
+        return false;
+    }
+    let Ok(addr) = usize::try_from(addr) else {
+        return false;
+    };
+    addr >= low && addr.checked_add(size).is_some_and(|end| end <= high)
+}
+
+/// Read-only view of general-purpose register `n` as encoded in x64 unwind info.
+fn gpr_val(context: &CONTEXT, n: u8) -> u64 {
+    match n & 15 {
+        0 => context.Rax,
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        4 => context.Rsp,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        _ => context.R15,
+    }
+}
+
+/// PE32+ x64 `RUNTIME_FUNCTION` layout (`BeginAddress`, `EndAddress`, `UnwindData`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RuntimeFunction {
+    begin_address: u32,
+    end_address: u32,
+    unwind_data: u32,
+}
+
+const _: () = assert!(size_of::<RuntimeFunction>() == size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>());
+
+/// If `rip` sits in a simple `pop reg; ...; ret` (or `rep ret`) epilog tail
+/// within `rip`'s page, returns the number of 8-byte pops before `ret`. In that
+/// tail `RtlVirtualUnwind` only pops from `Rsp` and never dereferences
+/// `FrameRegister` (which may already hold the caller's value, such as `0`).
+///
+/// # Safety
+/// Must be called inside [`try_call_guarded`] because `rip` may not be mapped.
+unsafe fn pop_ret_epilog_pops(rip: u64) -> Option<usize> {
+    let start = usize::try_from(rip).ok()?;
+    let room = (0x1000 - (start & 0xfff)).min(32);
+    // SAFETY: stays inside `rip`'s page and runs under the VEH fault guard.
+    let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, room) };
+    let mut i = 0;
+    let mut pops = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x58..=0x5f => {
+                pops += 1;
+                i += 1;
+            }
+            0x41 if bytes.get(i + 1).is_some_and(|b| (0x58..=0x5f).contains(b)) => {
+                pops += 1;
+                i += 2;
+            }
+            0xc3 => return Some(pops),
+            0xf3 if bytes.get(i + 1) == Some(&0xc3) => return Some(pops),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Checks that unwinding `context` with `entry` in `image` will only read
+/// addresses inside the thread stack `[low, high)`.
+///
+/// `RtlVirtualUnwind` trusts `FrameRegister` (e.g. `rbp`) and stack offsets in
+/// `UNWIND_INFO` without bounds checking. On a suspended thread caught across a
+/// Wine transition or after a leaf-function fallback, `rbp` can be `0`, causing
+/// `RtlVirtualUnwind2` to fault reading `[0 + offset]` (e.g. `0x8`).
+///
+/// # Safety
+/// Must be called inside [`try_call_guarded`] because corrupt unwind metadata
+/// could point outside mapped memory.
+unsafe fn unwind_info_safe(
+    image: u64,
+    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    context: &CONTEXT,
+    low: usize,
+    high: usize,
+) -> bool {
+    const MAX_CHAIN: usize = 16;
+    const UNW_FLAG_CHAININFO: u8 = 0x4;
+
+    if image == 0 || entry.is_null() || !in_stack(context.Rsp, 8, low, high) {
+        return false;
+    }
+
+    // SAFETY: guarded by `try_call_guarded`.
+    let mut func = unsafe { *entry.cast::<RuntimeFunction>() };
+    let mut sim_rsp = context.Rsp;
+    let mut frame = context.Rsp;
+    let mut chained = false;
+    let mut machframe = false;
+
+    for _ in 0..MAX_CHAIN {
+        // Bit 0 set on `UnwindData` indicates an indirect RUNTIME_FUNCTION entry.
+        let mut hops = 0;
+        while func.unwind_data & 1 != 0 {
+            if hops >= MAX_CHAIN {
+                return false;
+            }
+            let Some(next_addr) = image.checked_add(u64::from(func.unwind_data & !1)) else {
+                return false;
+            };
+            let Ok(next_ptr) = usize::try_from(next_addr) else {
+                return false;
+            };
+            // SAFETY: guarded by `try_call_guarded`.
+            func = unsafe { *(next_ptr as *const RuntimeFunction) };
+            hops += 1;
+        }
+        if func.unwind_data == 0 {
+            return false;
+        }
+        let Some(info_addr) = image.checked_add(u64::from(func.unwind_data)) else {
+            return false;
+        };
+        let Ok(info_ptr) = usize::try_from(info_addr) else {
+            return false;
+        };
+        // SAFETY: guarded by `try_call_guarded`.
+        let hdr = unsafe { *(info_ptr as *const [u8; 4]) };
+        let version = hdr[0] & 0x7;
+        let flags = hdr[0] >> 3;
+        if version != 1 && version != 2 {
+            return false;
+        }
+        let prolog_size = u64::from(hdr[1]);
+        let count = usize::from(hdr[2]);
+        let frame_reg = hdr[3] & 0xf;
+        let frame_offset = u64::from(hdr[3] >> 4) * 16;
+
+        let func_start = image.wrapping_add(u64::from(func.begin_address));
+        let in_prolog = !chained
+            && context.Rip >= func_start
+            && context.Rip < func_start.wrapping_add(prolog_size);
+
+        // If `Rip` is already in a `pop*; ret` epilog tail, `RtlVirtualUnwind`
+        // skips the `UNWIND_CODE`s and pops straight from `Rsp`.
+        if !chained
+            && !in_prolog
+            && let Some(pops) = unsafe { pop_ret_epilog_pops(context.Rip) }
+        {
+            return pops
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .is_some_and(|bytes| in_stack(context.Rsp, bytes, low, high));
+        }
+
+        if frame_reg != 0 {
+            frame = gpr_val(context, frame_reg).wrapping_sub(frame_offset);
+        }
+
+        let prolog_offset = if in_prolog {
+            (context.Rip - func_start) as u32
+        } else {
+            u32::MAX
+        };
+
+        // SAFETY: `count` 2-byte `UNWIND_CODE` slots follow the 4-byte header;
+        // reads are guarded by `try_call_guarded`.
+        let codes = unsafe { std::slice::from_raw_parts((info_ptr + 4) as *const u16, count) };
+        let mut i = 0;
+        while i < count {
+            let slot = codes[i];
+            let code_offset = u32::from(slot & 0xff);
+            let op = ((slot >> 8) & 0xf) as u8;
+            let op_info = ((slot >> 12) & 0xf) as u8;
+            let step = match op {
+                0 | 2 | 3 | 7 | 10 => 1,
+                1 => {
+                    if op_info == 0 {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                4 | 8 => 2,
+                5 | 9 => 3,
+                6 => {
+                    if version == 2 && i + 1 < count && ((codes[i + 1] >> 8) & 0xf) == 6 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                _ => return false,
+            };
+            if i + step > count {
+                return false;
+            }
+            if code_offset <= prolog_offset {
+                match op {
+                    // UWOP_PUSH_NONVOL
+                    0 => {
+                        if !in_stack(sim_rsp, 8, low, high) {
+                            return false;
+                        }
+                        let Some(next) = sim_rsp.checked_add(8) else {
+                            return false;
+                        };
+                        sim_rsp = next;
+                    }
+                    // UWOP_ALLOC_LARGE
+                    1 => {
+                        let alloc = if op_info == 0 {
+                            u64::from(codes[i + 1]) * 8
+                        } else {
+                            u64::from(codes[i + 1]) | (u64::from(codes[i + 2]) << 16)
+                        };
+                        let Some(next) = sim_rsp.checked_add(alloc) else {
+                            return false;
+                        };
+                        sim_rsp = next;
+                    }
+                    // UWOP_ALLOC_SMALL
+                    2 => {
+                        let Some(next) = sim_rsp.checked_add(u64::from(op_info) * 8 + 8) else {
+                            return false;
+                        };
+                        sim_rsp = next;
+                    }
+                    // UWOP_SET_FPREG
+                    3 => {
+                        if frame_reg == 0 || !in_stack(frame, 8, low, high) {
+                            return false;
+                        }
+                        sim_rsp = frame;
+                    }
+                    // UWOP_SAVE_NONVOL
+                    4 => {
+                        let Some(addr) = frame.checked_add(u64::from(codes[i + 1]) * 8) else {
+                            return false;
+                        };
+                        if !in_stack(addr, 8, low, high) {
+                            return false;
+                        }
+                    }
+                    // UWOP_SAVE_NONVOL_FAR
+                    5 => {
+                        let off = u64::from(codes[i + 1]) | (u64::from(codes[i + 2]) << 16);
+                        let Some(addr) = frame.checked_add(off) else {
+                            return false;
+                        };
+                        if !in_stack(addr, 8, low, high) {
+                            return false;
+                        }
+                    }
+                    // UWOP_EPILOG / UWOP_SPARE_CODE
+                    6 | 7 => {}
+                    // UWOP_SAVE_XMM128
+                    8 => {
+                        let Some(addr) = frame.checked_add(u64::from(codes[i + 1]) * 16) else {
+                            return false;
+                        };
+                        if !in_stack(addr, 16, low, high) {
+                            return false;
+                        }
+                    }
+                    // UWOP_SAVE_XMM128_FAR
+                    9 => {
+                        let off = u64::from(codes[i + 1]) | (u64::from(codes[i + 2]) << 16);
+                        let Some(addr) = frame.checked_add(off) else {
+                            return false;
+                        };
+                        if !in_stack(addr, 16, low, high) {
+                            return false;
+                        }
+                    }
+                    // UWOP_PUSH_MACHFRAME
+                    10 => {
+                        if op_info != 0 {
+                            let Some(next) = sim_rsp.checked_add(8) else {
+                                return false;
+                            };
+                            sim_rsp = next;
+                        }
+                        if !in_stack(sim_rsp, 32, low, high) {
+                            return false;
+                        }
+                        machframe = true;
+                    }
+                    _ => return false,
+                }
+            }
+            i += step;
+        }
+
+        if flags & UNW_FLAG_CHAININFO != 0 {
+            let aligned = (count + 1) & !1;
+            let chain_ptr = info_ptr + 4 + aligned * 2;
+            // SAFETY: chained `RUNTIME_FUNCTION` follows the padded code array;
+            // read is guarded by `try_call_guarded`.
+            func = unsafe { *(chain_ptr as *const RuntimeFunction) };
+            chained = true;
+            continue;
+        }
+
+        return machframe || in_stack(sim_rsp, 8, low, high);
+    }
+
+    false
+}
+
+/// Validates `entry` with [`unwind_info_safe`] and calls `RtlVirtualUnwind`,
+/// both inside [`try_call_guarded`]. Returns `false` if validation fails or an
+/// access violation occurs inside ntdll.
+unsafe fn virtual_unwind_guarded(
+    image: u64,
+    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    context: &mut CONTEXT,
+    low: usize,
+    high: usize,
+) -> bool {
+    #[repr(C)]
+    struct Args {
+        image: u64,
+        entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+        context: *mut CONTEXT,
+        low: usize,
+        high: usize,
+        valid: bool,
+    }
+    unsafe extern "system" fn step(raw: *mut c_void) {
+        // SAFETY: `raw` is `&mut Args` on the caller's stack; guarded by
+        // `try_call_guarded` and `RtlVirtualUnwind` holds no locks.
+        unsafe {
+            let a = &mut *raw.cast::<Args>();
+            let ctx = &mut *a.context;
+            if !unwind_info_safe(a.image, a.entry, ctx, a.low, a.high) {
+                return;
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            RtlVirtualUnwind(
+                UNW_FLAG_NHANDLER,
+                a.image,
+                ctx.Rip,
+                a.entry,
+                ctx,
+                &mut data,
+                &mut frame,
+                null_mut(),
+            );
+            a.valid = true;
+        }
+    }
+    let mut args = Args {
+        image,
+        entry,
+        context,
+        low,
+        high,
+        valid: false,
+    };
+    // SAFETY: `step` holds no locks or heap allocations across potential faults.
+    unsafe { try_call_guarded(step, (&raw mut args).cast()) && args.valid }
+}
+
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    ensure_unwind_guard_installed();
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
+    if low == 0 || low >= high {
+        return;
+    }
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        let rsp = context.Rsp;
+        if !in_stack(rsp, 8, low, high) {
             break;
         }
+        let prev_rip = context.Rip;
+        let prev_rsp = context.Rsp;
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
-        } else {
-            let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
-            unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
-                    null_mut(),
-                )
+            // SAFETY: `rsp` is inside `low..high` and guarded against faults.
+            let Some(next_rip) = (unsafe { read_u64_guarded(rsp as usize) }) else {
+                break;
             };
+            context.Rip = next_rip;
+            context.Rsp = rsp.wrapping_add(8);
+        } else {
+            // SAFETY: `entry` belongs to `image`; `context` is our aligned copy.
+            if !unsafe { virtual_unwind_guarded(image, entry, context, low, high) } {
+                break;
+            }
         }
-        if context.Rip == 0 {
+        if context.Rip == 0 || (context.Rsp == prev_rsp && context.Rip == prev_rip) {
             break;
         }
         frames.push(context.Rip);
@@ -977,6 +1525,182 @@ mod tests {
         let captured = capture_frames();
         std::hint::black_box(&captured);
         captured
+    }
+
+    #[test]
+    fn try_call_guarded_recovers_from_read_at_8_and_handles_nesting() {
+        unsafe extern "system" fn read_null_plus_8(out: *mut c_void) {
+            // SAFETY: intentionally faults at 0x8 inside `try_call_guarded`.
+            unsafe {
+                let val = std::ptr::read_volatile(std::ptr::dangling::<u64>());
+                *out.cast::<u64>() = val;
+            }
+        }
+        unsafe extern "system" fn write_marker(out: *mut c_void) {
+            // SAFETY: `out` is a live `&mut u64`.
+            unsafe { *out.cast::<u64>() = 0x1122_3344_5566_7788 };
+        }
+        unsafe extern "system" fn nested_fault(out: *mut c_void) {
+            let mut inner = 0u64;
+            // Inner call faults; outer call must survive and complete normally.
+            let ok = unsafe { try_call_guarded(read_null_plus_8, (&raw mut inner).cast()) };
+            if !ok {
+                // SAFETY: `out` is a live `&mut u64`.
+                unsafe { *out.cast::<u64>() = 0xcafe_babe };
+            }
+        }
+
+        // Keep several locals live across the fault to verify callee-saved
+        // register preservation on recovery.
+        let sentinel_a = std::hint::black_box(0xdead_beef_0123_4567u64);
+        let sentinel_b = std::hint::black_box(std::f64::consts::PI);
+        let mut out = 0u64;
+        assert!(unsafe { try_call_guarded(write_marker, (&raw mut out).cast()) });
+        assert_eq!(out, 0x1122_3344_5566_7788);
+
+        out = 0;
+        assert!(!unsafe { try_call_guarded(read_null_plus_8, (&raw mut out).cast()) });
+        assert_eq!(out, 0);
+        assert_eq!(sentinel_a, 0xdead_beef_0123_4567u64);
+        assert_eq!(sentinel_b, std::f64::consts::PI);
+
+        // Nested fault recovery restores the outer guard cleanly.
+        assert!(unsafe { try_call_guarded(nested_fault, (&raw mut out).cast()) });
+        assert_eq!(out, 0xcafe_babe);
+
+        // Unreadable TEB pointer returns None instead of crashing.
+        assert_eq!(
+            unsafe { read_teb_stack_limits(std::ptr::dangling::<usize>()) },
+            None
+        );
+        assert_eq!(unsafe { read_teb_stack_limits(null()) }, None);
+    }
+
+    #[test]
+    fn unwind_safety_catches_null_frame_register_and_recovers_if_ntdll_faults() {
+        // Synthetic PE-relative buffer holding code at +0x100 and UNWIND_INFO at +0x200.
+        #[repr(align(16))]
+        struct FakeImage([u8; 0x400]);
+        let mut img = FakeImage([0x90; 0x400]); // NOPs (non-epilog body)
+        img.0[0x13f] = 0xc3; // `ret` epilog tail at +0x13f
+
+        // UNWIND_INFO at +0x200:
+        //   version=1, flags=0, prolog_size=0x10, count=2, frame_reg=5 (RBP), frame_offset=0
+        //   UWOP_SAVE_NONVOL (op=4, op_info=3 = RBX), offset_slot=1 (+8 bytes from frame).
+        // With Rbp=0 this reproduces Crash #1: RtlVirtualUnwind2 reads [0 + 8] = 0x8.
+        let write_unwind = |buf: &mut [u8], hdr: [u8; 4], codes: &[u16]| {
+            buf[0x200..0x204].copy_from_slice(&hdr);
+            for (i, &c) in codes.iter().enumerate() {
+                let at = 0x204 + i * 2;
+                buf[at..at + 2].copy_from_slice(&c.to_le_bytes());
+            }
+        };
+        let save_rbx_at_8: [u16; 2] = [
+            0x08 | (4 << 8) | (3 << 12), // CodeOffset=8, UWOP_SAVE_NONVOL, reg=RBX
+            1,                           // offset = 1 * 8 = 8
+        ];
+        write_unwind(&mut img.0, [1, 0x10, 2, 5], &save_rbx_at_8);
+
+        let rf = RuntimeFunction {
+            begin_address: 0x100,
+            end_address: 0x140,
+            unwind_data: 0x200,
+        };
+        let entry = (&raw const rf).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+        let image = img.0.as_ptr() as u64;
+
+        let mut fake_stack = [0u64; 64];
+        let low = fake_stack.as_ptr() as usize;
+        let high = low + size_of_val(&fake_stack);
+        fake_stack[10] = 0x0000_7ff7_1234_5678; // return address at rsp
+        fake_stack[11] = 0xdead_beef_cafe_babe; // saved rbx at frame + 8
+
+        // SAFETY: zeroed CONTEXT is valid.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = image + 0x120; // inside body, past prolog
+        ctx.Rsp = (&raw const fake_stack[10]) as u64;
+        ctx.Rbp = 0; // corrupt frame pointer!
+
+        // Layer 1: pre-validator rejects Rbp=0 before calling RtlVirtualUnwind.
+        assert!(!unsafe { unwind_info_safe(image, entry, &ctx, low, high) });
+        assert!(!unsafe { virtual_unwind_guarded(image, entry, &mut ctx, low, high) });
+
+        // Layer 2: even bypassing Layer 1 and calling RtlVirtualUnwind directly
+        // with Rbp=0 (triggering the real `read 0x8` AV in ntdll!RtlVirtualUnwind2),
+        // `try_call_guarded` catches the fault and returns false cleanly.
+        #[repr(C)]
+        struct RawUnwindArgs {
+            image: u64,
+            entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+            ctx: *mut CONTEXT,
+        }
+        unsafe extern "system" fn raw_unwind(raw: *mut c_void) {
+            unsafe {
+                let a = &mut *raw.cast::<RawUnwindArgs>();
+                let c = &mut *a.ctx;
+                let (mut data, mut frame) = (null_mut(), 0);
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    a.image,
+                    c.Rip,
+                    a.entry,
+                    c,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                );
+            }
+        }
+        let mut raw_ctx = Aligned16(ctx);
+        let mut raw_args = RawUnwindArgs {
+            image,
+            entry,
+            ctx: &raw mut raw_ctx.0,
+        };
+        assert!(!unsafe { try_call_guarded(raw_unwind, (&raw mut raw_args).cast()) });
+
+        // Valid frame pointer inside the stack succeeds and unwinds RBX + RIP.
+        let mut good = Aligned16(ctx);
+        good.0.Rbp = (&raw const fake_stack[10]) as u64;
+        assert!(unsafe { unwind_info_safe(image, entry, &good.0, low, high) });
+        assert!(unsafe { virtual_unwind_guarded(image, entry, &mut good.0, low, high) });
+        assert_eq!(good.0.Rbx, 0xdead_beef_cafe_babe);
+        assert_eq!(good.0.Rip, 0x0000_7ff7_1234_5678);
+
+        // At a `ret` epilog tail (+0x13f), Rbp=0 is allowed (caller's Rbp already
+        // popped) because RtlVirtualUnwind only pops from Rsp.
+        let mut epilog = Aligned16(ctx);
+        epilog.0.Rip = image + 0x13f;
+        epilog.0.Rbp = 0;
+        assert!(unsafe { unwind_info_safe(image, entry, &epilog.0, low, high) });
+
+        // UWOP_SET_FPREG with Rbp=0 must also be rejected.
+        write_unwind(&mut img.0, [1, 0x10, 1, 5], &[0x08 | (3 << 8)]);
+        assert!(!unsafe { unwind_info_safe(image, entry, &ctx, low, high) });
+
+        // UWOP_ALLOC_SMALL pushing simulated Rsp past `high` must be rejected.
+        let mut near_top = ctx;
+        near_top.Rsp = (&raw const fake_stack[63]) as u64;
+        write_unwind(&mut img.0, [1, 0x10, 1, 0], &[0x08 | (2 << 8) | (1 << 12)]); // alloc 16
+        assert!(!unsafe { unwind_info_safe(image, entry, &near_top, low, high) });
+
+        // UWOP_PUSH_MACHFRAME past `high` must be rejected.
+        write_unwind(&mut img.0, [1, 0x10, 1, 0], &[0x08 | (10 << 8)]);
+        assert!(!unsafe { unwind_info_safe(image, entry, &near_top, low, high) });
+
+        // Invalid UNWIND_INFO version must be rejected.
+        write_unwind(&mut img.0, [3, 0x10, 0, 0], &[]);
+        assert!(!unsafe { unwind_info_safe(image, entry, &ctx, low, high) });
+
+        // Invalid or wrapping stack bounds stop unwind_into cleanly after frame 0.
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(ctx, high, low, &mut frames);
+        assert_eq!(frames, vec![ctx.Rip]);
+        frames.clear();
+        let mut wrap = ctx;
+        wrap.Rsp = u64::MAX - 2;
+        unwind_into(wrap, low, high, &mut frames);
+        assert_eq!(frames, vec![wrap.Rip]);
     }
 
     #[test]

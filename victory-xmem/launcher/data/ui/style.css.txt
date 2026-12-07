@@ -1,0 +1,115 @@
+/* Libadwaita-aligned styles for Xmemlauncher.
+ * Uses only Adwaita CSS variables so light, dark, and high-contrast themes work automatically.
+ */
+
+.status-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.85em;
+  font-weight: 700;
+}
+
+.pill-ok {
+  background-color: color-mix(in srgb, var(--success-bg-color) 20%, transparent);
+  color: var(--success-color);
+}
+
+.pill-running {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+.pill-warning {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 24%, transparent);
+  color: var(--warning-color);
+}
+
+.pill-error {
+  background-color: color-mix(in srgb, var(--error-bg-color) 22%, transparent);
+  color: var(--error-color);
+}
+
+.pill-neutral {
+  background-color: color-mix(in srgb, currentColor 11%, transparent);
+  color: var(--window-fg-color);
+}
+
+.impact-chip {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.impact-chip-warn {
+  background-color: color-mix(in srgb, var(--warning-bg-color) 22%, transparent);
+  color: var(--warning-color);
+}
+
+.hero-card {
+  padding: 18px 20px;
+}
+
+.log-view {
+  font-family: monospace;
+  font-size: 0.9em;
+  padding: 10px;
+}
+
+.log-frame {
+  border-radius: 12px;
+  background-color: var(--view-bg-color);
+  border: 1px solid var(--border-color);
+}
+
+.unsaved-bar {
+  padding: 10px 16px;
+  background-color: var(--headerbar-bg-color);
+  border-top: 1px solid var(--border-color);
+}
+
+.setting-key-tag {
+  font-family: monospace;
+  font-size: 0.82em;
+  opacity: 0.72;
+}
+
+.combo-selected-value {
+  font-weight: 500;
+  padding-left: 6px;
+}
+
+.combo-popover-item {
+  padding: 4px 2px;
+}
+
+.combo-popover-detail {
+  font-size: 0.88em;
+  opacity: 0.78;
+}
+
+/* Crash & diagnostic report card on Play & Status: tinted with the theme's error colour so it is
+ * easy to find when something went wrong, while staying legible in light, dark and high contrast. */
+.diagnostic-card {
+  padding: 16px 18px;
+  background-color: color-mix(in srgb, var(--error-bg-color) 14%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--error-bg-color) 45%, transparent);
+}
+
+.diagnostic-card .diagnostic-icon {
+  color: var(--error-color);
+}
+
+.diagnostic-card .heading {
+  color: var(--error-color);
+}
+
+.command-preview {
+  font-size: 0.9em;
+  padding: 2px 0;
+}
+
+.report-path {
+  font-family: monospace;
+  font-size: 0.9em;
+}

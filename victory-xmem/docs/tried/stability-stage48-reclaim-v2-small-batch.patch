@@ -1,0 +1,44 @@
+# Stage 48 partially reverted pieces (archived per AGENTS.md rule 6)
+#
+# Run: 20261207-091038-rt-conf (1440p run.conf RT, 6m downtown)
+#   raw: avg 34.1, 1% low 21.2, lowest 21.9, highest 60.3, draws 5896
+#   draw-normalized vs Stage 46 (draws 6819):
+#     fit@6500: 30.40 ms -> 31.60 ms (+1.20 ms regression)
+#     fit@8500: 34.32 ms -> 36.66 ms (+2.34 ms regression)
+#     gpu_wait_ms by draw bucket: 4-6k 14.62->15.31, 6-8k 17.64->18.35, 8-10k 17.54->18.43
+#     ahead upload latency: 123.6 ms avg (max 1308) -> 303.5 ms avg (max 3360)
+#
+# Root causes of the two reverted pieces:
+# 1. Piggybacked `um->reclaim` (`ops_total in 1..47 && reclaim_count >= 16`):
+#    Still executed on ~201 submits/sec (335,536 shown pages in 66,339 spans),
+#    issuing 66,339 extra `zero_bo` AMDGPU_VA_OP_REPLACE VM updates + GPU VM TLB
+#    flushes (+0.70-0.89 ms gpu_wait_ms across all 4-10k draw frames) for only
+#    ~3-6 fewer slow cs_submit pairs in 330 s.
+# 2. Shrinking `texture::ahead::BATCH` from `(4 << 20, 16)` to `(1 << 20, 6)`:
+#    Tripled SDMA copy-queue submissions (~94/s -> ~258/s), jamming the single
+#    copy queue (avg latency 123.6 ms -> 303.5 ms, max 1308 ms -> 3360 ms) and
+#    lengthening the remaining 14 in-flight waits up to 79.2 ms.
+#
+# KEPT from Stage 48:
+# - `texture::ahead::listed` stealing queued jobs regardless of `job.then`
+#   (cut `waited for by lists` 32-43 -> 14, `lane_stall` 8 -> 2).
+# - Stripping RADV hot-path atomic flush/barrier stats (`~150k/s` cross-core
+#   atomic increments + `os_time_get_nano()` in `radv_cmd_buffer.c` and
+#   `radv_amdgpu_cs.c`; improved `preparing_ms` 4.30 -> 4.06 ms and `2-4k`
+#   bucket 21.24 -> 20.87 ms).
+
+--- a/crates/victory-gpu/src/texture/ahead.rs
++++ b/crates/victory-gpu/src/texture/ahead.rs
+@@ -38,1 +38,1 @@
+-const BATCH: (u64, usize) = (4 << 20, 16);
++const BATCH: (u64, usize) = (1 << 20, 6);
+
+--- a/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/deps/mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -1611,96 +1611,0 @@
+-   /* Piggyback stale-unmap reclaim ONLY onto submits that already flushed
+-    * um->dirty (ops_total in 1..47) and have >= 16 queued reclaim ranges, so
+-    * clean submits incur zero extra VM updates or GPU HUB TLB invalidations. */
+-   if (ops_total > 0 && ops_total < 48 && p_atomic_read(&um->reclaim_count) >= 16) {
+-      ... (reclaimed 335,536 shown pages in 66,339 zero_bo REPLACE spans) ...
+-   }

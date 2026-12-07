@@ -67,7 +67,7 @@ pub fn run(
     let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if limit.is_none() && !keys.is_empty() {
-        known::repair_shaders(&dir, jobs)?;
+        known::repair_shaders(&dir)?;
     }
     let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
     let stamp = |n: usize| {
@@ -247,8 +247,40 @@ pub fn run(
             bad_now.len(),
             absent.len() - missing
         );
+        if missing == 0 && limit.is_none() {
+            prune_sets(&dir);
+        }
     }
     Ok(())
+}
+
+/// Once every pipeline of this build's key is on disk: the folders of other
+/// keys (another Mesa, another revision; 7 to 8 GB each) are counted, and
+/// with `VICTORY_CACHE_PRUNE=1` removed but for the newest of them, which
+/// stays for a step back to the build before.
+fn prune_sets(dir: &Path) {
+    let others = known::other_sets(dir);
+    let Some(old) = others.get(1..).filter(|old| !old.is_empty()) else {
+        return;
+    };
+    let names: Vec<String> = old
+        .iter()
+        .filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    if std::env::var_os("VICTORY_CACHE_PRUNE").is_some_and(|v| v == "1") {
+        for (path, name) in old.iter().zip(&names) {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => println!("removed the pipelines of an older key: {name}"),
+                Err(e) => println!("could not remove {name}: {e}"),
+            }
+        }
+    } else {
+        println!(
+            "{} folders of pipelines of older keys are kept beside this one and the newest other ({}): VICTORY_CACHE_PRUNE=1 with this command removes them",
+            old.len(),
+            names.join(", ")
+        );
+    }
 }
 
 fn seed_compute(dir: &Path, game: &Path) -> Result<()> {

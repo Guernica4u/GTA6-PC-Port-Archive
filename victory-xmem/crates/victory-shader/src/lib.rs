@@ -10,6 +10,7 @@ pub(crate) mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+mod fork;
 mod envs;
 pub mod gfx10;
 pub mod io;
@@ -27,9 +28,10 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 21;
+pub const TRANSLATOR_VERSION: u32 = 20;
 
 pub use dxbc::{Container, FourCC, Part};
+pub use fork::FORK_TRANSLATOR_REVISION;
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,

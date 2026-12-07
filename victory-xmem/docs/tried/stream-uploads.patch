@@ -1,0 +1,198 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 4d7e05c..b03bd56 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -852,6 +852,9 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+ /// mapped.
+ pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
++/// Slots the pass left for later because the title's streaming is about to
++/// fill their texture's memory (`crate::watch::streaming`).
++pub(crate) static HEAP_TEXTURES_STREAMING: AtomicU64 = AtomicU64::new(0);
+ /// Slots the pass found up to date already: their texture is uploaded by
+ /// the draws that read it through a table (it has a staging buffer).
+ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
+@@ -3757,6 +3760,13 @@ impl State {
+                     host.texture_slot_later(index, write, frame, most);
+                     continue;
+                 }
++                // Bytes on their way: what lies there now is not the
++                // texture's. The request's end makes the slot due.
++                if crate::watch::streaming(address as usize, len as usize) {
++                    HEAP_TEXTURES_STREAMING.fetch_add(1, Ordering::Relaxed);
++                    host.texture_slot_later(index, write, frame, most);
++                    continue;
++                }
+                 host.texture_slot_here(index);
+                 there = Some(mapped);
+                 if mapped < len {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 19ec763..e30615b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -7700,6 +7700,9 @@ impl Meter {
+                 target: "stats",
+                 written_under = crate::two(written_under),
+                 written_uploaded_again = crate::two(written_again),
++                left_for_stream = crate::two(
++                    crate::draw::HEAP_TEXTURES_STREAMING.swap(0, Ordering::Relaxed) as f64 / frames
++                ),
+                 looks_same = crate::two(looks_same),
+                 looks_changed = crate::two(looks_changed),
+                 looks_told = crate::two(looks_told),
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 89dba64..693c95c 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -148,7 +148,8 @@ pub use inplace::{
+ };
+ #[cfg(windows)]
+ pub use watch::{
+-    Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
++    Remapping, kernel_writing, reading as kernel_will_read, stream_completed, stream_ended,
++    stream_expected,
+     title_memory_allocated, title_memory_freed, title_memory_remapped, title_memory_remapping,
+     title_memory_unmapping, writing as kernel_will_write,
+ };
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 46c14af..2d8070a 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -2717,14 +2717,86 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
+     crate::descriptor::host::remapped(at, len);
+ }
+ 
++/// Title memory a request of the title's streaming will fill and has not
++/// yet: start, end, and when it was asked for (`crate::host::now_ms`).
++static STREAMS: std::sync::Mutex<Vec<(usize, usize, u64)>> = std::sync::Mutex::new(Vec::new());
++
++/// How many [`STREAMS`] there are (the pass asks for every slot).
++static STREAMS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// How long a range counts as about to be filled. A request the title
++/// cancels or never submits ends nowhere: its textures wait this long at
++/// most.
++const STREAM_MOST_MS: u64 = 2000;
++
++/// The title asked its streaming to fill `[at, at + len)`: a texture there
++/// is not uploaded before the bytes are in ([`streaming`]). The pass over
++/// textures picked by index comes within a frame of a slot's write now, and
++/// uploaded what the memory held before its bytes arrived, then again with
++/// them: on the drive 77 of 87 slots a frame with content written under
++/// them had been uploaded before, where 29 of 82 had while the pass was
++/// late (runs `play-20261202-211919` and `play-20261202-150300`).
++pub fn stream_expected(at: usize, len: usize) {
++    if len == 0 {
++        return;
++    }
++    let now = crate::host::now_ms();
++    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
++    streams.retain(|&(_, _, since)| now < since + STREAM_MOST_MS);
++    streams.push((at, at.saturating_add(len), now));
++    STREAMS_NOW.store(streams.len(), std::sync::atomic::Ordering::Release);
++}
++
++/// The request for `[at, at + len)` is over, filled or failed.
++pub fn stream_ended(at: usize, len: usize) {
++    if STREAMS_NOW.load(std::sync::atomic::Ordering::Acquire) == 0 {
++        return;
++    }
++    let end = at.saturating_add(len);
++    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
++    streams.retain(|&(from, to, _)| to <= at || from >= end);
++    STREAMS_NOW.store(streams.len(), std::sync::atomic::Ordering::Release);
++}
++
++/// Whether the title's streaming is about to fill any of `[at, at + len)`.
++pub(crate) fn streaming(at: usize, len: usize) -> bool {
++    if STREAMS_NOW.load(std::sync::atomic::Ordering::Acquire) == 0 {
++        return false;
++    }
++    let end = at.saturating_add(len);
++    let now = crate::host::now_ms();
++    STREAMS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .any(|&(from, to, since)| from < end && to > at && now < since + STREAM_MOST_MS)
++}
++
+ pub fn stream_completed(at: usize, len: usize) {
+     if len == 0 {
+         return;
+     }
++    // First: the slots this makes due are looked at from now on.
++    stream_ended(at, len);
+     writing(at, len);
+     crate::inplace::texture_write(at, len, "storage");
+ }
+ 
++#[cfg(test)]
++mod stream_tests {
++    #[test]
++    fn memory_about_to_be_filled_is_streaming_until_its_request_ends() {
++        let at = 0x7f12_3400_0000_usize;
++        super::stream_expected(at, 0x30000);
++        assert!(super::streaming(at + 0x2ffff, 1));
++        assert!(super::streaming(at - 0x10, 0x20));
++        assert!(!super::streaming(at + 0x30000, 0x1000));
++        // The end of any part of it ends the request.
++        super::stream_ended(at + 0x100, 0x100);
++        assert!(!super::streaming(at, 0x30000));
++    }
++}
++
+ /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
+ /// of `section` (`crate::inplace::title_memory_view`): the view is
+ /// writable, so the same bytes guarded at another view must be checked
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 7254732..aa3a511 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -802,6 +802,11 @@ fn work(scheduler: &'static Scheduler) {
+         let traced = Traced::start(&job);
+         let reading = victory_gpu::timeline::span("streaming: a request");
+         let result = execute(&job.request);
++        // (Also after a request that filled its destination, should that be
++        // shown at other places than when it was asked for.)
++        for (at, len) in destinations(&job.request) {
++            victory_gpu::stream_ended(at, len);
++        }
+         reading.end();
+         walls_request(&job.request, &result, started);
+         stream_log::request(&job, started, &result);
+@@ -1350,10 +1355,34 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+     let Some(&request) = (unsafe { request.as_ref() }) else {
+         return;
+     };
++    // Told before the read: a texture at the destination is not uploaded
++    // from what lies there now.
++    for (at, len) in destinations(&request) {
++        victory_gpu::stream_expected(at, len);
++    }
+     let note = Note::enqueued(&request);
+     queue(this, Command::Read(Read { request, note }));
+ }
+ 
++/// Where in the title's address space `request` writes: the destination
++/// itself, or the places its pages are shown at now.
++fn destinations(request: &Request) -> Vec<(usize, usize)> {
++    let len = if request.options & (ZLIB | BCPACK) == 0 {
++        request.source_size.min(request.destination_size)
++    } else {
++        request.destination_size
++    } as usize;
++    if request.destination.is_null() || len == 0 {
++        return Vec::new();
++    }
++    if request.options & PAGE_DESTINATION == 0 {
++        return vec![(request.destination as usize, len)];
++    }
++    let offset = (request.page_offset & 0xffff) as usize;
++    let pages = read_list(request.destination.cast(), offset, len);
++    super::xmem::shown_at(&pages, offset, len)
++}
++
+ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+     // SAFETY: the title passes an array we created (null tolerated).
+     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {

@@ -1,0 +1,35 @@
+# Settings for ./run.sh, from the machine this fork is measured on: RX 7900 XT
+# 20 GB (RDNA 3), Ryzen 7 7800X3D, 2560x1440. The measured runs (README.md,
+# "How it runs here": about 30 fps in the open world) use FSR quality; this
+# file starts you on FSR performance, which renders fewer pixels.
+#
+# run.sh reads this file as shell: one NAME=value a line. A setting can also go
+# after the mode for one run: ./run.sh play VICTORY_FSR=balanced
+# Every setting and what it does: README.md, "All settings".
+#
+# To use it: cp run.conf.example run.conf, then set GAME. git ignores run.conf.
+
+# The game dump.
+GAME=/path/to/your/dump
+
+# Console profile: series-x or series-s.
+CONSOLE=series-x
+
+# Picture: the render size, borderless full screen at that size, and FSR 4 up to it
+# (quality, balanced or performance; needs ./setup.sh fsr4 once).
+VICTORY_OUTPUT=2560x1440
+VICTORY_FULLSCREEN=1
+VICTORY_FULLSCREEN_RES=2560x1440
+VICTORY_FSR=performance
+
+# Ray tracing off.
+VICTORY_BVH_BUILDER=0
+
+# Frame pacing in ms: 10 leaves the frame rate uncapped (measured runs),
+# 33 caps it at about 30 fps for steadier frame times (play).
+VICTORY_FRAME_INTERVAL_MS=10
+
+# Cross-queue submission joining is on by default (1). It helps on the test
+# machine (7800X3D + RDNA 3), but can hurt frame rate badly on Ryzen 5800X3D
+# and RDNA 4 (RX 9000) setups. Uncomment to turn it off:
+# VICTORY_CROSS_QUEUE_JOIN=0

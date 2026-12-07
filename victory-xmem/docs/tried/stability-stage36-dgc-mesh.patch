@@ -1,0 +1,1362 @@
+# Stage 36: DGC state-template batched indirect mesh draws (VICTORY_DGC_MESH)
+# Result on 1440p run.conf RT downtown (20261207-024134-rt-conf vs Stage 32 20261207-011245-rt-conf):
+#   avg 32.1 -> 29.2 fps (-2.9), 1% low 17.2 -> 14.6 fps (-2.6), lowest 13.2 -> 16.5, VRAM 14.6 -> 17.2 GB (+2.6 GB)
+#   gpu_wait_ms 17.93 -> 19.48 ms, slow cs_submit 166 -> 555
+#   radv: flushes/s inv_l2 7500 -> 13160 (+5660/s), pfp 6800 -> 11717 (+4917/s), mem_l2 1803 -> 3787 (+1984/s)
+#   DGC joined 2833-6073 mesh draws/frame into 515-1350 runs (avg 5.5-7.2 draws/run), 664-1625 singletons, 3-5 incompat.
+# Root cause:
+#   1) Real game mesh runs average only 5.5-7.2 draws/run (pipeline switches every ~6 draws), producing 515-1350 DGC
+#      ExecuteIndirect runs/frame and adding +5,000/s RADV DGC preprocess CS_PARTIAL_FLUSH + INV_L2 + PFP_SYNC_ME barriers.
+#   2) vkd3d-proton VKD3D_SCRATCH_POOL_KIND_INDIRECT_PREPROCESS allocations across ~2,089 kept host lists plus larger
+#      DGC clamp upload/scratch buffers added +2.6 GB VRAM (91% budget), tripling slow cs_submit stalls (166 -> 555).
+# Visuals: 0 faults, 0 dropped draws, clean screenshot.
+
+diff --git a/crates/victory-gpu/src/host/rec.rs b/crates/victory-gpu/src/host/rec.rs
+index 05d2293..ad384b2 100644
+--- a/crates/victory-gpu/src/host/rec.rs
++++ b/crates/victory-gpu/src/host/rec.rs
+@@ -11,7 +11,7 @@
+ //! its upload followed by the next texture's aliasing).
+ 
+ use std::sync::Mutex;
+-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ 
+@@ -37,6 +37,10 @@ pub(crate) struct Rec {
+     /// An indirect execution held back for the next ones to join
+     /// (`crate::indirect::merge`).
+     run: Mutex<Option<crate::indirect::merge::Held>>,
++    /// Monotonic count of DGC state-template executions (`records >= 2`)
++    /// flushed on this list; callers invalidate cached root constants/CBVs when
++    /// this advances (`d3d12_command_list_clear_signature_state`).
++    dgc_flushes: AtomicU64,
+ }
+ 
+ impl Rec {
+@@ -47,6 +51,7 @@ impl Rec {
+             any: AtomicBool::new(false),
+             held: Mutex::new(Held(Vec::new())),
+             run: Mutex::new(None),
++            dgc_flushes: AtomicU64::new(0),
+         }
+     }
+ 
+@@ -61,15 +66,49 @@ impl Rec {
+     /// `signature` from here on. `false` if none is held (it was recorded).
+     pub(crate) fn join(&self, signature: ID3D12CommandSignature) -> bool {
+         match self.run.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+-            Some(run) => {
++            Some(run) if run.plain.is_none() => {
+                 run.signature = signature;
+                 run.records += 1;
+                 true
+             }
+-            None => false,
++            _ => false,
+         }
+     }
+ 
++    /// One record more for a held DGC state-template execution. `false` if no
++    /// DGC run is held (it was flushed by an intervening command).
++    pub(crate) fn join_dgc(&self) -> bool {
++        match self.run.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++            Some(run) if run.plain.is_some() => {
++                run.records += 1;
++                true
++            }
++            _ => false,
++        }
++    }
++
++    /// Whether a DGC state-template run is currently held back on this list.
++    pub(crate) fn has_held_dgc(&self) -> bool {
++        self.any.load(Relaxed)
++            && self
++                .run
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .as_ref()
++                .is_some_and(|r| r.plain.is_some())
++    }
++
++    /// Monotonic count of flushed DGC state-template executions (`>= 2` records).
++    pub(crate) fn dgc_flushes(&self) -> u64 {
++        self.dgc_flushes.load(Relaxed)
++    }
++
++    /// The list's raw pointer identity (always available for tracking `dgc_flushes`).
++    pub(crate) fn list_id(&self) -> usize {
++        use windows::core::Interface;
++        self.list.as_raw() as usize
++    }
++
+     /// What is held is recorded now.
+     pub(crate) fn settle(&self) {
+         if self.any.load(Relaxed) {
+@@ -131,8 +170,10 @@ impl Rec {
+     /// barriers in one call.
+     fn flush(&self) {
+         self.any.store(false, Relaxed);
+-        if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
+-            run.record(&self.list);
++        if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take()
++            && run.record(&self.list)
++        {
++            self.dgc_flushes.fetch_add(1, Relaxed);
+         }
+         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+         if held.0.is_empty() {
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index 3a6d1bb..8157143 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -775,7 +775,7 @@ pub(crate) fn open_batch(
+     let (c, shape) = BATCH_CLAMP.as_ref()?;
+     let shape = *shape;
+     let (budget, renew) = list.budget_for_pass(shape.scan)?;
+-    let (upload, offset, at) = list.scratch_at(batch::table_bytes(shape.jobs))?;
++    let (upload, offset, at) = list.scratch_at(batch::table_bytes_with_payload(shape.jobs))?;
+     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
+     let signature = (!shape.scan)
+         .then(|| crate::draw::host_signature(2, 12))
+@@ -818,9 +818,9 @@ pub(crate) fn open_batch(
+         renew,
+     );
+     list.ran(crate::waits::COMPUTE);
+-    // SAFETY: the list's own upload memory of that many bytes, 256-byte
+-    // aligned, until it is reset.
+-    let table = unsafe { batch::Table::new(at, base, &ids[..shape.sources], shape) };
++    // SAFETY: the list's own upload memory of `table_bytes_with_payload` bytes,
++    // 256-byte aligned, until it is reset.
++    let table = unsafe { batch::Table::new_dgc(at, base, &ids[..shape.sources], shape) };
+     #[cfg(feature = "diagnostics")]
+     let table = table.count_sized(signature.is_some());
+     Some((table, dst))
+@@ -4452,6 +4452,7 @@ void main() {
+                 if r == records.start {
+                     list.list.hold(merge::Held {
+                         signature: one.clone(),
++                        plain: None,
+                         buffer: scratch.clone(),
+                         at,
+                         records: 1,
+diff --git a/crates/victory-gpu/src/indirect/batch.rs b/crates/victory-gpu/src/indirect/batch.rs
+index 702bb1e..a64a3c6 100644
+--- a/crates/victory-gpu/src/indirect/batch.rs
++++ b/crates/victory-gpu/src/indirect/batch.rs
+@@ -23,6 +23,11 @@ pub(crate) const JOBS: u32 = 256;
+ pub(crate) const WIDE_JOBS: u32 = 1024;
+ /// The bytes of a clamped record's place in the scratch buffer.
+ pub(crate) const SLOT: u32 = 32;
++/// Maximum bytes per job reserved in the scratch buffer for DGC state-template
++/// records (`DGC_MAX_PAYLOAD_DWORDS` payload dwords + 3 mesh dispatch dwords = 256 B).
++pub(crate) const DGC_DST_PER_JOB: u32 = 256;
++/// Maximum 32-bit payload dwords per DGC state-template record (64 - 3 = 61).
++pub(crate) const DGC_MAX_PAYLOAD_DWORDS: u32 = 61;
+ /// The source buffers a pass of the old shape can read.
+ pub(crate) const SOURCES: usize = 4;
+ /// The source buffers a pass of a wide table can read.
+@@ -36,6 +41,12 @@ pub(crate) const fn table_bytes(jobs: u32) -> u64 {
+     16 + 16 * jobs as u64
+ }
+ 
++/// The bytes of a table of `jobs` plus DGC state-template payload storage
++/// in the same upload buffer (read directly through `jobs` in the clamp pass).
++pub(crate) const fn table_bytes_with_payload(jobs: u32) -> u64 {
++    table_bytes(jobs) + (jobs as u64) * (DGC_MAX_PAYLOAD_DWORDS as u64) * 4
++}
++
+ /// What a pass is: how many jobs and sources its table has, and how it
+ /// charges the budget.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -386,8 +397,13 @@ const OLD_BOTTOM: &str = r#"
+             record[2] = 0;
+         }
+     }
++    uint pwords = job.w & 0xffu;
++    uint poff = (job.w >> 8) * 4u;
++    for (uint p = 0; p < pwords; p++) {
++        dst_args.Store(job.z + p * 4u, jobs.Load(poff + p * 4u));
++    }
+     for (uint s = 0; s < words; s++) {
+-        dst_args.Store(job.z + s * 4, record[s]);
++        dst_args.Store(job.z + (pwords + s) * 4u, record[s]);
+     }
+ }
+ "#;
+@@ -504,8 +520,13 @@ const SCAN_BOTTOM: &str = r#"
+         }
+     }
+     if (active) {
++        uint pwords = job.w & 0xffu;
++        uint poff = (job.w >> 8) * 4u;
++        for (uint p = 0; p < pwords; p++) {
++            dst_args.Store(job.z + p * 4u, jobs.Load(poff + p * 4u));
++        }
+         for (uint s = 0; s < words; s++) {
+-            dst_args.Store(job.z + s * 4, record[s]);
++            dst_args.Store(job.z + (pwords + s) * 4u, record[s]);
+         }
+     }
+     GroupMemoryBarrierWithGroupSync();
+@@ -592,6 +613,16 @@ pub(crate) struct Table {
+     meshes: u32,
+     /// The place of the first clamped record in the scratch buffer.
+     base: u32,
++    /// Bytes consumed in the scratch buffer for this batch (`<= dst_cap`).
++    dst_used: u32,
++    /// Total bytes reserved in the scratch buffer for this batch.
++    dst_cap: u32,
++    /// Byte offset inside the `jobs` upload buffer where DGC payload words start.
++    payload_byte_base: u32,
++    /// 32-bit payload words written so far (`<= payload_cap`).
++    payload_used: u32,
++    /// Capacity in 32-bit payload words inside the `jobs` upload buffer.
++    payload_cap: u32,
+     /// The pass's.
+     shape: Shape,
+     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
+@@ -599,19 +630,50 @@ pub(crate) struct Table {
+     sources: [u64; MOST_SOURCES],
+     /// How many executions each job is charged for so far.
+     times: Vec<u32>,
+-    /// The job of a record (source, offset, kind).
+-    known: std::collections::HashMap<(u32, u32, u32), u32>,
++    /// The job and scratch byte offset of a non-DGC record `(source, offset, kind)`.
++    known: std::collections::HashMap<(u32, u32, u32), (u32, u32)>,
+ }
+ 
+ impl Table {
+     /// A table at `at` of the pass of `shape`, which reads `sources`
+-    /// (`shape.sources` of them), with no job yet.
++    /// (`shape.sources` of them), with no job yet (`SLOT` bytes per job in
++    /// the scratch buffer, no DGC payload).
+     ///
+     /// # Safety
+     /// `at` is [`table_bytes`] of `shape.jobs` bytes of mapped upload memory,
+     /// 4-byte aligned, that live until the list that reads them is recorded
+     /// and is not run before.
+     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: &[u64], shape: Shape) -> Table {
++        unsafe { Self::new_with_caps(at, base, shape.jobs * SLOT, 0, sources, shape) }
++    }
++
++    /// As [`Table::new`], with space in `at` ([`table_bytes_with_payload`]) and
++    /// `dst` (`shape.jobs * DGC_DST_PER_JOB`) for DGC state-template records.
++    ///
++    /// # Safety
++    /// `at` is [`table_bytes_with_payload`] of `shape.jobs` bytes of mapped
++    /// upload memory, 4-byte aligned, live until the list has run.
++    pub(crate) unsafe fn new_dgc(at: *mut u8, base: u32, sources: &[u64], shape: Shape) -> Table {
++        unsafe {
++            Self::new_with_caps(
++                at,
++                base,
++                shape.jobs * DGC_DST_PER_JOB,
++                shape.jobs * DGC_MAX_PAYLOAD_DWORDS,
++                sources,
++                shape,
++            )
++        }
++    }
++
++    unsafe fn new_with_caps(
++        at: *mut u8,
++        base: u32,
++        dst_cap: u32,
++        payload_cap: u32,
++        sources: &[u64],
++        shape: Shape,
++    ) -> Table {
+         debug_assert_eq!(sources.len(), shape.sources);
+         // SAFETY: the caller's.
+         unsafe {
+@@ -621,7 +683,12 @@ impl Table {
+             }
+         }
+         let mut table = Table::default();
+-        (table.at, table.base, table.shape) = (at as usize, base, shape);
++        table.at = at as usize;
++        table.base = base;
++        table.dst_cap = dst_cap;
++        table.payload_byte_base = table_bytes(shape.jobs) as u32;
++        table.payload_cap = payload_cap;
++        table.shape = shape;
+         table.sources[..sources.len()].copy_from_slice(sources);
+         table
+     }
+@@ -643,8 +710,7 @@ impl Table {
+             .ok_or(Refused::Record)?;
+         let key = (source, offset, kind);
+         let table = self.at as *mut u32;
+-        let place = |i: u32| u64::from(self.base + i * SLOT);
+-        if let Some(&i) = self.known.get(&key)
++        if let Some(&(i, dst_at)) = self.known.get(&key)
+             && self.times[i as usize] < TIMES
+         {
+             self.times[i as usize] += 1;
+@@ -660,20 +726,22 @@ impl Table {
+             {
+                 self.meshes += u32::from(kind == 10);
+             }
+-            return Ok(place(i));
++            return Ok(u64::from(dst_at));
+         }
+         let i = self.times.len() as u32;
+-        if i == self.shape.jobs {
++        if i == self.shape.jobs || self.dst_used + SLOT > self.dst_cap {
+             return Err(Refused::Full);
+         }
++        let dst_at = self.base + self.dst_used;
++        self.dst_used += SLOT;
+         self.times.push(1);
+-        self.known.insert(key, i);
++        self.known.insert(key, (i, dst_at));
+         // SAFETY: inside the table: fewer than its jobs before it.
+         unsafe {
+             let to = table.add(4 + 4 * i as usize);
+             to.write_volatile(job(source, kind, 1));
+             to.add(1).write_volatile(offset);
+-            to.add(2).write_volatile(self.base + i * SLOT);
++            to.add(2).write_volatile(dst_at);
+             to.add(3).write_volatile(0);
+             // (The group count a pass of groups of 64 is sized by.)
+             if !self.shape.scan && i.is_multiple_of(64) {
+@@ -685,7 +753,99 @@ impl Table {
+         {
+             self.meshes += u32::from(kind == 10);
+         }
+-        Ok(place(i))
++        Ok(u64::from(dst_at))
++    }
++
++    /// Checks whether a DGC state-template record for `(id, offset, kind)` with
++    /// `payload_dwords` fits into this open batch without mutating it.
++    pub(crate) fn can_place_dgc(
++        &self,
++        id: u64,
++        offset: u64,
++        kind: u32,
++        payload_dwords: u32,
++    ) -> Result<u64, Refused> {
++        let _source = self.sources[..self.shape.sources]
++            .iter()
++            .position(|&s| s == id)
++            .ok_or(Refused::Source)?;
++        let offset = u32::try_from(offset)
++            .ok()
++            .filter(|o| o.is_multiple_of(4))
++            .ok_or(Refused::Record)?;
++        let w = words(kind).ok_or(Refused::Record)?;
++        offset.checked_add(w * 4).ok_or(Refused::Record)?;
++        if payload_dwords == 0 || payload_dwords > DGC_MAX_PAYLOAD_DWORDS {
++            return Err(Refused::Record);
++        }
++        let record_bytes = (payload_dwords + w) * 4;
++        if self.times.len() as u32 >= self.shape.jobs
++            || self.dst_used + record_bytes > self.dst_cap
++            || self.payload_used + payload_dwords > self.payload_cap
++        {
++            return Err(Refused::Full);
++        }
++        Ok(u64::from(self.base + self.dst_used))
++    }
++
++    /// Appends a DGC state-template job whose clamp pass copies `payload` into
++    /// `dst_args[dst_at..]` and writes the clamped indirect arguments right
++    /// after it. Consecutive calls produce contiguous records at `dst_at + k * stride`.
++    pub(crate) fn place_dgc(
++        &mut self,
++        id: u64,
++        offset: u64,
++        kind: u32,
++        payload: &[u32],
++    ) -> Result<u64, Refused> {
++        let source = self.sources[..self.shape.sources]
++            .iter()
++            .position(|&s| s == id)
++            .ok_or(Refused::Source)? as u32;
++        let offset = u32::try_from(offset)
++            .ok()
++            .filter(|o| o.is_multiple_of(4))
++            .ok_or(Refused::Record)?;
++        let w = words(kind).ok_or(Refused::Record)?;
++        offset.checked_add(w * 4).ok_or(Refused::Record)?;
++        let pwords = payload.len() as u32;
++        if pwords == 0 || pwords > DGC_MAX_PAYLOAD_DWORDS {
++            return Err(Refused::Record);
++        }
++        let record_bytes = (pwords + w) * 4;
++        let i = self.times.len() as u32;
++        if i >= self.shape.jobs
++            || self.dst_used + record_bytes > self.dst_cap
++            || self.payload_used + pwords > self.payload_cap
++        {
++            return Err(Refused::Full);
++        }
++        let dst_at = self.base + self.dst_used;
++        let poff_words = (self.payload_byte_base / 4) + self.payload_used;
++        self.dst_used += record_bytes;
++        self.payload_used += pwords;
++        self.times.push(1);
++        let table = self.at as *mut u32;
++        // SAFETY: payload and job slices are within the mapped upload buffer
++        // allocated by `table_bytes_with_payload(shape.jobs)`.
++        unsafe {
++            let pdst = table.add(poff_words as usize);
++            std::ptr::copy_nonoverlapping(payload.as_ptr(), pdst, payload.len());
++            let to = table.add(4 + 4 * i as usize);
++            to.write_volatile(job(source, kind, 1));
++            to.add(1).write_volatile(offset);
++            to.add(2).write_volatile(dst_at);
++            to.add(3).write_volatile(pwords | (poff_words << 8));
++            if !self.shape.scan && i.is_multiple_of(64) {
++                table.add(1).write_volatile(i / 64 + 1);
++            }
++            table.write_volatile(i + 1);
++        }
++        #[cfg(feature = "diagnostics")]
++        {
++            self.meshes += u32::from(kind == 10);
++        }
++        Ok(u64::from(dst_at))
+     }
+ }
+ 
+@@ -1120,3 +1280,134 @@ pub(crate) fn line(frames: f64) {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dgc_payload_and_clamped_mesh_args_roundtrip_on_gpu() {
++        let host = crate::host::host().expect("host device");
++        let device = &host.device;
++        let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
++
++        for shape in Shape::ALL {
++            let pass = super::super::make_from(device, &source(shape)).expect("compile clamp");
++            let (src, src_ptr) = mapped(device, 4096).expect("src");
++            let (jobs, jobs_ptr) = mapped(device, table_bytes_with_payload(shape.jobs)).expect("jobs");
++            let (dst, dst_ptr) = mapped(device, u64::from(shape.jobs * DGC_DST_PER_JOB)).expect("dst");
++            let (budget, budget_ptr) = mapped(device, 256).expect("budget");
++
++            // SAFETY: mapped CPU-visible buffers, GPU idle.
++            unsafe {
++                std::ptr::write_bytes(src_ptr, 0, 4096);
++                std::ptr::write_bytes(dst_ptr, 0xCC, (shape.jobs * DGC_DST_PER_JOB) as usize);
++                std::ptr::write_bytes(budget_ptr, 0, 256);
++                let src_u32 = src_ptr.cast::<u32>();
++                // Record 0 (offset 0): valid mesh (17, 1, 1)
++                for (i, v) in [17u32, 1, 1].into_iter().enumerate() {
++                    src_u32.add(i).write_volatile(v);
++                }
++                // Record 1 (offset 16): culled mesh (0, 1, 1)
++                for (i, v) in [0u32, 1, 1].into_iter().enumerate() {
++                    src_u32.add(4 + i).write_volatile(v);
++                }
++                // Record 2 (offset 32): oversized mesh (70000, 1, 1) -> clamped to (0, 0, 0)
++                for (i, v) in [70_000u32, 1, 1].into_iter().enumerate() {
++                    src_u32.add(8 + i).write_volatile(v);
++                }
++                // Record 3 (offset 48): non-DGC draw (64, 2, 0, 0)
++                for (i, v) in [64u32, 2, 0, 0].into_iter().enumerate() {
++                    src_u32.add(12 + i).write_volatile(v);
++                }
++            }
++
++            let src_ids: Vec<u64> = (0..shape.sources).map(|i| (i + 1) as u64).collect();
++            let src_gpu = unsafe { src.GetGPUVirtualAddress() };
++            let src_gpus: Vec<u64> = vec![src_gpu; shape.sources];
++            let jobs_gpu = unsafe { jobs.GetGPUVirtualAddress() };
++            let budget_gpu = unsafe { budget.GetGPUVirtualAddress() };
++
++            // SAFETY: `jobs_ptr` has `table_bytes_with_payload(shape.jobs)` bytes.
++            let mut table = unsafe { Table::new_dgc(jobs_ptr, 0, &src_ids, shape) };
++            // Place a non-DGC draw first, then 3 contiguous DGC mesh records (13 payload dwords -> 64 B stride).
++            let plain_at = table.place(1, 48, 0).expect("plain draw");
++            assert_eq!(plain_at, 0);
++
++            let p0: Vec<u32> = (0..13).map(|i| 0x1000 + i).collect();
++            let p1: Vec<u32> = (0..13).map(|i| 0x2000 + i).collect();
++            let p2: Vec<u32> = (0..13).map(|i| 0x3000 + i).collect();
++            assert_eq!(table.can_place_dgc(1, 0, 10, 13), Ok(u64::from(SLOT)));
++            let a0 = table.place_dgc(1, 0, 10, &p0).expect("dgc 0");
++            let a1 = table.place_dgc(1, 16, 10, &p1).expect("dgc 1");
++            let a2 = table.place_dgc(1, 32, 10, &p2).expect("dgc 2");
++            let stride = u64::from((13u32 + 3) * 4);
++            assert_eq!(a0, u64::from(SLOT));
++            assert_eq!(a1, a0 + stride);
++            assert_eq!(a2, a1 + stride);
++
++            // SAFETY: own compute queue, allocator, list and fence.
++            unsafe {
++                let queue: ID3D12CommandQueue = device
++                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                        Type: kind,
++                        ..Default::default()
++                    })
++                    .expect("queue");
++                let allocator: ID3D12CommandAllocator =
++                    device.CreateCommandAllocator(kind).expect("allocator");
++                let list: ID3D12GraphicsCommandList = device
++                    .CreateCommandList(0, kind, &allocator, None)
++                    .expect("list");
++                let fence: ID3D12Fence = device
++                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
++                    .expect("fence");
++                record(
++                    &pass,
++                    &list,
++                    (&dst, D3D12_RESOURCE_STATE_COMMON),
++                    budget_gpu,
++                    shape,
++                    &src_gpus,
++                    jobs_gpu,
++                );
++                list.Close().expect("close");
++                queue.ExecuteCommandLists(&[Some(list.into())]);
++                queue.Signal(&fence, 1).expect("signal");
++                while fence.GetCompletedValue() < 1 {
++                    std::thread::yield_now();
++                }
++
++                let out = dst_ptr.cast::<u32>();
++                // Verify plain draw at byte 0.
++                assert_eq!(out.add(0).read_volatile(), 64, "shape {shape}");
++                assert_eq!(out.add(1).read_volatile(), 2, "shape {shape}");
++
++                // Verify DGC record 0 (payload + (17, 1, 1)).
++                let r0 = (a0 / 4) as usize;
++                for (i, &w) in p0.iter().enumerate() {
++                    assert_eq!(out.add(r0 + i).read_volatile(), w, "r0 payload[{i}] shape {shape}");
++                }
++                assert_eq!(out.add(r0 + 13).read_volatile(), 17, "r0 gx shape {shape}");
++                assert_eq!(out.add(r0 + 14).read_volatile(), 1, "r0 gy shape {shape}");
++                assert_eq!(out.add(r0 + 15).read_volatile(), 1, "r0 gz shape {shape}");
++
++                // Verify DGC record 1 (payload + (0, 1, 1)).
++                let r1 = (a1 / 4) as usize;
++                for (i, &w) in p1.iter().enumerate() {
++                    assert_eq!(out.add(r1 + i).read_volatile(), w, "r1 payload[{i}] shape {shape}");
++                }
++                assert_eq!(out.add(r1 + 13).read_volatile(), 0, "r1 gx shape {shape}");
++                assert_eq!(out.add(r1 + 14).read_volatile(), 1, "r1 gy shape {shape}");
++                assert_eq!(out.add(r1 + 15).read_volatile(), 1, "r1 gz shape {shape}");
++
++                // Verify DGC record 2 (payload + clamped oversized (0, 1, 1) or (0, 0, 0) — gx MUST be 0).
++                let r2 = (a2 / 4) as usize;
++                for (i, &w) in p2.iter().enumerate() {
++                    assert_eq!(out.add(r2 + i).read_volatile(), w, "r2 payload[{i}] shape {shape}");
++                }
++                assert_eq!(out.add(r2 + 13).read_volatile(), 0, "r2 gx clamped shape {shape}");
++            }
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/indirect/merge.rs b/crates/victory-gpu/src/indirect/merge.rs
+index 49c6472..85b51d8 100644
+--- a/crates/victory-gpu/src/indirect/merge.rs
++++ b/crates/victory-gpu/src/indirect/merge.rs
+@@ -56,6 +56,14 @@ pub(crate) fn on() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether consecutive same-pipeline indirect mesh draws whose bindings differ
++/// only in root constants / root CBVs are batched into state-template DGC
++/// `ExecuteIndirect` calls (`VICTORY_DGC_MESH=0` disables; on by default).
++pub(crate) fn dgc_mesh_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_DGC_MESH").is_none_or(|v| v != "0"))
++}
++
+ /// An indirect execution as the joining weighs it.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct Call {
+@@ -209,9 +217,12 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
+ /// A run's execution not recorded yet: the signature it is recorded with
+ /// (of the title's stride for one record, of the run's step for more), the
+ /// scratch buffer it reads, where its first record is and how many there
+-/// are.
++/// are. For a DGC state-template run, `plain` holds `(plain_sig, payload_bytes)`
++/// so a 1-record singleton falls back to plain `ExecuteIndirect` without DGC
++/// setup overhead.
+ pub(crate) struct Held {
+     pub(crate) signature: ID3D12CommandSignature,
++    pub(crate) plain: Option<(ID3D12CommandSignature, u64)>,
+     pub(crate) buffer: ID3D12Resource,
+     pub(crate) at: u64,
+     pub(crate) records: u32,
+@@ -221,16 +232,65 @@ pub(crate) struct Held {
+ unsafe impl Send for Held {}
+ 
+ impl Held {
+-    /// Records the execution.
+-    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
++    /// Records the execution. Returns `true` when a DGC state-template
++    /// `ExecuteIndirect` ran (`records >= 2` with `plain.is_some()`), telling
++    /// callers to invalidate cached graphics root constants/CBVs.
++    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) -> bool {
++        if let Some((plain_sig, payload_bytes)) = &self.plain {
++            if self.records == 1 {
++                DGC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
++                // SAFETY: draw #0 already bound its root constants/CBVs on `list`;
++                // the clamped dispatch arguments sit right after the payload.
++                unsafe {
++                    list.ExecuteIndirect(
++                        plain_sig,
++                        1,
++                        &self.buffer,
++                        self.at + payload_bytes,
++                        None,
++                        0,
++                    );
++                }
++                return false;
++            }
++            DGC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
++            // SAFETY: an open list with constant state bound and `records`
++            // contiguous state-template records assembled by the clamp pass.
++            unsafe {
++                list.ExecuteIndirect(
++                    &self.signature,
++                    self.records,
++                    &self.buffer,
++                    self.at,
++                    None,
++                    0,
++                );
++            }
++            return true;
++        }
+         // SAFETY: an open list with the run's binding set (nothing was
+         // recorded since: every use of the list records this first); the
+         // records are in `buffer`, which `self` holds; the signature is
+         // cached for the process.
+         unsafe { list.ExecuteIndirect(&self.signature, self.records, &self.buffer, self.at, None, 0) };
++        false
+     }
+ }
+ 
++/// DGC state-template counters per frame:
++/// `[0]` draws joined into a DGC run, `[1]` DGC runs (`>= 2` records) emitted,
++/// `[2]` 1-record singletons that fell back to plain `ExecuteIndirect`,
++/// `[3]` same-pipeline mesh draws incompatible with the held DGC run.
++static DGC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++pub(crate) fn count_dgc_joined() {
++    DGC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn count_dgc_incompat() {
++    DGC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
++}
++
+ /// Of indirect executions run, by [`Verdict`], then those joined.
+ static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+ const JOINED: usize = 11;
+@@ -249,18 +309,31 @@ pub(crate) fn line(frames: f64) {
+     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
+         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
+-    if all == 0.0 {
+-        return;
++    if all > 0.0 {
++        tracing::info!(
++            "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
++             (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
++             list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
++             or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
++             by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
++             root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
++            if on() { "on" } else { "off" }
++        );
++    }
++    let [dgc_joined, dgc_runs, dgc_single, dgc_incompat] =
++        std::array::from_fn::<f64, 4, _>(|i| DGC_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
++    if dgc_joined > 0.0 || dgc_runs > 0.0 || dgc_single > 0.0 || dgc_incompat > 0.0 {
++        let avg_len = if dgc_runs > 0.0 {
++            (dgc_joined + dgc_runs) / dgc_runs
++        } else {
++            0.0
++        };
++        tracing::info!(
++            "DGC mesh state-template per frame: {dgc_joined:.0} joined into {dgc_runs:.0} runs (avg {avg_len:.1} draws/run), \
++             {dgc_single:.0} singletons (plain), {dgc_incompat:.0} incompatible (VICTORY_DGC_MESH {})",
++            if dgc_mesh_on() { "on" } else { "off" }
++        );
+     }
+-    tracing::info!(
+-        "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
+-         (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
+-         list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
+-         or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
+-         by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
+-         root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
+-        if on() { "on" } else { "off" }
+-    );
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 4736774..7144961 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -525,6 +525,26 @@ impl Stage {
+     }
+ }
+ 
++/// One root parameter carried in a DGC state-template indirect mesh record.
++#[derive(Clone, Copy, Debug)]
++pub(crate) enum DgcMeshItem {
++    Constants { param: u32, dwords: u32 },
++    Cbv { param: u32 },
++}
++
++/// Cached DGC state-template command signature for a host mesh pipeline.
++pub(crate) struct DgcMeshTemplate {
++    pub(crate) signature: ID3D12CommandSignature,
++    pub(crate) items: Vec<DgcMeshItem>,
++    pub(crate) payload_dwords: u32,
++    pub(crate) stride: u32,
++    pub(crate) includes_cbvs: bool,
++}
++
++// SAFETY: `ID3D12CommandSignature` is a free-threaded COM object.
++unsafe impl Send for DgcMeshTemplate {}
++unsafe impl Sync for DgcMeshTemplate {}
++
+ pub(crate) struct HostPipeline {
+     /// A compute pipeline (else graphics).
+     pub(crate) compute: bool,
+@@ -532,8 +552,15 @@ pub(crate) struct HostPipeline {
+     pub(crate) mesh: bool,
+     pub(crate) pso: ID3D12PipelineState,
+     pub(crate) root: ID3D12RootSignature,
++    /// Cached DGC state-template signature for indirect mesh batching (mesh
++    /// pipelines only).
++    dgc_mesh: std::sync::OnceLock<Option<Arc<DgcMeshTemplate>>>,
+     /// Vertex, then pixel stage, or the compute stage.
+     pub(crate) stages: Vec<Stage>,
++    /// `crate::waits` stage mask executed by this pipeline.
++    pub(crate) run_stages: u8,
++    /// `crate::waits` stage mask of stages in this pipeline that can store/atomic to UAVs.
++    pub(crate) uav_stages: u8,
+     /// The vertex buffer slots it reads (bit per slot).
+     pub(crate) slots: u32,
+     pub(crate) inputs: Vec<Input>,
+@@ -841,12 +893,16 @@ impl HostPipeline {
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             #[cfg(feature = "diagnostics")]
+             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
++            let (run_stages, uav_stages) = Self::stage_masks(&bound, true);
+             return Some(HostPipeline {
+                 compute: true,
+                 mesh: false,
+                 pso,
+                 root,
++                dgc_mesh: std::sync::OnceLock::new(),
+                 stages: bound,
++                run_stages,
++                uav_stages,
+                 name: format!("{shaders:?}"),
+                 slots: 0,
+                 inputs: Vec::new(),
+@@ -914,12 +970,16 @@ impl HostPipeline {
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             #[cfg(feature = "diagnostics")]
+             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
++            let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
+             return Some(HostPipeline {
+                 compute: false,
+                 mesh: true,
+                 pso,
+                 root,
++                dgc_mesh: std::sync::OnceLock::new(),
+                 stages: bound,
++                run_stages,
++                uav_stages,
+                 name: format!("{shaders:?}"),
+                 slots: 0,
+                 inputs: Vec::new(),
+@@ -1047,12 +1107,16 @@ impl HostPipeline {
+             cull = g.rasterizer.CullMode.0,
+             "host graphics state"
+         );
++        let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
+         Some(HostPipeline {
+             compute: false,
+             mesh: false,
+             pso,
+             root,
++            dgc_mesh: std::sync::OnceLock::new(),
+             stages: bound,
++            run_stages,
++            uav_stages,
+             name: format!("{shaders:?}"),
+             slots: g.slots(),
+             inputs: g.elements(),
+@@ -1092,6 +1156,129 @@ impl HostPipeline {
+             },
+         })
+     }
++
++    /// Lazily builds the DGC state-template command signature for this mesh
++    /// pipeline, carrying each stage's `user_data` root constants (and root
++    /// CBVs if the host supports raw-VA CBV tokens) ahead of `DISPATCH_MESH`.
++    pub(crate) fn dgc_mesh(&self) -> Option<Arc<DgcMeshTemplate>> {
++        if !self.mesh || self.compute {
++            return None;
++        }
++        self.dgc_mesh
++            .get_or_init(|| self.build_dgc_mesh(true).or_else(|| self.build_dgc_mesh(false)))
++            .clone()
++    }
++
++    fn build_dgc_mesh(&self, include_cbvs: bool) -> Option<Arc<DgcMeshTemplate>> {
++        let host = host()?;
++        let mut args: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = Vec::new();
++        let mut items: Vec<DgcMeshItem> = Vec::new();
++        let mut seen_params: Vec<u32> = Vec::new();
++        let mut payload_dwords: u32 = 0;
++        let mut has_cbv = false;
++        for stage in &self.stages {
++            if let Some((param, dwords)) = stage.user_data
++                && dwords > 0
++            {
++                if seen_params.contains(&param) {
++                    return None;
++                }
++                seen_params.push(param);
++                args.push(D3D12_INDIRECT_ARGUMENT_DESC {
++                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
++                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
++                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
++                            RootParameterIndex: param,
++                            DestOffsetIn32BitValues: 0,
++                            Num32BitValuesToSet: dwords,
++                        },
++                    },
++                });
++                items.push(DgcMeshItem::Constants { param, dwords });
++                payload_dwords = payload_dwords.checked_add(dwords)?;
++            }
++            if include_cbvs {
++                for &(_slot, param) in &stage.root_cbvs {
++                    if seen_params.contains(&param) {
++                        return None;
++                    }
++                    seen_params.push(param);
++                    args.push(D3D12_INDIRECT_ARGUMENT_DESC {
++                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
++                        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
++                            ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 {
++                                RootParameterIndex: param,
++                            },
++                        },
++                    });
++                    items.push(DgcMeshItem::Cbv { param });
++                    payload_dwords = payload_dwords.checked_add(2)?;
++                    has_cbv = true;
++                }
++            }
++        }
++        // Only try the CBV-less fallback if CBVs were actually present on the first try.
++        if !include_cbvs && self.stages.iter().all(|s| s.root_cbvs.is_empty()) {
++            return None;
++        }
++        if payload_dwords == 0
++            || payload_dwords > crate::indirect::batch::DGC_MAX_PAYLOAD_DWORDS
++            || args.len() >= 64
++        {
++            return None;
++        }
++        args.push(D3D12_INDIRECT_ARGUMENT_DESC {
++            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
++            ..Default::default()
++        });
++        let stride = (payload_dwords + 3) * 4;
++        let desc = D3D12_COMMAND_SIGNATURE_DESC {
++            ByteStride: stride,
++            NumArgumentDescs: args.len() as u32,
++            pArgumentDescs: args.as_ptr(),
++            NodeMask: 0,
++        };
++        let mut sig: Option<ID3D12CommandSignature> = None;
++        // SAFETY: `desc` points to `args` and `self.root` is live.
++        let hr = unsafe { host.device.CreateCommandSignature(&desc, Some(&self.root), &mut sig) };
++        match (hr, sig) {
++            (Ok(()), Some(signature)) => {
++                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
++                    tracing::info!(
++                        name = %self.name,
++                        payload_dwords,
++                        stride,
++                        cbvs = has_cbv,
++                        tokens = args.len(),
++                        "DGC mesh state-template signature created"
++                    );
++                }
++                Some(Arc::new(DgcMeshTemplate {
++                    signature,
++                    items,
++                    payload_dwords,
++                    stride,
++                    includes_cbvs: include_cbvs,
++                }))
++            }
++            (Err(e), _) => {
++                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++                if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
++                    tracing::warn!(
++                        name = %self.name,
++                        payload_dwords,
++                        stride,
++                        include_cbvs,
++                        error = %e,
++                        "DGC mesh state-template signature refused"
++                    );
++                }
++                None
++            }
++            _ => None,
++        }
++    }
+ }
+ 
+ /// A stream subobject: its type, then its description, pointer-aligned.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index f559ce4..64e9954 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1364,9 +1366,10 @@ mod tests {
+     }
+ }
+ 
+-/// The places of clamped records in one scratch buffer (256 KiB): 32
+-/// batches of 256 jobs or 8 of 1,024 ([`HostList::batch_place`]).
+-const BATCH_SLOTS: u32 = 8192;
++/// The places of clamped/DGC records in one scratch buffer (256 KiB, fits
++/// `card_pool::MOST`): 4 batches of 256 jobs × 256 B or 1 of 1,024
++/// ([`HostList::batch_place`]).
++const BATCH_SLOTS: u32 = 1024;
+ 
+ /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
+ /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
+@@ -6551,12 +6711,12 @@ impl HostList {
+         &self,
+         jobs: u32,
+     ) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+-        use crate::indirect::batch::SLOT;
++        use crate::indirect::batch::DGC_DST_PER_JOB;
+         debug_assert!(BATCH_SLOTS.is_multiple_of(jobs));
+         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+         let (buffer, i) = ((args.1 / BATCH_SLOTS) as usize, args.1 % BATCH_SLOTS);
+         if buffer == args.0.len() {
+-            let size = u64::from(BATCH_SLOTS * SLOT);
++            let size = u64::from(BATCH_SLOTS * DGC_DST_PER_JOB);
+             let made = take_batch_buffer(size)?;
+             args.0.push(made);
+         }
+@@ -6568,7 +6728,7 @@ impl HostList {
+         } else {
+             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+         };
+-        Some((args.0[buffer].clone(), i * SLOT, state))
++        Some((args.0[buffer].clone(), i * DGC_DST_PER_JOB, state))
+     }
+ 
+     /// Before the list closes: the scratch buffers of the batched clamps go
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 843bfa2..edfaa41 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -552,6 +554,16 @@ struct Had {
+     words: Vec<u32>,
+ }
+ 
++#[derive(Default)]
++struct DgcProbe {
++    active: bool,
++    capture_cbvs: bool,
++    incompatible: bool,
++    consts: Vec<(u32, u32, u32)>,
++    const_words: Vec<u32>,
++    cbvs: Vec<(u32, u64)>,
++}
++
+ /// What was last sent to the host command list for each bind point (graphics /
+ /// compute) and root parameter under the currently set root signature:
+ /// vkd3d-proton marks parameters dirty unconditionally on every `Set*Root*`
+@@ -560,13 +572,107 @@ struct Had {
+ #[derive(Default)]
+ struct Sent {
+     had: [Vec<Had>; 2],
++    probe: DgcProbe,
+ }
+ 
+ impl Sent {
+     fn begin(&mut self, compute: bool) {
++        if !compute {
++            self.probe.active = false;
++        }
+         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+     }
+ 
++    fn start_dgc_probe(&mut self, capture_cbvs: bool) {
++        self.probe.active = true;
++        self.probe.capture_cbvs = capture_cbvs;
++        self.probe.incompatible = false;
++        self.probe.consts.clear();
++        self.probe.const_words.clear();
++        self.probe.cbvs.clear();
++    }
++
++    fn in_dgc_probe(&self) -> bool {
++        self.probe.active
++    }
++
++    fn end_dgc_probe(&mut self) -> (bool, bool) {
++        let was_active = self.probe.active;
++        let incompatible = self.probe.incompatible;
++        self.probe.active = false;
++        (was_active, incompatible)
++    }
++
++    fn collect_dgc_payload(
++        &self,
++        tmpl: &crate::pipeline::host::DgcMeshTemplate,
++        out: &mut Vec<u32>,
++    ) -> bool {
++        out.clear();
++        for &item in &tmpl.items {
++            match item {
++                crate::pipeline::host::DgcMeshItem::Constants { param, dwords } => {
++                    let Some(h) = self.had[0].get(param as usize) else {
++                        return false;
++                    };
++                    if h.kind != Arg::Constants as u8 || h.words.len() != dwords as usize {
++                        return false;
++                    }
++                    out.extend_from_slice(&h.words);
++                }
++                crate::pipeline::host::DgcMeshItem::Cbv { param } => {
++                    let Some(h) = self.had[0].get(param as usize) else {
++                        return false;
++                    };
++                    if h.kind != Arg::Cbv as u8 {
++                        return false;
++                    }
++                    out.push(h.value as u32);
++                    out.push((h.value >> 32) as u32);
++                }
++            }
++        }
++        out.len() == tmpl.payload_dwords as usize
++    }
++
++    fn collect_dgc_probe_payload(
++        &self,
++        tmpl: &crate::pipeline::host::DgcMeshTemplate,
++        out: &mut Vec<u32>,
++    ) -> bool {
++        out.clear();
++        for &item in &tmpl.items {
++            match item {
++                crate::pipeline::host::DgcMeshItem::Constants { param, dwords } => {
++                    let Some(&(_, off, len)) = self
++                        .probe
++                        .consts
++                        .iter()
++                        .rev()
++                        .find(|&&(p, _, _)| p == param)
++                    else {
++                        return false;
++                    };
++                    if len != dwords {
++                        return false;
++                    }
++                    out.extend_from_slice(
++                        &self.probe.const_words[off as usize..(off + len) as usize],
++                    );
++                }
++                crate::pipeline::host::DgcMeshItem::Cbv { param } => {
++                    let Some(&(_, va)) = self.probe.cbvs.iter().rev().find(|&&(p, _)| p == param)
++                    else {
++                        return false;
++                    };
++                    out.push(va as u32);
++                    out.push((va >> 32) as u32);
++                }
++            }
++        }
++        out.len() == tmpl.payload_dwords as usize
++    }
++
+     fn forget(&mut self, compute: bool, param: u32) {
+         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
+             h.kind = 0;
+@@ -709,6 +834,12 @@ pub(crate) struct State {
+     host_heaps: [usize; 2],
+     /// Root arguments last sent on the host list under `host_roots`.
+     sent: Sent,
++    /// Last observed `(list_id, dgc_flushes)` on `list.list`, so `sent.had[0]`
++    /// is invalidated whenever a flushed DGC state-template run clears
++    /// graphics root constants/CBVs in vkd3d-proton.
++    last_dgc_flush: (usize, u64),
++    /// Reusable scratch buffer for DGC state-template payload assembly.
++    dgc_payload: Vec<u32>,
+     /// Console quad sample mask (slot 142, vt+0x470), cleared on pipeline set.
+     quad_mask: Option<u64>,
+     /// Memoized classification of `quad_mask` against the bound `HostPipeline` pointer.
+@@ -2283,7 +2422,23 @@ impl State {
+     /// descriptors its tables hold.
+     /// False if the draw or dispatch must not run: a root SRV it reads
+     /// could not be given a view.
++    /// Invalidates cached graphics root bindings whenever a flushed DGC
++    /// state-template run on `list` may have cleared root constants/CBVs in
++    /// vkd3d-proton (`d3d12_command_list_clear_signature_state`).
++    fn sync_dgc_flushes(&mut self, list: &HostList) {
++        let cur = (list.list.list_id(), list.list.dgc_flushes());
++        if cur != self.last_dgc_flush {
++            if cur.1 > 0 {
++                self.sent.begin(false);
++            }
++            self.last_dgc_flush = cur;
++        }
++    }
++
+     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
++        if !compute && !self.sent.in_dgc_probe() {
++            self.sync_dgc_flushes(list);
++        }
+         #[cfg(feature = "diagnostics")]
+         if crate::gpuvm::on() {
+             list.gpuvm
+@@ -6460,6 +6748,29 @@ impl State {
+             self.batch = None;
+             self.window = None;
+         }
++        // DGC state-template batching for consecutive same-pipeline indirect
++        // mesh draws whose bindings differ only in root constants / root CBVs.
++        let dgc_alone = kind == DISPATCH
++            || crate::pipeline::is_builder(self.pipeline as This)
++            || p.stages.iter().any(|s| s.shader.probe.is_some());
++        if kind == MESH
++            && max == 1
++            && count.is_none()
++            && !dgc_alone
++            && crate::indirect::merge::dgc_mesh_on()
++            && let Some(tmpl) = p.dgc_mesh()
++            && let Some(ran) = self.execute_indirect_dgc_mesh(
++                list,
++                p,
++                &args,
++                arguments,
++                len,
++                &signature,
++                &tmpl,
++            )
++        {
++            return ran;
++        }
+         // One record without a count: clamped in a batch (`batches`).
+         let batch = if max == 1 && count.is_none() {
+             args.refresh(list, arguments, len);
+@@ -6624,6 +6935,7 @@ impl State {
+         if !joined {
+             // What is held back runs before this binding.
+             list.list.settle();
++            self.sync_dgc_flushes(list);
+             let ran = match kind {
+                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                 MESH => self.prepare_for(list, false, true),
+@@ -6650,6 +6962,7 @@ impl State {
+                 *list.indirect_run() = Some(merge::Run::of(&call, epoch));
+                 list.list.hold(merge::Held {
+                     signature: signature.clone(),
++                    plain: None,
+                     buffer: bounded.clone(),
+                     at,
+                     records: 1,
+@@ -6699,6 +7012,174 @@ impl State {
+         }
+         true
+     }
++
++    /// Tries to join or open a DGC state-template run for a single-record
++    /// indirect mesh draw whose bindings differ only in root constants / root
++    /// CBVs. Returns `Some(true)` on success, `Some(false)` if the draw failed
++    /// binding and must be dropped, or `None` to fall back to the plain path.
++    fn execute_indirect_dgc_mesh(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        args: &std::sync::Arc<crate::shadow::Shadow>,
++        arguments: u64,
++        len: u64,
++        plain_sig: &ID3D12CommandSignature,
++        tmpl: &crate::pipeline::host::DgcMeshTemplate,
++    ) -> Option<bool> {
++        use crate::indirect::{batch, merge};
++        const MESH: u32 = 10;
++        const BATCH_USE: usize = usize::MAX - 0x78;
++
++        args.refresh(list, arguments, len);
++        self.window = None;
++        if list.first_use(BATCH_USE) && self.batch.take().is_some() {
++            batch::count(batch::BY_LIST);
++        }
++        let (id, offset) = (args.source(), args.offset(arguments));
++        let pso_raw = p.pso.as_raw() as usize;
++
++        // 1. Try joining an existing held DGC state-template run on this list.
++        if list.list.has_held_dgc() {
++            let can_join = {
++                let run = list.indirect_run();
++                run.as_ref().and_then(|r| {
++                    (r.kind == MESH
++                        && r.pipeline == pso_raw
++                        && r.single
++                        && !r.alone
++                        && r.calls == list.title_calls()
++                        && r.step == tmpl.stride
++                        && r.epoch == list.epoch())
++                    .then_some((r.buffer, r.next(), r.epoch))
++                })
++            };
++            if let Some((run_buf, run_next, run_epoch)) = can_join
++                && let Some(b) = &self.batch
++                && b.scratch.as_raw() as usize == run_buf
++                && b.table.can_place_dgc(id, offset, MESH, tmpl.payload_dwords) == Ok(run_next)
++            {
++                self.sent.start_dgc_probe(tmpl.includes_cbvs);
++                let ok = self.prepare_for_once(list, false, true);
++                let (was_active, incompatible) = self.sent.end_dgc_probe();
++                if !ok {
++                    return Some(false);
++                }
++                let planes = self.planes_due(list);
++                let mut payload = std::mem::take(&mut self.dgc_payload);
++                let joined = was_active
++                    && !incompatible
++                    && !planes
++                    && list.list.has_held_dgc()
++                    && list.epoch() == run_epoch
++                    && self.sent.collect_dgc_probe_payload(tmpl, &mut payload)
++                    && self
++                        .batch
++                        .as_mut()
++                        .is_some_and(|b| b.table.place_dgc(id, offset, MESH, &payload) == Ok(run_next))
++                    && list.list.join_dgc();
++                self.dgc_payload = payload;
++                if joined {
++                    if let Some(r) = list.indirect_run().as_mut() {
++                        r.records += 1;
++                        r.calls = list.title_calls();
++                        r.rebinds = self.rebinds;
++                        r.epoch = run_epoch;
++                        r.settled = true;
++                    }
++                    merge::count_dgc_joined();
++                    #[cfg(feature = "diagnostics")]
++                    {
++                        list.ran_indirect(pso_raw, &p.name, MESH, 1, &self.user);
++                        crate::host::rtstamps::draw(list.list.key());
++                    }
++                    self.drew(list, Some(p));
++                    DRAWN.fetch_add(1, Ordering::Relaxed);
++                    return Some(true);
++                }
++                merge::count_dgc_incompat();
++            }
++        }
++
++        // 2. Start a new held DGC state-template run.
++        list.list.settle();
++        self.sync_dgc_flushes(list);
++
++        let mut need_open = true;
++        if let Some(b) = &self.batch {
++            match b.table.can_place_dgc(id, offset, MESH, tmpl.payload_dwords) {
++                Ok(_) => need_open = false,
++                Err(batch::Refused::Full) => batch::count(batch::BY_FULL),
++                Err(batch::Refused::Source) => batch::count(batch::BY_SOURCE),
++                Err(batch::Refused::Record) => return None,
++            }
++        }
++        if need_open {
++            self.batch = None;
++            let (table, scratch) =
++                crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
++            self.host_pipeline = 0;
++            self.host_roots[1] = 0;
++            self.sent.begin(true);
++            self.batch = Some(Batch {
++                table,
++                scratch,
++                wrote: 0,
++            });
++            batch::count(batch::OPENED);
++        }
++
++        if !self.prepare_for(list, false, true) {
++            return Some(false);
++        }
++        let mut payload = std::mem::take(&mut self.dgc_payload);
++        let have_payload = self.sent.collect_dgc_payload(tmpl, &mut payload);
++        let placed = if have_payload {
++            self.batch.as_mut().and_then(|b| {
++                b.table
++                    .place_dgc(id, offset, MESH, &payload)
++                    .ok()
++                    .map(|at| (b.scratch.clone(), at))
++            })
++        } else {
++            None
++        };
++        self.dgc_payload = payload;
++        let Some((scratch, dgc_at)) = placed else {
++            return None;
++        };
++
++        let epoch = list.epoch();
++        let call = merge::Call {
++            calls: list.title_calls(),
++            rebinds: self.rebinds,
++            kind: MESH,
++            pipeline: pso_raw,
++            single: true,
++            alone: false,
++            clamped: need_open,
++            epoch,
++            buffer: scratch.as_raw() as usize,
++            at: dgc_at,
++            step: tmpl.stride,
++        };
++        *list.indirect_run() = Some(merge::Run::of(&call, epoch));
++        list.list.hold(merge::Held {
++            signature: tmpl.signature.clone(),
++            plain: Some((plain_sig.clone(), u64::from(tmpl.payload_dwords) * 4)),
++            buffer: scratch,
++            at: dgc_at,
++            records: 1,
++        });
++        #[cfg(feature = "diagnostics")]
++        {
++            list.ran_indirect(pso_raw, &p.name, MESH, 1, &self.user);
++            crate::host::rtstamps::draw(list.list.key());
++        }
++        self.drew(list, Some(p));
++        DRAWN.fetch_add(1, Ordering::Relaxed);
++        Some(true)
++    }
+ }
+ 
+ /// `DispatchX`: the counts are threads (the console's dispatch initiator bit

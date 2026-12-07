@@ -2,6 +2,7 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod hooks;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.

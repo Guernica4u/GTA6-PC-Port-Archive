@@ -29,7 +29,7 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(max(o.rgb + s.rgb * (1 - saturate(o.a)), 0), 1);
 }
 // The interface plane alone, scaled, its premultiplied alpha kept: for frame
 // generation, which composes it over every frame itself.

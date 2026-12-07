@@ -1,0 +1,323 @@
+diff --git b/apps/victory/src/hooks.rs a/apps/victory/src/hooks.rs
+index 8492416..e052eb0 100644
+--- b/apps/victory/src/hooks.rs
++++ a/apps/victory/src/hooks.rs
+@@ -14,6 +14,7 @@ pub fn install(blake3_hex: &str, base: usize) {
+     rain_height_range(blake3_hex, base);
+     global_tables(blake3_hex, base);
+     camera_source(blake3_hex, base);
++    view_pool_free(blake3_hex, base);
+     stream_band(blake3_hex, base);
+ }
+ 
+@@ -239,6 +240,42 @@ fn camera_source(blake3_hex: &str, base: usize) {
+     tracing::debug!(tls_index, "hook: frame generation camera source wired");
+ }
+ 
++static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
++
++extern "system" fn view_pool_freed(slot: u64) -> u64 {
++    victory_hle::slotfree::defer(slot);
++    0
++}
++
++fn view_pool_free(blake3_hex: &str, base: usize) {
++    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
++        return;
++    };
++    // SAFETY: verified build hash, image mapped at `base`, title not running yet.
++    match unsafe {
++        victory_loader::detour::detour(
++            base + f.rva,
++            f.entry,
++            f.rip_relative,
++            view_pool_freed as *const () as usize,
++            &VIEW_POOL_FREE,
++        )
++    } {
++        Ok(()) => {
++            victory_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
++            tracing::debug!(
++                rva = format_args!("{:#x}", f.rva),
++                "hook: desc_view_pool_free deferred by 3 frames + GPU completion"
++            );
++        }
++        Err(e) => tracing::warn!(
++            rva = format_args!("{:#x}", f.rva),
++            error = %e,
++            "hook: desc_view_pool_free not placed"
++        ),
++    }
++}
++
+ static MIP_DROP: AtomicU32 = AtomicU32::new(0);
+ 
+ extern "system" fn stream_band_choice(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+diff --git b/crates/victory-game/src/hooks.rs a/crates/victory-game/src/hooks.rs
+index 2029b9f..1b0cb03 100644
+--- b/crates/victory-game/src/hooks.rs
++++ a/crates/victory-game/src/hooks.rs
+@@ -73,6 +73,9 @@ pub struct Hooks {
+     pub rain_height_range: Option<RainHeightRange>,
+     pub global_tables: Option<GlobalTables>,
+     pub viewports: Option<Viewports>,
++    /// `desc_view_pool_free(slot)`: pushes a freed single-view slot back onto
++    /// the pool's lock-free LIFO stack with no frame/GPU fence delay.
++    pub view_pool_free: Option<Function>,
+     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`:
+     /// leaf function choosing every streamed texture's mip band (0..=3).
+     pub stream_band: Option<Function>,
+@@ -126,6 +129,12 @@ const HOOKS: &[Hooks] = &[Hooks {
+         camera: 0xC0,
+         perspective: 0x6D0,
+     }),
++    // mov rax, rcx; sub rax, [rip + disp32] (pool base).
++    view_pool_free: Some(Function {
++        rva: 0x4FB_0580,
++        entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
++        rip_relative: &[6],
++    }),
+     // test r8d, r8d; jz short +0x2c (verified before full replacement).
+     stream_band: Some(Function {
+         rva: 0x4F5_0520,
+@@ -153,6 +162,7 @@ mod tests {
+         assert!(h.rain_height_range.is_some());
+         assert!(h.global_tables.is_some());
+         assert!(h.viewports.is_some());
++        assert!(h.view_pool_free.is_some());
+         assert!(h.stream_band.is_some());
+         assert!(hooks("0000000000000000").is_none());
+     }
+diff --git b/crates/victory-gpu/src/host.rs a/crates/victory-gpu/src/host.rs
+index cdb2c9c..e3348cf 100644
+--- b/crates/victory-gpu/src/host.rs
++++ a/crates/victory-gpu/src/host.rs
+@@ -4754,6 +4754,7 @@ impl Host {
+         // lists that may read them run.
+         crate::descriptor::make_waiting();
+         crate::records::before_send();
++        crate::slotfree::send();
+         split.part(split::HEAPS);
+         let prepared = crate::clock::Instant::now();
+         stage.next("submit: sending");
+diff --git b/crates/victory-gpu/src/lib.rs a/crates/victory-gpu/src/lib.rs
+index 08aa58d..d1f8af6 100644
+--- b/crates/victory-gpu/src/lib.rs
++++ a/crates/victory-gpu/src/lib.rs
+@@ -100,6 +100,8 @@ pub mod shader_cache;
+ #[cfg(windows)]
+ mod shadow;
+ pub(crate) mod signature;
++#[cfg(windows)]
++pub mod slotfree;
+ mod switch;
+ #[cfg(windows)]
+ mod tdr;
+diff --git b/crates/victory-gpu/src/slotfree.rs a/crates/victory-gpu/src/slotfree.rs
+new file mode 100644
+index 0000000..40831d0
+--- /dev/null
++++ a/crates/victory-gpu/src/slotfree.rs
+@@ -0,0 +1,189 @@
++//! Deferred return of freed single-view descriptor slots to the title's pool.
++//!
++//! `desc_view_pool_free(slot)` pushes a freed slot back onto a lock-free LIFO
++//! free list with no frame delay or GPU fence, so the next allocation can
++//! overwrite that slot's descriptor while earlier submitted command lists are
++//! still sampling it on the GPU.
++//!
++//! Detouring `desc_view_pool_free` holds each freed slot for [`FRAMES`] frames
++//! plus completion of all host submissions started by then before calling the
++//! original push and marking the slot changed in [`crate::port_descriptors`].
++//! Until that push runs, the title cannot reallocate the slot and its host
++//! descriptor stays valid for in-flight GPU work.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++/// Frames that must begin after a free before its GPU submission stamp is taken.
++const FRAMES: u64 = 3;
++
++/// Hard cap on queued slots (the title's pool holds 327,680; draining past
++/// this limit prevents pool exhaustion if frames stop advancing).
++const LIMIT: usize = 65_536;
++
++struct Waiting {
++    slot: u64,
++    frame: u64,
++    stamp: u64,
++}
++
++static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
++static PUSH: AtomicUsize = AtomicUsize::new(0);
++static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
++
++/// Records the trampoline address of the original `desc_view_pool_free`.
++pub fn placed(push: usize) {
++    PUSH.store(push, Ordering::Release);
++}
++
++/// Defers returning `slot` to the title's free list until in-flight GPU work
++/// can no longer reference it, and drains any previously deferred slots that
++/// are now safe.
++pub fn defer(slot: u64) {
++    if PUSH.load(Ordering::Acquire) == 0 {
++        return;
++    }
++    let frame = crate::frame::current();
++    {
++        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        q.push_back(Waiting {
++            slot,
++            frame,
++            stamp: 0,
++        });
++    }
++    send();
++}
++
++/// Drains deferred slots whose frame delay and GPU submission stamp have
++/// completed. Called from [`defer`] and once per host submission.
++pub(crate) fn send() {
++    let push = PUSH.load(Ordering::Acquire);
++    if push == 0 {
++        return;
++    }
++    let frame = crate::frame::current();
++    let (started, finished) = crate::host::submissions();
++    let (ready, early) = drain_ready(
++        &mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()),
++        frame,
++        started,
++        finished,
++        LIMIT,
++    );
++    if early > 0 && EARLY_SAID.swap(1, Ordering::Relaxed) == 0 {
++        tracing::warn!(
++            early,
++            limit = LIMIT,
++            "slotfree: deferred view-slot queue exceeded limit; returning oldest slots early (said once)"
++        );
++    }
++    if ready.is_empty() {
++        return;
++    }
++    // SAFETY: `push` is the relocated original `desc_view_pool_free(slot)`
++    // trampoline, safe to call from any thread for a slot the title gave up.
++    let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
++    for slot in ready {
++        push(slot);
++        // Mark after pushing so the descriptor tracker observes the free-list
++        // link (non-VIEW_TAG) or any view written immediately after reuse.
++        crate::port_descriptors::mark(slot);
++    }
++}
++
++fn drain_ready(
++    q: &mut VecDeque<Waiting>,
++    frame: u64,
++    started: u64,
++    finished: u64,
++    limit: usize,
++) -> (Vec<u64>, u64) {
++    if q.is_empty() {
++        return (Vec::new(), 0);
++    }
++    for w in q.iter_mut() {
++        if w.stamp != 0 {
++            continue;
++        }
++        if frame < w.frame + FRAMES {
++            break;
++        }
++        w.stamp = started.max(1);
++    }
++    let mut ready = Vec::new();
++    let mut early = 0u64;
++    while let Some(w) = q.front() {
++        let over = q.len() > limit;
++        let not_done = w.stamp == 0 || finished < w.stamp;
++        if !over && not_done {
++            break;
++        }
++        if over && not_done {
++            early += 1;
++        }
++        ready.push(w.slot);
++        q.pop_front();
++    }
++    (ready, early)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn waits_for_three_frames_and_gpu_completion() {
++        let mut q = VecDeque::new();
++        q.push_back(Waiting {
++            slot: 0x1000,
++            frame: 10,
++            stamp: 0,
++        });
++        q.push_back(Waiting {
++            slot: 0x1020,
++            frame: 11,
++            stamp: 0,
++        });
++
++        // Frame 12 (< 10 + 3): nothing stamped or drained.
++        let (r, e) = drain_ready(&mut q, 12, 5, 5, LIMIT);
++        assert!(r.is_empty() && e == 0);
++        assert_eq!(q[0].stamp, 0);
++
++        // Frame 13: first slot gets stamped with started=7, not yet finished (finished=6).
++        let (r, e) = drain_ready(&mut q, 13, 7, 6, LIMIT);
++        assert!(r.is_empty() && e == 0);
++        assert_eq!(q[0].stamp, 7);
++        assert_eq!(q[1].stamp, 0);
++
++        // Once GPU reaches stamp 7, first slot drains while second waits for frame 14.
++        let (r, e) = drain_ready(&mut q, 13, 8, 7, LIMIT);
++        assert_eq!(r, vec![0x1000]);
++        assert_eq!(e, 0);
++        assert_eq!(q.len(), 1);
++
++        // Frame 14 with GPU already at started=9 drains second slot immediately.
++        let (r, e) = drain_ready(&mut q, 14, 9, 9, LIMIT);
++        assert_eq!(r, vec![0x1020]);
++        assert_eq!(e, 0);
++        assert!(q.is_empty());
++    }
++
++    #[test]
++    fn enforces_limit_by_draining_oldest_early() {
++        let mut q = VecDeque::new();
++        for i in 0..4u64 {
++            q.push_back(Waiting {
++                slot: 0x2000 + i * 32,
++                frame: 1,
++                stamp: 0,
++            });
++        }
++        let (r, early) = drain_ready(&mut q, 1, 1, 0, 2);
++        assert_eq!(r, vec![0x2000, 0x2020]);
++        assert_eq!(early, 2);
++        assert_eq!(q.len(), 2);
++    }
++}
+diff --git b/crates/victory-hle/src/lib.rs a/crates/victory-hle/src/lib.rs
+index 3fcb402..d9967d7 100644
+--- b/crates/victory-hle/src/lib.rs
++++ a/crates/victory-hle/src/lib.rs
+@@ -36,6 +36,8 @@ pub use victory_gpu::pipeline::known as known_pipelines;
+ #[cfg(windows)]
+ pub use victory_gpu::port_descriptors;
+ #[cfg(windows)]
++pub use victory_gpu::slotfree;
++#[cfg(windows)]
+ pub use victory_gpu::um::require as require_unified_memory;
+ 
+ use victory_loader::{ImportResolver, Provenance, Resolution};

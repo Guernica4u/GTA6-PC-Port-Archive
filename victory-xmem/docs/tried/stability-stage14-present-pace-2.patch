@@ -1,0 +1,30 @@
+# Reverted experiment: 2-frame present pacing (`VICTORY_PRESENT_PACE=2`, `FRAMES_MOST=2`)
+# Tested in Stage 14 (`20261206-163827-rt-conf`, 1440p `run.conf` RT, 330 s downtown):
+#   - 1% low REGRESSED 16.1 -> 11.9 fps (`avg 30.2`, `o60 30 -> 61`, `o80 7 -> 31`, `o100 5 -> 14`).
+#   - `snd_busy` dropped 26.94 -> 5.57 ms because `relay_wait(WHY_PRESENT)` rarely waited,
+#     allowing two frames to burst into `Present(0, 0)` on the 3-buffer swapchain and causing
+#     the exact 2x sawtooth comb visible in `20261206-163827-rt-conf/screenshot.png`.
+# Reverted to 1-frame present pacing (`VICTORY_PRESENT_PACE=1`, `FRAMES_MOST=1`).
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -8205,7 +8205,7 @@
+-fn present_pace() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_PACE").is_none_or(|v| v != "0"))
+-}
++fn present_pace_depth() -> usize {
++    static DEPTH: OnceLock<usize> = OnceLock::new();
++    *DEPTH.get_or_init(|| match std::env::var("VICTORY_PRESENT_PACE").ok().as_deref() {
++        Some("0") => 0,
++        Some("1") => 1,
++        _ => 2,
++    })
++}
+diff --git a/crates/victory-gpu/src/queue/behind.rs b/crates/victory-gpu/src/queue/behind.rs
+--- a/crates/victory-gpu/src/queue/behind.rs
++++ b/crates/victory-gpu/src/queue/behind.rs
+@@ -1125,1 +1125,1 @@
+-const FRAMES_MOST: usize = 1;
++const FRAMES_MOST: usize = 2;

@@ -1,0 +1,38 @@
+{
+  "id": "io.github.tim_van_oudheusden.Xmemlauncher",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "51",
+  "sdk": "org.gnome.Sdk",
+  "command": "xmemlauncher",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=fallback-x11",
+    "--socket=wayland",
+    "--device=dri",
+    "--share=network",
+    "--filesystem=host",
+    "--talk-name=org.freedesktop.Flatpak"
+  ],
+  "modules": [
+    {
+      "name": "xmemlauncher",
+      "buildsystem": "simple",
+      "build-commands": [
+        "python3 build_flatpak.py --prefix /app"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            "__pycache__",
+            "*.pyc",
+            ".pytest_cache",
+            "_build",
+            "_flatpak"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index b5b7a77..ad265a9 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -7412,42 +7412,26 @@ fn builder_needs_barrier(
+ }
+ 
+ /// Returns `(write_len, heat_len)` for a loose Pool 15 BVH builder access:
+-/// - `packed = Some(len)`: exact packed BLAS size for both write and heat.
+-/// - `structure = Some(len)`: exact built BVH/TLAS size for both write and heat
+-///   (avoids smearing `card_writes` across 3–4 MiB of neighboring textures).
+-/// - Unaligned (`address & 0xFF != 0`): counters / size slots (never a BVH),
+-///   bounded to 1 page (`64 KiB`) with zero neighbor heat.
+-/// - Fresh 256B-aligned uninitialized build/scratch (`None, None`): caps write
+-///   tracking to `512 KiB` and heat to `256 KiB` (`VIEW`) until the header is
+-///   written; late-arriving packed BLASes still get exact `card_writes` via
+-///   `Memory::land()`.
+-fn bvh_lengths_from(
+-    address: u64,
+-    packed: Option<u64>,
+-    structure: Option<u64>,
+-    window_left: u64,
+-) -> (u64, u64) {
+-    const COUNTER_CAP: u64 = 64 << 10;
+-    const UNINIT_WRITE_CAP: u64 = 512 << 10;
+-    const UNINIT_HEAT_CAP: u64 = 256 << 10;
++/// - `write_len` covers the exact packed BLAS when packed (avoiding collapsing
++///   replicas on 4 MiB of neighboring streamed textures), or `structure.max(window_left)`
++///   for unpacked dynamic builds so cross-boundary replicas are still collapsed.
++/// - `heat_len` keeps exact packed/built BVH structures AND fresh dynamic
++///   TLAS/BLAS/scratch builds (up to 1 MiB before their header exists) hot in
++///   VRAM via `Reader::Structure`, without heating 3–4 MiB of innocent texture
++///   neighbors.
++fn bvh_lengths_from(packed: Option<u64>, structure: Option<u64>, window_left: u64) -> (u64, u64) {
++    const UNINIT_HEAT_CAP: u64 = 1 << 20;
+     if let Some(len) = packed {
+         return (len, len);
+     }
+-    if let Some(len) = structure {
+-        return (len, len);
+-    }
+-    if address & 0xFF != 0 {
+-        return (window_left.min(COUNTER_CAP), 0);
+-    }
+-    (
+-        window_left.min(UNINIT_WRITE_CAP),
+-        window_left.min(UNINIT_HEAT_CAP),
+-    )
++    let write_len = structure.map_or(window_left, |len| len.max(window_left));
++    let heat_len = structure.unwrap_or_else(|| window_left.min(UNINIT_HEAT_CAP));
++    (write_len, heat_len)
+ }
+ 
+ fn bvh_lengths(address: u64, shadow: &crate::shadow::Shadow) -> (u64, u64) {
+     let (packed, structure) = crate::memory::bvh_header_bytes(address);
+-    bvh_lengths_from(address, packed, structure, shadow.left(address))
++    bvh_lengths_from(packed, structure, shadow.left(address))
+ }
+ 
+ #[cfg(test)]
+@@ -7456,36 +7440,31 @@ mod rt_tests {
+ 
+     #[test]
+     fn bvh_write_len_prefers_exact_packed_size_and_covers_cross_boundary_structures() {
+-        let aligned = 0x10_0000_0100u64;
+-        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB.
++        // Small packed BLAS (64 KiB) inside a 4 MiB loose window: exact 64 KiB
++        // for both write and heat, NOT the 3.5 MiB tail of neighboring textures.
+         assert_eq!(
+-            bvh_lengths_from(aligned, Some(64 << 10), Some(64 << 10), 3584 << 10),
++            bvh_lengths_from(Some(64 << 10), Some(64 << 10), 3584 << 10),
+             (64 << 10, 64 << 10)
+         );
+         // Packed BLAS crossing the 4 MiB loose-window boundary: covers full BLAS.
+         assert_eq!(
+-            bvh_lengths_from(aligned, Some(512 << 10), Some(512 << 10), 128 << 10),
++            bvh_lengths_from(Some(512 << 10), Some(512 << 10), 128 << 10),
+             (512 << 10, 512 << 10)
+         );
+-        // Unpacked dynamic BLAS/TLAS with valid header: exact structure size (no 4 MiB smear).
++        // Unpacked dynamic BLAS/TLAS smaller than window tail: conservative write, exact heat.
+         assert_eq!(
+-            bvh_lengths_from(aligned, None, Some(256 << 10), 2048 << 10),
+-            (256 << 10, 256 << 10)
++            bvh_lengths_from(None, Some(256 << 10), 2048 << 10),
++            (2048 << 10, 256 << 10)
+         );
+         // Unpacked dynamic BLAS/TLAS crossing window boundary: covers full structure.
+         assert_eq!(
+-            bvh_lengths_from(aligned, None, Some(1024 << 10), 128 << 10),
++            bvh_lengths_from(None, Some(1024 << 10), 128 << 10),
+             (1024 << 10, 1024 << 10)
+         );
+-        // Unaligned counter / size slot: 64 KiB cap, zero heat.
+-        assert_eq!(
+-            bvh_lengths_from(aligned + 8, None, None, 2048 << 10),
+-            (64 << 10, 0)
+-        );
+-        // Fresh uninitialized 256B-aligned dynamic build/scratch: 512 KiB write cap, 256 KiB heat cap.
++        // Fresh uninitialized dynamic build/scratch: conservative write, capped 1 MiB heat.
+         assert_eq!(
+-            bvh_lengths_from(aligned, None, None, 1536 << 10),
+-            (512 << 10, 256 << 10)
++            bvh_lengths_from(None, None, 1536 << 10),
++            (1536 << 10, 1024 << 10)
+         );
+     }
+ 
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 2e3c610..032e81f 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -150,9 +150,6 @@ fn following_cell(page: u64) -> Option<u64> {
+ 
+ const WALKED: usize = 1 << 14;
+ const WALKED_FOR: u64 = 900;
+-/// Frames before a walked address with no valid BVH header (freed BLAS or
+-/// scratch/temp buffer) stops being heated in Pool 15.
+-const WALKED_UNINIT_FOR: u64 = 60;
+ 
+ pub(crate) fn in_place() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -775,11 +772,6 @@ impl Memory {
+     }
+ 
+     fn walks(&mut self, address: u64, built: bool) {
+-        // BVH structures are always 256-byte aligned; skip counters/size slots
+-        // so they never heat 256 KiB of neighboring Pool 15 pages.
+-        if address & 0xFF != 0 {
+-            return;
+-        }
+         let frame = self.frame;
+         if let Some(walked) = self.walked.get_mut(&address) {
+             walked.frame = frame;
+@@ -789,7 +781,7 @@ impl Memory {
+         if self.walked.len() >= WALKED {
+             return;
+         }
+-        let len = self.structure_len(address).unwrap_or(VIEW);
++        let len = VIEW;
+         crate::um::heat(address, len, crate::um::Reader::Structure);
+         self.walked.insert(address, Walked { len, frame, built });
+         self.walked_order.push(address);
+@@ -811,13 +803,8 @@ impl Memory {
+                         if walked.built {
+                             walked.frame = frame;
+                         }
+-                        walked.frame + WALKED_FOR >= frame
+-                    } else {
+-                        // No valid BVH header (freed/unmapped BLAS or scratch):
+-                        // expire promptly instead of heating 256 KiB of reused
+-                        // Pool 15 textures for 900 frames (~38 s).
+-                        walked.frame + WALKED_UNINIT_FOR >= frame
+                     }
++                    walked.frame + WALKED_FOR >= frame
+                 }
+                 None => false,
+             };
+diff --git a/crates/victory-gpu/src/um/residency.rs b/crates/victory-gpu/src/um/residency.rs
+index 3ae25f7..d08bc38 100644
+--- a/crates/victory-gpu/src/um/residency.rs
++++ b/crates/victory-gpu/src/um/residency.rs
+@@ -11,16 +11,11 @@ const WHOLE: usize = 64 << 20;
+ const READ: usize = 4096;
+ const PROBATION: u8 = 10;
+ const WARM: u8 = 2;
+-/// Sustained GPU-read ticks (1.6 s) required before moving a `card_written`
+-/// page whole to VRAM, so transient Pool 15 pages the CPU reads right after
+-/// creation stay in RAM instead of triggering whole-up + `DOWN_TOUCHED` churn,
+-/// while persistent live RT BVHs promote fast at `MOST = 384`.
+-const WARM_WRITTEN: u8 = 8;
+ const RESERVE: u64 = 768 << 20;
+ const LOW: u64 = 384 << 20;
+ const RUN: usize = 16;
+ const WAVE: u64 = 5;
+-const MOST: usize = 384;
++const MOST: usize = 128;
+ const RETIRES: usize = 48;
+ const VIEWS: usize = 4;
+ const MOST_POOLS: usize = 255;
+@@ -1167,13 +1162,9 @@ fn tick(ticks: u64) {
+                 // a touch of a page on the move waits for the card's queue:
+                 // 17 to 38 ms at the longest in 20 of 27 windows of 5 s with
+                 // 553 such pages going up in two minutes (run
+-                // `play-20261202-203523`). Require sustained GPU reads
+-                // (`WARM_WRITTEN`) before moving whole, and keep struck pages
++                // `play-20261202-203523`). One the CPU came back to stays
+                 // in memory.
+-                if copies()
+-                    && card_written(paged, index)
+-                    && (flags & STRIKES != 0 || hits < WARM_WRITTEN)
+-                {
++                if flags & STRIKES != 0 && copies() && card_written(paged, index) {
+                     hot[HOT_WRITTEN] += 1;
+                     continue;
+                 }

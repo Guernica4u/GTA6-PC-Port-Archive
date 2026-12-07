@@ -1,0 +1,27 @@
+# Stage 18 reverted experiment: non-local (>= 4 MiB) BOs via ws->global_bo_list
+# Goal: stop ac_drm_bo_alloc / ac_drm_bo_free of 16-64 MiB BOs from holding
+# vm->root.bo->tbo.base.resv across GEM_VA (um_flush) and thin workers.
+# Measured result (20261206-180929-rt-conf vs Stage 17 20261206-174624-rt-conf):
+#   - va_max >= 10ms in um_flush still happened 34 times (up to 57.3 ms)
+#   - slow_map_split drain >= 10ms worsened 67 -> 89
+#   - snd_busy worsened 22.04 -> 24.22 ms (+2.18 ms/f) from locking ~280 global BOs on every CS submit
+#   - VRAM rose 13.5 -> 14.4 GB, pushing pool across pressure line (let_go_idle 7.92 -> 29.34 ms, max 195.9 ms)
+#   - avg regressed 31.2 -> 29.9 fps, 1% low 16.3 -> 15.9 fps
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -154,7 +154,10 @@ radv_alloc_memory(...)
+       } else if (!import_info) {
+          /* neither export nor import */
+-         flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO;
++         flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING;
++         if (wsi_info || alloc_size < (4ULL << 20))
++            flags |= RADEON_FLAG_PREFER_LOCAL_BO;
+       }
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -3409,2 +3409,2 @@ radv_amdgpu_winsys_bo_create(...)
+-   if (ws->um && ws->um->space_end && bo->base.is_local && (flags & RADEON_FLAG_UM_IMAGE_WAIT))
++   if (ws->um && ws->um->space_end && (flags & RADEON_FLAG_UM_IMAGE_WAIT))
+       map_flags |= RADEON_FLAG_VM_UPDATE_WAIT;

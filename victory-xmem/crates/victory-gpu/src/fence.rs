@@ -82,6 +82,34 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// An owned COM reference to a [`Fence`], keeping it alive while a queue hold
+/// or late submission line still references it.
+#[cfg(windows)]
+pub(crate) struct FenceRef(This);
+
+// SAFETY: `Fence` uses an atomic value/refcount and a `Mutex` for waiters.
+#[cfg(windows)]
+unsafe impl Send for FenceRef {}
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn new(this: This) -> Self {
+        object::add_ref(this);
+        Self(this)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -95,7 +123,10 @@ extern "system" fn completed_called(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    let met = fence.value.load(Ordering::Acquire) >= value;
+    #[cfg(windows)]
+    crate::queue::event_asked(this as usize, met);
+    if met {
         if !event.is_null() {
             set_event(event as usize);
         }

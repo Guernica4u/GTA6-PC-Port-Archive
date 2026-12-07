@@ -1,0 +1,49 @@
+--- deps/vkd3d/libs/vkd3d/memory.c	2026-12-07 02:19:18.830301374 +0100
++++ /tmp/stage35_diff/memory.c	2026-12-07 02:19:18.745301395 +0100
+@@ -2122,8 +2122,33 @@
+ 
+         if (vkd3d_memory_chunk_is_free(allocation->chunk))
+         {
+-            dead_chunk = allocation->chunk;
+-            vkd3d_memory_allocator_unlink_chunk(allocator, dead_chunk);
++            /* Retain up to 4 empty 16 MiB chunks (or 1 empty 32 MiB chunk) per
++             * matching (heap_type, usage, vk_memory_type) so transient upload /
++             * readback / image churn does not repeatedly unmap and re-allocate
++             * VM_ALWAYS_VALID BOs behind amdgpu's vm->root.bo->resv lock. */
++            struct vkd3d_memory_chunk *c = allocation->chunk;
++            const unsigned max_empty = c->allocation.resource.size <= VKD3D_MEMORY_CHUNK_SIZE ? 4 : 1;
++            unsigned empty_matching = 0;
++            size_t i;
++
++            for (i = 0; i < allocator->chunks_count; i++)
++            {
++                struct vkd3d_memory_chunk *other = allocator->chunks[i];
++                if (other->allocation.heap_type == c->allocation.heap_type &&
++                        other->allocation.explicit_global_buffer_usage == c->allocation.explicit_global_buffer_usage &&
++                        other->allocation.device_allocation.vk_memory_type == c->allocation.device_allocation.vk_memory_type &&
++                        other->allocation.resource.size == c->allocation.resource.size &&
++                        vkd3d_memory_chunk_is_free(other))
++                {
++                    empty_matching++;
++                }
++            }
++
++            if (empty_matching > max_empty)
++            {
++                dead_chunk = c;
++                vkd3d_memory_allocator_unlink_chunk(allocator, dead_chunk);
++            }
+         }
+         pthread_mutex_unlock(&allocator->mutex);
+ 
+--- deps/mesa/src/amd/vulkan/radv_cmd_buffer.c	2026-12-07 02:19:18.921301353 +0100
++++ /tmp/stage35_diff/radv_cmd_buffer.c	2026-12-07 02:19:18.747301394 +0100
+@@ -1510,7 +1510,7 @@
+    struct radeon_winsys_bo *bo = NULL;
+    struct radv_cmd_buffer_upload *upload;
+ 
+-   new_size = MAX2(min_needed, 64 * 1024);
++   new_size = MAX2(min_needed, 128 * 1024);
+    new_size = MAX2(new_size, 2 * cmd_buffer->upload.size);
+ 
+    VkResult result = radv_bo_create(

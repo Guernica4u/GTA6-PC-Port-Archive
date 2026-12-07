@@ -89,6 +89,8 @@ struct Card {
     dirty: Mutex<Vec<(usize, usize)>>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// The copy itself, for [`TOUCHED`]: set when it is listed in [`CARDED`].
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes.
     size: u64,
     /// Whether the side shaders see is in the card's own memory (else in
@@ -108,6 +110,29 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The copies in the card's memory whose `touched` went from false to true
+/// since [`card_dirty`] last took them: it looks at these only. Walking all
+/// of [`CARDED`] (~4,000) at each of ~29 submissions a frame, an upgrade and
+/// an atomic swap each, was 10% of the submitting thread (run 104's profile).
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `VICTORY_CARD_DIRTY_SCAN=1`: [`card_dirty`] walks every copy, as before.
+fn card_dirty_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_DIRTY_SCAN").is_some_and(|v| v == "1"))
+}
+
+/// Lists a new copy in the card's memory ([`CARDED`]), and once in
+/// [`TOUCHED`] so that a change made before it knew itself is not missed.
+fn list_carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.me.set(weak.clone());
+    }
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -133,6 +158,22 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    if !card_dirty_scan() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.strong_count() > 0);
+        }
+        let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+        for weak in touched {
+            let Some(shadow) = weak.upgrade() else {
+                continue;
+            };
+            if let Some(ranges) = take_card_dirty(&shadow) {
+                out.push((shadow, ranges));
+            }
+        }
+        return out;
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
@@ -153,6 +194,18 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         true
     });
     out
+}
+
+/// [`card_dirty`] of one copy: its changed ranges if it was touched (and
+/// some were left).
+fn take_card_dirty(shadow: &Shadow) -> Option<Vec<(usize, usize)>> {
+    let c = shadow.card.as_ref()?;
+    if !c.touched.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = joined(std::mem::take(&mut *dirty));
+    (!ranges.is_empty()).then_some(ranges)
 }
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
@@ -529,6 +582,63 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     }
     runs
 }
+
+/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+/// 12 MB this way and finds 80,000 runs.
+fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_avx2(title, held) };
+    }
+    dword_runs(at, title, held, 0)
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let same = unsafe {
+                _mm256_cmpeq_epi32(
+                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
+                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
+                )
+            };
+            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 
 #[cfg(test)]
 mod merge_tests {
@@ -975,6 +1085,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether this is an unsized loose 4 MiB window outside any title buffer.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     pub(crate) fn source(&self) -> u64 {
         use windows::core::Interface;
         if self.place.is_some() {
@@ -1345,7 +1460,7 @@ impl Shadow {
                 let runs = if whole {
                     vec![(0, n)]
                 } else {
-                    dword_runs(at, held, title, 0)
+                    word_runs(at, held, title)
                 };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -1415,7 +1530,11 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
@@ -1595,10 +1714,10 @@ fn card_reads(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<
         && shadow.place.is_some()
     {
         if len <= 1 && shadow.window {
-            crate::um::lazy::want_onward(address as usize);
+            crate::um::lazy::want_onward(address as usize, crate::um::lazy::Who::LookupOnward);
         } else {
             let len = if len <= 1 { shadow.left(address) } else { len };
-            crate::um::lazy::want(address as usize, len as usize);
+            crate::um::lazy::want(address as usize, len as usize, crate::um::lazy::Who::Lookup);
         }
     }
     found
@@ -1843,14 +1962,12 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         staging,
         dirty: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
         size,
         on_card,
     });
     let shadow = Arc::new(shadow);
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+    list_carded(&shadow);
     Some(shadow)
 }
 
@@ -1958,6 +2075,7 @@ impl Shadow {
             staging: none(),
             dirty: Mutex::default(),
             touched: Default::default(),
+            me: Default::default(),
             size: len,
             on_card: false,
         });

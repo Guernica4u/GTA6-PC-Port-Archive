@@ -4,7 +4,8 @@
 //! [`record`] hooks the host's D3D12 objects (`hook`) and keeps what a frame
 //! needs; `snap` writes one frame down; [`play`] runs it. `wire` is what a
 //! capture holds, `pso` pipeline descriptions, `states` the states textures
-//! are in, `edit` the experiments, `gpu` helpers.
+//! are in, `edit` the experiments, `gpu` helpers; [`sleep`] holds the
+//! title's long sleeps while a capture holds the frame.
 
 mod edit;
 mod gpu;
@@ -12,6 +13,7 @@ mod hook;
 pub mod play;
 mod pso;
 pub mod record;
+pub mod sleep;
 mod snap;
 mod states;
 mod wire;

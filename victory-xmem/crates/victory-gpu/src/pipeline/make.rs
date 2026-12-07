@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// When `Some`, this is the quad sample mask variant of `base` and reuses
+    /// its graphics state.
+    base: Option<Arc<Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +78,26 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            base: None,
+        }
+    }
+
+    /// Quad sample mask variant of `base` (`super::quad_pipeline`): reuses
+    /// `base`'s shaders and graphics state under its own 32-hex key.
+    pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        let mut h = blake3::Hasher::new();
+        h.update(b"victory quad mask ");
+        h.update(base.key.as_bytes());
+        Pending {
+            screen: base.screen,
+            shaders: base.shaders.clone(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            was_slow: AtomicBool::new(false),
+            made: OnceLock::new(),
+            key: h.finalize().to_hex()[..32].to_owned(),
+            used: AtomicBool::new(false),
+            base: Some(base.clone()),
         }
     }
 
@@ -101,8 +124,9 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = super::prepared::restoring(&self.key, || {
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                let made = super::prepared::restoring(&self.key, || match &self.base {
+                    None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                    Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
@@ -378,6 +402,47 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Title threads currently blocked waiting for a host pipeline.
+static IN_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Address of the title's 8-byte watchdog heartbeat timestamp (0 if unknown).
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the title's watchdog heartbeat address and starts the background
+/// feeder thread that bumps it every 500 ms while pipelines are compiling or a
+/// title thread is waiting for one, preventing the 30 s hang watchdog kill.
+pub(crate) fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Ordering::Release);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("victory-watchdog-feed".into())
+            .spawn(|| {
+                let mut fed = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let at = HEARTBEAT.load(Ordering::Acquire);
+                    if at != 0
+                        && (WAITING.load(Ordering::Relaxed) != 0
+                            || IN_WAIT.load(Ordering::Relaxed) != 0)
+                    {
+                        // SAFETY: verified per-build address of the title's
+                        // 8-byte watchdog timestamp in mapped writable data;
+                        // the watchdog only checks whether the value changed.
+                        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                        if !fed {
+                            fed = true;
+                            tracing::info!(
+                                "watchdog: feeding title heartbeat while pipelines are being made"
+                            );
+                        }
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "watchdog: could not start heartbeat feeder thread");
+        }
+    });
+}
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -411,6 +476,31 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// Deduplicates quad-mask variants across title pipelines with the same key.
+pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
+    static VARIANTS: Mutex<Option<BTreeMap<String, Arc<Pending>>>> = Mutex::new(None);
+    let candidate = Pending::quad_of(base);
+    let mut map = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(BTreeMap::new)
+        .entry(candidate.key.clone())
+        .or_insert_with(|| Arc::new(candidate))
+        .clone()
+}
+
+/// Like [`ready`], without blocking the calling thread: queues `p` on a worker
+/// and returns `None` until compiled, so optional quad-mask variants fall back
+/// to the base pipeline with zero frame hitch on first use.
+pub(crate) fn ready_nonblocking(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        return None;
+    }
+    p.made.get()?.as_ref()
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -420,11 +510,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 fn join(p: &Pending, budget: Duration) {
+    IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let (lock, done) = &DONE;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let _ = done
         .wait_timeout_while(held, budget, |_| p.made.get().is_none())
         .unwrap_or_else(|e| e.into_inner());
+    IN_WAIT.fetch_sub(1, Ordering::Relaxed);
 }
 
 pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -532,6 +624,7 @@ fn wait(p: &Pending, frame: u64) {
         }
         waited.waiting += 1;
     }
+    IN_WAIT.fetch_add(1, Ordering::Relaxed);
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,6 +644,7 @@ fn wait(p: &Pending, frame: u64) {
             .0;
     }
     drop(held);
+    IN_WAIT.fetch_sub(1, Ordering::Relaxed);
     {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
         let waited = waited.as_mut().expect("set above");
