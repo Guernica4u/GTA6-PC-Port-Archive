@@ -424,11 +424,12 @@ pub(super) struct BufferMeta {
 
 impl BufferMeta {
     pub(super) fn from_view(view: &View, stamp_range: (u64, u64)) -> Self {
+        let (stride, kind, address, size) = super::view_title_meta(view);
         Self {
-            stride: view_stride(view),
-            kind: view_kind(view),
-            address: view_address(view).unwrap_or(0),
-            size: view_size(view),
+            stride,
+            kind,
+            address,
+            size,
             stamp_range,
         }
     }

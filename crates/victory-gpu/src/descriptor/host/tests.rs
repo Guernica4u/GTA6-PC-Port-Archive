@@ -2313,3 +2313,212 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
 }
+
+#[test]
+fn is_texture_view_excludes_null_buffer_and_tlas_views() {
+    let mut tex_desc = [0u32; 10];
+    tex_desc[0] = 28;
+    tex_desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+    let mut buf_desc = [0u32; 10];
+    buf_desc[0] = 39;
+    buf_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+    let mut tlas_desc = [0u32; 10];
+    tlas_desc[1] = 11; // D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+    tlas_desc[4] = 0x1000;
+
+    assert!(!is_texture_view(&View::Shader(0, None)));
+    assert!(!is_texture_view(&View::Shader(0, Some(tex_desc))));
+    assert!(!is_texture_view(&View::Shader(0, Some(buf_desc))));
+    assert!(!is_texture_view(&View::Shader(0, Some(tlas_desc))));
+    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(buf_desc))));
+    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(tlas_desc))));
+
+    let placed_tex = View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
+    let placed_buf = View::Placed(false, [1, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0], [0; 16]);
+    let placed_uav = View::Placed(true, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
+    assert!(is_texture_view(&placed_tex));
+    assert!(!is_texture_view(&placed_buf));
+    assert!(!is_texture_view(&placed_uav));
+}
+
+#[test]
+fn view_title_meta_matches_individual_accessors() {
+    let mut tex_srv_words = [0u32; 10];
+    tex_srv_words[0] = 57; // DXGI_FORMAT_R16_UINT
+    tex_srv_words[1] = 4;
+    let mut tlas_words = [0u32; 10];
+    tlas_words[1] = 11;
+    tlas_words[4] = 0xdead_beef;
+    tlas_words[5] = 0x42;
+
+    let mut placed_buf_desc = [0u32; 16];
+    placed_buf_desc[0] = 39; // R32_TYPELESS
+    placed_buf_desc[1] = 1; // BUFFER
+    placed_buf_desc[4] = 4; // FirstElement
+    placed_buf_desc[6] = 64; // NumElements
+    placed_buf_desc[8] = 1; // RAW
+    placed_buf_desc[10] = 0x2000_0000;
+    placed_buf_desc[11] = 0x12;
+
+    let mut placed_uav_desc = [0u32; 16];
+    placed_uav_desc[0] = 0; // UNKNOWN (structured)
+    placed_uav_desc[1] = 1; // BUFFER
+    placed_uav_desc[2] = 2; // FirstElement
+    placed_uav_desc[4] = 10; // NumElements
+    placed_uav_desc[5] = 16; // StructureByteStride
+    placed_uav_desc[10] = 0x4000_0000;
+    placed_uav_desc[11] = 0x12;
+
+    let cases = [
+        View::Constant(0x1_2345_6700, 300),
+        View::Shader(0, None),
+        View::Shader(0, Some(tex_srv_words)),
+        View::Shader(0, Some(tlas_words)),
+        View::Shader(0, Some([0, 1, 0, 0, 3, 0, 100, 80, 0, 0])),
+        View::Unordered(0, 0, Some([59, 1, 0, 0, 1, 0, 16, 0, 0, 0])),
+        View::Placed(false, [1, 0, 0, 0, 4096, 0, 1, 1, 0, 0, 0, 0, 0, 0], placed_buf_desc),
+        View::Placed(true, [1, 0, 0, 0, 4096, 0, 1, 1, 0, 0, 0, 0, 0, 0], placed_uav_desc),
+        View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 57, 1, 0, 0, 0, 0], [0; 16]),
+        View::Placed(true, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 43, 1, 0, 0, 0, 0], [0; 16]),
+    ];
+
+    for view in &cases {
+        assert_eq!(
+            view_title_meta(view),
+            (
+                view_stride(view),
+                view_kind(view),
+                view_address(view).unwrap_or(0),
+                view_size(view),
+            ),
+            "mismatch for {view:?}"
+        );
+    }
+}
+
+#[test]
+fn mirror_unit_buffer_overwrite_skips_kin_none_and_caches_null_template() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(heap) = HostHeap::new(false, 8) else { return };
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        for which in 0..NULL_COUNT {
+            assert!(null_made(which).is_some(), "missing null template {which}");
+        }
+    }
+
+    let mut tex_desc = [0u32; 16];
+    (tex_desc[0], tex_desc[1], tex_desc[2], tex_desc[4], tex_desc[5]) = (98, 4, 5768, 0, 1);
+    let tex_res = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+    let mut buf_desc = [0u32; 16];
+    (buf_desc[0], buf_desc[1], buf_desc[4], buf_desc[6], buf_desc[8]) = (39, 1, 0, 16, 1);
+    (buf_desc[10], buf_desc[11]) = (0x8000_0000, 0x10);
+    let buf_res = [1, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0];
+
+    let mut slot_tex = [0u32; 8];
+    let mut slot_buf_a = [0u32; 8];
+    let mut slot_buf_b = [0u32; 8];
+    let mut slot_cbv = [0u32; 8];
+
+    crate::descriptor::record(slot_tex.as_mut_ptr() as u64, View::Placed(false, tex_res, tex_desc));
+    crate::descriptor::record(slot_buf_a.as_mut_ptr() as u64, View::Placed(false, buf_res, buf_desc));
+    buf_desc[6] = 32;
+    crate::descriptor::record(slot_buf_b.as_mut_ptr() as u64, View::Placed(false, buf_res, buf_desc));
+    crate::descriptor::record(slot_cbv.as_mut_ptr() as u64, View::Constant(0x1000_0000, 256));
+
+    // Seed slot 0 as a visible placed texture key (non-zero made key).
+    let tex_key = record_key(slot_tex.as_ptr() as u64);
+    assert_ne!(tex_key, 0);
+    heap.made.set(0, tex_key);
+    heap.clear_null_kind(0);
+
+    let before_kin_none = REWRITTEN[3].load(Relaxed);
+    // Overwriting a live texture slot with a buffer view (`for_draw = false`) must not
+    // trigger `view_at(shown)` / `Kin::None` diagnostics and should cache template 1 (`null_buffer_view`).
+    heap.mirror_unit(0, slot_buf_a.as_ptr() as u64, false);
+    assert_eq!(REWRITTEN[3].load(Relaxed), before_kin_none);
+    assert_eq!(heap.made.get(0), Some(0));
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        assert!(heap.null_kind_is(0, 1));
+    }
+
+    // Repeating with another buffer SRV reuses the cached null template idempotently.
+    heap.mirror_unit(0, slot_buf_b.as_ptr() as u64, false);
+    assert_eq!(heap.made.get(0), Some(0));
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        assert!(heap.null_kind_is(0, 1));
+    }
+
+    // Switching to a deferred CBV updates the null template to CBV (2), then back to default (0) on `make_null`.
+    heap.mirror_unit(0, slot_cbv.as_ptr() as u64, false);
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        assert!(heap.null_kind_is(0, 2));
+    }
+    heap.make_null(0);
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        assert!(heap.null_kind_is(0, 0));
+    }
+    assert!(heap.kept_in(0).is_none());
+}
+
+#[test]
+fn mirror_unit_forgotten_view_tag_clears_slot_and_zero_generation_is_not_live() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let Some(_) = crate::host::host() else { return };
+    let resource = [3u32, 0, 0, 0, 4, 0, 4, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+    let bytes = crate::resource::placed_bytes(&resource).unwrap() as usize;
+    // SAFETY: local backing memory freed before returning.
+    let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(mem, 0);
+    crate::soft::title_memory_soft(mem, bytes, true);
+    let texture = crate::resource::texture_at(mem as u64, &resource).unwrap();
+    crate::resource::want_level(texture, 0);
+    let copy = crate::resource::host_copy(texture).unwrap();
+    let began = std::time::Instant::now();
+    while crate::pool::begun_before(&copy.texture).is_some() && began.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let heap = HostHeap::new(false, 8).unwrap();
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), handle);
+    let key = record_key(handle);
+    assert_ne!(key, 0);
+
+    heap.mirror_unit(0, handle, true);
+    assert_eq!(heap.made.get(0), Some(key));
+    assert_eq!(heap.slot_meta.first().map(|m| m.quick.load(std::sync::atomic::Ordering::Acquire)), Some(key));
+    assert!(heap.kept_in(0).is_some());
+
+    // Releasing the title resource forgets its VIEW_TAG entry; the next mirror must clear the slot.
+    crate::descriptor::forget(texture as usize);
+    heap.mirror_unit(0, handle, false);
+    assert_eq!(heap.made.get(0), Some(0));
+    assert_eq!(heap.slot_meta.first().map(|m| m.quick.load(std::sync::atomic::Ordering::Acquire)), Some(0));
+    assert!(heap.kept_in(0).is_none());
+    if crate::toggled!("VICTORY_NULL_COPY") {
+        assert!(heap.null_kind_is(0, 0));
+    }
+
+    // A `[VIEW_TAG, 0, 0]` record (`key == 0`) must not be treated as live on `quick` + `for_draw = true`.
+    let mut buf_desc = [0u32; 16];
+    (buf_desc[0], buf_desc[1], buf_desc[4], buf_desc[6], buf_desc[8]) = (39, 1, 0, 16, 1);
+    (buf_desc[10], buf_desc[11]) = (0x8000_0000, 0x10);
+    let buf_res = [1, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0];
+    let mut buf_slot = [0u32; 8];
+    let buf_handle = buf_slot.as_mut_ptr() as u64;
+    crate::descriptor::record(buf_handle, View::Placed(false, buf_res, buf_desc));
+    heap.mirror_unit(1, buf_handle, false);
+    assert!(heap.buffer_slots().contains(&1));
+
+    // SAFETY: `handle` points to local `slot` initialized by `create_srv`.
+    let view_tag = unsafe { *(handle as *const u32) };
+    let mut zero_gen = [view_tag, 0u32, 0u32, 0, 0, 0, 0, 0];
+    heap.mirror_unit(1, zero_gen.as_mut_ptr() as u64, true);
+    assert!(!heap.buffer_slots().contains(&1));
+
+    crate::texture::forget(texture as usize);
+    crate::soft::title_memory_soft(mem, bytes, false);
+    // SAFETY: `mem` was allocated via `VirtualAlloc` above and its host texture has been forgotten.
+    unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE); };
+}
