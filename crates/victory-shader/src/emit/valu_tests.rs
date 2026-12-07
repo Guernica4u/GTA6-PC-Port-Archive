@@ -2879,3 +2879,56 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+#[test]
+#[ignore = "exact alignbit/alignbyte shift oracle on WARP"]
+fn dr20_align_shift_exact() {
+    let inputs: Vec<[u32;4]> = (0..256u32).map(|sh| {
+        let a = 0x9e37_79b9u32.wrapping_mul(sh+1).rotate_left(sh&31);
+        let b = if sh&1 == 0 { !a } else { a.rotate_right(11) };
+        [a,b,sh,0]
+    }).chain([0,1,u32::MAX,0x8000_0000].into_iter().flat_map(|a|
+        (0..32).map(move |sh| [a,!a,sh,0]))).collect();
+    let mut ran = 0;
+    for fast in [false,true] {
+        lower::TEST_ALIGN_SHIFT.set(fast);
+        for opcode in [0x14e,0x14f] {
+            let shader = build_valu_cs(&vop3(opcode,0,vgpr(1),vgpr(2),vgpr(3)));
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let sh = if opcode==0x14e {inp[2]&31} else {(inp[2]&3)*8};
+                let want = (((u64::from(inp[0])<<32)|u64::from(inp[1]))>>sh) as u32;
+                assert_eq!(got,want,"opcode={opcode:x} fast={fast} {inp:?}");
+                ran+=1;
+            });
+        }
+    }
+    lower::TEST_ALIGN_SHIFT.set(true);
+    assert_eq!(ran,1536);
+    println!("DR20_ALIGN_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired dynamic and literal align exports"]
+fn dr20_align_shift_export() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let bodies = [
+        vop3(0x14e,0,vgpr(1),vgpr(2),vgpr(3)),
+        vop3(0x14f,0,vgpr(1),vgpr(2),vgpr(3)),
+        vop3(0x14e,0,vgpr(1),vgpr(2),128),
+        vop3(0x14e,0,vgpr(1),vgpr(2),159),
+        vop3(0x14a,0,vgpr(1),vgpr(2),vgpr(3)),
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_ALIGN_SHIFT.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR20_ALIGN_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_ALIGN_SHIFT.set(true);
+}
