@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_ALIGN_SHIFT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -15630,6 +15635,20 @@ impl<'a> Lower<'a> {
                 } else {
                     m31(self, sh)
                 };
+                let fast = true;
+                #[cfg(all(test, windows))]
+                let fast = TEST_ALIGN_SHIFT.get();
+                if fast {
+                    // (a << 1) << (31 - sh) is zero at sh=0 without a
+                    // shift by 32, a comparison or a conditional select.
+                    let one = k(self, 1);
+                    let k31 = k(self, 31);
+                    let hi = self.s.m.bin(c, Bin::Shl, a, one);
+                    let left = self.s.m.bin(c, Bin::Xor, k31, sh);
+                    let hi = self.s.m.bin(c, Bin::Shl, hi, left);
+                    let lo = self.s.m.bin(c, Bin::LShr, b, sh);
+                    return Ok(self.s.m.bin(c, Bin::Or, lo, hi));
+                }
                 let k32 = k(self, 32);
                 let lo = self.s.m.bin(c, Bin::LShr, b, sh);
                 let left = self.s.m.bin(c, Bin::Sub, k32, sh);
