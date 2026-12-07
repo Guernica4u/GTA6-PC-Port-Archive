@@ -1151,7 +1151,8 @@ mod copy {
                                 list.ResourceBarrier(&[crate::host::transition(
                                     card,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    // (Both bits: a buffer read as a root descriptor must be in both.)
+                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 )]);
                             }
                             keep.push(upload);
