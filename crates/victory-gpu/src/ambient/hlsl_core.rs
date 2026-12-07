@@ -77,10 +77,14 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #ifndef HOLD
 #define HOLD 0.0
 #endif
-// `VICTORY_PROBE_NEUTRAL` (ported from Darner's DARNER_PROBE_NEUTRAL): replaces
-// diffuse screen-probe light with neutral irradiance where the estimate finds
-// none, blended by the pixel's interior weight so it is an indoor control.
-// Unset or 0: the title's estimate.
+// `VICTORY_PROBE_NEUTRAL` (a correction derived from Darner's
+// DARNER_PROBE_NEUTRAL): blends diffuse screen-probe light towards neutral
+// irradiance at the local estimate's level, by the pixel's interior weight and
+// the strength, so it is an indoor control that never adds light. Darner
+// itself writes `float3(1.0, 0.98, 0.94) * level` over the whole probe image
+// (a debug replacement, no interior or glass test); a flat grey at an absolute
+// level over-lights a dark room, so the same neutral tint is taken at the
+// estimate's level here. Unset or 0: the title's estimate.
 #ifndef PROBE_NEUTRAL
 #define PROBE_NEUTRAL 0.0
 #endif
@@ -781,11 +785,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 written = lift > 0.0 ? max(was, found * lift) : was;
     bool modified = is_bad || clamped || lift > 0.0;
 #if PROBE_NEUTRAL_ON
-    // Neutral irradiance where the estimate would otherwise leave the probe's
-    // memory standing (DARNER_PROBE_NEUTRAL), blended by the interior weight so
-    // an outdoor probe keeps the title's estimate.
-    float3 neutral = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
-    written = lerp(written, neutral, is_interior);
+    // Blends a correction; does not replace the probe. The target is Darner's
+    // neutral tint at the local estimate's level, capped at the probe's own
+    // level, so the correction can only remove colour/excess light, never add
+    // light to a dark room (`hlsl_ext.rs` explains why Darner's flat level is
+    // not used). Blended by the interior weight and the strength, so outdoors
+    // (`is_interior` 0) the title's estimate stands.
+    float probe_l = max(dot(written, LUMA), 0.0);
+    float3 neutral_target = float3(1.0, 0.98, 0.94) * min(probe_l, estimate);
+    written = lerp(written, neutral_target, is_interior * saturate(PROBE_NEUTRAL));
     modified = modified || is_interior > 0.0;
 #endif
     if (modified) {

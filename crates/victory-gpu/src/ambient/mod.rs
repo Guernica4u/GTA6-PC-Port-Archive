@@ -590,8 +590,10 @@ fn air() -> f32 {
 ///   mean's share of a point's light, with the mean falling four times slower
 ///   than it rises, so a lamp leaving the view no longer darkens the room at
 ///   once.
-/// - `VICTORY_PROBE_NEUTRAL`: replaces diffuse screen-probe light with neutral
-///   irradiance where the estimate finds none.
+/// - `VICTORY_PROBE_NEUTRAL`: blends diffuse screen-probe light towards
+///   Darner's neutral irradiance, taken at the local estimate's level (never
+///   a flat grey), by the interior weight and the strength; translucent/glass
+///   texels and views from outdoors are left alone.
 /// - `VICTORY_AIR_ROOM` (PR #82's `VICTORY_AMBIENT_AIR_ROOM`): holds the near
 ///   air to the lesser of the room's light and the surface seen in that
 ///   direction, so a raised room mean cannot fill a dark interior with a
@@ -641,7 +643,7 @@ impl Indoor {
         if indoor.neutral > 0.0 {
             tracing::info!(
                 neutral = indoor.neutral,
-                "probe light replaced with neutral irradiance (VICTORY_PROBE_NEUTRAL)"
+                "probe light blended towards neutral irradiance (VICTORY_PROBE_NEUTRAL)"
             );
         }
         if indoor.air_room {
@@ -686,21 +688,39 @@ impl Indoor {
         }
     }
 
-    /// What a probe point's estimate becomes when `PROBE_NEUTRAL` is on:
-    /// neutral irradiance blended in by the interior weight, so outdoors
-    /// (`int_w` 0) the estimate is returned untouched.
+    /// What a probe point's light becomes when `PROBE_NEUTRAL` is on, mirroring
+    /// `raise`/`raise_ext`: blended towards [`Self::neutral_target`] by the
+    /// interior weight and the strength, never adding light; `glass` (1 on a
+    /// translucent/window texel) leaves the probe untouched.
+    ///
+    /// Darner itself replaces the whole diffuse probe image with
+    /// `float3(1.0, 0.98, 0.94) * level` (a debug constant, no interior or
+    /// glass test). At an absolute level that over-lights a dark room, which is
+    /// the in-game regression; as a correction the same tint is taken at the
+    /// local estimate's level and the result is capped at the probe's own
+    /// level, so the blend can only remove colour/excess, not add light.
     #[cfg(test)]
-    fn probe_neutral(self, estimate: [f32; 3], open: f32, int_w: f32) -> [f32; 3] {
-        if self.neutral <= 0.0 {
-            return estimate;
+    fn probe_neutral(self, probe: [f32; 3], estimate: f32, int_w: f32, glass: f32) -> [f32; 3] {
+        let strength = self.neutral.clamp(0.0, 1.0);
+        let weight = int_w.clamp(0.0, 1.0) * strength * (1.0 - glass.clamp(0.0, 1.0));
+        if weight <= 0.0 {
+            return probe;
         }
-        let at = self.neutral * open;
-        let neutral = [at, 0.99 * at, 0.96 * at];
+        let luma = dot3(probe, LUMA);
+        let target = Self::neutral_target(luma.min(estimate.max(0.0)));
         [
-            lerp(estimate[0], neutral[0], int_w),
-            lerp(estimate[1], neutral[1], int_w),
-            lerp(estimate[2], neutral[2], int_w),
+            lerp(probe[0], target[0], weight),
+            lerp(probe[1], target[1], weight),
+            lerp(probe[2], target[2], weight),
         ]
+    }
+
+    /// Darner's neutral chromaticity (`float3(1.0, 0.98, 0.94)`) at `level`,
+    /// the irradiance the probe is corrected towards.
+    #[cfg(test)]
+    fn neutral_target(level: f32) -> [f32; 3] {
+        let level = level.max(0.0);
+        [level, 0.98 * level, 0.94 * level]
     }
 
     /// `cap` in `clear_air`: with `AIR_ROOM`, the lesser of the room's light
@@ -735,6 +755,15 @@ impl Indoor {
 #[cfg(test)]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// The shaders' luma weights (`LUMA`), for the test mirror.
+#[cfg(test)]
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+#[cfg(test)]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// `guard_history`'s decision: pull a hot, saturated reflection-history pixel
@@ -776,7 +805,9 @@ fn parse_neutral(value: Option<&str>) -> f32 {
     value
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or(0.0, |v| v.clamp(0.0, 2.0))
+        // A blend weight, not an irradiance level (Darner's 2.0 cap was on its
+        // absolute replacement level).
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
 }
 
 fn parse_switch(value: Option<&str>) -> bool {
@@ -2068,7 +2099,7 @@ mod tests {
         assert_eq!(parse_neutral(Some("0")), 0.0);
         assert_eq!(parse_neutral(Some("-1")), 0.0);
         assert_eq!(parse_neutral(Some("1")), 1.0);
-        assert_eq!(parse_neutral(Some("4")), 2.0);
+        assert_eq!(parse_neutral(Some("4")), 1.0);
         assert_eq!(parse_neutral(Some("inf")), 0.0);
         for on in ["1", "on", "true", "yes"] {
             assert!(parse_switch(Some(on)), "{on}");
@@ -2105,7 +2136,7 @@ mod tests {
         assert_eq!(off.slow_share(0.04, false, true), 0.04);
         let rise = off.slow_share(0.04, true, true);
         assert!((rise - (1.0 - 0.96_f32.powf(0.25))).abs() < 1e-6);
-        assert_eq!(off.probe_neutral([0.3, 0.31, 0.29], 0.5, 1.0), [0.3, 0.31, 0.29]);
+        assert_eq!(off.probe_neutral([0.3, 0.31, 0.29], 0.5, 1.0, 0.0), [0.3, 0.31, 0.29]);
         assert_eq!(off.air_cap(2.5, 0.3, 1.2, 0.25, 0.9), 2.5 * 0.9);
         assert_eq!(off.room_share(0.0), 0.15);
         assert_eq!(off.room_share(1.0), 0.45);
@@ -2122,13 +2153,18 @@ mod tests {
     }
 
     #[test]
-    fn indoor_controls_replace_probe_and_room_light() {
+    fn indoor_controls_correct_probe_and_hold_room_light() {
         let on = Indoor { hold: 0.6, neutral: 1.0, air_room: true };
         assert_eq!(on.mean_share(1.0), 0.6);
         assert_eq!(on.slow_share(0.04, false, true), 0.01);
         assert_eq!(on.interior_room_share(), 0.6);
         assert_eq!(on.room_share(1.0), 0.6);
-        assert_eq!(on.probe_neutral([0.3, 0.3, 0.3], 0.5, 1.0), [0.5, 0.495, 0.48]);
+        // The probe is corrected to Darner's neutral tint at the estimate's
+        // level, not replaced by a flat grey (`[0.5, 0.495, 0.48]` before).
+        let corrected = on.probe_neutral([0.3, 0.3, 0.3], 0.5, 1.0, 0.0);
+        for (got, want) in corrected.iter().zip([0.3, 0.294, 0.282]) {
+            assert!((got - want).abs() < 1e-6, "{corrected:?}");
+        }
         // A room mean raised by a lamp does not fill a dark interior: the near
         // air is held to the surface actually seen.
         assert_eq!(on.air_cap(2.5, 4.0, 0.2, 0.5, 0.9), 0.5);
@@ -2144,27 +2180,78 @@ mod tests {
         // At `int_w` 0 the probe, the mean's share and the mean's fall are the
         // title's again; only interiors see the neutral probe and held mean.
         let on = Indoor { hold: 0.5, neutral: 1.0, air_room: true };
-        let probe = [0.3, 0.31, 0.29];
+        let probe = [0.5, 0.5, 0.4];
         assert_eq!(on.mean_share(0.0), 0.2);
         assert_eq!(on.room_share(0.0), 0.15);
         assert_eq!(on.slow_share(0.04, false, false), 0.04);
-        assert_eq!(on.probe_neutral(probe, 0.5, 0.0), probe);
+        assert_eq!(on.probe_neutral(probe, 0.5, 0.0, 0.0), probe);
 
-        // The interior sample gets the neutral probe and the held mean.
+        // The interior sample is corrected to the neutral estimate.
         assert_eq!(on.mean_share(1.0), 0.5);
         assert_eq!(on.room_share(1.0), 0.5);
-        assert_eq!(on.probe_neutral(probe, 0.5, 1.0), [0.5, 0.495, 0.48]);
+        let inside = on.probe_neutral(probe, 0.5, 1.0, 0.0);
+        for (got, want) in inside.iter().zip([0.49278, 0.482_924_4, 0.463_213_2]) {
+            assert!((got - want).abs() < 1e-6, "{inside:?}");
+        }
 
-        // A blended doorway edge falls strictly between the two.
-        let edge = on.probe_neutral(probe, 0.5, 0.5);
-        let inside = on.probe_neutral(probe, 0.5, 1.0);
+        // A blended doorway edge lies between the probe and the interior
+        // correction on every channel (a neutral tint can raise a channel whose
+        // share of the luma was low, so the direction is per channel).
+        let edge = on.probe_neutral(probe, 0.5, 0.5, 0.0);
         for i in 0..3 {
-            assert!(edge[i] > probe[i] && edge[i] < inside[i], "{edge:?}");
+            let towards = (edge[i] - probe[i]) * (inside[i] - probe[i]);
+            assert!(towards >= 0.0, "{edge:?}");
+            assert!((edge[i] - probe[i]).abs() <= (inside[i] - probe[i]).abs(), "{edge:?}");
         }
         let mean = on.mean_share(0.5);
         assert!(mean > 0.2 && mean < 0.5, "{mean}");
         let room = on.room_share(0.5);
         assert!(room > 0.15 && room < 0.5, "{room}");
+    }
+
+    #[test]
+    fn probe_neutral_blends_a_correction_that_never_adds_light() {
+        let luma = |c: [f32; 3]| dot3(c, LUMA);
+        // The probe is brighter than the room's estimate: the correction is
+        // 35 % of the way to Darner's neutral tint at the estimate's level.
+        let on = Indoor { hold: 0.0, neutral: 0.35, air_room: false };
+        let probe = [0.5, 0.5, 0.4];
+        let estimate = 0.30;
+        let corrected = on.probe_neutral(probe, estimate, 1.0, 0.0);
+        let full = Indoor { neutral: 1.0, ..on }.probe_neutral(probe, estimate, 1.0, 0.0);
+        for (got, want) in full.iter().zip([0.3, 0.294, 0.282]) {
+            assert!((got - want).abs() < 1e-6, "{full:?}");
+        }
+        for i in 0..3 {
+            assert!(corrected[i] < probe[i] && corrected[i] > full[i], "{corrected:?}");
+        }
+        // Never adds light.
+        assert!(luma(corrected) <= luma(probe) + 1e-6, "{corrected:?}");
+        // Monotone in the strength, towards the target.
+        let weak = Indoor { neutral: 0.15, ..on }.probe_neutral(probe, estimate, 1.0, 0.0);
+        let strong = Indoor { neutral: 0.80, ..on }.probe_neutral(probe, estimate, 1.0, 0.0);
+        for i in 0..3 {
+            assert!(
+                probe[i] >= weak[i] && weak[i] >= strong[i] && strong[i] >= full[i],
+                "{weak:?} {strong:?}"
+            );
+        }
+        // Monotone in the interior weight, and zero outdoors.
+        assert_eq!(on.probe_neutral(probe, estimate, 0.0, 0.0), probe);
+        let edge = on.probe_neutral(probe, estimate, 0.4, 0.0);
+        for i in 0..3 {
+            assert!(probe[i] >= edge[i] && edge[i] >= corrected[i], "{edge:?}");
+        }
+        // A glass/translucent texel is untouched, fully or partly.
+        assert_eq!(on.probe_neutral(probe, estimate, 1.0, 1.0), probe);
+        let half = on.probe_neutral(probe, estimate, 1.0, 0.5);
+        assert!(half[0] > corrected[0] && half[0] < probe[0], "{half:?}");
+        // A probe below the estimate keeps its own level: the target is capped
+        // at the probe's luma, so the correction cannot brighten it either.
+        let dark = [0.05, 0.06, 0.08];
+        let lifted = Indoor { neutral: 1.0, ..on }.probe_neutral(dark, estimate, 1.0, 0.0);
+        assert!(luma(lifted) <= luma(dark) + 1e-6, "{lifted:?}");
+        assert_eq!(lifted, Indoor::neutral_target(luma(dark)));
     }
 
     #[test]

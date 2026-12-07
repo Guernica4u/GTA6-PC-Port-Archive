@@ -1152,12 +1152,29 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
 
     written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
 #if PROBE_NEUTRAL_ON
-    // Neutral irradiance where the estimate would otherwise leave the probe's
-    // memory standing (DARNER_PROBE_NEUTRAL), blended by the interior weight so
-    // an outdoor probe keeps the title's estimate; the rough-specular cleanup
-    // below still runs.
-    float3 neutral = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
-    written = lerp(written, neutral, int_w);
+    // Blends a correction; does not replace the probe. Darner writes
+    // `float3(1.0, 0.98, 0.94) * level` over the whole diffuse probe image (a
+    // debug replacement with no interior or glass test): at an absolute 0.35
+    // that is far brighter than a dark room's probe, which is what the in-game
+    // test saw. The same neutral tint is therefore taken at the *local
+    // estimate's* level and capped at the probe's own level, so blending can
+    // only remove the probe's colour and excess light, never add light. The
+    // strength (`PROBE_NEUTRAL`) is a blend weight, not an irradiance.
+    //
+    // Glass/translucent texels: the title writes glass and alpha in their own
+    // passes (`CS_SpatialFilterAlpha`, `CS_TemporalResolve*_Alpha`), not in the
+    // opaque diffuse resolve this pass follows, so the pane here is the opaque
+    // surface behind it and there is no translucency channel to test. The one
+    // thing that can be told apart is the camera's side of the glass, the same
+    // rule the glass reflection stand-in uses: outdoors, an interior texel is a
+    // room seen through a storefront/window pane, and repainting it with
+    // neutral irradiance shows as streaks on the pane. Without the stencil
+    // cache there is no side to tell, so the correction waits.
+    float side = smoothstep(0.32, 0.65, cam_indoor_share());
+    float glass = stencil_cache_ready() ? 1.0 - side : 1.0;
+    float probe_l = max(dot(written, LUMA), 0.0);
+    float3 neutral_target = float3(1.0, 0.98, 0.94) * min(probe_l, estimate);
+    written = lerp(written, neutral_target, int_w * saturate(PROBE_NEUTRAL) * (1.0 - glass));
 #endif
     if (modified || any(abs(written - was) > 1e-5)) {
         light[p] = pack(written);
