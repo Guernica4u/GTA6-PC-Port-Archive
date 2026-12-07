@@ -6462,7 +6462,6 @@ impl State {
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
-        #[cfg(feature = "diagnostics")]
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
