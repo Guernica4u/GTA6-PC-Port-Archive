@@ -2752,6 +2752,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         let mut split_items: Option<Vec<groups::Item>> = None;
         if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
+            const RENDER_TARGET: u32 = 0x4;
             const UNORDERED_ACCESS: u32 = 0x8;
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
             let is_uav_layout = |layout: u32| {
@@ -2772,6 +2773,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             };
             let yt_open = crate::phone_screen::is_youtube_open();
             let split_depth = groups::on() && groups::targets() && enhanced();
+            let split_rt = split_depth;
             let split_uav = groups::on() && enhanced();
             for (i, item) in raw.iter().enumerate() {
                 if yt_open
@@ -2808,6 +2810,38 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
                                 dst.scopes = groups::strip_uav_write(dst.scopes);
+                            }
+                        }
+                    } else if split_rt
+                        && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
+                        && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                        && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                        && tb.scopes.access_before
+                            & (groups::access::DEPTH_STENCIL_WRITE
+                                | groups::access::RESOLVE_DEST
+                                | groups::access::UNORDERED_ACCESS
+                                | groups::access::COPY_DEST
+                                | groups::access::STREAM_OUTPUT)
+                            == 0
+                    {
+                        let target_state = if tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                            && crate::host::legal_for(copy.flags(), SHADER_READ) == SHADER_READ
+                        {
+                            Some(SHADER_READ)
+                        } else if tb.scopes.access_after == groups::access::COPY_SOURCE {
+                            Some(COPY_SOURCE)
+                        } else {
+                            None
+                        };
+                        if let Some(target_state) = target_state
+                            && ensure_state_from(list, tb.resource, target_state) == Some(RENDER_TARGET)
+                        {
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes = groups::strip_rt_write(dst.scopes);
                             }
                         }
                     } else if tb.scopes.access_after & groups::access::TARGET_WRITES == 0

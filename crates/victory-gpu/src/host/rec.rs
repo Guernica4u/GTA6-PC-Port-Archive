@@ -176,13 +176,19 @@ fn merge_scopes(
     })
 }
 
-/// Whether an enhanced global barrier `s` covers named UAV barriers (all GPU
-/// stages synchronized for UAV or `COMMON` accesses before and after).
+/// Whether an enhanced global barrier `s` covers named UAV barriers (every
+/// UAV-capable GPU stage synchronized for UAV or `COMMON` accesses before and
+/// after).
 fn global_covers_named_uav(s: crate::list::groups::Scopes) -> bool {
     use crate::list::groups::{access, sync};
     let uav_before = s.access_before == access::COMMON || (s.access_before & access::UNORDERED_ACCESS) != 0;
     let uav_after = s.access_after == access::COMMON || (s.access_after & access::UNORDERED_ACCESS) != 0;
-    uav_before && uav_after && s.sync_before == sync::ALL && s.sync_after == sync::ALL
+    let sync_covers_uav = |m: u32| {
+        m == sync::ALL
+            || ((m & sync::ALL_SHADING) == sync::ALL_SHADING
+                && (m & sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0)
+    };
+    uav_before && uav_after && sync_covers_uav(s.sync_before) && sync_covers_uav(s.sync_after)
 }
 
 /// Whether an enhanced global barrier `s` provides full pipeline
@@ -1312,5 +1318,23 @@ mod tests {
 
         hl.close();
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn global_covers_named_uav_accepts_full_uav_stage_mask() {
+        use crate::list::groups::{Scopes, access, sync};
+        let uav_stages = sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW;
+        assert!(global_covers_named_uav(Scopes {
+            sync_before: uav_stages,
+            sync_after: uav_stages,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+        }));
+        assert!(!global_covers_named_uav(Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: uav_stages,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+        }));
     }
 }
