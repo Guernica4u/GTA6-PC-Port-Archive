@@ -55,6 +55,9 @@ pub(super) fn system_memory() -> (u64, u64, u64, u64) {
 #[derive(Default)]
 pub(super) struct CpuMeter {
     prev: Vec<(i64, i64)>,
+    /// The read's buffers, kept from one sample to the next.
+    now: Vec<(i64, i64)>,
+    buf: Vec<SysProcPerfInfo>,
     pub(super) total_pct: f32,
     /// Each logical processor's share.
     pub(super) cores_pct: Vec<f32>,
@@ -92,7 +95,8 @@ impl CpuMeter {
         let n = std::thread::available_parallelism()
             .map_or(8, |n| n.get())
             .min(64);
-        let mut buf = vec![SysProcPerfInfo::default(); n];
+        let buf = &mut self.buf;
+        buf.resize(n, SysProcPerfInfo::default());
         let mut ret = 0u32;
         // SystemProcessorPerformanceInformation = 8.
         let status = unsafe {
@@ -110,21 +114,19 @@ impl CpuMeter {
         if count == 0 {
             return;
         }
-        let now: Vec<(i64, i64)> = buf[..count]
-            .iter()
-            .map(|p| (p.idle, p.kernel + p.user))
-            .collect();
+        self.now.clear();
+        self.now.extend(buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)));
         if self.prev.len() == count {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
-            for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&now) {
+            for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&self.now) {
                 let busy = busy_pct((pi, pt), (ni, nt));
                 self.cores_pct.push(busy);
                 sum += busy;
             }
             self.total_pct = sum / count as f32;
         }
-        self.prev = now;
+        std::mem::swap(&mut self.prev, &mut self.now);
     }
 }
 
@@ -329,6 +331,24 @@ mod tests {
         f[0x20..0x22].copy_from_slice(&speed.to_le_bytes());
         f.extend_from_slice(b"Maker\0Part\0\0");
         f
+    }
+
+    /// Once both reads' buffers are made, a sample makes no new one.
+    #[test]
+    fn samples_reuse_their_buffers() {
+        let mut meter = CpuMeter::default();
+        let at = |m: &CpuMeter| {
+            let mut reads = [m.prev.as_ptr(), m.now.as_ptr()];
+            reads.sort();
+            (reads, m.buf.as_ptr(), m.cores_pct.as_ptr())
+        };
+        meter.sample();
+        meter.sample();
+        let first = at(&meter);
+        meter.sample();
+        meter.sample();
+        meter.sample();
+        assert_eq!(at(&meter), first);
     }
 
     #[test]

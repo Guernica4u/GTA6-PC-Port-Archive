@@ -910,6 +910,8 @@ pub(crate) mod tests {
         few.scene = None;
         few.compiling = None;
         few.generator.clear();
+        few.console.clear();
+        few.build.clear();
         few.pools.truncate(2);
         few.fps_history.truncate(1);
         few.cpu_history.clear();

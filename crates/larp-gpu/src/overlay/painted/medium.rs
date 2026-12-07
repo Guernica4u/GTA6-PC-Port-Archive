@@ -89,10 +89,6 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// The longest the box's full height goes without being measured again (it is measured whenever
-/// the figures that add rows change).
-const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The pools' rows the box keeps room for: a list longer than this makes the box grow.
 const POOL_ROOM: usize = 12;
 
@@ -109,6 +105,11 @@ pub(super) fn full_extra(e: &Extra) -> Extra {
     f.compiling.get_or_insert((0, 0));
     if f.generator.is_empty() {
         f.generator = "FG".into();
+    }
+    for name in [&mut f.console, &mut f.build] {
+        if name.is_empty() {
+            name.push('-');
+        }
     }
     // (Two samples each: the graphs' rows are there, and drawing them for the measure costs
     // nothing.)
@@ -128,10 +129,10 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     // The tallest the box has been with every part shown, at the screen's own scale, since the
     // screen last changed: the figures' rows come and go, and the size must not follow them (nor
     // the parts that show). It only grows, and the box fits the room down at that height.
-    static TALLEST: std::sync::Mutex<(u32, f32, Option<std::time::Instant>, u64)> = std::sync::Mutex::new((0, 0.0, None, 0));
+    static TALLEST: std::sync::Mutex<(u32, f32, u64)> = std::sync::Mutex::new((0, 0.0, 0));
     let mut tallest = TALLEST.lock().unwrap_or_else(|e| e.into_inner());
     if tallest.0 != height {
-        *tallest = (height, 0.0, None, 0);
+        *tallest = (height, 0.0, 0);
     }
     // The room down: the screen's height, less the margins; where the window is not 16:9 the
     // panel is drawn squeezed down as the picture is (`overlay::squeeze_of`), and that much
@@ -140,14 +141,13 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     let (_, down) = super::super::squeeze_of(s.width, height);
     let most =
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
-    // (Measured with a picture of its own, so now and then: the first time, a change of screen
-    // and a longer list of pools than the room kept measure.)
+    // (Measured with a picture of its own, so only the first time, at a change of screen and
+    // with a longer list of pools than the room kept.)
     let shape = e.pools.len().max(POOL_ROOM) as u64;
-    if tallest.3 != shape || tallest.2.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
+    if tallest.2 != shape {
         let full = panels::with_all(|| paint_at(s, &full_extra(e), k));
         tallest.1 = tallest.1.max(full.h as f32);
-        tallest.2 = Some(std::time::Instant::now());
-        tallest.3 = shape;
+        tallest.2 = shape;
     }
     // The most the box can be made larger than the screen's scale and still fit.
     let fits = most / tallest.1.max(1.0) * 0.99;
