@@ -29,6 +29,7 @@ diagnostics = ["dep:png", "dep:tempfile"]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+hashbrown = { version = "=0.17.2", default-features = false }
 png = { version = "0.18.1", optional = true }
 tempfile = { workspace = true, optional = true }
 mimalloc = "0.1.52"
