@@ -96,6 +96,22 @@ const FUNC_GET_DIMENSIONS: u8 = 1;
 const FUNC_RAW_BUFFER_LOAD: u8 = 2;
 const FUNC_ANNOTATE_HANDLE: u8 = 4;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(crate) static TEST_RAW_ROW_FUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(crate) static TEST_RAW_ROW_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+struct RawRow {
+    function: u32,
+    handle: V,
+    base: Option<V>,
+    offset: u32,
+    residue: u32,
+    words: u32,
+}
+
 /// FxHash's multiply-rotate step, matching `structure::Fx`.
 #[derive(Default)]
 struct Fx(u64);
@@ -464,6 +480,12 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            let fast = true;
+            #[cfg(all(test, windows))]
+            let fast = TEST_RAW_ROW_FUSION.get();
+            if fast && passes & LOADS != 0 && self.fuse_raw_rows() {
+                self.drop_dead();
+            }
         }
     }
 
@@ -1001,6 +1023,142 @@ impl Module {
         words
             .first()
             .is_some_and(|&w| self.int_k(V::Const(w)) == Some((32, 11)))
+    }
+
+    // Decompose only wrapping i32 additions with literal offsets.
+    fn raw_row_address(&self, value: V, depth: u8) -> (Option<V>, u32) {
+        if let Some((32, k)) = self.int_k(value) {
+            return (None, k as u32);
+        }
+        if depth != 0
+            && let V::Inst(i) = value
+            && let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+        {
+            for (base, offset) in [(a,b),(b,a)] {
+                if let Some((32, k)) = self.int_k(offset) {
+                    let (base, off) = self.raw_row_address(base, depth - 1);
+                    return (base, off.wrapping_add(k as u32));
+                }
+            }
+        }
+        (Some(value), 0)
+    }
+
+    fn raw_row_candidate(&self, flags: &[u8], i: u32) -> Option<RawRow> {
+        let Op::Call(function, args) = &self.insts[i as usize].op else { return None };
+        let [opcode, handle, addr, element, mask, align] = args.as_slice() else { return None };
+        if self.funcs[*function as usize].name != "dx.op.rawBufferLoad.f32"
+            || self.funcs[*function as usize].attr != Some(Attr::ReadOnly)
+            || !self.is_raw_srv(flags, i)
+            || self.int_k(*opcode) != Some((32,139))
+            || self.int_k(*align) != Some((32,4))
+            || self.int_bits(self.type_of(*addr)) != Some(32)
+            || !matches!(element, V::Const(k) if matches!(self.consts[*k as usize].1, Const::Undef))
+        { return None; }
+        let words = match self.int_k(*mask) {
+            Some((8,1)) => 1, Some((8,3)) => 2,
+            Some((8,7)) => 3, Some((8,15)) => 4,
+            _ => return None,
+        };
+        let (base, offset) = self.raw_row_address(*addr, 4);
+        let (bits, low) = base.map_or((32,0), |b| self.low_bits_of(b, 8));
+        let residue = low.wrapping_add(offset) & 15;
+        if bits < 4 || residue % 4 != 0 || residue + 4 * words > 16 {
+            return None;
+        }
+        Some(RawRow { function:*function, handle:*handle, base, offset, residue, words })
+    }
+
+    /// Coalesce live raw SRV reads across console instructions, only inside
+    /// one proven aligned row and one memory region of a single block.
+    /// No status/aggregate uses, speculative new bytes or wrapping addresses.
+    fn fuse_raw_rows(&mut self) -> bool {
+        if !self.funcs.iter().any(|f| f.name == "dx.op.rawBufferLoad.f32") {
+            return false;
+        }
+        let flags: Vec<u8> = self.funcs.iter().map(|f| {
+            if f.name == "dx.op.rawBufferLoad.f32" { FUNC_RAW_BUFFER_LOAD }
+            else if f.name == "dx.op.annotateHandle" { FUNC_ANNOTATE_HANDLE }
+            else { 0 }
+        }).collect();
+        let mut reads: FxMap<u32,(RawRow,bool)> = FxMap::default();
+        for b in &self.blocks {
+            for &i in &b.body {
+                if let Some(row) = self.raw_row_candidate(&flags, i) {
+                    reads.insert(i,(row,true));
+                }
+            }
+        }
+        if reads.len() < 2 { return false; }
+        // Every live use must extract an originally requested data component.
+        for b in &self.blocks {
+            for &i in b.phis.iter().chain(&b.body) {
+                let op = &self.insts[i as usize].op;
+                if let Op::Extract(V::Inst(source), channel) = op {
+                    if let Some((row, valid)) = reads.get_mut(source) {
+                        *valid &= *channel < row.words;
+                    }
+                    continue;
+                }
+                for_each_operand(op, |v| {
+                    if let V::Inst(i) = v && let Some((_, valid)) = reads.get_mut(&i) {
+                        *valid = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(i), ..)) = b.term
+                && let Some((_, valid)) = reads.get_mut(&i)
+            { *valid = false; }
+        }
+        let effects = self.effects();
+        let mut rewrite: FxMap<u32,(u32,u32)> = FxMap::default();
+        let mut widen: FxMap<u32,u32> = FxMap::default();
+        let mut active: Vec<(u32,RawRow)> = Vec::new();
+        for b in &self.blocks {
+            active.clear();
+            for &i in &b.body {
+                if self.class(&effects, i) == Effect::Writes {
+                    active.clear();
+                    continue;
+                }
+                let Some(&(row,true)) = reads.get(&i) else { continue };
+                let earlier = active.iter_mut().rev().find(|(_, first)| {
+                    let delta = row.offset.wrapping_sub(first.offset);
+                    first.function == row.function && first.handle == row.handle
+                        && first.base == row.base && delta % 4 == 0
+                        && delta <= first.words * 4
+                        && first.residue + delta + 4 * row.words <= 16
+                });
+                if let Some((id, first)) = earlier {
+                    let component = row.offset.wrapping_sub(first.offset) / 4;
+                    first.words = first.words.max(component + row.words);
+                    widen.insert(*id, first.words);
+                    rewrite.insert(i, (*id,component));
+                } else {
+                    if active.len() == 8 { active.remove(0); }
+                    active.push((i,row));
+                }
+            }
+        }
+        if rewrite.is_empty() { return false; }
+        for (i,words) in widen {
+            let mask = self.i8((1u8 << words) - 1);
+            let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+            args[4] = mask;
+        }
+        for b in &self.blocks {
+            for &i in &b.body {
+                if let Op::Extract(V::Inst(source), channel) = &mut self.insts[i as usize].op
+                    && let Some(&(first, component)) = rewrite.get(source)
+                {
+                    *source = first;
+                    *channel += component;
+                }
+            }
+        }
+        #[cfg(all(test, windows))]
+        TEST_RAW_ROW_HITS.set(TEST_RAW_ROW_HITS.get() + rewrite.len() as u32);
+        true
     }
 
     fn key_hash(&self, func_flags: &[u8], i: u32, raw_srv: bool, region: usize) -> Option<u64> {
@@ -2157,6 +2315,60 @@ mod tests {
             [vec![below, below], vec![top, top]]
         );
         m.write();
+    }
+
+    #[test]
+    fn raw_row_fusion_requires_exact_data_uses_and_memory_regions() {
+        for case in 0..9 {
+            let Kit { mut m, b, pure, writes, .. } = kit();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let f32t = m.float();
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t,i32t]);
+            let ty = m.func_ty(i32t, vec![i32t,i32t,props]);
+            let annotate = m.function("dx.op.annotateHandle",ty,Some(Attr::ReadNone),false);
+            let ret = m.named_struct("dx.types.ResRet.f32",vec![f32t,f32t,f32t,f32t,i32t]);
+            let ty = m.func_ty(ret,vec![i32t,i32t,i32t,i32t,i8t,i32t]);
+            let load = m.function("dx.op.rawBufferLoad.f32",ty,Some(Attr::ReadOnly),false);
+            let op = m.i32(216);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+            let kind = m.i32(if case == 6 {0x100b} else {11});
+            let desc = m.aggregate(props,&[kind,zero]);
+            let h = m.call(b,annotate,vec![op,zero,desc]);
+            let h2 = if case == 2 {m.call(b,annotate,vec![op,one,desc])} else {h};
+            let op = m.i32(139);
+            let four = m.i32(4);
+            let u = m.undef(i32t);
+            let single = m.i8(1);
+            let wide = m.i8(3);
+            let (start,end) = match case {
+                4 => (m.i32(12),m.i32(16)),
+                5 => {
+                    let x = m.call(b,pure,vec![zero,one]);
+                    (x,m.bin(b,Bin::Add,x,four))
+                }
+                7 => (four,zero),
+                _ => (zero,four),
+            };
+            let first = m.call(b,load,vec![op,h,start,u,if case==8 {wide} else {single},four]);
+            let a = m.extract(b,first,0);
+            let a = m.cast(b,Cast::Bitcast,a,i32t);
+            if case == 1 { m.call(b,writes,vec![a,zero]); }
+            if case == 3 {
+                let status = m.extract(b,first,4);
+                m.call(b,writes,vec![status,zero]);
+            }
+            let second = m.call(b,load,vec![op,h2,end,u,single,four]);
+            let extracted = m.extract(b,second,0);
+            let v = m.cast(b,Cast::Bitcast,extracted,i32t);
+            m.call(b,writes,vec![a,v]);
+            m.terminate(b,Term::Ret);
+            assert_eq!(m.fuse_raw_rows(),matches!(case,0|8),"case {case}");
+            let V::Inst(i) = extracted else {unreachable!()};
+            assert!(matches!(m.insts[i as usize].op,Op::Extract(src,channel)
+                if (src,channel)==if matches!(case,0|8) {(first,1)} else {(second,0)}));
+        }
     }
 
     #[test]
