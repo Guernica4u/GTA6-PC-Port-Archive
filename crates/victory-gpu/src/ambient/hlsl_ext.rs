@@ -43,6 +43,19 @@ pub(super) const SOURCE_EXT: &str = r#"
 #define EXTRA_LIGHTS 128
 #define MAX_LIGHTS 32
 #define EXTRA_DEPTH 1152
+// Ported from Darner's indoor controls; see hlsl_core.rs for the meanings.
+#ifndef HOLD
+#define HOLD 0.0
+#endif
+#ifndef PROBE_NEUTRAL
+#define PROBE_NEUTRAL 0.0
+#endif
+#ifndef PROBE_NEUTRAL_ON
+#define PROBE_NEUTRAL_ON 0
+#endif
+#ifndef AIR_ROOM
+#define AIR_ROOM 0
+#endif
 
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
@@ -1068,7 +1081,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     // Blend directional bounce with stable warm/neutral room base & hemisphere
     // tint so turning the camera away from windows never collapses room light.
     float hemi = 0.65 + 0.35 * saturate(n.y * 0.5 + 0.5);
-    float3 found_u = lerp(dir_est, gs_room_base * hemi, lerp(0.15, 0.45, int_w));
+    float3 found_u = lerp(dir_est, gs_room_base * hemi, lerp(0.15, max(0.45, HOLD), int_w));
     if (int_w > 0.01) {
         float3 int_floor = gs_room_base * (0.72 * hemi);
         found_u = lerp(found_u, max(found_u, int_floor), int_w);
@@ -1137,6 +1150,12 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     }
 
     written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
+#if PROBE_NEUTRAL_ON
+    // Neutral irradiance where the estimate would otherwise leave the probe's
+    // memory standing (DARNER_PROBE_NEUTRAL); the rough-specular cleanup below
+    // still runs.
+    written = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
+#endif
     if (modified || any(abs(written - was) > 1e-5)) {
         light[p] = pack(written);
     }
@@ -1814,7 +1833,16 @@ void clear_air_ext(uint3 at : SV_DispatchThreadID) {
     float far = (float(at.z) + 0.5) / float(d);
     float3 est = lerp(room, seen_there, far * 0.6);
     float est_luma = max(dot(est, LUMA), 1e-5);
+#if AIR_ROOM
+    // Near air held to the lesser of the room's light and the surface seen
+    // (DARNER_AMBIENT_AIR_ROOM): a raised room mean cannot fill a dark
+    // interior with a milky veil.
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room_luma = min(max(dot(room, LUMA), 0.0), seen_luma);
+    float cap = air * lerp(room_luma, seen_luma, far * 0.6);
+#else
     float cap = air * max(est_luma, has_st ? 0.02 : title_light());
+#endif
 
     float3 c = scattered[at];
     if (!ok3(c) || any(c < 0.0)) {

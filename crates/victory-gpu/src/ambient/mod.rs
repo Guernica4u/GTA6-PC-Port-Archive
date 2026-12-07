@@ -92,6 +92,10 @@ pub enum Role {
     RayMiss,
     /// Resolves reflections over time (opaque, glass, or water).
     Reflect(ReflectKind),
+    /// Bounds the packed reflection history after its update
+    /// (`CS_UpdateHistory`; `VICTORY_REFLECTION_HISTORY`, off by default).
+    /// Separate from the directional temporal-resolve bounds.
+    History,
     /// Secondary views where screen probes do not run (`CS_ApplyProbeIrradiance`:
     /// pause menu, wardrobe, mirrors).
     Secondary,
@@ -119,7 +123,7 @@ impl Role {
             Self::RayMiss => Some(VIEW_RAYMISS),
             Self::Secondary => Some(VIEW_SECONDARY),
             Self::Lights => Some(VIEW_LIGHTS),
-            Self::Radiance | Self::Air | Self::Alpha | Self::Laser | Self::Particle => None,
+            Self::Radiance | Self::Air | Self::Alpha | Self::History | Self::Laser | Self::Particle => None,
         }
     }
 }
@@ -149,6 +153,10 @@ pub fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Laser)
     } else if has(b"CS_CollisionRaytraced") {
         Some(Role::Particle)
+    } else if has(b"CS_UpdateHistory_e877ef6e_Wrapped") {
+        // Only the program verified in this title's catalog. Other similarly
+        // named history updates need their own resource-layout verification.
+        Some(Role::History)
     } else if has(b"CS_TemporalResolve2_Opaque") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Opaque") {
@@ -186,6 +194,9 @@ pub(crate) const ROUGH_SPEC_CB: (u8, u32) = (1, 168);
 /// Current-frame pre-temporal diffuse probe radiance SRV (`R9G9B9E5`, `t365`).
 pub(crate) const RAW_LIGHT: (u8, u32) = (1, 120);
 pub(crate) const RAW_LIGHT_CB: (u8, u32) = (1, 128);
+/// Reflection-history UAV of `CS_UpdateHistory_e877ef6e_Wrapped`, R32_UINT
+/// holding R9G9B9E5. Slot/layout from ProjectLeonida/mandy's reflection guard.
+pub(crate) const REFLECTION_HISTORY: (u8, u32) = (1, 40);
 /// Scene Depth SRV (`R32_FLOAT`, `t59`) in `CS_ScreenProbes_TemporalResolve*`.
 pub const DEPTH: (u8, u32) = (0, 688);
 /// Scene Stencil SRV (`X32_TYPELESS_G8X24_UINT`, `t213`, bit 3 `0x08` = `IS_INTERIOR`).
@@ -569,6 +580,188 @@ fn air() -> f32 {
     crate::live::AMBIENT_AIR.get()
 }
 
+/// The indoor-lighting controls ported from Darner (PR #82), all off by
+/// default so the title's own values stand:
+///
+/// - `VICTORY_INDOOR_HOLD` (PR #82's `VICTORY_AMBIENT_HOLD`): the room's slow
+///   mean's share of a point's light, with the mean falling four times slower
+///   than it rises, so a lamp leaving the view no longer darkens the room at
+///   once.
+/// - `VICTORY_PROBE_NEUTRAL`: replaces diffuse screen-probe light with neutral
+///   irradiance where the estimate finds none.
+/// - `VICTORY_AIR_ROOM` (PR #82's `VICTORY_AMBIENT_AIR_ROOM`): holds the near
+///   air to the lesser of the room's light and the surface seen in that
+///   direction, so a raised room mean cannot fill a dark interior with a
+///   milky veil.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Indoor {
+    hold: f32,
+    neutral: f32,
+    air_room: bool,
+}
+
+/// The names each switch may be set under: this tier's, then PR #82's.
+const HOLD_SWITCHES: [&str; 2] = ["VICTORY_INDOOR_HOLD", "VICTORY_AMBIENT_HOLD"];
+const NEUTRAL_SWITCHES: [&str; 1] = ["VICTORY_PROBE_NEUTRAL"];
+const AIR_ROOM_SWITCHES: [&str; 2] = ["VICTORY_AIR_ROOM", "VICTORY_AMBIENT_AIR_ROOM"];
+
+fn indoor() -> Indoor {
+    static INDOOR: OnceLock<Indoor> = OnceLock::new();
+    *INDOOR.get_or_init(Indoor::from_env)
+}
+
+impl Indoor {
+    fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads the switches through `lookup` so tests need not touch the
+    /// process environment. A later name is only read when the earlier one is
+    /// unset, so this tier's name wins over PR #82's.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let hold = switch(&HOLD_SWITCHES, &lookup);
+        let neutral = switch(&NEUTRAL_SWITCHES, &lookup);
+        let air_room = switch(&AIR_ROOM_SWITCHES, &lookup);
+        let indoor = Indoor {
+            hold: parse_hold(hold.as_ref().map(|(_, v)| v.as_str())),
+            neutral: parse_neutral(neutral.as_ref().map(|(_, v)| v.as_str())),
+            air_room: parse_switch(air_room.as_ref().map(|(_, v)| v.as_str())),
+        };
+        if indoor.hold > 0.0 {
+            let (name, _) = hold.expect("a hold switch was read");
+            tracing::info!(
+                hold = indoor.hold,
+                switch = name,
+                "the room's slow mean holds a share of a point's light (VICTORY_INDOOR_HOLD)"
+            );
+        }
+        if indoor.neutral > 0.0 {
+            tracing::info!(
+                neutral = indoor.neutral,
+                "probe light replaced with neutral irradiance (VICTORY_PROBE_NEUTRAL)"
+            );
+        }
+        if indoor.air_room {
+            tracing::info!(
+                "indoor air held to the lesser of the room's light and the surface seen (VICTORY_AIR_ROOM)"
+            );
+        }
+        indoor
+    }
+
+    /// The `#define`s the shaders see. The shaders' own `#ifndef` defaults are
+    /// these same values, so an unset switch leaves the title's values alone.
+    fn defines(self) -> String {
+        format!(
+            "#define HOLD {}\n#define PROBE_NEUTRAL {}\n#define PROBE_NEUTRAL_ON {}\n#define AIR_ROOM {}\n",
+            float(self.hold),
+            float(self.neutral),
+            u32::from(self.neutral > 0.0),
+            u32::from(self.air_room),
+        )
+    }
+
+    /// `MEAN_SHARE`: the room's slow mean's share of a point's light (the
+    /// title's 0.2 unless `HOLD` asks for more).
+    #[cfg(test)]
+    fn mean_share(self) -> f32 {
+        if self.hold > 0.0 { self.hold } else { 0.2 }
+    }
+
+    /// `share` in `mean`: the slow mean falls four times slower when `HOLD`
+    /// asks it to (`brighter`: the room's light rose this frame, as before).
+    #[cfg(test)]
+    fn slow_share(self, follow: f32, brighter: bool) -> f32 {
+        if brighter {
+            1.0 - (1.0 - follow).powf(0.25)
+        } else if self.hold > 0.0 {
+            follow * 0.25
+        } else {
+            follow
+        }
+    }
+
+    /// What a probe point gets instead of the estimate when `PROBE_NEUTRAL` is
+    /// on (`None`: the estimate stays).
+    #[cfg(test)]
+    fn probe_replacement(self, open: f32) -> Option<[f32; 3]> {
+        let at = self.neutral * open;
+        (self.neutral > 0.0).then_some([at, 0.99 * at, 0.96 * at])
+    }
+
+    /// `cap` in `clear_air`: with `AIR_ROOM`, the lesser of the room's light
+    /// and the surface seen in that direction, so a raised room mean cannot
+    /// fill a dark interior with a milky veil.
+    #[cfg(test)]
+    fn air_cap(self, air: f32, room: f32, seen: f32, far: f32, title: f32) -> f32 {
+        if self.air_room {
+            let seen = seen.max(0.0);
+            let room = room.max(0.0).min(seen);
+            air * lerp(room, seen, far)
+        } else {
+            air * lerp(room, seen, far).max(title)
+        }
+    }
+
+    /// The interior share `raise_ext` blends the room's base in with: the
+    /// title's 0.45, raised when `HOLD` asks for more.
+    #[cfg(test)]
+    fn interior_room_share(self) -> f32 {
+        self.hold.max(0.45)
+    }
+}
+
+#[cfg(test)]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// `guard_history`'s decision: pull a hot, saturated reflection-history pixel
+/// towards its own luminance, then hold it to `most` times the room's light.
+/// The shader holds the real copy; this pins the decision for tests.
+#[cfg(test)]
+fn history_guard(c: [f32; 3], room: f32, most: f32) -> [f32; 3] {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let y = luma(c);
+    let peak = c[0].max(c[1]).max(c[2]);
+    let pull = ((peak / y.max(1e-6) - 2.0) * 0.5).clamp(0.0, 1.0);
+    let mut c = [c[0] + (y - c[0]) * pull, c[1] + (y - c[1]) * pull, c[2] + (y - c[2]) * pull];
+    let cap = most * room.max(0.05);
+    if y > cap {
+        let scale = cap / y;
+        c = [c[0] * scale, c[1] * scale, c[2] * scale];
+    }
+    c
+}
+
+/// A float literal HLSL reads as a float, not an integer.
+fn float(v: f32) -> String {
+    let shown = format!("{v}");
+    if shown.contains(['.', 'e', 'E']) { shown } else { format!("{shown}.0") }
+}
+
+fn switch<'a>(names: &[&'a str], lookup: &impl Fn(&str) -> Option<String>) -> Option<(&'a str, String)> {
+    names.iter().find_map(|&name| lookup(name).map(|value| (name, value)))
+}
+
+fn parse_hold(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 0.9))
+}
+
+fn parse_neutral(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 2.0))
+}
+
+fn parse_switch(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on" | "true" | "yes"))
+}
+
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -651,6 +844,7 @@ struct Pass {
     sky_bands: ID3D12PipelineState,
     sky_local: ID3D12PipelineState,
     probe: ID3D12PipelineState,
+    history: ID3D12PipelineState,
     // Extended live-gameplay passes (`RS_EXT`)
     place_ext: ID3D12PipelineState,
     gather_ext: ID3D12PipelineState,
@@ -716,11 +910,12 @@ fn pipelines_from<const N: usize>(
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let filter = ambient_filter();
+    let indoor = indoor();
     let mut root: Option<ID3D12RootSignature> = None;
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
+            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{}{source}", indoor.defines()),
             entry,
             s!("cs_5_1"),
         )?;
@@ -818,18 +1013,20 @@ pub fn reflect_words_gated(
 }
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
-    let (root, [keep, mean, place, gather, tally, typical, raise, sky_bands, sky_local, probe]) = pipelines(device, [
-        ("KEEP", s!("keep")),
-        ("KEEP", s!("mean")),
-        ("PLACE", s!("place")),
-        ("GATHER", s!("gather")),
-        ("TITLE", s!("tally")),
-        ("TITLE", s!("typical")),
-        ("RAISE", s!("raise")),
-        ("SKY", s!("sky_bands")),
-        ("SKY", s!("sky_local")),
-        ("SKY", s!("sample_probe")),
-    ])?;
+    let (root, [keep, mean, place, gather, tally, typical, raise, sky_bands, sky_local, probe, history]) =
+        pipelines(device, [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("PLACE", s!("place")),
+            ("GATHER", s!("gather")),
+            ("TITLE", s!("tally")),
+            ("TITLE", s!("typical")),
+            ("RAISE", s!("raise")),
+            ("SKY", s!("sky_bands")),
+            ("SKY", s!("sky_local")),
+            ("SKY", s!("sample_probe")),
+            ("HISTORY", s!("guard_history")),
+        ])?;
     let (
         ext_root,
         [
@@ -884,6 +1081,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         sky_bands,
         sky_local,
         probe,
+        history,
         place_ext,
         gather_ext,
         raise_ext,
@@ -1005,9 +1203,18 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(_) => (live::level(), 0.0f32),
+    let setting = set();
+    let history = crate::live::REFLECT_HISTORY.get().max(0.0);
+    // The history limiter bounds the title's reflection history on its own, so
+    // it may keep the cells current with the stand-in otherwise off; nothing
+    // else of the stand-in runs then.
+    let off = setting == Set::Off;
+    if off && history <= 0.0 {
+        return false;
+    }
+    let (level, constant) = match setting {
+        Set::Off => (0.0, 0.0f32),
+        Set::Estimate(_) => (live::level(), 0.0),
         Set::Constant(_) => (0.0, live::level()),
     };
     let reflect = reflect_level();
@@ -1020,13 +1227,19 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let lights = lights_level();
     let laser_depth = laser_depth_on();
     let particle_depth = particle_depth_on();
-    let any_extra = reflect > 0.0 || glass > 0.0 || water > 0.0 || raymiss > 0.0 || alpha > 0.0 || air_lim > 0.0;
+    // The reflection, air and alpha bounds; the history limiter is kept apart
+    // so it never enables those passes.
+    let bounds = reflect > 0.0 || glass > 0.0 || water > 0.0 || raymiss > 0.0 || alpha > 0.0 || air_lim > 0.0;
+    let any_extra = bounds || history > 0.0;
     let lit = level > 0.0 || constant > 0.0;
-    let need_depth_cache = laser_depth || particle_depth || lit || any_extra;
+    // The title's own light is only replaced when the stand-in itself is on: a
+    // history-only run must not clamp the title's diffuse GI.
+    let estimate_extra = !off && any_extra;
+    let need_depth_cache = !off && (laser_depth || particle_depth || lit || bounds);
 
     let wanted = match role {
         Role::Reflect(k) => match k.target {
-            ReflectTarget::Opaque => any_extra && GATHERED.load(Ordering::Relaxed),
+            ReflectTarget::Opaque => bounds && GATHERED.load(Ordering::Relaxed),
             ReflectTarget::Glass => glass > 0.0 && GATHERED.load(Ordering::Relaxed) && SKY_READY.load(Ordering::Relaxed),
             ReflectTarget::Water => water > 0.0 && GATHERED.load(Ordering::Relaxed) && SKY_READY.load(Ordering::Relaxed),
         },
@@ -1040,11 +1253,11 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 && views.aux_uav.is_some()
                 && views.size[0] > 0
         }
-        Role::Resolve { .. } => lit || any_extra || need_depth_cache,
+        Role::Resolve { .. } => lit || estimate_extra || need_depth_cache,
         Role::Air => lit && constant == 0.0 && air_lim > 0.0 && GATHERED.load(Ordering::Relaxed),
         Role::Alpha => alpha > 0.0 && GATHERED.load(Ordering::Relaxed),
         Role::RayMiss => {
-            (any_extra && views.probe.is_some())
+            (bounds && views.probe.is_some())
                 || (raymiss > 0.0
                     && GATHERED.load(Ordering::Relaxed)
                     && SKY_READY.load(Ordering::Relaxed)
@@ -1057,6 +1270,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Lights => lights > 0.0 && views.aux0.is_some() && views.aux1.is_some(),
         Role::Laser => laser_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
         Role::Particle => particle_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
+        Role::History => history > 0.0 && KEPT.load(Ordering::Relaxed),
     };
     if !wanted {
         return false;
@@ -1301,7 +1515,12 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
             words[6] = views.size[0];
             words[7] = views.size[1];
             words[8] = follow(role).to_bits();
-            words[9] = if role == Role::Alpha { alpha } else { 4.0f32 }.to_bits();
+            words[9] = match role {
+                Role::Alpha => alpha,
+                Role::History => history,
+                _ => 4.0f32,
+            }
+            .to_bits();
             words[10] = air_lim.to_bits();
             words[11] = u32::from(if role == Role::Alpha { local_gate } else { crate::lightprobe::on() });
             words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
@@ -1366,8 +1585,22 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 );
                 uav_barrier(l);
             }
+            Role::History => {
+                static SAID_HISTORY: std::sync::Once = std::sync::Once::new();
+                SAID_HISTORY.call_once(|| {
+                    tracing::info!(
+                        limit = history,
+                        size = ?views.size,
+                        "experimental reflection-history guard active (no RT)"
+                    );
+                });
+                uav_barrier(l);
+                bind_main();
+                dispatch(&pass.history, w, h, 1);
+                uav_barrier(l);
+            }
             Role::Resolve { .. } => {
-                let do_estimate = (lit || any_extra) && constant == 0.0 && kept;
+                let do_estimate = estimate_extra && constant == 0.0 && kept;
                 let use_raw_tally = do_estimate && views.aux0.is_some();
                 let do_add_lights = do_estimate && lights > 0.0 && LIGHTS_READY.load(Ordering::Relaxed);
                 let do_cache_depth = need_depth_cache && views.aux1.is_some();
@@ -1607,6 +1840,9 @@ mod tests {
         assert_eq!(role(b"..CS_ShadowTileBalanceRTCost_7b2c3c1d.."), Some(Role::Lights));
         assert_eq!(role(b"..CS_LaserLightShadowRaytracing_32ed072b.."), Some(Role::Laser));
         assert_eq!(role(b"..CS_CollisionRaytraced_caf96a32.."), Some(Role::Particle));
+        assert_eq!(role(b"..CS_UpdateHistory_e877ef6e_Wrapped.."), Some(Role::History));
+        assert_eq!(role(b"..CS_UpdateHistory_other_Wrapped.."), None);
+        assert_eq!(Role::History.view_slot(), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(
             role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."),
@@ -1692,6 +1928,7 @@ mod tests {
             ("SKY", s!("sky_local")),
             ("SKY", s!("sample_probe")),
             ("MIRROR", s!("mirror")),
+            ("HISTORY", s!("guard_history")),
         ] {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part}: {e}"));
@@ -1793,6 +2030,122 @@ mod tests {
         assert_eq!(air_parse(Some("off")), 0.0);
         assert_eq!(air_parse(Some("0")), 0.0);
         assert_eq!(air_parse(Some("3.0")), 3.0);
+    }
+
+    #[test]
+    fn indoor_switches_parse() {
+        assert_eq!(parse_hold(None), 0.0);
+        assert_eq!(parse_hold(Some("")), 0.0);
+        assert_eq!(parse_hold(Some("off")), 0.0);
+        assert_eq!(parse_hold(Some("0")), 0.0);
+        assert_eq!(parse_hold(Some("0.5")), 0.5);
+        assert_eq!(parse_hold(Some(" 0.35 ")), 0.35);
+        assert_eq!(parse_hold(Some("2")), 0.9);
+        assert_eq!(parse_hold(Some("-1")), 0.0);
+        assert_eq!(parse_hold(Some("nan")), 0.0);
+        assert_eq!(parse_neutral(None), 0.0);
+        assert_eq!(parse_neutral(Some("0")), 0.0);
+        assert_eq!(parse_neutral(Some("-1")), 0.0);
+        assert_eq!(parse_neutral(Some("1")), 1.0);
+        assert_eq!(parse_neutral(Some("4")), 2.0);
+        assert_eq!(parse_neutral(Some("inf")), 0.0);
+        for on in ["1", "on", "true", "yes"] {
+            assert!(parse_switch(Some(on)), "{on}");
+        }
+        for off in ["", "0", "off", "no", "false"] {
+            assert!(!parse_switch(Some(off)), "{off}");
+        }
+        assert!(!parse_switch(None));
+    }
+
+    #[test]
+    fn indoor_switches_accept_pr_82_names() {
+        let indoor = Indoor::from_lookup(|name| match name {
+            "VICTORY_AMBIENT_HOLD" => Some("0.6".to_owned()),
+            "VICTORY_AMBIENT_AIR_ROOM" => Some("on".to_owned()),
+            _ => None,
+        });
+        assert_eq!(indoor, Indoor { hold: 0.6, neutral: 0.0, air_room: true });
+        // This tier's name wins over PR #82's when both are set.
+        let primary = Indoor::from_lookup(|name| match name {
+            "VICTORY_INDOOR_HOLD" => Some("0.3".to_owned()),
+            "VICTORY_AMBIENT_HOLD" => Some("0.6".to_owned()),
+            _ => None,
+        });
+        assert_eq!(primary.hold, 0.3);
+    }
+
+    #[test]
+    fn indoor_controls_off_leave_the_titles_values() {
+        let off = Indoor::from_lookup(|_| None);
+        assert_eq!(off, Indoor::default());
+        assert_eq!(off.mean_share(), 0.2);
+        assert_eq!(off.slow_share(0.04, false), 0.04);
+        let rise = off.slow_share(0.04, true);
+        assert!((rise - (1.0 - 0.96_f32.powf(0.25))).abs() < 1e-6);
+        assert_eq!(off.probe_replacement(0.5), None);
+        assert_eq!(off.air_cap(2.5, 0.3, 1.2, 0.25, 0.9), 2.5 * 0.9);
+        assert_eq!(off.interior_room_share(), 0.45);
+        // The off `#define`s are the shaders' own defaults, so an unset switch
+        // leaves the title's values untouched.
+        assert_eq!(
+            off.defines(),
+            "#define HOLD 0.0\n#define PROBE_NEUTRAL 0.0\n#define PROBE_NEUTRAL_ON 0\n#define AIR_ROOM 0\n"
+        );
+        for defaults in ["#ifndef HOLD\n#define HOLD 0.0\n#endif", "#ifndef AIR_ROOM\n#define AIR_ROOM 0\n#endif"] {
+            assert!(SOURCE.contains(defaults), "{defaults}");
+            assert!(SOURCE_EXT.contains(defaults), "{defaults}");
+        }
+    }
+
+    #[test]
+    fn indoor_controls_replace_probe_and_room_light() {
+        let on = Indoor { hold: 0.6, neutral: 1.0, air_room: true };
+        assert_eq!(on.mean_share(), 0.6);
+        assert_eq!(on.slow_share(0.04, false), 0.01);
+        assert_eq!(on.interior_room_share(), 0.6);
+        let probe = on.probe_replacement(0.5).expect("the probe is replaced");
+        assert_eq!(probe, [0.5, 0.495, 0.48]);
+        assert_eq!(on.probe_replacement(0.0), Some([0.0, 0.0, 0.0]));
+        // A room mean raised by a lamp does not fill a dark interior: the near
+        // air is held to the surface actually seen.
+        assert_eq!(on.air_cap(2.5, 4.0, 0.2, 0.5, 0.9), 0.5);
+        assert_eq!(
+            on.defines(),
+            "#define HOLD 0.6\n#define PROBE_NEUTRAL 1.0\n#define PROBE_NEUTRAL_ON 1\n#define AIR_ROOM 1\n"
+        );
+    }
+
+    #[test]
+    fn the_indoor_controls_compile() {
+        for defines in [
+            "",
+            "#define HOLD 0.6\n#define PROBE_NEUTRAL 1.0\n#define PROBE_NEUTRAL_ON 1\n#define AIR_ROOM 1\n",
+        ] {
+            for (part, entry) in [("RAISE", s!("raise")), ("AIR", s!("clear_air")), ("HISTORY", s!("guard_history"))] {
+                crate::host::compile(&format!("#define {part}\n{defines}{SOURCE}"), entry, s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{part} with {defines:?}: {e}"));
+            }
+            for (part, entry) in [("RAISE_EXT", s!("raise_ext")), ("AIR_EXT", s!("clear_air_ext"))] {
+                crate::host::compile(&format!("#define {part}\n{defines}{SOURCE_EXT}"), entry, s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("EXT/{part} with {defines:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn history_guard_bounds_overbright_reflections() {
+        // A white-hot history pixel is pulled to `most` times the room's light.
+        let white = history_guard([10.0, 10.0, 10.0], 0.2, 2.0);
+        for c in white {
+            assert!((c - 0.4).abs() < 1e-5, "{white:?}");
+        }
+        // A saturated one is pulled towards its luminance before being held.
+        let red = history_guard([10.0, 0.1, 0.1], 0.2, 2.0);
+        assert!(red.iter().all(|c| *c <= 0.4 + 1e-5), "{red:?}");
+        assert!(red[0] <= red[1] * 2.0, "{red:?}");
+        // A dim reflection is left alone.
+        assert_eq!(history_guard([0.1, 0.1, 0.1], 0.2, 2.0), [0.1, 0.1, 0.1]);
     }
 
     #[test]

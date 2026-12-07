@@ -6795,6 +6795,7 @@ fn dev_tab(
                     "VICTORY_REFLECT_GLASS",
                     "VICTORY_REFLECT_WATER",
                     "VICTORY_REFLECT_RAYMISS",
+                    "VICTORY_REFLECTION_HISTORY",
                     "VICTORY_REFLECT_STANDIN_MOST",
                     "VICTORY_REFLECT_STANDIN_LEAST",
                     "VICTORY_REFLECT_SKYLIT",

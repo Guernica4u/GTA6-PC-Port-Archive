@@ -228,6 +228,16 @@ pub(crate) static PARTICLE_DEPTH: LiveBool = LiveBool::new("VICTORY_PARTICLE_DEP
 pub(crate) static REFLECT_MOST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_MOST", || {
     env_f32("VICTORY_REFLECT_STANDIN_MOST").filter(|v| *v >= 0.0).unwrap_or(2.0)
 });
+/// Opt-in limiter for the packed reflection history (`crate::ambient`,
+/// `VICTORY_REFLECTION_HISTORY`; PR #30's `VICTORY_REFLECT_HISTORY_MOST` is
+/// read as a fallback). Zero leaves the history alone; a positive value bounds
+/// it relative to the visible scene's slow mean (white eyes without RT).
+pub(crate) static REFLECT_HISTORY: LiveF32 = LiveF32::new("VICTORY_REFLECTION_HISTORY", || {
+    env_f32("VICTORY_REFLECTION_HISTORY")
+        .or_else(|| env_f32("VICTORY_REFLECT_HISTORY_MOST"))
+        .filter(|v| *v >= 0.0)
+        .unwrap_or(0.0)
+});
 pub(crate) static REFLECT_LEAST: LiveF32 = LiveF32::new("VICTORY_REFLECT_STANDIN_LEAST", || {
     env_f32("VICTORY_REFLECT_STANDIN_LEAST").filter(|v| *v >= 0.0).unwrap_or(0.0)
 });
@@ -1052,6 +1062,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             label: "Pre-denoise ray misses",
             description: "Bounds missed reflection rays right after CS_RayMiss (1280x720) before spatial and temporal denoising using each ray's own packed direction. Better normals on curved glass and water. 0 disables.",
             kind: number(&REFLECT_RAYMISS, 0.0, 3.0, 2, "×"),
+            apply: None,
+        },
+        Entry {
+            group: "Lighting",
+            label: "Reflection history limit",
+            description: "Experimental Mandy/Leonida guard for excessive reflections and white eyes without RT. 0: off. Positive values cap the packed reflection history relative to the scene's light; can also dim legitimate reflections.",
+            kind: number(&REFLECT_HISTORY, 0.0, 4.0, 2, "×"),
             apply: None,
         },
         Entry {

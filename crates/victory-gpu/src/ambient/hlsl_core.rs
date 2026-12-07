@@ -67,6 +67,30 @@ RWByteAddressBuffer stats : register(u3);
 RWStructuredBuffer<float4> sky : register(u4);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+// `VICTORY_INDOOR_HOLD` (PR #82's `VICTORY_AMBIENT_HOLD`; ported from Darner's
+// DARNER_AMBIENT_HOLD, #305): the room's slow mean's share of a point's light
+// (0: the title's 0.2), and a mean that falls four times slower than it rises,
+// so a lamp leaving the view no longer darkens the room at once.
+#ifndef HOLD
+#define HOLD 0.0
+#endif
+// `VICTORY_PROBE_NEUTRAL` (ported from Darner's DARNER_PROBE_NEUTRAL): replaces
+// diffuse screen-probe light with neutral irradiance where the estimate finds
+// none. Unset or 0: the title's estimate.
+#ifndef PROBE_NEUTRAL
+#define PROBE_NEUTRAL 0.0
+#endif
+#ifndef PROBE_NEUTRAL_ON
+#define PROBE_NEUTRAL_ON 0
+#endif
+// `VICTORY_AIR_ROOM` (PR #82's `VICTORY_AMBIENT_AIR_ROOM`; ported from Darner's
+// DARNER_AMBIENT_AIR_ROOM): holds the near air to the lesser of the room's
+// light and the surface seen in that direction.
+#ifndef AIR_ROOM
+#define AIR_ROOM 0
+#endif
+static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
+
 float energy(float3 c) {
     return max(dot(c, LUMA), 0.65 * max(c.r, max(c.g, c.b)));
 }
@@ -350,7 +374,9 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     float eff_jump = in_room && jump > 0.0 ? max(jump, 12.0) : jump;
     bool jumped = eff_jump > 0.0 && max(a / b, b / a) > eff_jump;
-    float share = robust && a > b ? 1.0 - pow(1.0 - follow, 0.25) : follow;
+    float share = robust && a > b
+        ? 1.0 - pow(1.0 - follow, 0.25)
+        : (HOLD > 0.0 ? follow * 0.25 : follow);
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
     cells[CELLS] = float4(slow, age);
@@ -565,7 +591,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3u;
     float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);
     float far = float(at.z) / float(d);
+#if AIR_ROOM
+    // Near air held to the lesser of the room's light and the surface seen in
+    // that direction (DARNER_AMBIENT_AIR_ROOM), so a room mean raised by a
+    // menu, a lamp or the outdoors cannot fill a dark interior with a veil.
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float room_luma = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
+    float cap = air * lerp(room_luma, seen_luma, far);
+#else
     float cap = air * max(lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far), title_light());
+#endif
     float3 c = scattered[at];
     float has = energy(c);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -690,7 +725,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found_u = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found_u = clamp(found_u, 0.2 * all, 2.5 * all);
-    found_u = lerp(found_u, cells[CELLS].rgb, 0.2) * level;
+    found_u = lerp(found_u, cells[CELLS].rgb, MEAN_SHARE) * level;
 
     float3 was = unpack(light[p]);
     bool is_bad = garbage(was);
@@ -722,6 +757,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * ao_sum / N);
     }
     float3 found = found_u * open;
+#if PROBE_NEUTRAL_ON
+    // Neutral irradiance where the estimate would otherwise leave the probe's
+    // memory standing (DARNER_PROBE_NEUTRAL).
+    light[p] = pack(float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open));
+    return;
+#endif
     float estimate = max(dot(found, LUMA), 1e-6);
     float top = max(estimate * most_r, typical * most);
     float lack = saturate(1.0 - typical / estimate);
@@ -1009,6 +1050,29 @@ void sample_probe(uint3 gtid : SV_GroupThreadID) {
     if (tid == 0u) {
         stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
     }
+}
+#endif
+
+#ifdef HISTORY
+// Adapted from ProjectLeonida/mandy's `guard_reflect`, commit
+// 3fdfbaa46f8a9811d6521ce6017b4094765c15de (GPL-3.0). Bounds excessive
+// brightness and saturated contamination in the packed reflection history
+// itself, after `CS_UpdateHistory`; the reflection resolve passes stay as they
+// are. `most` is the limiter's multiple of the room's light.
+RWTexture2D<uint> history : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_history(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = unpack(history[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    // Pull a hot, saturated pixel towards its own luminance (white eyes and
+    // other overbright specular history).
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float cap = most * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    history[at.xy] = pack(c);
 }
 #endif
 
