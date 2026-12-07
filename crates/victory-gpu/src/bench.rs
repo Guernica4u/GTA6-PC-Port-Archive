@@ -297,8 +297,27 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
     if let Err(e) = std::fs::write(folder.join("bench_stats.txt"), text) {
         tracing::warn!(error = %e, "benchmark: figures not written");
     }
+    #[cfg(victory_pgo_gen)]
+    flush_pgo_profile();
     tracing::info!(folder = %folder.display(), "benchmark: done, closing");
     std::process::exit(0);
+}
+
+#[cfg(victory_pgo_gen)]
+fn flush_pgo_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: linked from `profiler_builtins` when built with
+    // `--cfg victory_pgo_gen -Cprofile-generate=...`. Explicitly flushes
+    // `.profraw` before `std::process::exit(0)` (`ExitProcess` skips CRT
+    // `atexit` handlers on Windows MSVC).
+    let rc = unsafe { __llvm_profile_write_file() };
+    tracing::info!(
+        rc,
+        llvm_profile_file = ?std::env::var_os("LLVM_PROFILE_FILE"),
+        "benchmark: flushed LLVM PGO profile"
+    );
 }
 
 /// A read back frame as an 8-bit RGB PNG.

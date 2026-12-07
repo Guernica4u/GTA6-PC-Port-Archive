@@ -73,6 +73,13 @@ Proton is auto-detected unless `USE_SYSTEM_WINE=1`. `PROTON=` overrides the dete
 - Default build timeout: 1800 seconds.
 - `PROFILE=diag` builds the diagnostics profile.
 
+### Optional LLVM PGO and RADV BOLT builds
+
+For CPU-bound scenes, [PGO-BOLT.md](PGO-BOLT.md) and `tools/pgo-bolt.sh` document
+the opt-in two-stage LLVM IR PGO workflow for `victory.exe` and the post-link
+`llvm-bolt` workflow for Mesa RADV (`libvulkan_radeon.so`). Default builds are
+unaffected.
+
 ### update.sh
 
 `update.sh` fetches `origin/main`, lists new commits, merges, then runs

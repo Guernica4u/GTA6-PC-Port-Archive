@@ -29,6 +29,7 @@ fn watch(dir: &str, git_path: &str) {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(victory_pgo_gen)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD");
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
