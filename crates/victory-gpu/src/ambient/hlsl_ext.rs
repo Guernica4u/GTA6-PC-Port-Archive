@@ -37,12 +37,17 @@ pub(super) const SOURCE_EXT: &str = r#"
 #define LIT_TO 0.06
 #define CACHED_W 640
 #define CACHED_H 360
+#define TILE_W 20
+#define TILE_H 12
 #define EXTRA_HAS_STENCIL 80
 #define EXTRA_INT_MASK 84
 #define EXTRA_EXT_MASK 88
+#define EXTRA_GRID_Z_DIM 92
 #define EXTRA_LIGHTS 128
 #define MAX_LIGHTS 32
 #define EXTRA_DEPTH 1152
+#define EXTRA_TILE_FLAGS 922752
+#define EXTRA_GRID_Z 923712
 
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
@@ -308,6 +313,48 @@ float smooth_interior_at(float2 uv, float ref_z) {
     return saturate(isum / wsum);
 }
 
+// 3x3 summary of 32x32 cached stencil tiles around `c_mid` in 640x360 space.
+// Because an 8x8 workgroup at >=320x180 spans <=8 cached texels and
+// `smooth_interior_at` reaches +/-24 cached texels, every tap is strictly
+// inside the 3x3 block of 32x32 tiles around `c_mid >> 5`.
+// Result bits: bit 0 = any interior sample, bit 1 = any exterior/sky sample.
+uint zone_flags_3x3(int2 c_mid) {
+    if (!stencil_cache_ready()) return 0u;
+    if (width < 320u || height < 180u) return 3u;
+    int2 tc = clamp(c_mid >> 5, int2(0, 0), int2(TILE_W - 1, TILE_H - 1));
+    uint zf = 0u;
+    [unroll] for (int dy = -1; dy <= 1; dy++) {
+        int ty = clamp(tc.y + dy, 0, TILE_H - 1);
+        [unroll] for (int dx = -1; dx <= 1; dx++) {
+            int tx = clamp(tc.x + dx, 0, TILE_W - 1);
+            zf |= extra.Load(EXTRA_TILE_FLAGS + uint(ty * TILE_W + tx) * 4u);
+        }
+    }
+    return zf;
+}
+
+float smooth_interior_fast(float2 uv, float ref_z, uint zone_flags) {
+    if ((zone_flags & 1u) == 0u) return 0.0;
+    if ((zone_flags & 2u) == 0u) return 1.0;
+    return smooth_interior_at(uv, ref_z);
+}
+
+float cached_grid_z(uint q) {
+    return asfloat(extra.Load(EXTRA_GRID_Z + q * 4u));
+}
+
+#if defined(RAISE_EXT) || defined(RAYMISS) || defined(MIRROR_EXT)
+// 36 perimeter coordinates of a 10x10 tile (10 top, 10 bottom, 8 left, 8 right)
+// so each 8x8 thread loads its own pixel once into registers and threads 0..35
+// fill the 1-pixel halo (100 loads total instead of 164).
+static const uint2 HALO_XY[36] = {
+    uint2(0,0), uint2(1,0), uint2(2,0), uint2(3,0), uint2(4,0), uint2(5,0), uint2(6,0), uint2(7,0), uint2(8,0), uint2(9,0),
+    uint2(0,9), uint2(1,9), uint2(2,9), uint2(3,9), uint2(4,9), uint2(5,9), uint2(6,9), uint2(7,9), uint2(8,9), uint2(9,9),
+    uint2(0,1), uint2(0,2), uint2(0,3), uint2(0,4), uint2(0,5), uint2(0,6), uint2(0,7), uint2(0,8),
+    uint2(9,1), uint2(9,2), uint2(9,3), uint2(9,4), uint2(9,5), uint2(9,6), uint2(9,7), uint2(9,8)
+};
+#endif
+
 // `VICTORY_AMBIENT_WINDOW_AIR`: with the camera in a room, a column that sees
 // the outdoors through a window or open door still holds the room's air in
 // front of the glass. The volume passes bound those froxels like the room's,
@@ -534,6 +581,23 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
         q[k] = uint(at.y * PX + at.x);
     }
 }
+
+void around_grid(int2 p, float2 size, float z, float noise, bool use_grid_z, out uint q[4], out float w[4]) {
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float inv_z = rcp(max(z, 0.05));
+    [unroll] for (int k = 0; k < 4; k++) {
+        int2 at = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        uint idx = uint(at.y * PX + at.x);
+        float there = use_grid_z
+            ? cached_grid_z(idx)
+            : seen(int2((float2(at) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+        w[k] = (b.x * b.y + 1e-3) / (0.02 + abs(there - z) * inv_z);
+        q[k] = idx;
+    }
+}
 #endif
 
 #ifdef PLACE_EXT
@@ -570,15 +634,21 @@ void place_ext(uint3 at : SV_DispatchThreadID) {
 // to interior surfaces + bounded warm window portals so outdoor deck/ocean
 // cells (z < 900) seen through windows never cause 5x brightness swings or
 // scale-collapse blackouts when panning the camera across doorways.
-groupshared float4 gs_gpos[64];
-groupshared float4 gs_gcol[64];
+// Uses 8x4 (32-thread Wave32) groups with 32-cell LDS batches and hoists all
+// cell-only interior clamping, desaturation, and weight selection out of the
+// inner loop so both exterior and interior probes run branchless and low-VGPR.
+groupshared float4 gs_gpos[32];     // xyz = cell pos, w = exterior weight mult (cw or cw*0.04)
+groupshared float4 gs_gcol[32];     // rgb = cell rgb, a = clamped boost
+groupshared float4 gs_gcol_int[32]; // rgb = pre-desaturated rgb for interior probes, a = max_s
+groupshared float2 gs_gmeta[32];    // x = cw, y = interior weight mult
 groupshared float gs_gscale;
 groupshared float gs_gint_scale;
 groupshared float3 gs_gint_base;
 groupshared float gs_gint_base_l;
+groupshared uint gs_any_int;
 
 [RootSignature(RS_EXT)]
-[numthreads(8, 8, 1)]
+[numthreads(8, 4, 1)]
 void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0u) {
         float sc = asfloat(stats.Load(SCALE_AT));
@@ -587,11 +657,18 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         gs_gint_scale = (ok1(isc) && isc >= 0.4 && isc <= 2.0) ? isc : 1.0;
         gs_gint_base = room_bounce_base();
         gs_gint_base_l = max(dot(gs_gint_base, LUMA), 0.02);
+        gs_any_int = 0u;
     }
     bool valid = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
     float2 uv = (float2(at.xy) + 0.5) / float2(PX, PY);
-    float3 p = valid ? seen(int2(uv * size), size) : float3(0, 0, 1);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
+    if (valid) {
+        extra.Store(EXTRA_GRID_Z + (at.y * PX + at.x) * 4u, asuint(p.z));
+        if (at.x == 0u && at.y == 0u) {
+            extra.Store(EXTRA_GRID_Z_DIM, width | (height << 16u));
+        }
+    }
     bool p_int = valid && p.z < 900.0 && stencil_cache_ready() && cached_interior_at(uv, p.z) > 0.5;
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
@@ -599,69 +676,110 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float sky_whole = 0, sky_share_acc = 0;
     float3 sky_toward = 0, sky_open = 0;
     GroupMemoryBarrierWithGroupSync();
+    if (p_int) {
+        uint ignored;
+        InterlockedOr(gs_any_int, 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool any_int = gs_any_int != 0u;
     float ext_cap = max(5.0 * gs_gint_base_l, 1.8);
-    for (uint base = 0u; base < CELLS; base += 64u) {
-        gs_gpos[gi] = cells[CELLS + 1 + base + gi];
-        gs_gcol[gi] = cells[base + gi];
-        GroupMemoryBarrierWithGroupSync();
-        if (valid) {
-            for (uint k = 0u; k < 64u; k++) {
-                float4 c = gs_gpos[k];
-                float4 cell = gs_gcol[k];
-                float3 d = c.xyz - p;
-                float dd = dot(d, d);
-                float inv_dr = rcp(dd + r2);
-                bool is_sky = c.z > 900.0;
-                bool cell_int = (c.w < 0.0) && !is_sky;
-                float cw = abs(c.w);
-                float3 L = cell.rgb * (1.0 + min(max(cell.a - 1.0, 0.0), 4.0) * (r2 * inv_dr));
-                float w_raw = cw * inv_dr;
-                float w = w_raw;
-                if (p_int) {
-                    if (is_sky) {
-                        // Gentle warm-neutralized skylight contribution so open
-                        // skylights and wide hangar doors actually illuminate
-                        // shaded interiors without turning walls neon blue.
-                        w = w_raw * 0.06;
-                        float ll = energy(L);
-                        if (ll > ext_cap) L *= ext_cap / max(ll, 1e-6);
-                        float l_luma = dot(L, LUMA);
-                        if (L.b > 1.15 * max(L.r, L.g) && l_luma > 1e-5) {
-                            L = lerp(L, float3(1.02, 0.99, 0.94) * l_luma, 0.72);
-                        }
-                    } else if (!cell_int) {
-                        // Exterior surface seen through an open hangar door or
-                        // window: allow natural near-doorway daylight bounce
-                        // with distance attenuation while bounding distant sea.
-                        w = min(cw, 45.0) * inv_dr * 0.35;
-                        float ll = energy(L);
-                        if (ll > ext_cap) {
-                            L *= ext_cap / max(ll, 1e-6);
-                        }
-                        float l_luma = dot(L, LUMA);
-                        if (L.b > 1.15 * max(L.r, L.g) && l_luma > 1e-5) {
-                            L = lerp(L, float3(1.02, 0.99, 0.94) * l_luma, 0.60);
-                        }
+    if (!any_int) {
+        // Fast pure-exterior workgroup: no interior clamp/desat, and exact
+        // algebraic identity `sky_whole = whole + 0.96 * sky_share_acc` /
+        // `sky_toward = toward + 0.96 * sky_open` saves 4 VGPRs + 7 ops/iter!
+        for (uint base = 0u; base < CELLS; base += 32u) {
+            float4 c0 = cells[CELLS + 1 + base + gi];
+            float4 col0 = cells[base + gi];
+            float cw0 = abs(c0.w);
+            float w_ext0 = (c0.z > 900.0) ? (cw0 * 0.04) : cw0;
+            gs_gpos[gi] = float4(c0.xyz, w_ext0);
+            gs_gcol[gi] = float4(col0.rgb, min(max(col0.a - 1.0, 0.0), 4.0));
+            GroupMemoryBarrierWithGroupSync();
+            if (valid) {
+                for (uint k = 0u; k < 32u; k++) {
+                    float4 c = gs_gpos[k];
+                    float4 cell = gs_gcol[k];
+                    float3 d = c.xyz - p;
+                    float dd = dot(d, d);
+                    float inv_dr = rcp(dd + r2);
+                    float3 dir = d * rsqrt(dd + 0.25 * r2);
+                    float w = c.w * inv_dr;
+                    float3 wdir = w * dir;
+                    float3 L = cell.rgb * (1.0 + cell.a * (r2 * inv_dr));
+                    whole += w;
+                    toward += wdir;
+                    light += w * L;
+                    red += L.r * wdir;
+                    green += L.g * wdir;
+                    blue += L.b * wdir;
+                    if (c.z > 900.0) {
+                        float w_raw = w * 25.0;
+                        sky_share_acc += w_raw;
+                        sky_open += w_raw * dir;
                     }
-                } else if (is_sky) {
-                    w = w_raw * 0.04;
-                }
-                float3 dir = d * rsqrt(dd + 0.25 * r2);
-                whole += w;
-                toward += w * dir;
-                light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
-                sky_whole += w_raw;
-                sky_toward += w_raw * dir;
-                if (is_sky) {
-                    sky_share_acc += w_raw;
-                    sky_open += w_raw * dir;
                 }
             }
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
+        sky_whole = whole + 0.96 * sky_share_acc;
+        sky_toward = toward + 0.96 * sky_open;
+    } else {
+        // Interior / mixed workgroup: hoist ALL cell-only interior clamping,
+        // hue desaturation, and weight selection into the 1x cooperative LDS
+        // load so the 32-iteration inner loop has zero nested branches or divs.
+        for (uint base = 0u; base < CELLS; base += 32u) {
+            float4 c0 = cells[CELLS + 1 + base + gi];
+            float4 col0 = cells[base + gi];
+            bool is_sky0 = c0.z > 900.0;
+            bool cell_int0 = (c0.w < 0.0) && !is_sky0;
+            float cw0 = abs(c0.w);
+            float w_ext0 = is_sky0 ? (cw0 * 0.04) : cw0;
+            float w_int0 = is_sky0 ? (cw0 * 0.06) : (cell_int0 ? cw0 : (min(cw0, 45.0) * 0.35));
+            float3 cint0 = col0.rgb;
+            float max_s0 = 1e9;
+            if (is_sky0 || !cell_int0) {
+                max_s0 = ext_cap / max(energy(cint0), 1e-6);
+                float l_luma = dot(cint0, LUMA);
+                if (cint0.b > 1.15 * max(cint0.r, cint0.g) && l_luma > 1e-5) {
+                    cint0 = lerp(cint0, float3(1.02, 0.99, 0.94) * l_luma, is_sky0 ? 0.72 : 0.60);
+                }
+            }
+            gs_gpos[gi] = float4(c0.xyz, w_ext0);
+            gs_gcol[gi] = float4(col0.rgb, min(max(col0.a - 1.0, 0.0), 4.0));
+            gs_gcol_int[gi] = float4(cint0, max_s0);
+            gs_gmeta[gi] = float2(cw0, w_int0);
+            GroupMemoryBarrierWithGroupSync();
+            if (valid) {
+                for (uint k = 0u; k < 32u; k++) {
+                    float4 c = gs_gpos[k];
+                    float4 cell = gs_gcol[k];
+                    float4 icell = gs_gcol_int[k];
+                    float2 meta = gs_gmeta[k];
+                    float3 d = c.xyz - p;
+                    float dd = dot(d, d);
+                    float inv_dr = rcp(dd + r2);
+                    float3 dir = d * rsqrt(dd + 0.25 * r2);
+                    float s = 1.0 + cell.a * (r2 * inv_dr);
+                    float w = (p_int ? meta.y : c.w) * inv_dr;
+                    float3 L = p_int ? (icell.rgb * min(s, icell.a)) : (cell.rgb * s);
+                    float3 wdir = w * dir;
+                    whole += w;
+                    toward += wdir;
+                    light += w * L;
+                    red += L.r * wdir;
+                    green += L.g * wdir;
+                    blue += L.b * wdir;
+                    float w_raw = meta.x * inv_dr;
+                    sky_whole += w_raw;
+                    sky_toward += w_raw * dir;
+                    if (c.z > 900.0) {
+                        sky_share_acc += w_raw;
+                        sky_open += w_raw * dir;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     if (!valid) return;
     float scale = p_int ? gs_gint_scale : gs_gscale;
@@ -757,10 +875,16 @@ groupshared CamFrame gs_pcf;
 groupshared float gs_sky_cap;
 groupshared uint gs_max_rays;
 groupshared float3 gs_proom_base;
+groupshared uint gs_pvalid;
+groupshared float gs_pinterior;
+groupshared float4 gs_psr;
+groupshared float4 gs_psg;
+groupshared float4 gs_psb;
+groupshared float4 gs_pso;
 
 [RootSignature(RS_EXT)]
 [numthreads(64, 1, 1)]
-void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     if (gi == 0u) {
         gs_pcf = decode_view288(view_buf);
         gs_proom_base = room_bounce_base();
@@ -773,7 +897,35 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
         probe_raydirs.GetDimensions(dir_len);
         probe_headers.GetDimensions(hdr_bytes);
         uint hdr_rays = (hdr_bytes / 12u) << 7u;
-        gs_max_rays = min(min(extra_u, rad_len), min(dist_len, min(dir_len, hdr_rays)));
+        uint max_rays = min(min(extra_u, rad_len), min(dist_len, min(dir_len, hdr_rays)));
+        gs_max_rays = max_rays;
+        // All 64 threads in this workgroup belong to the same probe (`128` rays/probe).
+        gs_pvalid = 0u;
+        gs_pinterior = 0.0;
+        if ((gid.x * 64u) < max_rays) {
+            uint probe_idx = gid.x >> 1u;
+            uint3 hdr = probe_headers.Load3(probe_idx * 12u);
+            uint px = hdr.x & 0x1fffu;
+            uint py = (hdr.x >> 13u) & 0x1fffu;
+            float probe_z = asfloat(hdr.y);
+            bool valid_probe = px < width && py < height && ok1(probe_z) && probe_z > 0.01 && probe_z <= 900.0;
+            gs_pvalid = valid_probe ? 1u : 0u;
+            if (valid_probe) {
+                float2 uv = (float2(px, py) + 0.5) / float2(width, height);
+                uint zf = zone_flags_3x3(int2(uv * float2(CACHED_W, CACHED_H)));
+                float interior = smooth_interior_fast(uv, probe_z, zf);
+                gs_pinterior = interior;
+                if (interior > 0.25) {
+                    int2 pt = clamp(int2(uv * float2(PX, PY)), int2(0, 0), int2(PX - 1, PY - 1));
+                    uint q = uint(pt.y * PX + pt.x);
+                    uint at0 = q * 3u;
+                    gs_psr = points[at0];
+                    gs_psg = points[at0 + 1u];
+                    gs_psb = points[at0 + 2u];
+                    gs_pso = sky[q];
+                }
+            }
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     uint ray_idx = at.x;
@@ -785,14 +937,8 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
     bool bad = !ok3(rad) || garbage(rad);
     float has = bad ? 0.0 : energy(rad);
 
-    uint probe_idx = ray_idx >> 7u;
-    uint3 hdr = probe_headers.Load3(probe_idx * 12u);
-    uint px = hdr.x & 0x1fffu;
-    uint py = (hdr.x >> 13u) & 0x1fffu;
-    float probe_z = asfloat(hdr.y);
-    bool valid_probe = px < width && py < height && ok1(probe_z) && probe_z > 0.01 && probe_z <= 900.0;
-    float2 uv = valid_probe ? (float2(px, py) + 0.5) / float2(width, height) : float2(0.5, 0.5);
-    float interior = valid_probe ? smooth_interior_at(uv, probe_z) : 0.0;
+    bool valid_probe = gs_pvalid != 0u;
+    float interior = gs_pinterior;
 
     // Real screen-space hit (`dist < 50 m`): preserve genuine bounce light
     // (sunlit floors, lamps, neon), while softly compressing extreme single-ray
@@ -840,13 +986,10 @@ void clean_probe_raymiss(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex
     float3 r_ws = decode_oct13_ws(probe_raydirs[ray_idx]);
     float3 r_vs = cf.valid ? world_dir_to_view(cf, r_ws) : float3(0, 0, 1);
 
-    int2 pt = clamp(int2(uv * float2(PX, PY)), int2(0, 0), int2(PX - 1, PY - 1));
-    uint q = uint(pt.y * PX + pt.x);
-    uint at0 = q * 3u;
-    float4 sr = points[at0];
-    float4 sg = points[at0 + 1u];
-    float4 sb = points[at0 + 2u];
-    float4 so = sky[q];
+    float4 sr = gs_psr;
+    float4 sg = gs_psg;
+    float4 sb = gs_psb;
+    float4 so = gs_pso;
 
     float3 all = max(float3(sr.w, sg.w, sb.w), 0.0);
     float3 room_dir = all + 1.2 * float3(dot(sr.xyz, r_vs), dot(sg.xyz, r_vs), dot(sb.xyz, r_vs));
@@ -897,8 +1040,30 @@ groupshared float3 gs_room_base;
 groupshared float gs_typical;
 groupshared float gs_ramp;
 groupshared float gs_ext_firefly_cap;
+groupshared uint gs_any_active;
+groupshared uint gs_zone_flags;
+groupshared uint gs_use_grid_z;
 groupshared float gs_dluma[100];
 groupshared float gs_sluma[100];
+
+// Precomputed golden-angle spiral taps for 2-ring horizon AO (single sincos
+// rotation per pixel instead of 12x cos/sin/sqrt).
+static const float2 AO_C[5] = {
+    float2( 0.316227766,  0.000000000),
+    float2(-0.403873483,  0.369981364),
+    float2( 0.061818999, -0.704399327),
+    float2( 0.509056931,  0.663973675),
+    float2(-0.934181389, -0.165242649)
+};
+static const float2 AO_R[7] = {
+    float2( 0.225502923, -0.143446865),
+    float2(-0.120172826,  0.447039379),
+    float2(-0.275445484, -0.530351433),
+    float2( 0.664200904,  0.242563721),
+    float2(-0.741124591,  0.305927251),
+    float2( 0.375697475, -0.802848487),
+    float2( 0.288399471,  0.919454824)
+};
 
 // 2-ring horizon-based AO: 5 tight contact taps (0.35 * radius) + 7 room
 // corner taps (1.0 * radius) using the exact surface normal.
@@ -912,29 +1077,39 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     float px_c = clamp(px * 0.35, 1.5, 42.0);
     float px_r = min(px, 128.0);
     float bias = 0.002 * c.z + 0.003;
-    for (int i = 0; i < 5; i++) {
-        float a = float(i) * 2.399963 + noise * 6.2831853;
-        float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5) / 5.0) * px_c);
-        float3 v = seen(p + int2(round(o)), size) - c;
+    float sp, cp;
+    sincos(noise * 6.2831853, sp, cp);
+    float inv_h = rcp(size.y);
+    float2 uv_scale = float2(2.0 * tan_y * inv_h, -2.0 * tan_y * inv_h);
+    float2 uv_bias = float2(-tan_y * size.x * inv_h, tan_y) + 0.5 * uv_scale;
+    int2 max_p = int2(size) - 1;
+    [loop] for (int i = 0; i < 5; i++) {
+        float2 k = AO_C[i];
+        float2 o = float2(k.x * cp - k.y * sp, k.x * sp + k.y * cp) * px_c;
+        int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
+        float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
+        float3 v = float3((float2(q) * uv_scale + uv_bias) * qz, qz) - c;
         float vv = dot(v, v);
         float over = dot(v, n) - bias;
         ao_contact += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rc2);
     }
-    for (int j = 0; j < 7; j++) {
-        float a = float(j + 5) * 2.399963 + noise * 6.2831853;
-        float2 o = float2(cos(a), sin(a)) * (sqrt((float(j) + 0.5) / 7.0) * px_r);
-        float3 v = seen(p + int2(round(o)), size) - c;
+    [loop] for (int j = 0; j < 7; j++) {
+        float2 k = AO_R[j];
+        float2 o = float2(k.x * cp - k.y * sp, k.x * sp + k.y * cp) * px_r;
+        int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
+        float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
+        float3 v = float3((float2(q) * uv_scale + uv_bias) * qz, qz) - c;
         float vv = dot(v, v);
         float over = dot(v, n) - bias * 1.5;
         ao_room += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rr2);
     }
-    float occ = 0.45 * (ao_contact / 5.0) + 0.55 * (ao_room / 7.0);
+    float occ = 0.45 * (ao_contact * 0.2) + 0.55 * (ao_room * (1.0 / 7.0));
     return saturate(1.0 - strength * 2.15 * occ);
 }
 
 // 3rd-brightest of the 8 surrounding neighbors in a 10x10 groupshared tile:
-// eliminates isolated 1-3 px firefly clusters while preserving thin lines and
-// real specular highlights.
+// branchless min/max selection eliminates isolated 1-3 px firefly clusters
+// while preserving thin lines and real specular highlights.
 float tile_hi3_diffuse(uint2 gtid) {
     float m1 = 0.0, m2 = 0.0, m3 = 0.0;
     uint cx = gtid.x + 1u;
@@ -943,9 +1118,9 @@ float tile_hi3_diffuse(uint2 gtid) {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float v = gs_dluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
-            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
-            else if (v > m2) { m3 = m2; m2 = v; }
-            else if (v > m3) { m3 = v; }
+            float t1 = max(m1, v), l1 = min(m1, v);
+            float t2 = max(m2, l1), l2 = min(m2, l1);
+            m1 = t1; m2 = t2; m3 = max(m3, l2);
         }
     }
     return m3;
@@ -959,9 +1134,9 @@ float tile_hi3_spec(uint2 gtid) {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float v = gs_sluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
-            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
-            else if (v > m2) { m3 = m2; m2 = v; }
-            else if (v > m3) { m3 = v; }
+            float t1 = max(m1, v), l1 = min(m1, v);
+            float t2 = max(m2, l1), l2 = min(m2, l1);
+            m1 = t1; m2 = t2; m3 = max(m3, l2);
         }
     }
     return m3;
@@ -988,7 +1163,24 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     bool has_stencil = (extra_u & 1u) != 0u;
     bool has_normal = (extra_u & 2u) != 0u;
     bool has_rough_spec = (extra_u & 4u) != 0u;
+    float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+    int2 p = int2(at.xy);
+    int2 p_clamped = clamp(p, int2(0, 0), lim);
+    bool in_bounds = at.x < width && at.y < height;
+    float3 c = in_bounds ? seen(p, size) : float3(0, 0, 1000.0);
+    bool active = in_bounds && c.z <= 900.0;
+
+    if (gi == 0u) {
+        gs_any_active = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active) {
+        uint ignored;
+        InterlockedOr(gs_any_active, 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_any_active == 0u) return;
 
     if (gi == 0u) {
         gs_rcam = load_cam();
@@ -998,26 +1190,46 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         gs_typical = title_light() * ramp;
         float4 day = daylight_reference();
         gs_ext_firefly_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
+        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+        gs_zone_flags = has_stencil ? zone_flags_3x3(c_mid) : 0u;
+        gs_use_grid_z = (extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u))) ? 1u : 0u;
     }
 
-    // Race-free load of 10x10 neighborhood energies before any thread writes.
-    int2 tile_base = int2(gid.xy) * 8 - 1;
-    for (uint s = gi; s < 100u; s += 64u) {
-        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+    // Race-free 10x10 neighborhood preload: each thread loads its own pixel
+    // once into registers (eliminating redundant light/rough_spec reads) and
+    // threads 0..35 fill the 36-pixel perimeter ring.
+    float3 raw_was = unpack(light[p_clamped]);
+    bool is_bad = garbage(raw_was);
+    float3 was = is_bad ? float3(0, 0, 0) : raw_was;
+    float was_e = is_bad ? 0.0 : energy(was);
+    uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
+    gs_dluma[center_s] = was_e;
+
+    float3 raw_sp = float3(0, 0, 0);
+    bool sp_bad = false;
+    float3 sp = float3(0, 0, 0);
+    float sp_e0 = 0.0;
+    if (has_rough_spec) {
+        raw_sp = unpack(rough_spec[p_clamped]);
+        sp_bad = garbage(raw_sp);
+        sp = sp_bad ? float3(0, 0, 0) : raw_sp;
+        sp_e0 = sp_bad ? 0.0 : energy(sp);
+        gs_sluma[center_s] = sp_e0;
+    }
+    if (gi < 36u) {
+        int2 tile_base = int2(gid.xy) * 8 - 1;
+        uint2 hxy = HALO_XY[gi];
+        int2 tp = clamp(tile_base + int2(hxy), int2(0, 0), lim);
+        uint hs = hxy.y * 10u + hxy.x;
         float3 dc = unpack(light[tp]);
-        gs_dluma[s] = garbage(dc) ? 0.0 : energy(dc);
+        gs_dluma[hs] = garbage(dc) ? 0.0 : energy(dc);
         if (has_rough_spec) {
             float3 sc = unpack(rough_spec[tp]);
-            gs_sluma[s] = garbage(sc) ? 0.0 : energy(sc);
+            gs_sluma[hs] = garbage(sc) ? 0.0 : energy(sc);
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (at.x >= width || at.y >= height) return;
-
-    float2 size = float2(width, height);
-    int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    if (c.z > 900.0) return;
+    if (!active) return;
 
     bool px_interior = has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
     float2 uv = (float2(p) + 0.5) / size;
@@ -1025,7 +1237,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     // (eliminates hard 1-pixel splits across characters straddling a doorway)
     // while staying crisp across window depth discontinuities.
     float int_w = has_stencil
-        ? (stencil_cache_ready() ? lerp(px_interior ? 1.0 : 0.0, smooth_interior_at(uv, c.z), 0.70) : (px_interior ? 1.0 : 0.0))
+        ? (gs_zone_flags != 0u ? lerp(px_interior ? 1.0 : 0.0, smooth_interior_fast(uv, c.z, gs_zone_flags), 0.70) : (px_interior ? 1.0 : 0.0))
         : 0.0;
 
     // Exact GBuffer world normal -> view space; fallback to depth-derivative.
@@ -1035,7 +1247,8 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         float3 n_ws = decode_gbuf_normal_ws(gbuf_normal.Load(int3(p, 0)).rgb);
         n = world_dir_to_view(cf, n_ws);
         // Keep grazing back-facing foliage/two-sided cards facing the eye.
-        if (dot(n, c) > 0.35 * length(c)) n = -n;
+        float nc = dot(n, c);
+        if (nc > 0.0 && nc * nc > 0.1225 * dot(c, c)) n = -n;
     } else {
         n = normal_at(p, size, c);
     }
@@ -1050,19 +1263,24 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
 
     uint q[4];
     float w[4];
-    around(p, size, c.z, noise, q, w);
+    around_grid(p, size, c.z, noise, gs_use_grid_z != 0u, q, w);
     float4 sr = 0, sg = 0, sb = 0, so = 0;
     float sum = 0;
-    for (int k = 0; k < 4; k++) {
+    [unroll] for (int k = 0; k < 4; k++) {
         uint at0 = q[k] * 3u;
         sr += w[k] * points[at0];
         sg += w[k] * points[at0 + 1u];
         sb += w[k] * points[at0 + 2u];
-        so += w[k] * sky[q[k]];
         sum += w[k];
     }
-    float3 all = max(float3(sr.w, sg.w, sb.w) / sum, 0.0);
-    float3 dir_est = all + 1.25 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    if (int_w > 0.01) {
+        [unroll] for (int k = 0; k < 4; k++) {
+            so += w[k] * sky[q[k]];
+        }
+    }
+    float inv_sum = rcp(sum);
+    float3 all = max(float3(sr.w, sg.w, sb.w) * inv_sum, 0.0);
+    float3 dir_est = all + (1.25 * inv_sum) * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n));
     dir_est = clamp(dir_est, 0.2 * all, 2.5 * all);
 
     // Blend directional bounce with stable warm/neutral room base & hemisphere
@@ -1075,14 +1293,13 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     }
     found_u *= level;
 
-    float3 raw_was = unpack(light[p]);
-    bool is_bad = garbage(raw_was);
-    float3 was = is_bad ? float3(0, 0, 0) : raw_was;
     float left = dot(was, LUMA);
 
     bool ff_clipped = false;
-    float d_hi3 = tile_hi3_diffuse(gtid.xy);
-    was = suppress_firefly_hi3(was, d_hi3, int_w, false, ff_clipped);
+    if (was_e > max(0.04, lerp(0.14, 0.035, int_w))) {
+        float d_hi3 = tile_hi3_diffuse(gtid.xy);
+        was = suppress_firefly_hi3(was, d_hi3, int_w, false, ff_clipped);
+    }
 
     float typical = gs_typical;
     float est_u = max(dot(found_u, LUMA), 1e-6);
@@ -1094,7 +1311,13 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     float open = 1.0;
     float has_ext_l = dot(was, LUMA);
     float hole_ext = typical > 0.0 ? 1.0 - smoothstep(0.06, 0.28, has_ext_l / typical) : 1.0;
-    bool need_ao = int_w > 0.02 || is_probe || typical < est_u || hole_ext > 0.0 || typical * most < est_u * most_r;
+    float max_lack = saturate(1.0 - typical / est_u);
+    float max_lift = max(max_lack, hole_ext);
+    float min_top = typical * most;
+    bool ext_clamp_ao = (has_ext_l > min_top) && (est_u * most_r > min_top);
+    float3 was_clamped = (has_ext_l > min_top && !ext_clamp_ao) ? (was * (min_top / max(has_ext_l, 1e-6))) : was;
+    bool ext_lift_ao = (max_lift > 0.0) && any(found_u * max_lift > was_clamped);
+    bool need_ao = int_w > 0.01 || is_probe || ext_clamp_ao || ext_lift_ao;
     if (need_ao) {
         open = compute_ao(p, size, c, n, noise, px);
     }
@@ -1105,7 +1328,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     if (int_w > 0.01) {
         float3 w_int = was;
         float has_e = energy(w_int);
-        float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, n) / sum);
+        float near_open = saturate((so.w + 2.0 * dot(so.xyz, n)) * inv_sum);
         float window_allow = saturate((near_open - 0.16) * 2.5);
         float sky_cap = max(estimate * max(most_r, 3.0), 0.12);
         bool cool_leak = w_int.b > 1.10 * w_int.r && has_e > sky_cap * 0.90 && window_allow < 0.45;
@@ -1124,7 +1347,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     float3 written_ext = was;
     if (int_w < 0.99) {
         float3 w_ext = was;
-        float top = max(estimate * most_r, typical * most);
+        float top = max(estimate * most_r, min_top);
         float lack = saturate(1.0 - typical / estimate);
         float lift = max(lack, hole_ext);
         if (has_ext_l > top) {
@@ -1147,21 +1370,20 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     // removes sky-blue indoor glow, and bounds indoor window-facing specular so
     // floors/tables/cardboard never blow out to solid white slabs.
     if (has_rough_spec) {
-        float3 raw_sp = unpack(rough_spec[p]);
-        bool sp_bad = garbage(raw_sp);
-        float3 sp = sp_bad ? float3(0, 0, 0) : raw_sp;
         bool sp_ff = false;
-        float s_hi3 = tile_hi3_spec(gtid.xy);
-        sp = suppress_firefly_hi3(sp, s_hi3, int_w, true, sp_ff);
-        float sp_e = energy(sp);
+        if (sp_e0 > max(0.03, lerp(0.14, 0.025, int_w))) {
+            float s_hi3 = tile_hi3_spec(gtid.xy);
+            sp = suppress_firefly_hi3(sp, s_hi3, int_w, true, sp_ff);
+        }
+        float sp_e = sp_ff ? energy(sp) : sp_e0;
         bool sp_mod = sp_bad || sp_ff;
         if (int_w > 0.20 && (sp_bad || sp_e > 1e-4)) {
             float3 r = reflect(normalize(c), n);
-            float3 sp_dir = all + 1.5 * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r)) / sum;
+            float3 sp_dir = all + (1.5 * inv_sum) * float3(dot(sr.xyz, r), dot(sg.xyz, r), dot(sb.xyz, r));
             sp_dir = clamp(sp_dir, 0.15 * all, 3.0 * all);
             float3 sp_found = lerp(sp_dir, gs_room_base, 0.40) * level * (0.35 + 0.65 * open);
             float sp_fl = max(dot(sp_found, LUMA), 1e-5);
-            float near_open = saturate(so.w / sum + 2.0 * dot(so.xyz, r) / sum);
+            float near_open = saturate((so.w + 2.0 * dot(so.xyz, r)) * inv_sum);
             float win_open = saturate((near_open - 0.18) * 2.5) * saturate(r.z * 2.0);
             float sp_cap = max(most * 0.85 * sp_fl, 0.04);
             // Bounded window specular ceiling instead of unbounded `max(sp_e, sp_cap)`.
@@ -1213,16 +1435,22 @@ groupshared float gs_rsky_open;
 groupshared float gs_rglobal_open;
 groupshared float3 gs_rroom_base;
 groupshared float gs_rfirefly_cap;
+groupshared float gs_rtitle;
+groupshared float gs_rinv_shown;
+groupshared float gs_rinv_probe_e;
+groupshared uint gs_rany_active;
+groupshared uint gs_rzone_flags;
 groupshared float gs_rluma[100];
 
 void around_cached(int2 p, float2 size, float z, float noise, out uint q[4], out float w[4]) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
-    for (int k = 0; k < 4; k++) {
+    float inv_z = rcp(max(z, 0.05));
+    [unroll] for (int k = 0; k < 4; k++) {
         int2 at = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float there = cached_z_at(int2((float2(at) + 0.5) * float2(CACHED_W, CACHED_H) / float2(PX, PY)));
-        float dz = there > 0.01 ? abs(there - z) / max(z, 0.05) : 0.0;
+        float dz = there > 0.01 ? abs(there - z) * inv_z : 0.0;
         float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
         w[k] = (b.x * b.y + 1e-3) / (0.02 + dz);
         q[k] = uint(at.y * PX + at.x);
@@ -1237,9 +1465,9 @@ float raymiss_hi3(uint2 gtid) {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float v = gs_rluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
-            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
-            else if (v > m2) { m3 = m2; m2 = v; }
-            else if (v > m3) { m3 = v; }
+            float t1 = max(m1, v), l1 = min(m1, v);
+            float t2 = max(m2, l1), l2 = min(m2, l1);
+            m1 = t1; m2 = t2; m3 = max(m3, l2);
         }
     }
     return m3;
@@ -1248,19 +1476,48 @@ float raymiss_hi3(uint2 gtid) {
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+    int2 p = int2(at.xy);
+    int2 p_clamped = clamp(p, int2(0, 0), lim);
+    bool in_bounds = at.x < width && at.y < height;
+    uint packed = in_bounds ? ray_meta.Load(int3(p, 0)) : 0x20000000u;
+    // (packed >> 30) == 1 marks an SSR hit; bit 29 (0x20000000) marks an invalid/untraced pixel.
+    bool miss_px = in_bounds && (packed >> 30u) != 1u && (packed & 0x20000000u) == 0u;
+    float z = miss_px ? depth.Load(int3(p_clamped, 0)) : 1000.0;
+    bool active = miss_px && ok1(z) && z > 0.01 && z <= 900.0;
+
+    if (gi == 0u) {
+        gs_rany_active = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active) {
+        uint ignored;
+        InterlockedOr(gs_rany_active, 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_rany_active == 0u) return;
+
+    bool is_glass = (extra_u & 3u) == 1u;
     if (gi < BANDS) gs_rbands[gi] = sky[PX * PY + gi];
     if (gi == 0u) {
         gs_rcf = decode_view288(view_buf);
         gs_rroom_base = room_bounce_base();
         float4 day = daylight_reference();
         gs_rfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+        gs_rzone_flags = is_glass ? 0u : zone_flags_3x3(c_mid);
     }
-    int2 tile_base = int2(gid.xy) * 8 - 1;
-    for (uint s = gi; s < 100u; s += 64u) {
-        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+    float3 raw_was = ray_out[p_clamped];
+    bool raw_bad = garbage_refl(raw_was);
+    float raw_e = raw_bad ? 0.0 : energy(raw_was);
+    gs_rluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
+    if (gi < 36u) {
+        int2 tile_base = int2(gid.xy) * 8 - 1;
+        uint2 hxy = HALO_XY[gi];
+        int2 tp = clamp(tile_base + int2(hxy), int2(0, 0), lim);
         float3 rc = ray_out[tp];
-        gs_rluma[s] = garbage_refl(rc) ? 0.0 : energy(rc);
+        gs_rluma[hxy.y * 10u + hxy.x] = garbage_refl(rc) ? 0.0 : energy(rc);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
@@ -1272,44 +1529,40 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         }
         gs_rsky_open = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
         float gt = title_light();
-        float gl = sky_lit_of(gt);
-        gs_rglobal_open = max(gl * gs_rsky_open, gl * outdoors_of(gt));
+        float inv_shown = rcp(max(dot(cells[CELLS].rgb, LUMA), 1e-6));
+        float4 sp = sky_probe_mean();
+        float inv_pe = sp.w > 0.0 ? rcp(max(energy(sp.rgb), 1e-6)) : 0.0;
+        gs_rtitle = gt;
+        gs_rinv_shown = inv_shown;
+        gs_rinv_probe_e = inv_pe;
+        float gl = inv_pe > 0.0 ? smoothstep(LIT_FROM, LIT_TO, gt * inv_pe) : 1.0;
+        gs_rglobal_open = max(gl * gs_rsky_open, gl * smoothstep(OUT_FROM, OUT_TO, gt * inv_shown));
     }
     GroupMemoryBarrierWithGroupSync();
-    if (at.x >= width || at.y >= height) return;
+    if (!active) return;
 
-    int2 p = int2(at.xy);
-    uint packed = ray_meta.Load(int3(p, 0));
-    // (packed >> 30) == 1 marks an SSR hit; bit 29 (0x20000000) marks an invalid/untraced pixel.
-    if ((packed >> 30u) == 1u || (packed & 0x20000000u) != 0u) return;
-
-    float2 size = float2(width, height);
-    // `RAYMISS_DEPTH` stores linear view-space depth in meters directly.
-    float z = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
-    if (!ok1(z) || z <= 0.01 || z > 900.0) return;
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     float3 c = float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 
-    bool is_glass = (extra_u & 3u) == 1u;
     float2 uv = (float2(p) + 0.5) / size;
     // A window's camera-facing surface reflects the space the camera is in, NOT
     // the opaque wall behind the glass (which is inverted for both outdoor
     // storefronts and indoor rooms looking outside).
     float interior = is_glass
         ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
-        : smooth_interior_at(uv, c.z);
+        : smooth_interior_fast(uv, c.z, gs_rzone_flags);
 
-    float r_hi3 = raymiss_hi3(gtid.xy);
-    float ff_cap = min(lerp(3.2 * r_hi3 + 0.16, 2.2 * r_hi3 + 0.035, interior), gs_rfirefly_cap);
+    float ff_cap = gs_rfirefly_cap;
+    if (raw_e > lerp(0.16, 0.035, interior)) {
+        float r_hi3 = raymiss_hi3(gtid.xy);
+        ff_cap = min(lerp(3.2 * r_hi3 + 0.16, 2.2 * r_hi3 + 0.035, interior), gs_rfirefly_cap);
+    }
 
     // Exterior pixel (or outdoor camera viewing exterior glass) fast-path:
     // preserve natural sky/street reflections, only sanitize NaN/negative/fireflies.
     if (interior < 0.25 && (is_glass || (probe == 0u && air <= 0.0 && gs_rglobal_open >= 1.0))) {
-        float3 rw = ray_out[p];
-        bool bad = garbage_refl(rw);
-        float re = bad ? 0.0 : energy(rw);
-        if (bad || re > ff_cap) {
-            ray_out[p] = bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6));
+        if (raw_bad || raw_e > ff_cap) {
+            ray_out[p] = raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6));
         }
         return;
     }
@@ -1360,9 +1613,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         open = saturate((near_open - 0.18) * 2.5) * saturate(r.z * 2.5) * 0.65;
         place_title = 0.0;
     } else {
-        place_title = local_w > 0.0 ? local_sum / local_w : title_light();
-        float lit = sky_lit_of(place_title);
-        float view_open = max(lit * gs_rsky_open, lit * outdoors_of(place_title));
+        place_title = local_w > 0.0 ? local_sum / local_w : gs_rtitle;
+        float lit = gs_rinv_probe_e > 0.0 ? smoothstep(LIT_FROM, LIT_TO, place_title * gs_rinv_probe_e) : 1.0;
+        float view_open = max(lit * gs_rsky_open, lit * smoothstep(OUT_FROM, OUT_TO, place_title * gs_rinv_shown));
         float4 lowest = gs_rbands[0];
         float b = saturate((r.y - lowest.z) / max(lowest.w - lowest.z, 1e-4)) * BANDS - 0.5;
         uint b0 = uint(clamp(floor(b), 0.0, BANDS - 1.0)), b1 = min(b0 + 1u, BANDS - 1u);
@@ -1375,10 +1628,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         open = lerp(ext_open, win_open, smoothstep(0.2, 0.5, interior));
     }
 
-    float3 raw_was = ray_out[p];
-    bool bad = garbage_refl(raw_was);
+    bool bad = raw_bad;
     float3 was = bad ? float3(0, 0, 0) : raw_was;
-    float has = energy(was);
+    float has = raw_e;
     if (has > ff_cap) {
         was *= ff_cap / max(has, 1e-6);
         has = ff_cap;
@@ -1429,6 +1681,12 @@ groupshared float gs_msky_open;
 groupshared float gs_mglobal_open;
 groupshared float3 gs_mroom_base;
 groupshared float gs_mfirefly_cap;
+groupshared float gs_mtitle;
+groupshared float gs_minv_shown;
+groupshared float gs_minv_probe_e;
+groupshared uint gs_many_active;
+groupshared uint gs_mzone_flags;
+groupshared uint gs_muse_grid_z;
 groupshared float gs_mluma[100];
 
 float mirror_hi3(uint2 gtid) {
@@ -1439,9 +1697,9 @@ float mirror_hi3(uint2 gtid) {
         [unroll] for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             float v = gs_mluma[(int(cy) + dy) * 10 + (int(cx) + dx)];
-            if (v > m1) { m3 = m2; m2 = m1; m1 = v; }
-            else if (v > m2) { m3 = m2; m2 = v; }
-            else if (v > m3) { m3 = v; }
+            float t1 = max(m1, v), l1 = min(m1, v);
+            float t2 = max(m2, l1), l2 = min(m2, l1);
+            m1 = t1; m2 = t2; m3 = max(m3, l2);
         }
     }
     return m3;
@@ -1458,37 +1716,75 @@ float3 seen_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1)
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
-void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1, float z, float noise, out uint q[4], out float w[4]) {
+void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1, bool use_grid_z, float z, float noise, out uint q[4], out float w[4]) {
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
-    for (int k = 0; k < 4; k++) {
+    float inv_z = rcp(max(z, 0.05));
+    [unroll] for (int k = 0; k < 4; k++) {
         int2 at = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        uint idx = uint(at.y * PX + at.x);
         float there = is_glass
             ? cached_z_at(int2((float2(at) + 0.5) * float2(CACHED_W, CACHED_H) / float2(PX, PY)))
-            : seen_mirror(int2((float2(at) + 0.5) * size / float2(PX, PY)), size, dsize, false, use_ch1).z;
-        float dz = (is_glass && there <= 0.01) ? 0.0 : abs(there - z) / max(z, 0.05);
+            : (use_grid_z
+                ? cached_grid_z(idx)
+                : seen_mirror(int2((float2(at) + 0.5) * size / float2(PX, PY)), size, dsize, false, use_ch1).z);
+        float dz = (is_glass && there <= 0.01) ? 0.0 : abs(there - z) * inv_z;
         float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
         w[k] = (b.x * b.y + 1e-3) / (0.02 + dz);
-        q[k] = uint(at.y * PX + at.x);
+        q[k] = idx;
     }
 }
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    uint dw, dh;
+    depth_tex.GetDimensions(dw, dh);
+    int2 dsize = int2(max(dw, 1u), max(dh, 1u));
+    uint target = extra_u & 3u;
+    bool is_glass = (target == 1u);
+    bool use_ch1 = (extra_u & 4u) != 0u;
+
+    float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+    int2 p = int2(at.xy);
+    int2 p_clamped = clamp(p, int2(0, 0), lim);
+    bool in_bounds = at.x < width && at.y < height;
+    float3 c = in_bounds ? seen_mirror(p, size, dsize, is_glass, use_ch1) : float3(0, 0, 1000.0);
+    bool active = in_bounds && c.z <= 900.0;
+
+    if (gi == 0u) {
+        gs_many_active = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active) {
+        uint ignored;
+        InterlockedOr(gs_many_active, 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_many_active == 0u) return;
+
     if (gi < BANDS) gs_mbands[gi] = sky[PX * PY + gi];
     if (gi == 0u) {
         gs_mroom_base = room_bounce_base();
         float4 day = daylight_reference();
         gs_mfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+        gs_mzone_flags = is_glass ? 0u : zone_flags_3x3(c_mid);
+        gs_muse_grid_z = (target == 0u && !use_ch1 && dw == width && dh == height
+            && extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u))) ? 1u : 0u;
     }
-    int2 tile_base = int2(gid.xy) * 8 - 1;
-    for (uint s = gi; s < 100u; s += 64u) {
-        int2 tp = clamp(tile_base + int2(int(s % 10u), int(s / 10u)), int2(0, 0), lim);
+    float3 raw_was = unpack(light[p_clamped]);
+    bool raw_bad = garbage_refl(raw_was);
+    float raw_e = raw_bad ? 0.0 : energy(raw_was);
+    gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
+    if (gi < 36u) {
+        int2 tile_base = int2(gid.xy) * 8 - 1;
+        uint2 hxy = HALO_XY[gi];
+        int2 tp = clamp(tile_base + int2(hxy), int2(0, 0), lim);
         float3 mc = unpack(light[tp]);
-        gs_mluma[s] = garbage_refl(mc) ? 0.0 : energy(mc);
+        gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl(mc) ? 0.0 : energy(mc);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0u) {
@@ -1500,54 +1796,48 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         }
         gs_msky_open = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
         float gt = title_light();
-        float gl = sky_lit_of(gt);
+        float inv_shown = rcp(max(dot(cells[CELLS].rgb, LUMA), 1e-6));
+        float4 sp = sky_probe_mean();
+        float inv_pe = sp.w > 0.0 ? rcp(max(energy(sp.rgb), 1e-6)) : 0.0;
+        gs_mtitle = gt;
+        gs_minv_shown = inv_shown;
+        gs_minv_probe_e = inv_pe;
+        float gl = inv_pe > 0.0 ? smoothstep(LIT_FROM, LIT_TO, gt * inv_pe) : 1.0;
         float go = 0.0;
         if (constant >= 0.0) go = max(go, gl * gs_msky_open);
-        if (constant > -1.5) go = max(go, gl * outdoors_of(gt));
+        if (constant > -1.5) go = max(go, gl * smoothstep(OUT_FROM, OUT_TO, gt * inv_shown));
         gs_mglobal_open = go;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (at.x >= width || at.y >= height) return;
-
-    uint dw, dh;
-    depth_tex.GetDimensions(dw, dh);
-    int2 dsize = int2(max(dw, 1u), max(dh, 1u));
-    uint target = extra_u & 3u;
-    bool is_glass = (target == 1u);
-    bool use_ch1 = (extra_u & 4u) != 0u;
-
-    float2 size = float2(width, height);
-    int2 p = int2(at.xy);
-    float3 c = seen_mirror(p, size, dsize, is_glass, use_ch1);
-    if (c.z > 900.0) return;
+    if (!active) return;
 
     float2 uv = (float2(p) + 0.5) / size;
     float interior = is_glass
         ? (stencil_cache_ready() ? smoothstep(0.32, 0.65, cam_indoor_share()) : 0.0)
-        : smooth_interior_at(uv, c.z);
+        : smooth_interior_fast(uv, c.z, gs_mzone_flags);
 
-    float m_hi3 = mirror_hi3(gtid.xy);
-    float ff_cap = min(lerp(3.2 * m_hi3 + 0.16, 2.2 * m_hi3 + 0.035, interior), gs_mfirefly_cap);
+    float ff_cap = gs_mfirefly_cap;
+    if (raw_e > lerp(0.16, 0.035, interior)) {
+        float m_hi3 = mirror_hi3(gtid.xy);
+        ff_cap = min(lerp(3.2 * m_hi3 + 0.16, 2.2 * m_hi3 + 0.035, interior), gs_mfirefly_cap);
+    }
 
     // Exterior fast-path (and outdoor camera viewing exterior glass): preserve
     // natural reflections and only sanitize corruption/fireflies.
     if (interior < 0.2 && (is_glass || (probe == 0u && air <= 0.0 && gs_mglobal_open >= 1.0))) {
-        float3 rw = unpack(light[p]);
-        bool bad = garbage_refl(rw);
-        float re = bad ? 0.0 : energy(rw);
-        if (bad || re > ff_cap) {
-            light[p] = pack(bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6)));
+        if (raw_bad || raw_e > ff_cap) {
+            light[p] = pack(raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
         }
         return;
     }
 
     uint q[4];
     float w[4];
-    around_mirror(p, size, dsize, is_glass, use_ch1, c.z, noise_at(p), q, w);
+    around_mirror(p, size, dsize, is_glass, use_ch1, gs_muse_grid_z != 0u, c.z, noise_at(p), q, w);
 
     float local_sum = 0, local_w = 0;
     if (probe != 0u && interior < 0.5) {
-        for (int k = 0; k < 4; k++) {
+        [unroll] for (int k = 0; k < 4; k++) {
             float4 lt = sky[LOCAL_AT + q[k]];
             if (lt.y > 0.0) {
                 local_sum += w[k] * lt.x;
@@ -1555,18 +1845,15 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             }
         }
     }
-    float place_title = interior >= 0.5 ? 0.0 : (local_w > 0.0 ? local_sum / local_w : title_light());
+    float place_title = interior >= 0.5 ? 0.0 : (local_w > 0.0 ? local_sum / local_w : gs_mtitle);
     float view_open = 0.0;
     if (interior < 0.5) {
-        float lit = sky_lit_of(place_title);
+        float lit = gs_minv_probe_e > 0.0 ? smoothstep(LIT_FROM, LIT_TO, place_title * gs_minv_probe_e) : 1.0;
         if (constant >= 0.0) view_open = max(view_open, lit * gs_msky_open);
-        if (constant > -1.5) view_open = max(view_open, lit * outdoors_of(place_title));
+        if (constant > -1.5) view_open = max(view_open, lit * smoothstep(OUT_FROM, OUT_TO, place_title * gs_minv_shown));
         if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) {
-            float3 rw = unpack(light[p]);
-            bool bad = garbage_refl(rw);
-            float re = bad ? 0.0 : energy(rw);
-            if (bad || re > ff_cap) {
-                light[p] = pack(bad ? float3(0, 0, 0) : rw * (ff_cap / max(re, 1e-6)));
+            if (raw_bad || raw_e > ff_cap) {
+                light[p] = pack(raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
             }
             return;
         }
@@ -1612,10 +1899,9 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         float ext_open = max(lerp(far_open, near_open, saturate(r.z * 2.0)), view_open);
         open = lerp(ext_open, win_open, smoothstep(0.2, 0.5, interior));
     }
-    float3 raw_was = unpack(light[p]);
-    bool bad = garbage_refl(raw_was);
+    bool bad = raw_bad;
     float3 was = bad ? float3(0, 0, 0) : raw_was;
-    float has = energy(was);
+    float has = raw_e;
     bool modified = bad;
     if (has > ff_cap) {
         was *= ff_cap / max(has, 1e-6);
@@ -2102,32 +2388,62 @@ void add_lights(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 #ifdef CACHE_DEPTH
 // Shared 640x360 depth + exact per-pixel interior stencil cache (`extra`):
-// stores `is_interior ? -z : z` so every downstream pass (ProbeRayMiss,
-// RayMiss, Reflections, Alpha, Air, Local Lights, Lasers, Particles) gets
-// current-frame depth AND exact `DEFERRED_MATERIAL_INTERIOR` in 1 load!
+// stores `is_interior ? -z : z` (4 pixels per `Store4`) AND per-32x32-tile
+// interior/exterior flags (`EXTRA_TILE_FLAGS`, 20x12 uints) with zero
+// cross-group atomics so downstream passes skip 12-tap `smooth_interior_at`
+// completely on pure-exterior and pure-interior tiles!
 Texture2D<uint2> stencil_tex : register(t1);
 ByteAddressBuffer view_buf : register(t2);
+groupshared uint gs_tile_flags;
 
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
-void cache_depth(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= CACHED_W || at.y >= CACHED_H) return;
+void cache_depth(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    if (gid.x >= TILE_W || gid.y >= TILE_H) return;
     bool has_stencil = (extra_u & 1u) != 0u;
-    if (at.x == 0u && at.y == 0u) {
-        CamFrame cf = decode_view288(view_buf);
-        extra.Store4(0u, asuint(float4(cf.pos, cf.near_z)));
-        extra.Store4(16u, asuint(float4(cf.right, cf.tan_x)));
-        extra.Store4(32u, asuint(float4(cf.up, cf.tan_y)));
-        extra.Store4(48u, asuint(float4(cf.forward, cf.far_z)));
-        extra.Store3(64u, uint3(CACHED_W, CACHED_H, cf.valid ? 1u : 0u));
-        extra.Store(EXTRA_HAS_STENCIL, has_stencil ? 1u : 0u);
+    if (gi == 0u) {
+        gs_tile_flags = 0u;
+        if (gid.x == 0u && gid.y == 0u) {
+            CamFrame cf = decode_view288(view_buf);
+            extra.Store4(0u, asuint(float4(cf.pos, cf.near_z)));
+            extra.Store4(16u, asuint(float4(cf.right, cf.tan_x)));
+            extra.Store4(32u, asuint(float4(cf.up, cf.tan_y)));
+            extra.Store4(48u, asuint(float4(cf.forward, cf.far_z)));
+            extra.Store3(64u, uint3(CACHED_W, CACHED_H, cf.valid ? 1u : 0u));
+            extra.Store(EXTRA_HAS_STENCIL, has_stencil ? 1u : 0u);
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
     float2 size = float2(width, height);
-    int2 p = clamp(int2((float2(at.xy) + 0.5) * size / float2(CACHED_W, CACHED_H)), int2(0, 0), int2(size) - 1);
-    float d = depth.Load(int3(p, 0));
-    float z = min(near / max(d, 1e-7), 1000.0);
-    bool is_int = has_stencil && z < 900.0 && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
-    extra.Store(EXTRA_DEPTH + (at.y * CACHED_W + at.x) * 4u, asuint(is_int ? -z : z));
+    float2 scale = size / float2(CACHED_W, CACHED_H);
+    int2 max_p = int2(size) - 1;
+    uint x0 = gid.x * 32u + gtid.x * 4u;
+    uint y0 = gid.y * 32u + gtid.y * 4u;
+    uint local_flags = 0u;
+    [unroll] for (uint dy = 0u; dy < 4u; dy++) {
+        uint y = y0 + dy;
+        if (y >= CACHED_H) break;
+        float fy = (float(y) + 0.5) * scale.y;
+        int py = clamp(int(fy), 0, max_p.y);
+        float4 row_sz;
+        [unroll] for (uint dx = 0u; dx < 4u; dx++) {
+            int px = clamp(int((float(x0 + dx) + 0.5) * scale.x), 0, max_p.x);
+            float d = depth.Load(int3(px, py, 0));
+            float z = min(near / max(d, 1e-7), 1000.0);
+            bool is_int = has_stencil && z < 900.0 && ((stencil_tex.Load(int3(px, py, 0)).g & 8u) != 0u);
+            local_flags |= is_int ? 1u : 2u;
+            row_sz[dx] = is_int ? -z : z;
+        }
+        extra.Store4(EXTRA_DEPTH + (y * CACHED_W + x0) * 4u, asuint(row_sz));
+    }
+    if (local_flags != 0u) {
+        uint ignored;
+        InterlockedOr(gs_tile_flags, local_flags, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        extra.Store(EXTRA_TILE_FLAGS + (gid.y * TILE_W + gid.x) * 4u, gs_tile_flags);
+    }
 }
 #endif
 

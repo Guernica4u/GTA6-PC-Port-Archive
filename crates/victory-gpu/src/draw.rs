@@ -4879,6 +4879,7 @@ impl State {
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        let entry_res = |kind: ResourceType, at: (u8, u32)| self.table_view_res(t, true, kind, at);
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
         let handle = |kind: ResourceType, at: (u8, u32)| self.table_handle(t, true, kind, at);
         match role {
@@ -4922,12 +4923,14 @@ impl State {
                     .flatten();
                 return crate::ambient::after(list, role, &Views {
                     image: rad_h,
+                    image_res: None,
                     depth: hdr_h,
                     aux0: Some(dirs_h),
                     aux1: Some(view_h),
                     stencil: None,
                     normal: None,
                     aux_uav: Some(dist_h),
+                    aux_uav_res: None,
                     format: 0,
                     size: [ray_count, 1],
                     slices: 1,
@@ -4943,15 +4946,16 @@ impl State {
                     })
                     .map(|(_, h)| h);
                 let raymiss_views = (
-                    entry(ResourceType::Uav, RAYMISS_OUT)
-                        .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26),
+                    entry_res(ResourceType::Uav, RAYMISS_OUT)
+                        .filter(|(d, _, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26),
                     entry(ResourceType::Srv, RAYMISS_DEPTH)
                         .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 41),
                     entry(ResourceType::Srv, RAYMISS_META)
                         .filter(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 42),
                     handle(ResourceType::Srv, VIEW_RAYMISS),
                 );
-                if let (Some((out_d, out_h)), Some((dep_d, dep_h)), Some((meta_d, meta_h)), Some(view_h)) = raymiss_views
+                if let (Some((out_d, out_h, out_r)), Some((dep_d, dep_h)), Some((meta_d, meta_h)), Some(view_h)) =
+                    raymiss_views
                     && (out_d.Width, out_d.Height) == (dep_d.Width, dep_d.Height)
                     && (out_d.Width, out_d.Height) == (meta_d.Width, meta_d.Height)
                 {
@@ -4967,12 +4971,14 @@ impl State {
                     };
                     return crate::ambient::after(list, role, &Views {
                         image: out_h,
+                        image_res: Some(out_r),
                         depth: dep_h,
                         aux0: Some(meta_h),
                         aux1: Some(view_h),
                         stencil: None,
                         normal: None,
                         aux_uav: None,
+                        aux_uav_res: None,
                         format: out_d.Format.0 as u32,
                         size: [out_d.Width as u32, out_d.Height],
                         slices: 1,
@@ -4987,12 +4993,14 @@ impl State {
                 };
                 return crate::ambient::after(list, role, &Views {
                     image: probe,
+                    image_res: None,
                     depth: probe,
                     aux0: None,
                     aux1: None,
                     stencil: None,
                     normal: None,
                     aux_uav: None,
+                    aux_uav_res: None,
                     format: 0,
                     size: [0, 0],
                     slices: 6,
@@ -5006,20 +5014,20 @@ impl State {
                     once!("no depth for secondary view stand-in: another table");
                     return false;
                 };
-                let target = entry(ResourceType::Uav, SECONDARY_U32)
-                    .filter(|(of, _)| {
+                let target = entry_res(ResourceType::Uav, SECONDARY_U32)
+                    .filter(|(of, _, _)| {
                         of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                             && of.Format.0 == 42
                             && (of.Width, of.Height) == (seen.Width, seen.Height)
                     })
                     .or_else(|| {
-                        entry(ResourceType::Uav, SECONDARY_F32).filter(|(of, _)| {
+                        entry_res(ResourceType::Uav, SECONDARY_F32).filter(|(of, _, _)| {
                             of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                                 && matches!(of.Format.0, 26 | 10)
                                 && (of.Width, of.Height) == (seen.Width, seen.Height)
                         })
                     });
-                let Some((of, image)) = target else {
+                let Some((of, image, image_res)) = target else {
                     once!("no output image for secondary view stand-in");
                     return false;
                 };
@@ -5029,12 +5037,14 @@ impl State {
                     .flatten();
                 return crate::ambient::after(list, role, &Views {
                     image,
+                    image_res: Some(image_res),
                     depth,
                     aux0: None,
                     aux1: None,
                     stencil: None,
                     normal: None,
                     aux_uav: None,
+                    aux_uav_res: None,
                     format: of.Format.0 as u32,
                     size: [of.Width as u32, of.Height],
                     slices: 1,
@@ -5054,12 +5064,14 @@ impl State {
                 };
                 return crate::ambient::after(list, role, &Views {
                     image: list_h,
+                    image_res: None,
                     depth: list_h,
                     aux0: Some(colors_h),
                     aux1: Some(view_h),
                     stencil: None,
                     normal: None,
                     aux_uav: None,
+                    aux_uav_res: None,
                     format: 0,
                     size: [384, 1],
                     slices: 1,
@@ -5079,12 +5091,14 @@ impl State {
                 };
                 return crate::ambient::after(list, role, &Views {
                     image: out_h,
+                    image_res: None,
                     depth: list_h,
                     aux0: Some(mask_h),
                     aux1: None,
                     stencil: None,
                     normal: None,
                     aux_uav: None,
+                    aux_uav_res: None,
                     format: 0,
                     size: [384, 1],
                     slices: 1,
@@ -5108,12 +5122,14 @@ impl State {
                 };
                 return crate::ambient::after(list, role, &Views {
                     image: state_h,
+                    image_res: None,
                     depth: counts_h,
                     aux0: Some(emitters_h),
                     aux1: None,
                     stencil: None,
                     normal: None,
                     aux_uav: None,
+                    aux_uav_res: None,
                     format: 0,
                     size: [groups[0], emitter_idx],
                     slices: 1,
@@ -5125,14 +5141,15 @@ impl State {
             _ => {}
         }
         let image = match role {
-            Role::Resolve { cb: false } => entry(ResourceType::Uav, LIGHT),
-            Role::Resolve { cb: true } => entry(ResourceType::Uav, LIGHT_CB),
-            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
-            Role::Air => entry(ResourceType::Uav, AIR),
-            Role::Alpha => entry(ResourceType::Uav, ALPHA),
-            Role::Reflect(kind) => {
-                kind.slots.iter().find_map(|&at| entry(ResourceType::Uav, at).filter(|(d, _)| d.Format.0 == 42))
-            }
+            Role::Resolve { cb: false } => entry_res(ResourceType::Uav, LIGHT),
+            Role::Resolve { cb: true } => entry_res(ResourceType::Uav, LIGHT_CB),
+            Role::Radiance => entry_res(ResourceType::Uav, RADIANCE),
+            Role::Air => entry_res(ResourceType::Uav, AIR),
+            Role::Alpha => entry_res(ResourceType::Uav, ALPHA),
+            Role::Reflect(kind) => kind
+                .slots
+                .iter()
+                .find_map(|&at| entry_res(ResourceType::Uav, at).filter(|(d, _, _)| d.Format.0 == 42)),
             Role::ProbeRayMiss
             | Role::RayMiss
             | Role::Secondary
@@ -5143,7 +5160,7 @@ impl State {
         let depth = match role {
             Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
             Role::Reflect(kind) => entry(ResourceType::Srv, kind.depth),
-            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::Radiance | Role::Air | Role::Alpha => image.as_ref().map(|(d, h, _)| (*d, *h)),
             Role::ProbeRayMiss
             | Role::RayMiss
             | Role::Secondary
@@ -5151,7 +5168,7 @@ impl State {
             | Role::Laser
             | Role::Particle => unreachable!(),
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, image_res)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
@@ -5213,23 +5230,29 @@ impl State {
             })
             .flatten();
         let rough_spec = match role {
-            Role::Resolve { cb } => entry(ResourceType::Uav, if cb { ROUGH_SPEC_CB } else { ROUGH_SPEC })
-                .filter(|(d, _)| {
+            Role::Resolve { cb } => entry_res(ResourceType::Uav, if cb { ROUGH_SPEC_CB } else { ROUGH_SPEC })
+                .filter(|(d, _, _)| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                         && d.Format.0 == 42
                         && (d.Width, d.Height) == (of.Width, of.Height)
                 })
-                .map(|(_, h)| h),
+                .map(|(_, h, r)| (h, r)),
             _ => None,
+        };
+        let (aux_uav, aux_uav_res) = match rough_spec {
+            Some((h, r)) => (Some(h), Some(r)),
+            None => (None, None),
         };
         crate::ambient::after(list, role, &Views {
             image,
+            image_res: Some(image_res),
             depth,
             aux0: raw_light,
             aux1: view_buf,
             stencil,
             normal,
-            aux_uav: rough_spec,
+            aux_uav,
+            aux_uav_res,
             format: if is_glass { seen.Format.0 as u32 } else { of.Format.0 as u32 },
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
@@ -5274,8 +5297,18 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         kind: ResourceType,
-        (slot, offset): (u8, u32),
+        at: (u8, u32),
     ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        self.table_view_res(t, compute, kind, at).map(|(desc, handle, _)| (desc, handle))
+    }
+
+    fn table_view_res(
+        &self,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
         let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -5294,7 +5327,7 @@ impl State {
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
         let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32), host.clone()))
     }
 
     /// The place in the bound view heap of the view a shader of the bound
