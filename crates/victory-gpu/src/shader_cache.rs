@@ -134,7 +134,10 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"bounded guest global load clusters v2");
+            bytes.extend_from_slice(b"bounded guest global load clusters v3");
+        }
+        if victory_shader::emit::reuse_guest_pages() {
+            bytes.extend_from_slice(b"reuse guest page lookup within aligned bands");
         }
         bytes
     });
@@ -210,6 +213,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     let mut key = *build;
+    if let Some(revision) = victory_shader::emit::cascade_tiles::revision(container) {
+        key = blake3::derive_key(revision, build);
+    }
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
     }

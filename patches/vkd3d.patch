@@ -1,3 +1,17 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 2fa163c..959d4c6 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -15204,7 +15204,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
+
+     dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+
+-    vbo_invalidate_mask = ((1u << view_count) - 1u) << start_slot;
++    /* A full-range binding starts at slot zero and invalidates every slot. */
++    vbo_invalidate_mask = view_count == 32 ? UINT32_MAX : ((1u << view_count) - 1u) << start_slot;
+     dyn_state->dirty_vbos |= vbo_invalidate_mask;
+
+     if (invalidate)
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
 index 08b9e26..9b25f15 100644
 --- a/libs/vkd3d/device.c

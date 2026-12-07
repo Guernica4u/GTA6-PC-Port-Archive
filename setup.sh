@@ -77,8 +77,34 @@ source_of() {
   echo "$stamp" > "$dir/.git/um-stamp"
 }
 
+# A 32-bit library in one of the usual 32-bit library dirs (byte 4 of an ELF
+# header is its class, 01 for 32-bit: /usr/lib holds 64-bit ones on Arch).
+has_lib32() {
+  local f
+  for f in "/usr/lib/$1" "/usr/lib32/$1" "/usr/lib/i386-linux-gnu/$1"; do
+    if [ "$(od -An -tx1 -j4 -N1 "$f" 2>/dev/null)" = " 01" ]; then return 0; fi
+  done
+  return 1
+}
+
+# Old WoW64 Wine ships a 32-bit ntdll.so and runs on the host's 32-bit
+# libraries. New WoW64 (or a 64-bit-only Wine) has none and needs no 32-bit host libraries.
+old_wow64() {
+  local root pat
+  if [ -n "${PROTON_DIR:-}" ]; then
+    root=$PROTON_DIR/files
+  else
+    root=$(dirname "$(dirname "$(readlink -f "$WINE_BIN")")")
+  fi
+  for pat in lib lib32 lib64 lib/i386-linux-gnu; do
+    compgen -G "$root/$pat/wine/i386-unix/ntdll.so" >/dev/null && return 0
+    compgen -G "$root/$pat/*/wine/i386-unix/ntdll.so" >/dev/null && return 0
+  done
+  return 1
+}
+
 step_tools() {
-  local missing=() pc=() need_mesa_deps=0 step rustup_init=0
+  local missing=() pc=() lib32=() need_mesa_deps=0 step rustup_init=0
   if ! command -v rustup >/dev/null; then
     if command -v rustup-init >/dev/null; then
       rustup_init=1
@@ -116,20 +142,28 @@ step_tools() {
       exit 1
     fi
   fi
+  # With old WoW64, wineboot stops at /lib/ld-linux.so.2 without the 32-bit C
+  # library, and without 32-bit FreeType it writes window metrics
+  # (CaptionHeight=5434094) that leave a black band instead of the game; the
+  # prefix keeps them.
+  if [[ " $* " == *" prefix "* ]] && [ ! -f "$WINEPREFIX/system.reg" ] && old_wow64; then
+    has_lib32 libc.so.6 || lib32+=("32-bit glibc")
+    has_lib32 libfreetype.so.6 || lib32+=("32-bit FreeType")
+    if (( ${#lib32[@]} )); then
+      echo "install first, before the prefix is made: ${lib32[*]}"
+      echo "  Fedora/Nobara:   glibc.i686 freetype.i686"
+      echo "  Debian/Ubuntu:   libc6:i386 libfreetype6:i386 (after dpkg --add-architecture i386)"
+      echo "  Arch/CachyOS:    lib32-glibc lib32-freetype2 (multilib)"
+      exit 1
+    fi
+  fi
   if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
     python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
 }
 
-step_sdk() {
-  if [ -d "$deps/msvc/VC" ]; then return; fi
-  fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
-  tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
-  echo "fetching the windows sdk"
-  "$deps/xwin" --accept-license --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
-  rm -rf "$deps/xwin-cache" "$deps/xwin.tar.gz" "$deps/xwin"
-}
+source "$root/tools/sdk.sh"
 
 step_dlls() {
   if [ ! -f "$deps/dxc/dxil.dll" ]; then

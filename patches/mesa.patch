@@ -1,8 +1,40 @@
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..1f9b641 100644
+index 6abb751..80d0e5d 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
-@@ -7920,7 +7920,18 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
+@@ -1501,6 +1501,13 @@ const struct vk_command_buffer_ops radv_cmd_buffer_ops = {
+    .destroy = radv_destroy_cmd_buffer,
+ };
+ 
++/* Bytes at the end of every upload BO that are never handed out. Shaders can read a little past the end
++ * of an upload: radv_nir_lower_descriptors() widens push-constant loads (e.g. to s_load_b256/b512) up to
++ * 28 bytes past the data, and uploads are only 4-byte aligned. Without this slack, a block that ends at
++ * the BO end makes that read cross into the next page, which faults when nothing is mapped there.
++ */
++#define RADV_UPLOAD_TAIL_SLACK 256
++
+ static bool
+ radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, uint64_t min_needed)
+ {
+@@ -1510,7 +1517,7 @@ radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, uint64_t m
+    struct radeon_winsys_bo *bo = NULL;
+    struct radv_cmd_buffer_upload *upload;
+ 
+-   new_size = MAX2(min_needed, 16 * 1024);
++   new_size = MAX2(min_needed + RADV_UPLOAD_TAIL_SLACK, 16 * 1024);
+    new_size = MAX2(new_size, 2 * cmd_buffer->upload.size);
+ 
+    VkResult result = radv_bo_create(
+@@ -1573,7 +1580,7 @@ radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigne
+ 
+    if (alignment)
+       offset = align(offset, alignment);
+-   if (offset + size > cmd_buffer->upload.size) {
++   if (offset + size + RADV_UPLOAD_TAIL_SLACK > cmd_buffer->upload.size) {
+       if (!radv_cmd_buffer_resize_upload_buf(cmd_buffer, size))
+          return false;
+       offset = 0;
+@@ -7920,7 +7927,18 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
  }
  
  static bool
@@ -22,7 +54,7 @@ index 6abb751..1f9b641 100644
  {
     const struct radv_physical_device *pdev = radv_device_physical(device);
     return pdev->info.gfx_level == GFX9 || (pdev->info.gfx_level >= GFX10 && !pdev->info.tcc_rb_non_coherent);
-@@ -7991,8 +8002,12 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -7991,8 +8009,12 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           }
        }
  
@@ -37,7 +69,7 @@ index 6abb751..1f9b641 100644
     }
  
     if (src_flags &
-@@ -8088,6 +8103,20 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8088,6 +8110,20 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
  
     dst_flags = vk_expand_dst_access_flags2(dst_stages, dst_flags);
  
@@ -58,7 +90,7 @@ index 6abb751..1f9b641 100644
     if (image) {
        if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
           flush_CB = false;
-@@ -8961,6 +8990,9 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8961,6 +8997,9 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
           cmd_buffer->state.flush_bits |= radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, NULL, NULL);
  
@@ -68,7 +100,7 @@ index 6abb751..1f9b641 100644
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
         * it while our shaders are busy.
-@@ -16536,6 +16568,9 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16536,6 +16575,9 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2)
        cmd_buffer->state.rb_noncoherent_dirty = false;
  
