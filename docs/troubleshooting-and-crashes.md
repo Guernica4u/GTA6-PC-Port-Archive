@@ -18,6 +18,52 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ---
 
+## Safe Mode (Crash Recovery)
+
+Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon after loading, before deleting `Larp\cache` or reporting the crash. It starts the same title with the optional pieces that are the usual suspects turned off and with conservative memory budgets, so a crash caused by one of them can be told from one this PC cannot run at all.
+
+### What it turns off
+
+| Override | Effect |
+|---|---|
+| `LARP_NO_MODS=1` | No `.dll` / `.asi` mods from `mods\`. |
+| `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. A `winmm.dll` proxy beside `larp.exe` still loads as the audio shim (NVIDIA's API can pull it in); remove that file if it is the suspect. |
+| `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
+| `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
+| `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
+
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+
+`--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
+
+| Override | Effect |
+|---|---|
+| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR. |
+| `LARP_SHADER_REPLACE=0` | Every shader as translated; no replacement shaders. |
+
+`LARP_AGILITY=0` is **not** part of strict: the Agility SDK runtime is chosen before the command line is read. Set `LARP_AGILITY=0` in the environment yourself if you need to bisect a device removal on Windows' own D3D12 runtime.
+
+The first Safe Mode start compiles pipelines again, because its cache starts empty. Later Safe Mode starts reuse it.
+
+### How to run it
+
+- In a shell, from the `Larp` folder:
+  ```powershell
+  & bin\larp.exe run "<game_exe>" --execute --safe
+  # or the stricter one:
+  & bin\larp.exe run "<game_exe>" --execute --safe-strict
+  ```
+- With the launchers: **`6-Play-Safe-Mode.bat`** runs normally first and, if that exits non-zero, runs once more with `LARP_SAFE_MODE=1`. It prints both log paths.
+- From any launcher or script, set `LARP_SAFE_MODE=1` (or `LARP_SAFE_STRICT=1`) before `larp.exe run`.
+
+Every override, its reason, and the budgets and console in effect are printed at the top of the run and written to `logs\play.log`, starting with `SAFE MODE`. If the title still crashes in Safe Mode, the log and the crash address are what to report:
+
+1. Attach `logs\play.log` (or `bin\larp.exe zip-logs`), including the `SAFE MODE` lines.
+2. Say whether it was `--safe` or `--safe-strict`, and whether the normal start crashed differently.
+3. From `data\<title id>\crashes.log`, include the `#0` line with the `+0x...` offset (see section 3 below).
+
+---
+
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)

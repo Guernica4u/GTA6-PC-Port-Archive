@@ -19,6 +19,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod safe_mode;
 mod shader;
 mod startup_report;
 mod subrender;
@@ -160,6 +161,15 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
+        /// Crash recovery: no mods, no MFG Unlocker, no frame generation,
+        /// windowed, a separate pipeline cache, and conservative budgets.
+        /// Also `LARP_SAFE_MODE=1`.
+        #[arg(long)]
+        safe: bool,
+        /// `--safe` and no upscaler and no replacement shaders. Also
+        /// `LARP_SAFE_STRICT=1`.
+        #[arg(long)]
+        safe_strict: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -198,7 +208,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -265,10 +275,33 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            safe,
+            safe_strict,
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Safe Mode first: its environment overrides must be in place
+            // before the settings menu's choices (which read and write the
+            // environment), the advisor, the mods, or the title. Budgets
+            // and a console given on the command line are kept; the plan
+            // carries the values in effect either way.
+            let (env_safe, env_strict) = safe_mode::from_env();
+            let safe_requested = safe || safe_strict || env_safe || env_strict;
+            let strict_requested = safe_strict || env_strict;
+            let (console, stream_budget, card_budget) = if safe_requested {
+                let cache_dir = larp_core::Config::load()?.cache_dir;
+                let plan = safe_mode::plan(
+                    safe_requested,
+                    strict_requested,
+                    &cache_dir,
+                    safe_mode::Given { console, stream_budget, card_budget },
+                );
+                safe_mode::apply(&plan);
+                (plan.console, plan.stream_budget, plan.card_budget)
+            } else {
+                (console, stream_budget, card_budget)
+            };
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -341,6 +374,13 @@ mod tests {
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_accepts_the_safe_mode_flags() {
+        for flags in [["--safe"], ["--safe-strict"]] {
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", flags[0]]).is_ok(), "{flags:?}");
+        }
     }
 
     #[test]
