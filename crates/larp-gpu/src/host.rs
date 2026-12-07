@@ -2591,7 +2591,8 @@ pub(crate) struct HostList {
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
-    /// `untouched()` does not skip submitting a list that carries barriers.
+    /// [`HostList::skippable_after_steps`] does not skip submitting a list that
+    /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
@@ -10202,7 +10203,12 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if !own && list.is_title() && !had_deferred && list.untouched_non_deferred() {
+            } else if crate::perf_flags::opt_skip_untouched_lists()
+                && !own
+                && list.is_title()
+                && !had_deferred
+                && list.skippable_after_steps()
+            {
                 // Only skip empty title-owned command lists (never internal layer
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
@@ -11640,12 +11646,8 @@ impl HostList {
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
-    /// of a texture or buffer, no occlusion query, no bottom-of-pipe write.
-    /// State set on the list does not count.
+    /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        if self.has_barrier.load(Ordering::Relaxed) || self.queries.has_work() {
-            return false;
-        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -11664,14 +11666,16 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Non-deferred portion of [`HostList::untouched`], used in [`Host::submit`]
-    /// alongside the `had_deferred` result of [`HostList::run_deferred`] to avoid
-    /// re-locking `self.deferred` after `at_close.run(false)`.
-    fn untouched_non_deferred(&self) -> bool {
-        if self.has_barrier.load(Ordering::Relaxed) || self.queries.has_work() {
-            return false;
-        }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    /// Whether nothing recorded since the list was opened does any work
+    /// (see [`HostList::untouched`]), and no buffer or global barrier or
+    /// occlusion query was recorded either: the list may be left out of its
+    /// submission. Checked in [`Host::submit`] alongside `had_deferred` from
+    /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
+    /// `at_close.run(false)`.
+    fn skippable_after_steps(&self) -> bool {
+        !self.has_barrier.load(Ordering::Relaxed)
+            && !self.queries.has_work()
+            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -16676,6 +16680,8 @@ pub(crate) mod pix_test_support {
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            has_barrier: std::sync::atomic::AtomicBool::new(false),
+            title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
