@@ -445,6 +445,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
+    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+}
+
+fn cut_with(
+    this: This,
+    wait: ValueWait,
+    forward_pix: bool,
+    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+) {
     waited_at(&wait);
     if this.is_null() {
         return;
@@ -459,7 +468,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = make_fresh() else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -485,7 +494,7 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
-        replay_open_pix(list, host);
+        replay_open_pix_if(list, host, forward_pix);
     }
 }
 
@@ -538,6 +547,24 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    end_at_write_with(
+        this,
+        address,
+        what,
+        bytes,
+        crate::pix::forward_enabled(),
+        fresh_list,
+    );
+}
+
+fn end_at_write_with(
+    this: This,
+    address: u64,
+    what: Written,
+    bytes: usize,
+    forward_pix: bool,
+    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
@@ -555,7 +582,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = make_fresh() else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -589,7 +616,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
-        replay_open_pix(list, host);
+        replay_open_pix_if(list, host, forward_pix);
     }
     write(WRITE_ENDED);
 }
@@ -2666,8 +2693,8 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
     list.defer_write(address as *mut u8, what, bytes);
 }
 
-fn replay_open_pix(list: &List, host: &crate::host::HostList) {
-    if !crate::pix::forward_enabled() {
+fn replay_open_pix_if(list: &List, host: &crate::host::HostList, forward: bool) {
+    if !forward {
         return;
     }
     for name in list
@@ -2681,8 +2708,12 @@ fn replay_open_pix(list: &List, host: &crate::host::HostList) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    apply_pix_marker_if(this, marker, crate::pix::forward_enabled());
+}
+
+fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: bool) {
     crate::pix::log_marker("list", &marker);
-    if !crate::pix::forward_enabled() || this.is_null() {
+    if !forward || this.is_null() {
         return;
     }
     // SAFETY: `this` is non-null and points to one of our live `List`s.
@@ -2693,11 +2724,12 @@ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
     match marker.kind {
         crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
         crate::pix::EventKind::BeginEvent => {
-            host.pix_begin_event(&marker.name);
             let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
-            if open.len() < 1024 {
-                open.push(marker.name);
+            if open.len() >= crate::pix::MAX_LIST_EVENT_DEPTH {
+                return;
             }
+            host.pix_begin_event(&marker.name);
+            open.push(marker.name);
         }
         crate::pix::EventKind::EndEvent => {
             list.open_events
@@ -2837,14 +2869,19 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (137, reset_x as *const ()), // 0x448
 ];
 
-/// Newer GDK (`d3d12_xs.h` `ID3D12GraphicsCommandList`) lists insert two
-/// PIX/marker methods right after `SetMarker` (56 / 0x1c0), `BeginEvent`
-/// (57 / 0x1c8), and `EndEvent` (58 / 0x1d0), and before `ExecuteIndirect`:
-/// slot 59 (0x1d8) = `InsertGpuMarker` and slot 60 (0x1e0) = `InsertTimingMarker`.
-/// That shifts `ExecuteIndirect` from slot 59 (0x1d8) to slot 61 (0x1e8) and
-/// every subsequent base slot (`>= 59`) by `+2` (bottom-of-pipe writes
-/// 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458).
+/// Newer titles' lists (`261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h`
+/// `ID3D12GraphicsCommandList`: `SetMarker` at line 18885, `BeginEvent` at
+/// 18891, `EndEvent` at 18897; `ID3D12XboxDmaCommandList` likewise declares
+/// `SetMarker`/`BeginEvent`/`EndEvent` at lines 20790/20796/20802 followed by
+/// `InsertGpuMarker`/`InsertTimingMarker` at 20805/20811) insert two PIX/marker
+/// methods right after `SetMarker` (56 / 0x1c0), `BeginEvent` (57 / 0x1c8),
+/// and `EndEvent` (58 / 0x1d0), and before `ExecuteIndirect` (line 18910):
+/// slot 59 (0x1d8) = `InsertGpuMarker` (line 18900) and slot 60 (0x1e0) =
+/// `InsertTimingMarker` (line 18906). That shifts `ExecuteIndirect` from
+/// 0x1d8 (59) to 0x1e8 (61) and every slot from 0x1d8 (`>= 59`) on by `+2`,
+/// matching the title's call shapes: `ExecuteIndirect` 0x1e8, bottom-of-pipe
+/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
+/// 0x3f0/0x400, syncs 0x418/0x420, `ResetX` 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
@@ -2899,6 +2936,39 @@ mod wait_tests;
 #[cfg(test)]
 mod pix_table_tests {
     use super::*;
+    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+    use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
+
+    fn test_list(host: crate::host::HostList) -> Box<List> {
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: Some(host),
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn marker(kind: EventKind, name: &str) -> DecodedMarker {
+        DecodedMarker {
+            kind,
+            name: name.to_owned(),
+            color: MarkerColor::None,
+            timestamp: 0,
+        }
+    }
 
     #[test]
     fn old_and_newer_list_marker_slots_match_gdk() {
@@ -2920,5 +2990,163 @@ mod pix_table_tests {
         assert_eq!(newer[142], state::quad_mask as *const ());
         assert_eq!(newer[146], barrier_groups as *const ());
         assert_eq!(newer[148], allocate_upload as *const ());
+    }
+
+    #[test]
+    fn replay_open_pix_restores_scopes_across_cut_and_end_at_write() {
+        let (part0, ops0) = mock_host_list();
+        let mut list = test_list(part0);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+
+        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Frame"), true);
+        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Shadows"), true);
+        apply_pix_marker_if(this, marker(EventKind::SetMarker, "Cascade0"), true);
+
+        // Touch part0 so `cut` splits the recording instead of merging into `gate`.
+        let mut scratch_word: u64 = 0;
+        let scratch_addr = (&raw mut scratch_word) as u64;
+        list.host
+            .as_ref()
+            .unwrap()
+            .defer_write(scratch_addr as *mut u8, Written::Value(1), 4);
+
+        let (part1, ops1) = mock_host_list();
+        let zero_wait = ValueWait {
+            address: 0,
+            comparison: 0,
+            reference: 0,
+            mask: None,
+        };
+        cut_with(this, zero_wait, true, || Some(part1));
+
+        // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
+        // both open BeginEvent scopes in stack order.
+        assert_eq!(
+            *ops0.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("Frame".to_owned()),
+                MockListPixOp::BeginEvent("Shadows".to_owned()),
+                MockListPixOp::SetMarker("Cascade0".to_owned()),
+                MockListPixOp::EndEvent,
+                MockListPixOp::EndEvent,
+                MockListPixOp::Close,
+            ]
+        );
+        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 2);
+        assert_eq!(
+            *ops1.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("Frame".to_owned()),
+                MockListPixOp::BeginEvent("Shadows".to_owned()),
+            ]
+        );
+
+        // Close "Shadows" and open "Lighting" on Part 1, then split via `end_at_write`.
+        apply_pix_marker_if(this, DecodedMarker::end_event(), true);
+        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
+        let (part2, ops2) = mock_host_list();
+        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
+            Some(part2)
+        });
+
+        assert_eq!(
+            *ops1.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("Frame".to_owned()),
+                MockListPixOp::BeginEvent("Shadows".to_owned()),
+                MockListPixOp::EndEvent,
+                MockListPixOp::BeginEvent("Lighting".to_owned()),
+                MockListPixOp::EndEvent,
+                MockListPixOp::EndEvent,
+                MockListPixOp::Close,
+            ]
+        );
+        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 2);
+        assert_eq!(
+            *ops2.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("Frame".to_owned()),
+                MockListPixOp::BeginEvent("Lighting".to_owned()),
+            ]
+        );
+
+        // Final close balances the 2 open scopes on Part 2.
+        assert_eq!(close(this), S_OK);
+        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 0);
+        assert_eq!(
+            *ops2.lock().unwrap(),
+            vec![
+                MockListPixOp::BeginEvent("Frame".to_owned()),
+                MockListPixOp::BeginEvent("Lighting".to_owned()),
+                MockListPixOp::EndEvent,
+                MockListPixOp::EndEvent,
+                MockListPixOp::Close,
+            ]
+        );
+        assert!(crate::host::host_if_initialized().is_none());
+    }
+
+    #[test]
+    fn list_event_cap_keeps_open_events_and_host_pix_depth_in_sync() {
+        let (host, ops) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+
+        for i in 0..(MAX_LIST_EVENT_DEPTH + 8) {
+            apply_pix_marker_if(this, marker(EventKind::BeginEvent, &format!("s-{i}")), true);
+        }
+
+        assert_eq!(
+            list.open_events.lock().unwrap().len(),
+            MAX_LIST_EVENT_DEPTH
+        );
+        assert_eq!(
+            list.host.as_ref().unwrap().pix_depth() as usize,
+            MAX_LIST_EVENT_DEPTH
+        );
+        assert_eq!(ops.lock().unwrap().len(), MAX_LIST_EVENT_DEPTH);
+
+        for _ in 0..3 {
+            apply_pix_marker_if(this, DecodedMarker::end_event(), true);
+        }
+        assert_eq!(
+            list.open_events.lock().unwrap().len(),
+            MAX_LIST_EVENT_DEPTH - 3
+        );
+        assert_eq!(
+            list.host.as_ref().unwrap().pix_depth() as usize,
+            MAX_LIST_EVENT_DEPTH - 3
+        );
+
+        for i in 0..5 {
+            apply_pix_marker_if(
+                this,
+                marker(EventKind::BeginEvent, &format!("reopen-{i}")),
+                true,
+            );
+        }
+        assert_eq!(
+            list.open_events.lock().unwrap().len(),
+            MAX_LIST_EVENT_DEPTH
+        );
+        assert_eq!(
+            list.host.as_ref().unwrap().pix_depth() as usize,
+            MAX_LIST_EVENT_DEPTH
+        );
+
+        assert_eq!(close(this), S_OK);
+        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 0);
+        let recorded = ops.lock().unwrap();
+        let begins = recorded
+            .iter()
+            .filter(|op| matches!(op, MockListPixOp::BeginEvent(_)))
+            .count();
+        let ends = recorded
+            .iter()
+            .filter(|op| matches!(op, MockListPixOp::EndEvent))
+            .count();
+        assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 3);
+        assert_eq!(begins, ends);
+        assert!(crate::host::host_if_initialized().is_none());
     }
 }

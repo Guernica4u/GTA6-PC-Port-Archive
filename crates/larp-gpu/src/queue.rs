@@ -76,7 +76,7 @@ impl Queue {
 impl Drop for Queue {
     fn drop(&mut self) {
         self.drop_pix_owner(|owner, kind| {
-            if let Some(host) = crate::host::host() {
+            if let Some(host) = crate::host::host_if_initialized() {
                 host.queue_pix_drop_owner(kind, owner);
             }
         });
@@ -84,6 +84,7 @@ impl Drop for Queue {
 }
 
 /// One queued PIX operation on a waiting title queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PixOp {
     SetMarker(String),
     BeginEvent(String),
@@ -375,6 +376,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 }
 
 fn drain_held(all: bool) {
+    drain_held_with(all, emit_pix_op);
+}
+
+fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -503,7 +508,7 @@ fn drain_held(all: bool) {
                     Held::Pix(op) => {
                         // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
                         let q_ref = unsafe { &*(q as *const Queue) };
-                        emit_pix_op(q_ref, op);
+                        on_pix(q_ref, op);
                     }
                 }
                 moved = true;
@@ -865,8 +870,17 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+}
+
+fn apply_pix_marker_with(
+    this: This,
+    marker: crate::pix::DecodedMarker,
+    forward: bool,
+    emit_now: impl FnOnce(&Queue, PixOp),
+) {
     crate::pix::log_marker("queue", &marker);
-    if !crate::pix::forward_enabled() || this.is_null() {
+    if !forward || this.is_null() {
         return;
     }
     let q = queue(this);
@@ -877,7 +891,7 @@ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
         return;
     }
     drop(held);
-    emit_pix_op(q, op);
+    emit_now(q, op);
 }
 
 extern "system" fn set_marker(
@@ -1351,18 +1365,22 @@ const METHODS: [(usize, *const ()); 16] = [
     (32, signal2_x as *const ()),            // 0x100
 ];
 
-/// Newer GDK (`d3d12_xs.h` `ID3D12CommandQueue`) queues insert two PIX/marker
-/// methods right after `SetMarker` (11 / 0x58), `BeginEvent` (12 / 0x60), and
-/// `EndEvent` (13 / 0x68), and before `Signal`:
-/// slot 14 (0x70) = `InsertGpuMarker` and slot 15 (0x78) = `InsertTimingMarker`.
-/// That shifts `Signal` from slot 14 (0x70) to slot 16 (0x80) and every
-/// subsequent slot (`>= 14`) by `+2`: timestamp frequency 0x90 (18),
-/// suspend/resume 0xb8/0xc0, PresentX 0x100, frame-token submission 0x118.
+/// Newer titles' queues (`261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h`
+/// `ID3D12CommandQueue`: `SetMarker` at line 21553, `BeginEvent` at 21559,
+/// `EndEvent` at 21565) have two more methods before `Signal` (line 21578),
+/// which moved from 0x70 to 0x80: slot 14 (0x70) = `InsertGpuMarker` (line
+/// 21568) and slot 15 (0x78) = `InsertTimingMarker` (line 21574), so every
+/// slot from 0x70 (`>= 14`) on is two later (the methods before it kept in
+/// place). Inferred from the title's calls: `Signal` 0x80 `(fence, value)`,
+/// timestamp frequency 0x90 (title+0x24841a6), suspend and resume 0xb8/0xc0,
+/// `PresentX` 0x100, the frame-token submission 0x118 `(count, lists, token,
+/// flags)` (title+0x24821dd).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-/// Methods only present in newer GDK command queue vtables (`d3d12_xs.h`).
+/// Methods only present in newer GDK command queue vtables
+/// (`261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h` lines 21568/21574).
 const NEWER_METHODS: [(usize, *const ()); 2] = [
     (14, insert_gpu_marker as *const ()),
     (15, insert_timing_marker as *const ()),
@@ -1686,6 +1704,140 @@ mod tests {
         assert_eq!(stack.depth(), 0);
         assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
         assert_eq!(host_ends.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+    }
+
+    #[test]
+    fn dropping_pix_active_queue_without_host_never_initializes_d3d12() {
+        assert!(crate::host::host_if_initialized().is_none());
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let q = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(true),
+        };
+        drop(q);
+        assert!(crate::host::host_if_initialized().is_none());
+    }
+
+    #[test]
+    fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
+        use crate::pix::{DecodedMarker, EventKind, MarkerColor};
+
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj);
+        };
+
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        let gate1 = make_fence(0);
+        let gate2 = make_fence(0);
+        let progress = make_fence(0);
+
+        let mk = |kind: EventKind, name: &str| DecodedMarker {
+            kind,
+            name: name.to_owned(),
+            color: MarkerColor::None,
+            timestamp: 0,
+        };
+
+        // Queue stands at `gate1 == 1`; subsequent PIX ops and signals queue in `held`.
+        assert_eq!(wait(q, gate1, 1), S_OK);
+        apply_pix_marker_with(q, mk(EventKind::BeginEvent, "Frame"), true, |_, _| {
+            panic!("must be held behind gate1");
+        });
+        assert_eq!(signal(q, progress, 10), S_OK);
+        apply_pix_marker_with(q, mk(EventKind::SetMarker, "AfterTen"), true, |_, _| {
+            panic!("must be held behind gate1");
+        });
+        assert_eq!(wait(q, gate2, 2), S_OK);
+        apply_pix_marker_with(q, DecodedMarker::end_event(), true, |_, _| {
+            panic!("must be held behind gate2");
+        });
+        assert_eq!(signal(q, progress, 20), S_OK);
+
+        let mut drained: Vec<(PixOp, u64)> = Vec::new();
+        {
+            let _guard = releasing(Releaser::Fence);
+
+            // While gate1 is still 0, nothing drains.
+            drain_held_with(false, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+            assert!(drained.is_empty());
+            assert_eq!(crate::fence::value(progress), 0);
+
+            // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
+            // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
+            crate::fence::set(gate1, 1);
+            drain_held_with(false, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+            assert_eq!(
+                drained,
+                vec![
+                    (PixOp::BeginEvent("Frame".to_owned()), 0),
+                    (PixOp::SetMarker("AfterTen".to_owned()), 10),
+                ]
+            );
+            assert_eq!(crate::fence::value(progress), 10);
+
+            // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
+            // leaving the queue empty and off WAITING.
+            crate::fence::set(gate2, 2);
+            drain_held_with(false, |_, op| {
+                drained.push((op, crate::fence::value(progress)));
+            });
+        }
+
+        assert_eq!(
+            drained,
+            vec![
+                (PixOp::BeginEvent("Frame".to_owned()), 0),
+                (PixOp::SetMarker("AfterTen".to_owned()), 10),
+                (PixOp::EndEvent, 10),
+            ]
+        );
+        assert_eq!(crate::fence::value(progress), 20);
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        release_com(q);
+        release_com(gate1);
+        release_com(gate2);
+        release_com(progress);
+        assert!(crate::host::host_if_initialized().is_none());
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
