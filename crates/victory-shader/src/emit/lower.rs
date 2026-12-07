@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_VECTOR_MUL_HIGH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -6300,6 +6305,21 @@ impl<'a> Lower<'a> {
     }
 
     /// The high dword of a 32 × 32-bit product.
+    // The full 32x32 product is a core DXIL operation with two i32
+    // results. Reading only the high word avoids an INT64 dependency.
+    fn vector_mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
+        let fast = true;
+        #[cfg(all(test, windows))]
+        let fast = TEST_VECTOR_MUL_HIGH.get();
+        if !fast { return self.mul_hi(a,b,signed); }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t,i32t]);
+        let product = self.s.op(c, "binaryWithTwoOuts.i32", Attr::ReadNone, pair,
+            if signed {41} else {42}, &[a,b]);
+        self.s.m.extract(c, product, 0)
+    }
+
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -15589,7 +15609,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, op, a, sh);
                 let b = self.s.m.bin(c, Bin::Shl, b, sh);
                 let b = self.s.m.bin(c, op, b, sh);
-                self.mul_hi(a, b, signed)
+                self.vector_mul_hi(a, b, signed)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -15617,7 +15637,7 @@ impl<'a> Lower<'a> {
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                self.mul_hi(a, b, name == "v_mul_hi_i32")
+                self.vector_mul_hi(a, b, name == "v_mul_hi_i32")
             }
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
