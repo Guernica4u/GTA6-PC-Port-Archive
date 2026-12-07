@@ -19,6 +19,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod saves;
 mod shader;
 mod startup_report;
 mod subrender;
@@ -176,6 +177,11 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
     },
+    /// Find, check and back up the game's save folders without starting it.
+    Saves {
+        #[command(subcommand)]
+        command: saves::SavesCommand,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -315,6 +321,7 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
+        Command::Saves { command } => saves::run(command),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             if remove {
@@ -381,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
@@ -402,6 +410,32 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn saves_subcommands_parse() {
+        for args in [
+            vec!["larp", "saves", "locate"],
+            vec!["larp", "saves", "locate", "--json"],
+            vec!["larp", "saves", "verify", r"C:\Larp\data\7952987A"],
+            vec!["larp", "saves", "verify", "profile", "--json"],
+            vec![
+                "larp",
+                "saves",
+                "backup",
+                "--root",
+                r"C:\Larp\data\7952987A",
+                "--out",
+                r"C:\backups\saves.zip",
+                "--json",
+            ],
+            vec!["larp", "saves", "backup"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["larp", "saves"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "verify"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "saves", "backup", "--root"]).is_err());
     }
 }
 

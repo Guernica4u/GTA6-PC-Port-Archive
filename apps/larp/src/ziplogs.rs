@@ -407,7 +407,7 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     Ok(())
 }
 
-fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
     validate_zip_sizes(&sizes)?;
     // create_new closes the race between choosing a free name and creating it.

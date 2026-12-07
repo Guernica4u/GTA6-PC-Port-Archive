@@ -125,6 +125,13 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 
 
+> [!TIP]
+> Do this offline first: `larp.exe saves locate` finds candidate profiles,
+> `larp.exe saves verify <path>` checks for a missing `storage`, a nested
+> `7952987A`, or another port's `settings.ini`, and
+> `larp.exe saves backup --root <path>` archives both folders into a timestamped
+> zip before you move anything. See **[docs/save-migration.md](save-migration.md)**.
+
 > [!IMPORTANT]
 > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
 
