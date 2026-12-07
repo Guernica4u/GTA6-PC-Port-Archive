@@ -1290,12 +1290,95 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
         .to_vec()
 }
 
+// Canonical fieldwise key: no struct padding or pointer values. The
+// signature builder currently emits only single-range descriptor tables;
+// any new shape keeps the original serializer until explicitly supported.
+fn root_blob_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> Option<Vec<u32>> {
+    if params.len() > 64 || samplers.len() > 64 { return None; }
+    let mut key = Vec::with_capacity(3 + 9*params.len() + 13*samplers.len());
+    key.extend([u32::from(compute),params.len() as u32,samplers.len() as u32]);
+    for p in params {
+        key.extend([p.ParameterType.0 as u32,p.ShaderVisibility.0 as u32]);
+        // SAFETY: each union member is selected by the parameter type,
+        // and descriptor ranges are live until root_signature returns.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    key.extend([c.ShaderRegister,c.RegisterSpace,c.Num32BitValues]);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV | D3D12_ROOT_PARAMETER_TYPE_SRV | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    key.extend([d.ShaderRegister,d.RegisterSpace,d.Flags.0 as u32]);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    if t.NumDescriptorRanges != 1 || t.pDescriptorRanges.is_null() { return None; }
+                    let r = &*t.pDescriptorRanges;
+                    key.extend([r.RangeType.0 as u32,r.NumDescriptors,r.BaseShaderRegister,r.RegisterSpace,
+                        r.Flags.0 as u32,r.OffsetInDescriptorsFromTableStart]);
+                }
+                _ => return None,
+            }
+        }
+    }
+    for s in samplers {
+        key.extend([s.Filter.0 as u32,s.AddressU.0 as u32,s.AddressV.0 as u32,s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(),s.MaxAnisotropy,s.ComparisonFunc.0 as u32,s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(),s.MaxLOD.to_bits(),s.ShaderRegister,s.RegisterSpace,s.ShaderVisibility.0 as u32]);
+    }
+    Some(key)
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    #[cfg(test)]
+    if TEST_ROOT_BLOB_BASELINE.get() {
+        return root_signature_uncached(device,params,samplers,compute);
+    }
+    let Some(key) = root_blob_key(params,samplers,compute) else {
+        return root_signature_uncached(device,params,samplers,compute);
+    };
+    // Only the serialized CPU data is shared. Each PSO still creates its
+    // own root object, preserving object identity and root binding behavior.
+    // Never hold the cache lock over serialization or driver entry points.
+    type Blobs = std::collections::HashMap<Vec<u32>,Arc<[u8]>>;
+    static BLOBS: std::sync::LazyLock<std::sync::Mutex<Blobs>> =
+        std::sync::LazyLock::new(||std::sync::Mutex::new(Blobs::new()));
+    let hit = BLOBS.lock().unwrap_or_else(|e|e.into_inner()).get(&key).cloned();
+    if let Some(bytes) = hit {
+        // A failure follows the original serializer path, including diagnostics.
+        #[cfg(test)]
+        TEST_ROOT_CREATES.set(TEST_ROOT_CREATES.get()+1);
+        if let Ok(root) = unsafe { device.CreateRootSignature(0,&bytes) } {
+            return Ok((root,bytes.to_vec()));
+        }
+        return root_signature_uncached(device,params,samplers,compute);
+    }
+    let made = root_signature_uncached(device,params,samplers,compute)?;
+    let mut blobs = BLOBS.lock().unwrap_or_else(|e|e.into_inner());
+    if blobs.len() < 512 && made.1.len() <= 65536 {
+        blobs.entry(key).or_insert_with(||Arc::from(made.1.as_slice()));
+    }
+    Ok(made)
+}
+
+fn root_signature_uncached(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    #[cfg(test)]
+    TEST_ROOT_SERIALIZATIONS.set(TEST_ROOT_SERIALIZATIONS.get()+1);
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1333,6 +1416,8 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        #[cfg(test)]
+        TEST_ROOT_CREATES.set(TEST_ROOT_CREATES.get()+1);
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }
@@ -1757,6 +1842,312 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dr20_root_blob_identity() {
+        let host=host().expect("WARP host");
+        let p=|n| D3D12_ROOT_PARAMETER1 {
+            ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {
+                ShaderRegister:0,RegisterSpace:USER_DATA_SPACE,Num32BitValues:n,
+            }},
+        };
+        for compute in [true,false] {
+            for n in [1,2,4,8] {
+                let params=[p(n)];
+                TEST_ROOT_CREATES.set(0);
+                let (_old,bytes)=root_signature_uncached(&host.device,&params,&[],compute).unwrap();
+                let (_first,a)=root_signature(&host.device,&params,&[],compute).unwrap();
+                let (_second,b)=root_signature(&host.device,&params,&[],compute).unwrap();
+                assert_eq!(bytes,a);
+                assert_eq!(a,b);
+                // The driver can intern identical root objects itself.
+                // Prove all three independent creation calls, not pointer inequality.
+                assert_eq!(TEST_ROOT_CREATES.get(),3);
+            }
+        }
+        assert_ne!(root_blob_key(&[p(1)],&[],true),root_blob_key(&[p(2)],&[],true));
+        assert_ne!(root_blob_key(&[p(1)],&[],true),root_blob_key(&[p(1)],&[],false));
+        println!("DR20_ROOT_BLOB_CODE_IDENTITY exact");
+    }
+
+    #[test]
+    fn dr20_root_blob_graphics() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::HostShader;
+        use victory_shader::HwStage;
+        use windows::core::Interface;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |stage, hw_stage, dxil| Arc::new(Shader {
+            stage, hash: format!("dr19-borrow-{stage}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: HostShader {
+                    stage:hw_stage, dxil, user_data:Vec::new(), samplers:Vec::new(),
+                    static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let vs = stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"));
+        let ps = stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),PS,"ps_6_6"));
+        let ms = stage("mesh",HwStage::Ms,compile(&dxc,dir.path(),MS,"ms_6_6"));
+        // Larger nonconstant arithmetic body, with real output compared.
+        let mut large = String::from("float4 main(float4 p : SV_Position) : SV_Target { float x=p.x+p.y;");
+        for i in 0..256 {
+            use std::fmt::Write;
+            write!(large,"x=frac(x*{}+{});",1.01+i as f64/100.0,0.11+i as f64/1000.0).unwrap();
+        }
+        large.push_str("return float4(x,x,x,1); }");
+        let large_ps=stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),&large,"ps_6_6"));
+        assert!(large_ps.translated().unwrap().host.dxil.len()>ps.translated().unwrap().host.dxil.len());
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut depth = GraphicsState::default();
+        depth.depth_format = DXGI_FORMAT_D32_FLOAT;
+        depth.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut rects = GraphicsState::default();
+        rects.depth.DepthEnable = false.into();
+        rects.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        rects.targets.NumRenderTargets = 1;
+        rects.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rects.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        let mut color: Option<ID3D12Resource> = None;
+        let mut readback: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,
+                    DepthOrArraySize:1,MipLevels:1,SampleDesc:g.samples,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let color = color.unwrap();
+        let readback = readback.unwrap();
+        let draw = |p:&HostPipeline| {
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&color),None);
+            unsafe {
+                l.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                l.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                l.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                l.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                l.list.SetGraphicsRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                if p.mesh {
+                    l.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1);
+                } else {
+                    l.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    l.list.DrawInstanced(3,1,0,0);
+                }
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let dst=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}
+                    }}
+                };
+                let src=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                };
+                l.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                let pixels:[u32;16]=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                readback.Unmap(0,None);
+                pixels
+            }
+        };
+        assert!(host.mesh_shaders(),"mesh qualification requires actual support");
+        for (kind,shaders,state,execute) in [
+            ("graphics",vec![vs.clone(),ps.clone()],&g,true),
+            ("large_graphics",vec![vs.clone(),large_ps],&g,true),
+            ("mesh",vec![ms,ps.clone()],&g,true),
+            ("absent_ps",vec![vs.clone()],&depth,false),
+            ("rectangles",vec![vs,ps],&rects,false),
+        ] {
+            let make=|baseline:bool| {
+                TEST_ROOT_BLOB_BASELINE.set(baseline);
+                let result=HostPipeline::new(&shaders,Some(state));
+                TEST_ROOT_BLOB_BASELINE.set(false);
+                result.expect("actual graphics PSO")
+            };
+            let old=make(true);
+            let new=make(false);
+            assert_eq!(old.rects,new.rects);
+            assert_eq!(old.mesh,new.mesh);
+            assert_eq!(old.stages.len(),new.stages.len());
+            if execute {
+                let expected=draw(&old);
+                assert!(expected.iter().any(|&v|v!=0),"nonempty GPU output");
+                assert_eq!(draw(&new),expected);
+            }
+            println!("DR20_ROOT_BLOB_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
+            if kind=="rectangles" {println!("DR20_ROOT_BLOB_RECTANGLE_LEGACY exact");}
+            for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+            for block in 0..8 {
+                for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                    TEST_ROOT_SERIALIZATIONS.set(0);
+                    let start=Instant::now();
+                    for _ in 0..16 {black_box(make(baseline));}
+                    let ns=start.elapsed().as_nanos();
+                    let serializations=TEST_ROOT_SERIALIZATIONS.get();
+                    assert_eq!(serializations, if baseline {16} else {0});
+                    println!("DR20_ROOT_BLOB_GRAPHICS kind={kind} block={block} baseline={baseline} ns={ns} serializations={serializations}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dr20_root_blob_actual() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::{HostShader, StaticSampler};
+        use victory_shader::HwStage;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let dxil = compile(&dxc,dir.path(),r#"
+Texture2D<float4> input_tex : register(t0, space1);
+SamplerState fixed_sampler : register(s0);
+RWByteAddressBuffer output_data : register(u1, space1);
+[numthreads(1,1,1)]
+void main() {
+    output_data.Store4(0,asuint(input_tex.SampleLevel(fixed_sampler,float2(.5,.5),0)));
+}
+"#,"cs_6_6");
+        let mut sampler = StaticSampler::from_words([0,0,0,0]);
+        // WARP reports OPTIONS19=true but its v1.1 serializer rejects 0x54.
+        // The separate sampler compatibility fix is PR-owned. The original
+        // per-pipeline capability query also runs for this supported filter;
+        // compare complete builds without changing either filter mapping.
+        sampler.filter = 0x55;
+        sampler.address = [3;3];
+        sampler.max_anisotropy = 4;
+        sampler.comparison = 8;
+        sampler.min_lod = 0.0;
+        sampler.max_lod = 0.0;
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: Vec::new(), samplers: Vec::new(), static_samplers: vec![sampler],
+                root_cbvs: Vec::new(), root_srvs: vec![0], root_uavs: vec![1],
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: Some([1,1,1]), used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[],&[]),
+            stores: true, stores_by_address: false,
+        };
+        let shader = Arc::new(Shader {
+            stage: "compute", hash: "dr18-sampler-test".to_owned(), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(translated)),
+        });
+        let shaders = [shader];
+        let make = |baseline:bool| {
+            TEST_ROOT_BLOB_BASELINE.set(baseline);
+            let result = HostPipeline::new(&shaders,None).expect("actual sampler pipeline");
+            TEST_ROOT_BLOB_BASELINE.set(false);
+            result
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:4, Height:4,
+            DepthOrArraySize:1, MipLevels:1, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut tex).unwrap();
+        }
+        let tex=tex.unwrap();
+        let (output,data)=host.shared_buffer(65536).expect("shared output");
+        let heap:ID3D12DescriptorHeap=unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:2,
+                Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,..Default::default()
+            }).unwrap()
+        };
+        let size=unsafe{device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
+        let cpu=unsafe{heap.GetCPUDescriptorHandleForHeapStart()};
+        let gpu=unsafe{heap.GetGPUDescriptorHandleForHeapStart()};
+        unsafe {
+            device.CreateShaderResourceView(&tex,None,cpu);
+            let uav=D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer:D3D12_BUFFER_UAV{FirstElement:0,NumElements:16384,
+                        Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}
+                },
+            };
+            device.CreateUnorderedAccessView(&output,None::<&ID3D12Resource>,Some(&uav),
+                D3D12_CPU_DESCRIPTOR_HANDLE{ptr:cpu.ptr+size as usize});
+        }
+        for baseline in [true,false] {
+            let p=make(baseline);
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&tex),None);
+            unsafe {
+                std::ptr::write_bytes(data,0,16);
+                l.list.ClearRenderTargetView(rtv,&[1.0,0.0,1.0,1.0],None);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                l.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.list.SetComputeRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_srvs[0].1,gpu);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_uavs[0].1,D3D12_GPU_DESCRIPTOR_HANDLE{ptr:gpu.ptr+u64::from(size)});
+                l.list.Dispatch(1,1,1);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u32>(),4),
+                    &[1.0f32.to_bits(),0,1.0f32.to_bits(),1.0f32.to_bits()]);
+            }
+            println!("DR20_ROOT_BLOB_CODE_EXACT baseline={baseline}");
+        }
+        for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+        for block in 0..8 {
+            for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                TEST_ROOT_SERIALIZATIONS.set(0);
+                let start=Instant::now();
+                for _ in 0..16 { black_box(make(baseline)); }
+                let ns=start.elapsed().as_nanos();
+                let serializations=TEST_ROOT_SERIALIZATIONS.get();
+                assert_eq!(serializations,if baseline {16}else{0});
+                println!("DR20_ROOT_BLOB_CODE block={block} baseline={baseline} ns={ns} serializations={serializations}");
+            }
+        }
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
@@ -1815,4 +2206,11 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOT_BLOB_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_ROOT_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ROOT_CREATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
