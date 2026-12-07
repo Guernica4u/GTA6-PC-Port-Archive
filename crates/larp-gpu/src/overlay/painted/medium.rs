@@ -169,9 +169,12 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 color: [u8; 3],
                 align: Align,
                 t: &str| {
+        // (Bahnschrift sits a little lower in its cell than the labels' face: the figures are
+        // lifted to stand on the labels' line.)
+        let lift = if weight >= 600 { px * 0.07 } else { 0.0 };
         c.text(
             x * k,
-            (mid - px * 0.62) * k,
+            (mid - px * 0.62 - lift) * k,
             px * k,
             weight,
             color,
@@ -183,15 +186,17 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     let pad = 14.0;
     let right = BOX_W - pad;
     let fs = 19.0;
-    // The figures (Bahnschrift, condensed) a fifth larger than the labels, to read as large.
-    let vs = fs * 1.2;
+    // The figures (Bahnschrift, condensed) as large as the labels: their capitals are as tall and
+    // they sit on the same line. The headings (a part's name and its model) are a fifth larger.
+    let vs = fs;
+    let hs = fs * 1.2;
     let left_pair = |c: &mut Canvas, mid: f32, label: &str, value: &str, unit: &str| {
         let a = text(c, pad, mid, fs, 400, O_LABEL, Align::Left, label);
         let b = text(c, pad + a + 6.0, mid, vs, 600, O_WHITE, Align::Left, value);
         if !unit.is_empty() {
             text(
                 c,
-                pad + a + 6.0 + b + 4.0,
+                pad + a + 6.0 + b + 6.0,
                 mid,
                 fs,
                 400,
@@ -205,16 +210,16 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         |c: &mut Canvas, mid: f32, label: &str, value: &str, unit: &str, tint: [u8; 3]| {
             let mut at = right;
             if !unit.is_empty() {
-                at -= text(c, at, mid, fs, 400, O_LABEL, Align::Right, unit) + 4.0;
+                at -= text(c, at, mid, fs, 400, O_LABEL, Align::Right, unit) + 6.0;
             }
             at -= text(c, at, mid, vs, 600, tint, Align::Right, value) + 6.0;
             text(c, at, mid, fs, 400, O_LABEL, Align::Right, label);
         };
     // A part's name on the left and its model on the right, as large as fits.
     let model = |c: &mut Canvas, mid: f32, label: &str, name: &str| {
-        let a = text(c, pad, mid, vs, 600, O_CYAN, Align::Left, label);
+        let a = text(c, pad, mid, hs, 600, O_CYAN, Align::Left, label);
         let room = (right - pad - a - 8.0) * k;
-        let mut size = vs;
+        let mut size = hs;
         while size > 10.0 && c.measure(size * k, 600, name) > room {
             size -= 0.5;
         }
@@ -222,7 +227,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     };
     // A group's heading (when its model is hidden).
     let heading = |c: &mut Canvas, mid: f32, label: &str| {
-        text(c, pad, mid, vs, 600, O_CYAN, Align::Left, label);
+        text(c, pad, mid, hs, 600, O_CYAN, Align::Left, label);
     };
     // A small graph of the last 30 s, 0 to 100 %, its colour by how high it is now.
     let spark = |c: &mut Canvas, top: f32, values: &[f32], name: &str, colour: [u8; 3]| {
@@ -812,7 +817,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         y += 8.0;
     }
     // Each half as wide as the box; letters a little larger than the width alone gives.
-    for (on, from, to) in [(fps_graph, 20.0f32, 776.0f32), (frame_graph, 762.0, 1672.0)] {
+    for (on, from, to) in [(fps_graph, 32.0f32, 762.0f32), (frame_graph, 743.0, 1672.0)] {
         if !on {
             continue;
         }
