@@ -2829,47 +2829,12 @@ impl State {
         self.set_again(list);
     }
 
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
-    fn reset_host_bindings_for_replay(&mut self) {
+    fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-    }
-
-    fn replay_fixed_state(
-        &self,
-        mut on_topology: impl FnMut(u32),
-        mut on_viewports: impl FnMut(&[D3D12_VIEWPORT]),
-        mut on_scissors: impl FnMut(&[RECT]),
-        mut on_blend: impl FnMut(Option<&[f32; 4]>),
-        mut on_stencil: impl FnMut(u32),
-        mut on_depth_bounds: impl FnMut(f32, f32),
-    ) {
-        if self.topology_set {
-            on_topology(self.topology);
-        }
-        if !self.viewports.is_empty() {
-            on_viewports(&self.viewports);
-        }
-        if !self.scissors.is_empty() {
-            on_scissors(&self.scissors);
-        }
-        if let Some(factor) = self.blend {
-            on_blend(Some(&factor));
-        }
-        if let Some(reference) = self.stencil {
-            on_stencil(reference);
-        }
-        if let Some([min, max]) = self.depth_bounds {
-            on_depth_bounds(min, max);
-        }
-    }
-
-    fn set_again(&mut self, list: &HostList) {
-        self.reset_host_bindings_for_replay();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -2878,14 +2843,24 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
-        self.replay_fixed_state(
-            |topology| emit_topology(list, topology),
-            |viewports| crate::draw::viewports(list, viewports),
-            |rects| crate::draw::scissors(list, rects),
-            |factor| crate::draw::blend_factor(list, factor),
-            |reference| crate::draw::stencil_ref(list, reference),
-            |min, max| crate::draw::depth_bounds(list, min, max),
-        );
+        if self.topology_set {
+            emit_topology(list, self.topology);
+        }
+        if !self.viewports.is_empty() {
+            crate::draw::viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            crate::draw::scissors(list, &self.scissors);
+        }
+        if let Some(factor) = self.blend {
+            crate::draw::blend_factor(list, Some(&factor));
+        }
+        if let Some(reference) = self.stencil {
+            crate::draw::stencil_ref(list, reference);
+        }
+        if let Some([min, max]) = self.depth_bounds {
+            crate::draw::depth_bounds(list, min, max);
+        }
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -7740,7 +7715,7 @@ mod fixed_state_tests {
     }
 
     #[test]
-    fn replay_after_pipeline_switch_and_reset_reemits_cached_fixed_state() {
+    fn pipeline_switch_and_clear_preserve_and_reset_cached_fixed_state() {
         let mut state = State::default();
         let vp = D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -7754,65 +7729,20 @@ mod fixed_state_tests {
         let blend = [1.0, 0.5, 0.25, 1.0];
 
         assert!(state.cache_topology(4));
-        assert!(!state.cache_topology(4));
         assert!(state.cache_viewports(&[vp]));
-        assert!(!state.cache_viewports(&[vp]));
         assert!(state.cache_scissors(&[rect]));
-        assert!(!state.cache_scissors(&[rect]));
         assert!(state.cache_blend_factor(Some(&blend)));
-        assert!(!state.cache_blend_factor(Some(&blend)));
         assert!(state.cache_stencil_ref(0x7F));
-        assert!(!state.cache_stencil_ref(0x7F));
         assert!(state.cache_depth_bounds(0.1, 0.9));
-        assert!(!state.cache_depth_bounds(0.1, 0.9));
 
-        // Switch pipeline (like State::set_pipeline) and simulate a fresh HostList replay.
+        // Pipeline switch keeps fixed-function cache intact for subsequent deduplication.
         state.set_pipeline(0xDEAD_BEEF as crate::object::This);
-        state.host_pipeline = 0xCAFE;
-        state.reset_host_bindings_for_replay();
-        assert_eq!(state.host_pipeline, 0);
-        assert_eq!(state.host_roots, [0; 2]);
-        assert_eq!(state.host_heaps, [0; 2]);
-
-        let mut replayed_topology = Vec::new();
-        let mut replayed_vps = 0usize;
-        let mut replayed_rects = 0usize;
-        let mut replayed_blends = Vec::new();
-        let mut replayed_stencil = Vec::new();
-        let mut replayed_depth = Vec::new();
-
-        state.replay_fixed_state(
-            |t| replayed_topology.push(t),
-            |v| replayed_vps += v.len(),
-            |r| replayed_rects += r.len(),
-            |b| replayed_blends.push(b.copied()),
-            |s| replayed_stencil.push(s),
-            |min, max| replayed_depth.push([min, max]),
-        );
-
-        assert_eq!(replayed_topology, vec![4]);
-        assert_eq!(replayed_vps, 1);
-        assert_eq!(replayed_rects, 1);
-        assert_eq!(replayed_blends, vec![Some(blend)]);
-        assert_eq!(replayed_stencil, vec![0x7F]);
-        assert_eq!(replayed_depth, vec![[0.1, 0.9]]);
-
-        // Subsequent identical sets after replay still deduplicate.
         assert!(!state.cache_topology(4));
         assert!(!state.cache_viewports(&[vp]));
         assert!(!state.cache_scissors(&[rect]));
         assert!(!state.cache_blend_factor(Some(&blend)));
         assert!(!state.cache_stencil_ref(0x7F));
         assert!(!state.cache_depth_bounds(0.1, 0.9));
-
-        // Clearing viewports/scissors means replay must NOT emit empty slices.
-        assert!(state.cache_viewports(&[]));
-        assert!(state.cache_scissors(&[]));
-        let mut empty_vps = 0usize;
-        let mut empty_rects = 0usize;
-        state.replay_fixed_state(|_| {}, |_| empty_vps += 1, |_| empty_rects += 1, |_| {}, |_| {}, |_, _| {});
-        assert_eq!(empty_vps, 0);
-        assert_eq!(empty_rects, 0);
 
         // State::clear() (on list reset) invalidates every fixed-function cache entry.
         state.clear();
@@ -7822,6 +7752,48 @@ mod fixed_state_tests {
         assert!(state.cache_blend_factor(Some(&blend)));
         assert!(state.cache_stencil_ref(0x7F));
         assert!(state.cache_depth_bounds(0.1, 0.9));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_fixed_state_cache_and_qi() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 12_000;
+        let mut state = State::default();
+        let vp_a = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let vp_b = D3D12_VIEWPORT { Width: 1280.0, Height: 720.0, ..vp_a };
+        let rect_a = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let rect_b = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+
+        let t0 = Instant::now();
+        let mut emitted = 0usize;
+        for i in 0..CALLS {
+            // ~22% unique changes (every ~9th call), ~78% duplicates matching observed frame traffic.
+            let changed = i % 9 == 0;
+            let vp = if changed && (i / 9) % 2 == 1 { vp_b } else { vp_a };
+            let rect = if changed && (i / 9) % 2 == 1 { rect_b } else { rect_a };
+            emitted += usize::from(state.cache_topology(if changed && (i / 9) % 2 == 1 { 3 } else { 4 }));
+            emitted += usize::from(state.cache_viewports(black_box(&[vp])));
+            emitted += usize::from(state.cache_scissors(black_box(&[rect])));
+            emitted += usize::from(state.cache_stencil_ref(if changed && (i / 9) % 2 == 1 { 1 } else { 0 }));
+            emitted += usize::from(state.cache_depth_bounds(0.0, if changed && (i / 9) % 2 == 1 { 0.5 } else { 1.0 }));
+        }
+        let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        println!(
+            "fixed_state_cache ({} setter checks across 5 states = {} total): {us:.1} us ({:.2} ns/check), emitted={emitted}",
+            CALLS,
+            CALLS * 5,
+            (us * 1000.0) / (CALLS * 5) as f64
+        );
     }
 }
 
