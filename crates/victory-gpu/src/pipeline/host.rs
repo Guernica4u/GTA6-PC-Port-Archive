@@ -552,9 +552,24 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        #[cfg(test)]
+        if TEST_QUERY_OPTIONS19.get() {
+            return Self::new_inner::<true>(shaders, g);
+        }
+        Self::new_inner::<false>(shaders, g)
+    }
+
+    fn new_inner<const BASELINE: bool>(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
+        let shader_label = if BASELINE {
+            super::library::label(format!("{shaders:?}"));
+            None
+        } else {
+            let label = format!("{shaders:?}");
+            super::library::label_reuse(&label);
+            Some(label)
+        };
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -571,17 +586,29 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
+        let (first, second) = if let Some(cs) = compute {
+            ((cs, D3D12_SHADER_VISIBILITY_ALL), None)
         } else {
             let first = match (mesh, find("vertex")) {
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
-            stages
+            (first, find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)))
+        };
+        // At most two stages are admitted above. No temporary heap list is needed.
+        let stack;
+        let original;
+        let stages = if BASELINE {
+            original = {
+                let mut v = vec![first];
+                v.extend(second);
+                v
+            };
+            original.as_slice()
+        } else {
+            stack = [first, second.unwrap_or(first)];
+            &stack[..1 + usize::from(second.is_some())]
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse(
@@ -591,24 +618,20 @@ impl HostPipeline {
         }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
+            for (s, _) in stages {
                 s.translated()?;
             }
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = host.aniso_point_mip_supported;
+        #[cfg(test)]
+        let aniso_point_mip_supported = if BASELINE {
+            TEST_OPTIONS19_QUERIES.set(TEST_OPTIONS19_QUERIES.get() + 1);
+            crate::host::aniso_point_mip_support(&host.device)
+        } else {
+            aniso_point_mip_supported
+        };
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -617,7 +640,7 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
+        for &(shader, visibility) in stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -746,6 +769,8 @@ impl HostPipeline {
                 Ok(root) => root,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                    #[cfg(test)]
+                    eprintln!("DR18_ROOT_SIGNATURE_ERROR {e:?}");
                     return None;
                 }
             };
@@ -783,21 +808,23 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    #[cfg(test)]
+                    eprintln!("DR18_PIPELINE_ERROR {e:?}");
                     host.log_messages();
                     return None;
                 }
             };
             tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -851,16 +878,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             #[cfg(feature = "diagnostics")]
-            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -970,9 +997,9 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&pso, || shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
         #[cfg(feature = "diagnostics")]
-        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
+        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &shader_label.clone().unwrap_or_else(|| format!("{shaders:?}")));
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -989,7 +1016,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: shader_label.unwrap_or_else(|| format!("{shaders:?}")),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
@@ -1327,6 +1354,8 @@ fn root_signature(
                     error.GetBufferSize(),
                 );
                 tracing::warn!("root signature: {}", String::from_utf8_lossy(text));
+                #[cfg(test)]
+                eprintln!("DR18_ROOT_SERIALIZE_ERROR {}", String::from_utf8_lossy(text));
             }
             return Err(e);
         }
@@ -1757,6 +1786,306 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn pr_dr18_device_facts_graphics() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::HostShader;
+        use victory_shader::HwStage;
+        use windows::core::Interface;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |stage, hw_stage, dxil| Arc::new(Shader {
+            stage, hash: format!("pr-dr18-facts-{stage}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: HostShader {
+                    stage:hw_stage, dxil, user_data:Vec::new(), samplers:Vec::new(),
+                    static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let vs = stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"));
+        let ps = stage("pixel",HwStage::Ps,compile(&dxc,dir.path(),PS,"ps_6_6"));
+        let ms = stage("mesh",HwStage::Ms,compile(&dxc,dir.path(),MS,"ms_6_6"));
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut depth = GraphicsState::default();
+        depth.depth_format = DXGI_FORMAT_D32_FLOAT;
+        depth.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut rects = GraphicsState::default();
+        rects.depth.DepthEnable = false.into();
+        rects.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        rects.targets.NumRenderTargets = 1;
+        rects.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rects.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        let mut color: Option<ID3D12Resource> = None;
+        let mut readback: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,
+                    DepthOrArraySize:1,MipLevels:1,SampleDesc:g.samples,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let color = color.unwrap();
+        let readback = readback.unwrap();
+        let draw = |p:&HostPipeline| {
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&color),None);
+            unsafe {
+                l.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                l.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                l.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                l.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                l.list.SetGraphicsRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                if p.mesh {
+                    l.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1);
+                } else {
+                    l.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    l.list.DrawInstanced(3,1,0,0);
+                }
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let dst=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}
+                    }}
+                };
+                let src=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                };
+                l.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                l.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                let pixels:[u32;16]=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                readback.Unmap(0,None);
+                pixels
+            }
+        };
+        assert!(host.mesh_shaders(),"mesh qualification requires actual support");
+        let variants = [
+            ("graphics",vec![vs.clone(),ps.clone()],&g,true),
+            ("mesh",vec![ms,ps.clone()],&g,true),
+            ("absent_ps",vec![vs.clone()],&depth,false),
+            ("rectangles",vec![vs,ps],&rects,false),
+        ];
+        for (kind,shaders,state,execute) in &variants {
+            let make=|baseline:bool| {
+                TEST_QUERY_OPTIONS19.set(baseline);
+                let result=HostPipeline::new(shaders,Some(*state));
+                TEST_QUERY_OPTIONS19.set(false);
+                result.expect("actual graphics PSO")
+            };
+            let old=make(true);
+            let new=make(false);
+            assert_eq!(old.name,format!("{shaders:?}"));
+            assert_eq!(new.name,old.name);
+            assert_eq!(super::super::library::test_label(),new.name);
+            assert_eq!(old.rects,new.rects);
+            assert_eq!(old.mesh,new.mesh);
+            assert_eq!(old.stages.len(),new.stages.len());
+            if *execute {
+                let expected=draw(&old);
+                assert!(expected.contains(&u32::MAX),"nonempty GPU output");
+                assert_eq!(draw(&new),expected);
+            }
+            println!("PR_DR18_FACTS_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
+            for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+            for block in 0..8 {
+                for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                    TEST_OPTIONS19_QUERIES.set(0);
+                    let start=Instant::now();
+                    for _ in 0..16 {black_box(make(baseline));}
+                    let ns=start.elapsed().as_nanos();
+                    let queries=TEST_OPTIONS19_QUERIES.get();
+                    assert_eq!(queries,if baseline {16}else{0});
+                    println!("PR_DR18_FACTS_GRAPHICS kind={kind} block={block} baseline={baseline} ns={ns} queries={queries}");
+                }
+            }
+        }
+        // Alternate four real graphics pipeline shapes in each arm.
+        for block in 0..8 {
+            for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                TEST_QUERY_OPTIONS19.set(baseline);
+                TEST_OPTIONS19_QUERIES.set(0);
+                let start=Instant::now();
+                for _ in 0..4 {
+                    for (_,shaders,state,_) in &variants {
+                        black_box(HostPipeline::new(shaders,Some(*state)).expect("mixed actual PSO"));
+                    }
+                }
+                let ns=start.elapsed().as_nanos();
+                TEST_QUERY_OPTIONS19.set(false);
+                let queries=TEST_OPTIONS19_QUERIES.get();
+                assert_eq!(queries,if baseline {16}else{0});
+                println!("PR_DR18_FACTS_GRAPHICS kind=mixed block={block} baseline={baseline} ns={ns} queries={queries}");
+            }
+        }
+    }
+
+    #[test]
+    fn dr18_pipeline_device_facts_actual() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::emit::{HostShader, StaticSampler};
+        use victory_shader::HwStage;
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let direct = crate::host::aniso_point_mip_support(device);
+        assert_eq!(host.aniso_point_mip_supported, direct);
+        println!("DR18_OPTIONS19 supported={direct}");
+        for filter in 0..512 {
+            let mut s = StaticSampler::from_words([0,0,0,0]);
+            s.filter = filter;
+            assert_eq!(s.filter_for_host(direct),
+                if !direct && filter & !0x180 == 0x54 { filter | 1 } else { filter });
+        }
+        let dxc = dxc().expect("Windows SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let dxil = compile(&dxc,dir.path(),r#"
+Texture2D<float4> input_tex : register(t0, space1);
+SamplerState fixed_sampler : register(s0);
+RWByteAddressBuffer output_data : register(u1, space1);
+[numthreads(1,1,1)]
+void main() {
+    output_data.Store4(0,asuint(input_tex.SampleLevel(fixed_sampler,float2(.5,.5),0)));
+}
+"#,"cs_6_6");
+        let mut sampler = StaticSampler::from_words([0,0,0,0]);
+        // WARP reports OPTIONS19=true but its v1.1 serializer rejects 0x54.
+        // The separate sampler compatibility fix is PR-owned. The original
+        // per-pipeline capability query also runs for this supported filter;
+        // compare complete builds without changing either filter mapping.
+        sampler.filter = 0x55;
+        sampler.address = [3;3];
+        sampler.max_anisotropy = 4;
+        sampler.comparison = 8;
+        sampler.min_lod = 0.0;
+        sampler.max_lod = 0.0;
+        let translated = Translated {
+            host: HostShader {
+                stage: HwStage::Cs, dxil,
+                user_data: Vec::new(), samplers: Vec::new(), static_samplers: vec![sampler],
+                root_cbvs: Vec::new(), root_srvs: vec![0], root_uavs: vec![1],
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: Some([1,1,1]), used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[],&[]),
+            stores: true, stores_by_address: false,
+        };
+        let shader = Arc::new(Shader {
+            stage: "compute", hash: "dr18-sampler-test".to_owned(), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(translated)),
+        });
+        let shaders = [shader];
+        let make = |baseline:bool| {
+            TEST_QUERY_OPTIONS19.set(baseline);
+            let result = HostPipeline::new(&shaders,None).expect("actual sampler pipeline");
+            TEST_QUERY_OPTIONS19.set(false);
+            result
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:4, Height:4,
+            DepthOrArraySize:1, MipLevels:1, Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut tex).unwrap();
+        }
+        let tex=tex.unwrap();
+        let (output,data)=host.shared_buffer(65536).expect("shared output");
+        let heap:ID3D12DescriptorHeap=unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:2,
+                Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,..Default::default()
+            }).unwrap()
+        };
+        let size=unsafe{device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
+        let cpu=unsafe{heap.GetCPUDescriptorHandleForHeapStart()};
+        let gpu=unsafe{heap.GetGPUDescriptorHandleForHeapStart()};
+        unsafe {
+            device.CreateShaderResourceView(&tex,None,cpu);
+            let uav=D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer:D3D12_BUFFER_UAV{FirstElement:0,NumElements:16384,
+                        Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}
+                },
+            };
+            device.CreateUnorderedAccessView(&output,None::<&ID3D12Resource>,Some(&uav),
+                D3D12_CPU_DESCRIPTOR_HANDLE{ptr:cpu.ptr+size as usize});
+        }
+        for baseline in [true,false] {
+            let p=make(baseline);
+            assert_eq!(p.name,format!("{shaders:?}"));
+            assert_eq!(super::super::library::test_label(),p.name);
+            let l=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&tex),None);
+            unsafe {
+                std::ptr::write_bytes(data,0,16);
+                l.list.ClearRenderTargetView(rtv,&[1.0,0.0,1.0,1.0],None);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                l.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.list.SetComputeRootSignature(&p.root);
+                l.list.SetPipelineState(&p.pso);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_srvs[0].1,gpu);
+                l.list.SetComputeRootDescriptorTable(p.stages[0].root_uavs[0].1,D3D12_GPU_DESCRIPTOR_HANDLE{ptr:gpu.ptr+u64::from(size)});
+                l.list.Dispatch(1,1,1);
+                l.list.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            }
+            l.close();
+            host.execute(&[&l]);
+            unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u32>(),4),
+                    &[1.0f32.to_bits(),0,1.0f32.to_bits(),1.0f32.to_bits()]);
+            }
+            println!("DR18_PIPELINE_EXACT baseline={baseline} supported={direct}");
+        }
+        for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+        for block in 0..8 {
+            for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
+                TEST_OPTIONS19_QUERIES.set(0);
+                let start=Instant::now();
+                for _ in 0..16 { black_box(make(baseline)); }
+                let ns=start.elapsed().as_nanos();
+                let queries=TEST_OPTIONS19_QUERIES.get();
+                assert_eq!(queries,if baseline {16}else{0});
+                println!("DR18_PIPELINE_FACTS block={block} baseline={baseline} ns={ns} queries={queries}");
+            }
+        }
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
@@ -1815,4 +2144,10 @@ mod tests {
         ];
         let _ = offsets(&inputs);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_QUERY_OPTIONS19: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_OPTIONS19_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
