@@ -2879,3 +2879,143 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+// Separate native loads, not a single widened native instruction.
+const DR23_RAW_ROWS: [(u32,u32);7] = [(0,0),(4,0),(8,0),(12,0),(0,1),(0,2),(0,3)];
+
+fn dr23_raw_rows_shader(case: usize) -> HostShader {
+    let (offset,mode) = DR23_RAW_ROWS[case];
+    let mut words = vec![
+        s_mov_b32(5,128),
+        0xF4080202, 0xFA000000, // SRV descriptor at table offset 0
+        0xF4080302, 0xFA000040, // UAV descriptor at table offset 64
+        0xF4080402, 0xFA000020, // second SRV at table offset 32
+        0xBF8CC07F,
+    ];
+    if mode != 1 {
+        words.push(sop2(0x1e,6,0,132));
+    }
+    words.push(vop1(1,1,sgpr(if mode == 1 {0} else {6})));
+    for k in 0..4 {
+        let reg = if mode == 2 && k % 2 == 1 {16} else {8};
+        words.extend([0xE0000000 | 0xc << 18 | 0x1000 | (offset+4*k),
+            0x80000000 | (reg/4) << 16 | (2+k) << 8 | 1]);
+        if mode == 3 {
+            words.push(0xBF8C0070);
+            words.extend(buffer_store_dword(2+k as u8,12,(k*4) as u16));
+        }
+    }
+    words.push(0xBF8C0070);
+    for k in 0..4 {
+        words.extend(buffer_store_dword(2+k as u8,12,(k*4) as u16));
+    }
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: false, vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords:0, sgprs:4,
+                base_register:0, user_data:0, slot:0 },
+            RootParam { root: RootType::Table, table_offset_dwords:0, sgprs:1,
+                base_register:0, user_data:4, slot:1 },
+        ],
+        used: vec![
+            UsedResource { kind:ResourceType::Srv, root:RootType::Table, table_offset_dwords:0,
+                lower_bound:0, stride:1, dwords:4, user_data:4, slot:1 },
+            UsedResource { kind:ResourceType::Srv, root:RootType::Table, table_offset_dwords:8,
+                lower_bound:0, stride:1, dwords:4, user_data:4, slot:1 },
+            UsedResource { kind:ResourceType::Uav, root:RootType::Table, table_offset_dwords:16,
+                lower_bound:0, stride:0, dwords:4, user_data:4, slot:1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2:5<<1, threads:[1,1,1] }),
+        code: words.iter().flat_map(|w|w.to_le_bytes()).collect(),
+    };
+    let p=ir::build(&native.code,native.wave64,native.vgprs).unwrap();
+    let st=structure::structure(&p).unwrap();
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+    let io=io::raise(&p,&native).unwrap();
+    super::shader::RECORDS_HERE.set(Some(0));
+    super::shader::RAW_VIEWS_HERE.set(Some(0));
+    let l=lower::lower(&lower::Parts {
+        native:&native,p:&p,st:&st,io:&io,res:&res,inputs:vec![],outputs:vec![],
+        prims:vec![],mesh_stride:0,
+    });
+    super::shader::RECORDS_HERE.set(None);
+    super::shader::RAW_VIEWS_HERE.set(None);
+    let l=l.unwrap();
+    let shader=HostShader {
+        stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+        static_samplers:vec![],root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+        root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views,half_views:l.half_views,
+    };
+    if let Ok(mut v)=validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    shader
+}
+
+#[test]
+#[ignore = "actual WARP cross-instruction raw SRV row fusion"]
+fn dr23_raw_rows_exact() {
+    use super::bitcode::opt::{TEST_RAW_ROW_FUSION,TEST_RAW_ROW_HITS};
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let second:Vec<u32>=data.iter().map(|x|!x).collect();
+    let mut checked=0;
+    for fast in [false,true] {
+        TEST_RAW_ROW_FUSION.set(fast);
+        for (case,&(offset,mode)) in DR23_RAW_ROWS.iter().enumerate() {
+            TEST_RAW_ROW_HITS.set(0);
+            let shader=dr23_raw_rows_shader(case);
+            let hits=if !fast || mode!=0 {0} else { 4-((offset+12)/16+1) };
+            assert_eq!(TEST_RAW_ROW_HITS.get(),hits,"raw row activation {case}");
+            let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
+            for input in (0..16u32).chain([62,63,64,0x0fffffff,0x10000000]) {
+                let value=if mode==1 {input.wrapping_mul(4)} else {input};
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let views=[
+                    View::Buffer{data:&data,stride:super::host::Stride::Raw},
+                    View::Buffer{data:&second,stride:super::host::Stride::Raw},
+                    View::RawUav(4)
+                ];
+                let out=host.dispatch(&root,&pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],views:&views,samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                let base=if mode==1 {value} else {input.wrapping_mul(16)};
+                let expected:Vec<u32>=(0..4).map(|k| {
+                    let byte=base.wrapping_add(offset+4*k);
+                    let src=if mode==2 && k%2==1 {&second} else {&data};
+                    src.get((byte/4) as usize).copied().unwrap_or(0)
+                }).collect();
+                assert_eq!(out[0],expected,"case={case} input={input} fast={fast}");
+                checked+=4;
+            }
+        }
+    }
+    TEST_RAW_ROW_FUSION.set(true);
+    assert_eq!(checked,1176);
+    println!("DR23_RAW_ROWS_EXACT count={checked}");
+}
+
+#[test]
+#[ignore = "paired native cross-instruction raw SRV compiler exports"]
+fn dr23_raw_rows_export() {
+    use super::bitcode::opt::TEST_RAW_ROW_FUSION;
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in 0..DR23_RAW_ROWS.len() {
+        for mode in [0,1] {
+            TEST_RAW_ROW_FUSION.set(mode==1);
+            let shader=dr23_raw_rows_shader(case);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR23_RAW_ROWS_EXPORT case={case} mode={mode}");
+        }
+    }
+    TEST_RAW_ROW_FUSION.set(true);
+}
