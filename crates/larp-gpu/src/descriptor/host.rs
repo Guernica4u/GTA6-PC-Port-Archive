@@ -177,10 +177,15 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// after that): for passes that make many views, to name the one that did
 /// it.
 pub(crate) fn device_removed() -> Option<String> {
+    // The first removal is process-wide: once any path recorded it, this
+    // answers from the record rather than asking the removed device again.
+    if crate::removal::gone() {
+        return crate::removal::reason();
+    }
     let host = host()?;
-    // SAFETY: a plain query.
-    let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
+    let reason = crate::removal::device_reason(&host.device)?;
+    crate::removal::mark(reason.clone());
+    Some(reason)
 }
 
 /// Writes of title view-heap slots with a placed texture view and with a

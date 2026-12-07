@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -2007,7 +2007,9 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
         // SAFETY: a plain query; the fence and this thread's event.
         unsafe {
             if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                // The clock is instrumentation: after a removal it parks
+                // instead of waiting forever on a fence that will not move.
+                wait_slices_instrument(event);
             }
         }
     };
@@ -2071,7 +2073,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                wait_slices_instrument(event);
             }
         }
         seen = target;
@@ -2369,14 +2371,35 @@ pub(crate) fn frame_thread() {
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
+///
+/// A removal is one event for the process: the first caller here reports
+/// it, and every later caller parks without a second report (or a second
+/// abort), so one removal produces one crash signature. Once the removal
+/// is recorded, waits and submissions short-circuit
+/// ([`crate::removal::gone`]) rather than call into the removed device.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    if !crate::removal::global().claim_report() {
+        // Another thread is already ending the process. Reporting again
+        // would be the second crash signature this path exists to avoid.
+        crate::removal::park_forever();
+    }
     let mut text = what.to_string();
-    let mut removed = false;
+    let mut removed = crate::removal::gone();
+    if let Some(reason) = crate::removal::reason()
+        && !text.contains("; device removed:")
+    {
+        text.push_str(&format!("; device removed: {reason}"));
+    }
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
-            text.push_str(&format!("; device removed: {e}"));
+            crate::removal::mark(format!("{e} (0x{:08X})", e.code().0 as u32));
+            if !text.contains("; device removed:") {
+                text.push_str(&format!("; device removed: {e}"));
+            }
+        }
+        if removed {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -2395,6 +2418,13 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    if removed {
+        // The ring and the recent System events, on the failure path but
+        // bounded: the event log is read on another thread with a short
+        // deadline, so a slow log never holds the report.
+        let reason = crate::removal::reason().unwrap_or_else(|| text.clone());
+        crate::removal::log_history_once(&reason);
+    }
     tracing::error!("{text}");
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
@@ -2412,6 +2442,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
+        // A removal's documented, retryable exit code even when the
+        // runtime registered no crash reporter (tests and embedders).
+        None if removed => std::process::exit(crate::removal::REMOVAL_EXIT_CODE as i32),
         None => std::process::abort(),
     }
 }
@@ -2473,8 +2506,7 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
+    let host = HOST.get_or_init(|| match create() {
         Ok(host) => {
             require_ray_queries(&host.device);
             Some(host)
@@ -2483,8 +2515,14 @@ pub(crate) fn host() -> Option<&'static Host> {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
         }
-    })
-    .as_ref()
+    });
+    if let Some(host) = host {
+        // Started only now: the monitor's one failure path asks `host()`
+        // for DRED/Aftermath context and must not re-enter the lock that
+        // is filling this value.
+        crate::removal::watch(host);
+    }
+    host.as_ref()
 }
 
 /// What a host device's ray-tracing tier means for a run.
@@ -9454,6 +9492,9 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+        // Landing asks the device and copies back: after the first removal
+        // it enters the one failure path instead.
+        crate::removal::stop_if_gone("landing a submission sent ahead");
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -9466,6 +9507,9 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
+                // A removal another thread already found gets no further
+                // device calls here: it enters the one failure path.
+                crate::removal::stop_if_gone("landing after the host GPU was removed");
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
@@ -10393,6 +10437,10 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        // After the first removal no further submission touches the device:
+        // it enters the one failure path instead, which parks if another
+        // thread already has the report.
+        crate::removal::stop_if_gone("a submission");
         let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -10938,7 +10986,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_card(self.event, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -11007,6 +11055,9 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
+        // A removal another thread already found gets no further device
+        // calls here: it enters the one failure path.
+        crate::removal::stop_if_gone("a submission after the host GPU was removed");
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
             // Flights sent ahead were settled before this submission was
@@ -13529,24 +13580,51 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
+/// The rest of a wait for the card, in 1 s slices; a removed host device
+/// ends the run here. With vkd3d-proton's fault report or breadcrumbs on
+/// (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's fences stay
+/// where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
+///
+/// The same slice bound is used in release builds (`wait_card`), so a
+/// removal is found in at most [`crate::removal::WAIT_SLICE_MS`] even with
+/// `LARP_REMOVAL_MONITOR=0`. A removal already recorded returns without
+/// asking the removed device.
+fn wait_slices(event: HANDLE, what: &'static str) {
+    let outcome = crate::removal::wait_in_slices(
+        crate::removal::global(),
+        crate::removal::WAIT_SLICE_MS,
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
+        |ms| unsafe { WaitForSingleObject(event, ms) } != windows::Win32::Foundation::WAIT_TIMEOUT,
+        || host().and_then(|host| crate::removal::device_reason(&host.device)),
+    );
+    if outcome == crate::removal::WaitOutcome::Removed {
+        fail(format_args!(
+            "host GPU device removed while {what} waited for the card"
+        ));
+    }
+}
+
+/// Diagnostics: the rest of a wait for the card that already took long
+/// ([`wait_slices`]).
+#[cfg(feature = "diagnostics")]
+fn wait_long(event: HANDLE, what: &'static str) {
+    wait_slices(event, what);
+}
+
+/// A wait of an instrumentation thread (the card's clock): 1 s slices, and
+/// after a removal the thread parks instead of waiting on a fence that will
+/// never move. It does not report: the failure path owns that.
+fn wait_slices_instrument(event: HANDLE) {
+    let outcome = crate::removal::wait_in_slices(
+        crate::removal::global(),
+        crate::removal::WAIT_SLICE_MS,
+        // SAFETY: an event of ours.
+        |ms| unsafe { WaitForSingleObject(event, ms) } != windows::Win32::Foundation::WAIT_TIMEOUT,
+        || host().and_then(|host| crate::removal::device_reason(&host.device)),
+    );
+    if outcome == crate::removal::WaitOutcome::Removed {
+        crate::removal::park_forever();
     }
 }
 
@@ -13555,7 +13633,8 @@ fn wait_long(event: HANDLE, what: &str) {
 /// again when it ends): a title that stops making frames with no other
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// after that ends the run ([`wait_long`]). Release builds wait in 1 s
+/// slices too, so a removal ends the run instead of waiting forever.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
@@ -13572,9 +13651,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        wait_slices(event, what);
     }
 }
 
