@@ -2879,3 +2879,187 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+// count, static byte offset, mode (0: aligned dynamic, 1: unknown, 2: constant)
+const DR21_CBV_CASES: [(u32,u32,u32);8] = [
+    (4,0,0), (4,4,0), (4,12,0), (8,0,0), (16,0,0), (4,0,1), (4,4,2), (16,4,0),
+];
+
+fn dr21_cbv_rows_shader(case: usize) -> HostShader {
+    let (count,offset,mode) = DR21_CBV_CASES[case];
+    let mut words = vec![
+        s_mov_b32(5,128),
+        0xF4080202, 0xFA000000, // CBV descriptor at table offset 0
+        0xF4080302, 0xFA000040, // UAV descriptor at table offset 64
+        0xBF8CC07F,
+    ];
+    if mode == 0 {
+        words.push(sop2(0x1e,6,0,132)); // s6 = s0 << 4
+    }
+    let soffset = match mode { 0=>6, 1=>0, _=>125 };
+    let opcode = match count {4=>0xa,8=>0xb,16=>0xc,_=>unreachable!()};
+    words.extend([0xF4000000 | opcode << 18 | 16 << 6 | 4, soffset << 25 | offset]);
+    words.push(0xBF8CC07F);
+    for k in 0..count {
+        words.push(vop1(1,1,sgpr(16+k as u8)));
+        words.extend(buffer_store_dword(1,12,(k*4) as u16));
+    }
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: false, vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords:0, sgprs:4,
+                base_register:0, user_data:0, slot:0 },
+            RootParam { root: RootType::Table, table_offset_dwords:0, sgprs:1,
+                base_register:0, user_data:4, slot:1 },
+        ],
+        used: vec![
+            UsedResource { kind:ResourceType::Cbv, root:RootType::Table, table_offset_dwords:0,
+                lower_bound:0, stride:0, dwords:4, user_data:4, slot:1 },
+            UsedResource { kind:ResourceType::Uav, root:RootType::Table, table_offset_dwords:16,
+                lower_bound:0, stride:0, dwords:4, user_data:4, slot:1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2:5<<1, threads:[1,1,1] }),
+        code: words.iter().flat_map(|w|w.to_le_bytes()).collect(),
+    };
+    let p=ir::build(&native.code,native.wave64,native.vgprs).unwrap();
+    let st=structure::structure(&p).unwrap();
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+    let io=io::raise(&p,&native).unwrap();
+    super::shader::RECORDS_HERE.set(Some(0));
+    super::shader::RAW_VIEWS_HERE.set(Some(0));
+    let l=lower::lower(&lower::Parts {
+        native:&native,p:&p,st:&st,io:&io,res:&res,inputs:vec![],outputs:vec![],
+        prims:vec![],mesh_stride:0,
+    });
+    super::shader::RECORDS_HERE.set(None);
+    super::shader::RAW_VIEWS_HERE.set(None);
+    let l=l.unwrap();
+    let shader=HostShader {
+        stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+        static_samplers:vec![],root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+        root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views,half_views:l.half_views,
+    };
+    if let Ok(mut v)=validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    shader
+}
+
+#[test]
+#[ignore = "actual WARP dynamic CBV row differential"]
+fn dr21_cbv_rows_exact() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut checked=0;
+    for fast in [false,true] {
+        lower::TEST_CBV_ROW_REUSE.set(fast);
+        for (case,&(count,offset,mode)) in DR21_CBV_CASES.iter().enumerate() {
+            lower::TEST_CBV_ROW_HITS.set(0);
+            lower::TEST_CBV_ROW_BATCH_HITS.set(0);
+            let shader=dr21_cbv_rows_shader(case);
+            let expected_hits=if fast && mode==0 { count-((offset+4*(count-1))/16+1) } else {0};
+            assert_eq!(lower::TEST_CBV_ROW_HITS.get(),expected_hits,"row activation case={case}");
+            let rows = count-expected_hits;
+            let batch = if fast && mode==0 && rows>=4 {rows} else {0};
+            assert_eq!(lower::TEST_CBV_ROW_BATCH_HITS.get(),batch,"row batch activation case={case}");
+            let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
+            for input in (0..16u32).chain([0x10000000,0x10000001]) {
+                let value=if mode==1 {(input&15)*4} else {input};
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let out=host.dispatch(&root,&pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],
+                    views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
+                let start=(byte/4) as usize;
+                assert_eq!(out[0],data[start..start+count as usize],"case={case} input={input} fast={fast}");
+                checked+=count;
+            }
+        }
+    }
+    lower::TEST_CBV_ROW_REUSE.set(true);
+    assert_eq!(checked,2160);
+    println!("DR21_CBV_ROWS_EXACT count={checked}");
+}
+
+#[test]
+#[ignore = "paired dynamic CBV row compiler exports"]
+fn dr21_cbv_rows_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in 0..DR21_CBV_CASES.len() {
+        for mode in [0,1] {
+            lower::TEST_CBV_ROW_REUSE.set(mode==1);
+            let shader=dr21_cbv_rows_shader(case);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR21_CBV_ROWS_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_CBV_ROW_REUSE.set(true);
+}
+
+
+// Exercise the actual exceptional row-address wrap, not merely an input
+// whose initial left shift wraps before the first row is addressed.
+#[test]
+#[ignore = "actual WARP wrapping scalar CBV fallback"]
+fn dr26_scalar_cbv_wrap_exact() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut valid=0;
+    let mut paired=0;
+    for case in [4usize,7] {
+        let (count,offset,mode)=DR21_CBV_CASES[case];
+        assert_eq!(mode,0);
+        lower::TEST_CBV_ROW_REUSE.set(false);
+        let baseline=dr21_cbv_rows_shader(case);
+        lower::TEST_CBV_ROW_REUSE.set(true);
+        let candidate=dr21_cbv_rows_shader(case);
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for input in [0x0fff_fffdu32,0x0fff_fffe,0x0fff_ffff] {
+            let byte=offset.wrapping_add(input.wrapping_mul(16));
+            let origin=byte>>4;
+            let nrows=((byte&15)+4*(count-1))/16+1;
+            assert!(origin>0x0fff_ffff-(nrows-1), "must take wrapping arm");
+            let mut reference=None;
+            for (shader,root,pso) in [(&baseline,&r0,&p0),(&candidate,&r1,&p1)] {
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=input;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],
+                    views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                for k in 0..count {
+                    let at=(byte.wrapping_add(4*k)/4) as usize;
+                    if at<data.len() {
+                        assert_eq!(out[0][k as usize],data[at],"wrapped valid suffix case={case} input={input:#x} k={k}");
+                        valid+=1;
+                    }
+                }
+                if let Some(ref expected)=reference {
+                    assert_eq!(&out[0],expected,"WARP paired wrap/OOB result");
+                    paired+=count;
+                } else {
+                    reference=Some(out[0].clone());
+                }
+            }
+        }
+    }
+    assert_eq!(valid,102);
+    assert_eq!(paired,96);
+    println!("DR26_CBV_WRAP_EXACT valid={valid} paired={paired}");
+}
