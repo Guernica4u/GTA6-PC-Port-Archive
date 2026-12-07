@@ -32,7 +32,7 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
 
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
-/// any other value. Each call reads the variable again and warns again, so
+/// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
 /// a caller that needs a fixed answer caches it.
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
     word_in(name, std::env::var_os(name).as_deref(), words)
@@ -49,8 +49,8 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     }
     let found = words.iter().copied().find(|w| w.eq_ignore_ascii_case(said));
     if found.is_none() {
-        let words = words.join(", ");
-        tracing::warn!("{name}: {raw:?} is none of {words}, read as unset");
+        let list = words.join(", ");
+        tracing::warn!("{name}: {raw:?} is none of {list}; ignored");
     }
     found
 }
@@ -168,6 +168,23 @@ mod tests {
         for value in ["fre", "freely", "fast title", "\"free\"", "1", "0"] {
             assert_eq!(word_str(value), None, "{value:?} should not be a word");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn word_reads_a_value_that_is_not_utf8_as_unset() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"fre\xffe");
+        assert_eq!(word_in("LARP_TEST", Some(value), WORDS), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn word_reads_a_value_that_is_not_utf16_text_as_unset() {
+        use std::os::windows::ffi::OsStringExt;
+        // `free` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
+        assert_eq!(word_in("LARP_TEST", Some(&value), WORDS), None);
     }
 
     #[test]
