@@ -66,7 +66,7 @@ fn rename_main_module(_name: &str) -> Option<()> {
 
 /// Keeps the main module under `LARP_HOST_NAME` until dropped (see `apply`).
 pub struct Guard {
-    /// Held for its `Drop`, which restores the main module's name.
+    /// Held for its drop, which restores the main module's name.
     #[cfg(windows)]
     _renamed: Option<imp::Renamed>,
     name: Option<String>,
@@ -82,9 +82,9 @@ impl Guard {
 /// Shows the main module as `LARP_HOST_NAME` when that is set and usable.
 ///
 /// Call this before anything that can load a mod: a library loaded early (the
-/// NVIDIA API in `advisor::check`, for one) can pull in a `winmm.dll` proxy
-/// beside `larp.exe` as its own dependency, and the proxy reads the host's
-/// name once, when it loads.
+/// NVIDIA API, queried at startup, for one)
+/// can pull in a `winmm.dll` proxy beside `larp.exe` as its own dependency,
+/// and the proxy reads the host's name once, when it loads.
 pub fn apply() -> Guard {
     let Some(name) = configured() else {
         return Guard {
@@ -303,10 +303,13 @@ mod tests {
     #[test]
     fn module_file_name_follows_and_comes_back() {
         let before = module_file_name();
+        let profile = crate::nvprofile::own_name();
         let folder = &before[..before.rfind('\\').map_or(0, |i| i + 1)];
         {
             let _renamed = rename_main_module("larp-host-test.exe").expect("main module entry");
             assert_eq!(module_file_name(), format!("{folder}larp-host-test.exe"));
+            assert_eq!(profile, &before[folder.len()..]);
+            assert_ne!(profile, crate::nvprofile::own_name());
         }
         assert_eq!(module_file_name(), before);
     }
