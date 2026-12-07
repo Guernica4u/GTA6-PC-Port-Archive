@@ -446,11 +446,6 @@ impl Recorder {
                 .unwrap_or(0.0)
         };
         let minute_ms: f32 = minute.iter().sum();
-        let counted: Vec<f32> = self.frames.iter().filter(|f| f.3).map(|f| f.1).collect();
-        let mean = counted.iter().sum::<f32>() / counted.len().max(1) as f32;
-        let pacing = (counted.iter().map(|t| (t - mean) * (t - mean)).sum::<f32>()
-            / counted.len().max(1) as f32)
-            .sqrt();
         let (times, _, amd, streamline) = super::perf::generation();
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
@@ -465,13 +460,6 @@ impl Recorder {
         // (Read by the frames from now on; each one keeps the number it was noted with.)
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
-        let rate30 = paint::rates(
-            now,
-            usual,
-            self.frames
-                .iter()
-                .copied(),
-        );
         let (w, h) = output();
         let host = crate::host::host();
         let vram = groups.map(|g| (g[0][1], g[0][0]));
@@ -518,9 +506,6 @@ impl Recorder {
             } else {
                 0.0
             },
-            p95_ms: over(0.05),
-            p99_ms: p99,
-            p999_ms: over(0.001),
             p9999_ms: self.session_over(0.0001),
             // (The graph's own rule, the frames it marks: more than twice the usual time and over
             // 25 ms, over the session, as the part's heading says.)
@@ -528,17 +513,9 @@ impl Recorder {
             dlss: String::new(),
             upscaler,
             hw: sensors::Reading::default(),
-            hist30: self.frames.iter().map(|f| f.1).collect(),
-            hist30_red: self.frames.iter().map(|f| f.2).collect(),
-            hist30_at: self.frames.iter().map(|f| f.0).collect(),
-            graph_ms: now,
-            hist30_counted: self.frames.iter().map(|f| f.3).collect(),
-            rate30,
             counted: minute.len() >= LOWS_LEAST,
             on_target: share_of(self.time_ms[1], self.time_ms[0]),
             on_target60: share_of(self.time_ms[2], self.time_ms[0]),
-            pacing_ms: pacing,
-            worst_session: self.worst,
             session_s: (now / 1000.0) as u64,
         }
     }

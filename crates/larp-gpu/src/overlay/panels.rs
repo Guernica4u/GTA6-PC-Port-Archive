@@ -10,33 +10,27 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 pub enum Part {
     /// The frame time and the 1 % low after the rate (small).
     SmallDetail = 0,
-    /// The graph of the frame rate (medium).
-    FpsGraph = 1,
-    /// The graph of the frame times (medium).
-    FrameGraph = 2,
     /// The card, the processor and their memory (medium).
-    System = 3,
+    System = 1,
     /// The card's memory by the layer's pools (medium).
-    Pools = 4,
+    Pools = 2,
     /// The host pipelines made and being made (medium).
-    Pipelines = 5,
+    Pipelines = 3,
     /// The console the title sees and the PC's parts by name (medium).
-    Hardware = 6,
+    Hardware = 4,
     /// The picture: output and scene, upscaler, frame generation, Reflex, HDR (medium).
-    Picture = 7,
+    Picture = 5,
     /// The small graphs of the card's memory, the processor and the PC's memory (medium).
-    MiniGraphs = 8,
+    MiniGraphs = 6,
     /// How long the panel takes to paint (medium).
-    Cost = 9,
+    Cost = 7,
     /// The frame's time by what the submitting thread did (medium).
-    Submit = 10,
+    Submit = 8,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 11] = [
+pub const PARTS: [(Part, &str); 9] = [
     (Part::SmallDetail, "panel_small_detail"),
-    (Part::FpsGraph, "panel_fps_graph"),
-    (Part::FrameGraph, "panel_frame_graph"),
     (Part::System, "panel_system"),
     (Part::Pools, "panel_pools"),
     (Part::Pipelines, "panel_pipelines"),

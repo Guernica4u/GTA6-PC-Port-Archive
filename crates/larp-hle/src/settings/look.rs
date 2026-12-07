@@ -115,7 +115,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+panel_cost",
                 ],
             ),
-            ("look.section.panel_graphs", &["+panel_fps_graph", "+panel_frame_graph"]),
         ],
     ),
     (

@@ -807,52 +807,6 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         }
     }
 
-    // The graphs: the large panel's own, drawn smaller (`paint::bottom_graphs`), its bar cut in
-    // two and the halves one over the other.
-    let fps_graph = panels::shows(Part::FpsGraph);
-    let frame_graph = panels::shows(Part::FrameGraph);
-    if fps_graph || frame_graph {
-        cuts.push(y);
-        rule(&mut c, y);
-        y += 8.0;
-    }
-    // Each half as wide as the box; letters a little larger than the width alone gives.
-    for (on, from, to) in [(fps_graph, 32.0f32, 762.0f32), (frame_graph, 743.0, 1672.0)] {
-        if !on {
-            continue;
-        }
-        let kx = BOX_W * k / (to - from);
-        // (Flatter than the large panel's, its letters as large: more room for the rest.)
-        let kg = kx * 0.7;
-        let full_w = (1672.0 * kx).ceil() as u32;
-        let bar_h = ((921.0 - 668.0) * kg).ceil() as u32;
-        let mut bar = Canvas::new(full_w, bar_h);
-        bar.k = kg;
-        super::paint::bottom_graphs(&mut bar, s, kx, kg, -668.0 * kg, true, 1.6);
-        // Only this half's own drawing: what the other graph's letters reach into is cleared.
-        let keep = if from < 700.0 {
-            (0.0, 770.0)
-        } else {
-            (765.0, 1672.0)
-        };
-        let (l, r) = ((keep.0 * kx) as u32, ((keep.1 * kx) as u32).min(full_w));
-        for row in 0..bar_h {
-            for col in (0..l).chain(r..full_w) {
-                let at = ((row * full_w + col) * 4) as usize;
-                bar.px[at..at + 4].fill(0);
-            }
-        }
-        let x0 = (from * kx) as u32;
-        let top = (y * k).round() as u32;
-        for row in 0..bar_h.min(c.h.saturating_sub(top)) {
-            for col in 0..w.min(full_w.saturating_sub(x0)) {
-                let src = (((row * full_w) + x0 + col) * 4) as usize;
-                let dst = ((((top + row) * w) + col) * 4) as usize;
-                c.px[dst..dst + 4].copy_from_slice(&bar.px[src..src + 4]);
-            }
-        }
-        y += bar_h as f32 / k + 6.0;
-    }
     y += 6.0;
 
     if panels::shows(Part::Cost) {

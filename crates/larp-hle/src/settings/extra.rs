@@ -163,8 +163,6 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
         first: Some("LARP_PANEL_COLOR"),
     },
-    Start { key: "panel_fps_graph", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_FPS_GRAPH") },
-    Start { key: "panel_frame_graph", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_FRAME_GRAPH") },
     Start { key: "panel_system", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SYSTEM") },
     Start { key: "panel_pools", store: Store::Menu, values: OFF_ON, first: Some("LARP_PANEL_POOLS") },
     Start { key: "panel_pipelines", store: Store::Menu, values: OFF_ON, first: Some("LARP_PANEL_PIPELINES") },
