@@ -963,20 +963,9 @@ const PLANE_ONLY_ACTIONS: [u32; 8] = [
     joaat("INPUT_VEH_PLANE_PITCH_UD"),
 ];
 
-const PLANE_CHECK_ACTION: u32 = joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY");
-
-const NON_PLANE_VEH_ACTIONS: [u32; 6] = [
-    joaat("INPUT_VEH_CAR_ACCELERATE"),
-    joaat("INPUT_VEH_CAR_TURN_LEFT_ONLY"),
-    joaat("INPUT_VEH_PUSHBIKE_PEDAL"),
-    joaat("INPUT_VEH_BOAT_ACCELERATE"),
-    joaat("INPUT_VEH_BOAT_TURN_LEFT_ONLY"),
-    joaat("INPUT_VEH_HELI_STRAFE"),
-];
-
-fn is_plane_context(veh: bool, plane_pitch_up: bool, non_plane_veh: bool) -> bool {
-    veh && plane_pitch_up && !non_plane_veh
-}
+const INPUT_VEHICLE_MELEE: u32 = joaat("INPUT_VEHICLE_MELEE");
+const PLANE_BIND_ACTION: u32 = 0x3e6a_acf1; // src 0x300A: +0x84 == 1 in plane, 0 in car/boat
+const CAR_BIND_ACTIONS: [u32; 2] = [INPUT_VEHICLE_MELEE, 0x4749_6305]; // +0x84 > 0 only in car
 
 fn in_plane_now(base: usize) -> bool {
     // SAFETY (both): the title's action array and its objects, read only.
@@ -987,21 +976,21 @@ fn in_plane_now(base: usize) -> bool {
     if count == 0 || array == 0 {
         return false;
     }
-    let (mut veh, mut plane_pitch_up, mut non_plane_veh) = (false, false, false);
+    let (mut veh, mut plane_bind, mut car_bind, mut seen_plane) = (false, 0u32, false, false);
     for a in (0..count).map(|i| array + i * 0x160) {
-        if read32(a + 0x158) & 2 == 0 {
-            continue;
-        }
         let id = read32(a + 0x128);
         if id == VEH_ACCEL_ACTION {
             veh = true;
-        } else if id == PLANE_CHECK_ACTION {
-            plane_pitch_up = true;
-        } else if NON_PLANE_VEH_ACTIONS.contains(&id) {
-            non_plane_veh = true;
+        } else if id == PLANE_BIND_ACTION {
+            seen_plane = true;
+            plane_bind = read32(a + 0x84);
+        } else if CAR_BIND_ACTIONS.contains(&id) {
+            car_bind |= plane_bind != 0;
         }
     }
-    is_plane_context(veh, plane_pitch_up, non_plane_veh)
+    let plane = veh && seen_plane && plane_bind != 0 && !car_bind;
+    tracing::trace!(target: "keyboard_events", veh, plane_bind, car_bind, seen_plane, plane, "in_plane_now");
+    plane
 }
 
 /// Finds the first active action in `actions` that has pad binding record(s) (`0x3000..=0x3013`).
