@@ -517,6 +517,7 @@ pub(crate) fn native_texture_snapshot(handle: u64) -> Option<NativeTextureLease>
     Some(lease)
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct NativeRawPrepared {
     handle: u64,
     words: [u32; 8],
@@ -524,6 +525,29 @@ pub(crate) struct NativeRawPrepared {
     buffer: ID3D12Resource,
     offset: u64,
     len: u32,
+}
+
+impl NativeRawPrepared {
+    pub(crate) fn len(&self) -> u32 { self.len }
+}
+
+#[cfg(test)]
+pub(crate) fn dev2_minimum_prepared(buffer: &ID3D12Resource, slot: &mut [u64; 4],
+    len: u32) -> NativeRawPrepared
+{
+    let handle = slot.as_mut_ptr() as u64;
+    let resource: [u32; 14] = std::array::from_fn(|k| match k {
+        0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+    });
+    let start = 0x32_2100_0000u64;
+    let mut desc = [0u32; 16];
+    (desc[1], desc[2], desc[6], desc[8]) = (1, 0x1688, len / 4, 1);
+    (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+    let words = read_native_record(handle).unwrap();
+    let view = crate::descriptor::view_of(words[1], words[2]).unwrap();
+    assert_eq!(crate::descriptor::host::buffer_range(&view), Some((start, u64::from(len))));
+    NativeRawPrepared {handle, words, view, buffer: buffer.clone(), offset: 0, len}
 }
 
 fn read_native_record(handle: u64) -> Option<[u32; 8]> {
@@ -534,7 +558,7 @@ fn read_native_record(handle: u64) -> Option<[u32; 8]> {
 
 /// Exact recording-local identity: a reused address with a different
 /// record, resource object or extent must not reuse a descriptor.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct NativeRawKey {
     handle: u64,
     words: [u32; 8],
@@ -543,12 +567,32 @@ pub(crate) struct NativeRawKey {
     len: u32,
 }
 
+#[inline]
+fn native_raw_valid(p: &NativeRawPrepared) -> bool {
+    read_native_record(p.handle) == Some(p.words)
+        && crate::descriptor::view_matches(p.words[1], p.words[2], &p.view)
+}
+
+#[inline]
+pub(crate) fn native_raw_key_one(p: &NativeRawPrepared) -> Option<NativeRawKey> {
+    if !native_raw_valid(p) { return None; }
+    Some(NativeRawKey { handle: p.handle, words: p.words,
+        buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
+}
+
 pub(crate) fn native_raw_key(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
+    if prepared.is_empty() || prepared.len() > 8 { return None; }
+    prepared.iter().map(native_raw_key_one).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn dev2_native_raw_key_legacy(prepared: &[NativeRawPrepared]) -> Option<Vec<NativeRawKey>> {
     if prepared.is_empty() || prepared.len() > 8 { return None; }
     prepared.iter().map(|p| {
         if read_native_record(p.handle) != Some(p.words)
-            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view)
-        { return None; }
+            || crate::descriptor::view_of(p.words[1], p.words[2]).as_ref() != Some(&p.view) {
+            return None;
+        }
         Some(NativeRawKey { handle: p.handle, words: p.words,
             buffer: p.buffer.as_raw() as usize, offset: p.offset, len: p.len })
     }).collect()
@@ -575,6 +619,60 @@ pub(crate) fn native_raw_publish(prepared: &[NativeRawPrepared]) -> Option<Nativ
     #[cfg(feature = "diagnostics")]
     native_profile_end(started,"descriptor_publication",count as usize,true);
     Some(lease)
+}
+
+// Transfer the snapshot's existing strong reference on singleton misses.
+// The lease layout, cache representation and retirement path stay unchanged.
+pub(crate) fn native_raw_publish_one(prepared: NativeRawPrepared) -> Option<NativeRawLease> {
+    let heap = canon().host;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(1);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",1,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    heap.raw_at(slot, &prepared.buffer, prepared.offset, u64::from(prepared.len));
+    let lease = NativeRawLease { heap, slot, count: 1, _buffers: vec![prepared.buffer] };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",1,true);
+    Some(lease)
+}
+
+// The non-packed singleton fallback retains the caller's snapshot.
+// Avoid the generic slice loop and key array on this proven one-view path.
+pub(crate) fn native_raw_publish_borrowed_one(prepared: &NativeRawPrepared) -> Option<NativeRawLease> {
+    let heap = canon().host;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    let slot = heap.dynamic(1);
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"slot_allocation",1,slot.is_some());
+    let slot = slot?;
+    #[cfg(feature = "diagnostics")]
+    let started = native_profile_start();
+    heap.raw_at(slot, &prepared.buffer, prepared.offset, u64::from(prepared.len));
+    let lease = NativeRawLease { heap, slot, count: 1, _buffers: vec![prepared.buffer.clone()] };
+    #[cfg(feature = "diagnostics")]
+    native_profile_end(started,"descriptor_publication",1,true);
+    Some(lease)
+}
+
+/// One typed null raw descriptor for the lifetime of the canonical heap.
+/// Allocate only on the first actually out-of-bounds minimum binding;
+/// a failed allocation leaves the normal fallback and future retry intact.
+pub(crate) fn native_raw_null_index() -> Option<u32> {
+    static SLOT: OnceLock<u32> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(&slot) = SLOT.get() { return Some(slot); }
+    let _init = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&slot) = SLOT.get() { return Some(slot); }
+    let heap = canon().host;
+    let slot = heap.dynamic(1)?;
+    heap.null_raw_at(slot);
+    let _ = SLOT.set(slot);
+    Some(slot)
 }
 
 /// Validate the complete carried record, not just its tag or slot hint.
@@ -629,6 +727,40 @@ pub(crate) fn native_raw_snapshot(handle: u64, kind: victory_shader::ResourceTyp
 #[cfg(test)]
 mod native_record_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires actual D3D12 native lease allocation"]
+    fn native_minimum_null_lease_key_is_distinct() {
+        let host = crate::host::host().expect("WARP required");
+        let (buffer, _) = host.upload_buffer(32).unwrap();
+        let mut slot = [0u64; 4];
+        let p = dev2_minimum_prepared(&buffer, &mut slot, 16);
+        let list = host.new_list().unwrap();
+        let real_key = native_raw_key(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(native_raw_key_one(&p).as_ref(), real_key.first());
+        let real = list.prepare_native_raw_minimum_owned(p.clone()).unwrap();
+        assert_eq!(list.prepare_native_raw(std::slice::from_ref(&p)).unwrap(), real);
+        assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(), real);
+        use victory_shader::emit::native_minimum_needs_null;
+        assert!(!native_minimum_needs_null(p.len(),16));
+        assert!(native_minimum_needs_null(p.len(),20));
+        let null = native_raw_null_index().unwrap();
+        assert_ne!(null, real);
+        assert_eq!(native_raw_null_index(),Some(null));
+        assert_eq!(native_raw_key(std::slice::from_ref(&p)).unwrap(),real_key);
+        assert_eq!(list.prepare_native_raw_minimum_owned(p.clone()).unwrap(),real);
+        let mut other_slot=[0u64;4];
+        let other=dev2_minimum_prepared(&buffer,&mut other_slot,32);
+        let pair=[p.clone(),other];
+        let first=list.prepare_native_raw(&pair).unwrap();
+        assert_eq!(list.prepare_native_raw(&pair).unwrap(),first);
+        unsafe {(p.handle as *mut u32).write(p.words[0]^1);}
+        assert!(list.prepare_native_raw_minimum_owned(p.clone()).is_none());
+        assert!(list.prepare_native_raw(&pair).is_none());
+        unsafe {(p.handle as *mut u32).write(p.words[0]);}
+        assert_eq!(list.prepare_native_raw(&pair).unwrap(),first);
+        println!("DEV2_A5_NULL_LEASE_EXACT packed=true");
+    }
+
     #[test]
     fn native_recording_key_requires_exact_identity() {
         let key = NativeRawKey { handle: 32, words: [1; 8], buffer: 64, offset: 16, len: 128 };
@@ -709,6 +841,52 @@ mod native_record_tests {
                     let retire_ns = retire.elapsed().as_nanos();
                     println!("DR12_ABI_PREPARED count={count} block={block} pos={pos} cache={} operations=128 allocations={} cold_ns={cold_ns} prepare_ns={prepare_ns} retire_ns={retire_ns}",
                         u32::from(reuse), unique);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "WARP real native publication and old/new fallback cache comparison"]
+    fn dev2_native_raw_fallback_paired() {
+        let host=crate::host::host().expect("WARP required");
+        let (buffer,_)=host.upload_buffer(32).unwrap();
+        let _=canon();
+        const N:usize=128;
+        for count in [1usize,4,8] {
+            let mut slots=vec![[0u64;4];N*count];
+            let records:Vec<_>=slots.iter_mut().enumerate().map(|(i,slot)|
+                dev2_minimum_prepared(&buffer,slot,if i%2==0 {16}else{32})).collect();
+            for mode in [0,1,2] {
+                let measure=|candidate:bool| {
+                    let list=host.new_list().unwrap();
+                    let mut indices=[0u32;N];
+                    let begin=std::time::Instant::now();
+                    for i in 0..N {
+                        let j=match mode {0=>0,1=>i/4,_=>i};
+                        let p=&records[j*count..(j+1)*count];
+                        indices[i]=if candidate {
+                            list.prepare_native_raw(std::hint::black_box(p))
+                        } else {
+                            list.dev2_prepare_native_raw_legacy(std::hint::black_box(p))
+                        }.unwrap();
+                    }
+                    let ns=begin.elapsed().as_nanos();
+                    for i in 0..N {
+                        for j in 0..i {
+                            let key=|i:usize|match mode {0=>0,1=>i/4,_=>i};
+                            assert_eq!(indices[i]==indices[j],key(i)==key(j));
+                        }
+                    }
+                    let retire=std::time::Instant::now();
+                    drop(list);
+                    (ns,retire.elapsed().as_nanos())
+                };
+                let _=(measure(false),measure(true));
+                for pair in 0..32 {
+                    let (b,c)=if pair%2==0 {(measure(false),measure(true))}
+                        else {let c=measure(true);(measure(false),c)};
+                    println!("DEV2_A5_FALLBACK count={count} mode={mode} pair={pair} base_ns={} candidate_ns={} base_retire_ns={} candidate_retire_ns={}",b.0,c.0,b.1,c.1);
                 }
             }
         }
