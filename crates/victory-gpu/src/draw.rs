@@ -4571,8 +4571,9 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, ALPHA, DEPTH, RADIANCE, Role, Views};
+    #[cfg(test)]
+    fn pr_cb_ambient_baseline(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4632,7 +4633,7 @@ impl State {
             );
         }
         let at = match role {
-            Role::Resolve | Role::ResolveCheckerboard => crate::ambient::resolve_light_at(role),
+            Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,
@@ -4640,15 +4641,8 @@ impl State {
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
         };
-        let checkerboard = role == Role::ResolveCheckerboard;
-        let image = if checkerboard {
-            self.checkerboard_view(t, ResourceType::Uav, at)
-        } else {
-            self.table_view(t, ResourceType::Uav, at)
-        };
-        let depth = if checkerboard {
-            self.checkerboard_view(t, ResourceType::Srv, DEPTH)
-        } else if crate::ambient::is_resolve(role) {
+        let image = self.table_view(t, ResourceType::Uav, at);
+        let depth = if role == Role::Resolve {
             self.table_view(t, ResourceType::Srv, DEPTH)
         } else {
             image
@@ -4657,18 +4651,13 @@ impl State {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
-        let format = if crate::ambient::is_resolve(role) || role == Role::Reflected {
+        let format = if matches!(role, Role::Resolve | Role::Reflected) {
             42
         } else {
             26
         };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format
-            || (checkerboard && (of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
-                || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
-                || image.ptr == depth.ptr))
             || (seen.Width, seen.Height) != (of.Width, of.Height)
             || volume != matches!(role, Role::Air | Role::Alpha)
         {
@@ -4690,6 +4679,140 @@ impl State {
                 depth_size: [seen.Width as u32, seen.Height],
             },
         )
+    }
+
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        if role == Role::ResolveCheckerboard {
+            return self.ambient_checkerboard(list, t);
+        }
+        if role == Role::ScreenHits {
+            return false;
+        }
+        if role == Role::Miss {
+            self.reflection_miss = None;
+            if crate::ambient::specular().is_none() {
+                return false;
+            }
+            let layer = t
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Constants)
+                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                    Some(Root::Constants(words)) => words.first().copied(),
+                    _ => None,
+                });
+            if layer == Some(0) {
+                self.reflection_miss = self
+                    .reflection_image(t, crate::ambient::MISS_LIGHT)
+                    .map(|(r, _, _)| r);
+                if self.reflection_miss.is_none() {
+                    once!(program = %p.name, "no verified opaque reflection target at the miss");
+                }
+            }
+            return false;
+        }
+        if role == Role::ReflectedIn {
+            let found = crate::ambient::REFLECTIONS_IN.iter().find_map(|&slot| {
+                self.table_view(t, ResourceType::Uav, slot)
+                    .filter(|(d, _)| {
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && matches!(d.Format.0, 42 | 26)
+                    })
+            });
+            let Some((of, image)) = found else {
+                once!(program = %p.name, "no stand-in for VICTORY_AMBIENT_REFLECT_IN: matching UAV not found");
+                return false;
+            };
+            let run_role = if of.Format.0 == 42 {
+                Role::ReflectedIn
+            } else {
+                Role::ReflectedAlpha
+            };
+            return crate::ambient::after(
+                list,
+                run_role,
+                &Views {
+                    image,
+                    depth: image,
+                    size: [of.Width as u32, of.Height],
+                    slices: u32::from(of.DepthOrArraySize),
+                    depth_size: [of.Width as u32, of.Height],
+                },
+            );
+        }
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Reflected => crate::ambient::REFLECTIONS,
+            Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
+            _ => unreachable!(),
+        };
+        let image = self.table_view(t, ResourceType::Uav, at);
+        let depth = if role == Role::Resolve {
+            self.table_view(t, ResourceType::Srv, DEPTH)
+        } else {
+            image
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            return false;
+        };
+        let format = if matches!(role, Role::Resolve | Role::Reflected) {
+            42
+        } else {
+            26
+        };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if of.Format.0 != format
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+            || volume != matches!(role, Role::Air | Role::Alpha)
+        {
+            once!(
+                ?role,
+                format = of.Format.0,
+                "no stand-in for the indirect light: another image"
+            );
+            return false;
+        }
+        crate::ambient::after(
+            list,
+            role,
+            &Views {
+                image,
+                depth,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+                depth_size: [seen.Width as u32, seen.Height],
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn ambient_checkerboard(&self, list: &HostList, t: &crate::pipeline::Translated) -> bool {
+        use crate::ambient::{DEPTH, LIGHT_CB, Role, Views};
+        let (Some((of, image)), Some((seen, depth))) = (
+            self.checkerboard_view(t, ResourceType::Uav, LIGHT_CB),
+            self.checkerboard_view(t, ResourceType::Srv, DEPTH),
+        ) else { return false; };
+        if of.Format.0 != 42
+            || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || of.DepthOrArraySize != 1 || seen.DepthOrArraySize != 1
+            || of.SampleDesc.Count != 1 || seen.SampleDesc.Count != 1
+            || image.ptr == depth.ptr
+            || (seen.Width, seen.Height) != (of.Width, of.Height)
+        { return false; }
+        crate::ambient::after(list, Role::ResolveCheckerboard, &Views {
+            image, depth, size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        })
     }
 
     fn bound_reflection(
@@ -6812,6 +6935,129 @@ fn dr19_checkerboard_production_table_selection() {
     state.compute[1]=Root::None;
     assert!(state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).is_none());
     println!("DR19_CHECKERBOARD_PRODUCTION exact 16 target texels, 16 sentinel texels and 4 rejection cases");
+    for r in [old,target,depth,wrong] {
+        crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn pr_checkerboard_unaffected_dispatch_paired() {
+    use crate::ambient::{DEPTH, LIGHT, LIGHT_CB, Role};
+    use victory_shader::emit::HostShader;
+    use victory_shader::HwStage;
+    let host = crate::host::host().expect("WARP host");
+    let device = &host.device;
+    let old = crate::resource::dr19_test_texture(42);
+    let target = crate::resource::dr19_test_texture(42);
+    let depth = crate::resource::dr19_test_texture(41);
+    let wrong = crate::resource::dr19_test_texture(28);
+    let live = |r| crate::resource::host_resource(r).expect("live title texture");
+    let mut image_table = [0u64; 128];
+    let mut depth_table = [0u64; 256];
+    let image_base = image_table.as_mut_ptr() as u64;
+    let depth_base = depth_table.as_mut_ptr() as u64;
+    let old_at = image_base + 4*u64::from(LIGHT.1);
+    let target_at = image_base + 4*u64::from(LIGHT_CB.1);
+    let depth_at = depth_base + 4*u64::from(DEPTH.1);
+    let null = std::ptr::null();
+    crate::descriptor::create_uav(null,old,null,std::ptr::null(),old_at);
+    crate::descriptor::create_uav(null,target,null,std::ptr::null(),target_at);
+    crate::descriptor::create_srv(null,depth,std::ptr::null(),depth_at);
+    let canon = crate::records::canon();
+    let mirror = |at| {
+        let index = crate::records::slot_at(at).expect("canonical record");
+        canon.host.mirror(index,at,true).expect("mirror actual descriptor");
+        index
+    };
+    let old_slot = mirror(old_at);
+    let target_slot = mirror(target_at);
+    let depth_slot = mirror(depth_at);
+    assert_ne!(old_slot,target_slot);
+    let used = |kind, (slot,table_offset_dwords)| UsedResource {
+        kind, root:RootType::Table, table_offset_dwords, lower_bound:0,
+        stride:0, dwords:8, user_data:0, slot,
+    };
+    let make = |used:Vec<UsedResource>| crate::pipeline::Translated {
+        tables:TablePlan::new(&used,&[]),used,threads:None,stores:false,stores_by_address:false,
+        host:HostShader {
+            stage:HwStage::Cs,dxil:Vec::new(),user_data:Vec::new(),samplers:Vec::new(),
+            static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),
+            root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+        },
+    };
+    let t = make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Uav,LIGHT_CB),
+        used(ResourceType::Srv,DEPTH)]);
+    let missing = make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Srv,DEPTH)]);
+    let mut state = State::default();
+    state.set_table(true,1,image_base);
+    state.set_table(true,0,depth_base);
+    let (_,image) = state.checkerboard_view(&t,ResourceType::Uav,LIGHT_CB).expect("checkerboard UAV");
+    let (_,z) = state.checkerboard_view(&t,ResourceType::Srv,DEPTH).expect("checkerboard depth");
+    assert_eq!(image.ptr,canon.host.gpu_handle(target_slot).ptr);
+    assert_eq!(z.ptr,canon.host.gpu_handle(depth_slot).ptr);
+    assert_eq!(state.table_view(&t,ResourceType::Uav,LIGHT).unwrap().1.ptr,
+        canon.host.gpu_handle(old_slot).ptr);
+    assert!(state.checkerboard_view(&missing,ResourceType::Uav,LIGHT_CB).is_none());
+    // Bind the actual canonical heap and use the exact production-selected
+    // handles. The ordinary and checkerboard UAVs have distinct sentinels.
+    let cpu_heap:ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:3,
+        Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,..Default::default()
+    }).unwrap() };
+    let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let cpu = |i:u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr:unsafe{cpu_heap.GetCPUDescriptorHandleForHeapStart()}.ptr+(step*i) as usize
+    };
+    // A separate UAV of the depth resource is needed only for initialization.
+    let mut depth_uav = [0u64;4];
+    let depth_uav_at = depth_uav.as_mut_ptr() as u64;
+    crate::descriptor::create_uav(null,depth,null,std::ptr::null(),depth_uav_at);
+    let depth_uav_slot = mirror(depth_uav_at);
+    let mut readback:Option<ID3D12Resource>=None;
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+            D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:2048,Height:1,
+                DepthOrArraySize:1,MipLevels:1,
+                SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+            },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+    }
+    let readback=readback.unwrap();
+    let p=crate::pipeline::dr19_test_ambient_pipeline(
+        make(vec![used(ResourceType::Uav,LIGHT),used(ResourceType::Uav,LIGHT_CB),used(ResourceType::Srv,DEPTH)]),
+        "CS_ScreenProbes_TemporalResolve_a1c765aa_Wrapped");
+    assert_eq!(p.stages[0].shader.ambient,Some(Role::Resolve));
+    use std::{hint::black_box,time::Instant};
+    crate::pipeline::DR19_TEST_BUILDER_RUNS.set(Some(false));
+    assert!(crate::ambient::on());
+    // Record actual ordinary resolve operations into a fresh native list.
+    // Both arms use the same qualified ambient pass and live descriptors.
+    let run=|candidate:bool| {
+        let list=host.new_list().unwrap();
+        unsafe { list.list.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]); }
+        let start=Instant::now();
+        for _ in 0..64 {
+            let ok=if candidate { state.ambient(&list,&p,Role::Resolve) }
+                else { state.pr_cb_ambient_baseline(&list,&p,Role::Resolve) };
+            assert!(black_box(ok));
+        }
+        let ns=start.elapsed().as_nanos();
+        list.close();
+        // No GPU submission: this gate measures actual native recording only.
+        ns
+    };
+    let mut run=run;
+    run(false);run(true);
+    for block in 0..8 {
+        for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+            println!("PR_CB_DISPATCH kind=ordinary block={block} candidate={candidate} ns={}",run(candidate));
+        }
+    }
+    crate::pipeline::DR19_TEST_BUILDER_RUNS.set(None);
     for r in [old,target,depth,wrong] {
         crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r);
     }
