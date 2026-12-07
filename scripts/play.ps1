@@ -32,6 +32,15 @@
 #               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
 #               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
 #               While playing, F12 switches borderless fullscreen on and off (VICTORY_BORDERLESS_KEY rebinds it).
+# HDR10         on by default: when Windows HDR is on for the primary monitor, the title is told so with the
+#               monitor's luminance and renders HDR10, presented as PQ / BT.2020 with HDR10 metadata
+#               (VICTORY_HDR10=auto). With Windows HDR off nothing changes; turning it off while playing (Win+Alt+B)
+#               or moving the window to an SDR monitor tone-maps the HDR picture to SDR. README.md, "HDR10 output".
+# -NoHdr        always SDR, as before HDR was on by default.
+# -HdrPeak      the peak in nits the title tone-maps to, in place of what the monitor reports
+#               (VICTORY_HDR_MAX_NITS, 200-10000; OLEDs in a "True Black 400" mode report more than they show).
+# -HdrPaperWhite  where SDR white (the F1/F3 overlay, the Series S interface) sits on the HDR output, in nits
+#               (VICTORY_HDR_PAPER_WHITE, 80-500, default 203; also live in the F1 menu).
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
@@ -164,6 +173,9 @@ param(
     [switch]$DlssFrameGen,
     [ValidateSet('2', '3', '4', '5', '6')][string]$DlssFgMult = '2',
     [switch]$Borderless,
+    [switch]$NoHdr,
+    [ValidateRange(0, 10000)][int]$HdrPeak = 0,
+    [ValidateRange(0, 500)][int]$HdrPaperWhite = 0,
     [switch]$SkipIntro,
     [switch]$DualSense,
     [switch]$DualShock,
@@ -275,7 +287,13 @@ if ($DlssFrameGen) {
     }
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
-if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
+# HDR10 when Windows HDR is on for the game's monitor; SDR otherwise (and always with -NoHdr).
+if (-not $NoHdr) {
+    $settings.VICTORY_HDR10 = 'auto'
+    if ($HdrPeak -gt 0) { $settings.VICTORY_HDR_MAX_NITS = "$HdrPeak" }
+    if ($HdrPaperWhite -gt 0) { $settings.VICTORY_HDR_PAPER_WHITE = "$HdrPaperWhite" }
+}
+if ($SkipIntro){ $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
 if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
 if ($Fast -or $Cbv) {

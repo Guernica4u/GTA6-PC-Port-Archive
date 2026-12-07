@@ -82,6 +82,9 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// HDR10 (`VICTORY_HDR10`): the swap chain's colour space and the
+    /// monitor it is on ([`crate::hdr::Output`]).
+    pub(super) hdr: crate::hdr::Output,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -740,15 +743,14 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
-        // HDR10 (`VICTORY_HDR10`): the two-plane composite targets a 10-bit
-        // PQ back buffer, but only when the title's picture is 10-bit too
-        // (one that kept presenting 8-bit stays SDR). Without HDR10 the
-        // format is the 8-bit SDR one as before.
-        let hdr10_wanted = crate::hdr::hdr_requested() && crate::hdr::display_info().is_some();
-        let hdr10_target = hdr10_wanted
-            && matches!(swap_format(desc.Format), Some(f) if f == DXGI_FORMAT_R10G10B10A2_UNORM);
+        // HDR10 (`VICTORY_HDR10`): whether the title's picture is PQ, as it
+        // declared it (or, without that, as it was told HDR mode and is
+        // 10-bit). The two-plane composite targets a 10-bit back buffer for
+        // a PQ picture; without HDR10 the format is the 8-bit SDR one as
+        // before.
+        let picture = swap_format(desc.Format).map_or(crate::hdr::Encoding::Sdr, crate::hdr::picture_encoding);
         let format = if planes.is_some() {
-            if hdr10_target {
+            if picture == crate::hdr::Encoding::Pq {
                 DXGI_FORMAT_R10G10B10A2_UNORM
             } else {
                 DXGI_FORMAT_R8G8B8A8_UNORM
@@ -860,7 +862,7 @@ impl Host {
                     }
                     // Resizing makes the buffers again: an HDR10 color space
                     // set before must be set again for the new ones.
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    p.hdr.buffers_remade();
                     tracing::info!(
                         width = buffer_width,
                         height = buffer_height,
@@ -877,6 +879,14 @@ impl Host {
                     return None;
                 }
             }
+        }
+        // HDR10: the swap chain's colour space for this picture on the
+        // monitor the window is on now. A PQ picture on a monitor that is not
+        // in HDR mode is drawn through the composer, tone-mapped to SDR.
+        let plan = p.hdr.update(&p.swap_chain, p.hwnd, format, picture);
+        if plan.tonemap && allow_adjust && planes.is_none() && adjust.is_none() {
+            adjust = crate::compose::view(&desc);
+            want_composer |= adjust.is_some();
         }
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -949,6 +959,7 @@ impl Host {
                         (width, height),
                         (0, 0),
                         crate::compose::Mode::Compose,
+                        plan,
                     ) {
                         copy.close();
                         drop(back);
@@ -1010,6 +1021,7 @@ impl Host {
                         (width, height),
                         at,
                         crate::compose::Mode::Adjust,
+                        plan,
                     ) {
                         copy.close();
                         drop(back);
@@ -1163,8 +1175,9 @@ impl Host {
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // Two planes composed (Series S: the title's UI is on a display
                 // plane of its own): the base plane is the picture without the
-                // UI, back in `state` after the composite.
-                let base = (two_plane && composed).then_some((texture, state));
+                // UI, back in `state` after the composite. (Not while an HDR
+                // picture is tone-mapped: the base is still PQ, the buffer SDR.)
+                let base = (two_plane && composed && !plan.tonemap).then_some((texture, state));
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
@@ -1174,7 +1187,7 @@ impl Host {
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // (The base plane as the HUD-less picture, as for FidelityFX above.)
-                let base = (two_plane && composed).then_some((texture, state));
+                let base = (two_plane && composed && !plan.tonemap).then_some((texture, state));
                 let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format, base);
                 let ui_tex = if hudless.is_none() && p.panel.showing() {
                     dlss_fg.overlay_texture(&self.device, buffer_size, format)
@@ -1394,9 +1407,9 @@ impl Host {
                 })
             });
             let (framegen, dlss_fg, swap_chain) = made?;
-            // HDR10 (`VICTORY_HDR10`): the swap chain's color space, SDR left
-            // exactly as Windows made it.
-            crate::hdr::apply_swap_chain(&swap_chain, format);
+            // (HDR10, `VICTORY_HDR10`: the swap chain's color space is set
+            // at each present by `Presenter::hdr`; SDR is left exactly as
+            // Windows made it.)
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
@@ -1417,6 +1430,7 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                hdr: crate::hdr::Output::new(),
             })
         }
     }

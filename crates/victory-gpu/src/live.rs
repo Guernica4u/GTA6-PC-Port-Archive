@@ -897,6 +897,30 @@ fn exposure_changed() {
     crate::overlay::save("exposure", &format!("{:.2}", EXPOSURE.get()));
 }
 
+/// HDR10 paper white in nits (`VICTORY_HDR_PAPER_WHITE` if set; else what the
+/// menu saved last; else [`crate::hdr::DEFAULT_PAPER_WHITE`]): where SDR
+/// white goes on an HDR10 output, read each frame by the overlay, the
+/// Series S interface plane and the SDR tone mapping of an HDR picture.
+pub(crate) static HDR_PAPER_WHITE: LiveF32 = LiveF32::new("VICTORY_HDR_PAPER_WHITE", hdr_paper_white_at_start);
+
+#[cfg(windows)]
+fn hdr_paper_white_at_start() -> f32 {
+    std::env::var("VICTORY_HDR_PAPER_WHITE")
+        .ok()
+        .and_then(|v| crate::hdr::parse_paper_white(&v))
+        .or_else(|| crate::overlay::saved("hdr_paper_white").and_then(|v| crate::hdr::parse_paper_white(&v)))
+        .unwrap_or(crate::hdr::DEFAULT_PAPER_WHITE)
+}
+
+#[cfg(not(windows))]
+fn hdr_paper_white_at_start() -> f32 {
+    203.0
+}
+
+fn hdr_paper_white_changed() {
+    crate::overlay::save("hdr_paper_white", &format!("{:.0}", HDR_PAPER_WHITE.get()));
+}
+
 /// What kind of value an entry has.
 pub(crate) enum Kind {
     Bool(&'static LiveBool),
@@ -1305,6 +1329,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Live brightness offset of the finished picture, -2.0 to +2.0 EV (0 = off). Applied on the next frame, to SDR and to HDR10 output alike, and remembered for future runs.",
             kind: number(&EXPOSURE, -2.0, 2.0, 2, "EV"),
             apply: Some(exposure_changed),
+        },
+        Entry {
+            group: "HDR",
+            label: "HDR UI brightness",
+            description: "Paper white in nits: how bright white is for this overlay, the Series S interface plane, and an HDR picture tone-mapped for an SDR monitor (80 to 500; 203 is BT.2408's reference). The game's own HUD brightness is in its HDR settings. Applied on the next frame and remembered.",
+            kind: number(&HDR_PAPER_WHITE, 80.0, 500.0, 0, "nits"),
+            apply: Some(hdr_paper_white_changed),
         },
     ];
     ENTRIES

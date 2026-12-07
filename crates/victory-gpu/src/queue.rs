@@ -697,6 +697,21 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
+/// The `DXGI_COLOR_SPACE_TYPE` the title gave plane `index` of a retail
+/// `PresentX` (`None` where its parameters cannot be read). An older caller
+/// passes only the prefix: what is read past it is not a colour space
+/// `crate::hdr` knows, or so it is hoped, and is then left out there.
+#[cfg(windows)]
+fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    let mut bytes = [0; 4];
+    crate::host::read_into(at, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -1024,6 +1039,15 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // HDR10 (`VICTORY_HDR10`): the colour space each plane is presented in,
+    // so the swap chain follows what the title shows (`crate::hdr`).
+    #[cfg(windows)]
+    if planes > 0 && !plane_parameters.is_null() && crate::hdr::hdr_requested() {
+        crate::hdr::note_planes([
+            plane_color_space(plane_parameters, 0),
+            (planes > 1).then(|| plane_color_space(plane_parameters, 1)).flatten(),
+        ]);
+    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]

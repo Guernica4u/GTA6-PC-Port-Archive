@@ -2861,6 +2861,14 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         entry_row(ui, state, e, Some(("Switches live on next frame", DIM)), inspector);
     }
 
+    // HDR10 output (`VICTORY_HDR10`): only offered when the run asked for it.
+    if crate::hdr::hdr_requested() {
+        section_label(ui, "HDR Output");
+        for e in crate::live::entries().iter().filter(|e| e.group == "HDR") {
+            entry_row(ui, state, e, Some(("Applies on next frame", DIM)), inspector);
+        }
+    }
+
     // Compact live session summary card.
     section_label(ui, "Session Summary");
     egui::Frame::new()
@@ -2873,6 +2881,10 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             ui.spacing_mut().item_spacing.y = 3.0;
             kv(ui, "Output", format!("{}×{}  ·  {} draws", stats.size.0, stats.size.1, stats.draws), TEXT);
             kv(ui, "Upscaler", active_upscaler, if dlss_active { TEAL } else { TEXT });
+            if crate::hdr::hdr_requested() {
+                let (text, color) = hdr_summary();
+                kv(ui, "HDR", text, color);
+            }
             let (rt_text, rt_col) = if crate::hwrt::active() {
                 ("DXR 1.1 (Live · F5)", TEAL)
             } else if crate::hwrt::ready() {
@@ -2889,6 +2901,21 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
                 kv(ui, "Adapter", stats.gpu_name.clone(), DIM);
             }
         });
+}
+
+/// The Session Summary's HDR line: what is shown now and why.
+fn hdr_summary() -> (String, Color32) {
+    let peak = crate::hdr::display_info().map(|lum| lum[1]);
+    if crate::hdr::hdr_active() {
+        let peak = peak.map_or_else(String::new, |p| format!("  ·  peak {p:.0} nits"));
+        (format!("HDR10{peak}  ·  UI {:.0} nits", crate::hdr::paper_white()), TEAL)
+    } else if crate::hdr::tonemap_active() {
+        ("SDR (HDR picture tone-mapped: monitor not in HDR mode)".to_owned(), AMBER)
+    } else if peak.is_none() {
+        ("SDR (Windows HDR was off when the game started)".to_owned(), DIM)
+    } else {
+        ("SDR (the game shows SDR)".to_owned(), DIM)
+    }
 }
 
 // ============================================================================

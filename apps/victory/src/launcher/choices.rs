@@ -17,6 +17,9 @@ const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_HW_RT", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
+/// HDR10 output whenever Windows HDR is on for the game's monitor; with it
+/// off, the run is SDR exactly as without the setting.
+const HDR: Set = &[("VICTORY_HDR10", "auto")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
@@ -142,6 +145,12 @@ pub(super) struct Choices {
     pub ultrawide: bool,
     pub series_s: bool,
     pub borderless: bool,
+    /// HDR10 output when Windows HDR is on for the game's monitor
+    /// (`VICTORY_HDR10=auto`; on by default).
+    pub hdr: bool,
+    /// An index of [`HDR_PEAKS`]: the peak brightness the game tone-maps to
+    /// (`VICTORY_HDR_MAX_NITS`; 0 = what the monitor reports).
+    pub hdr_peak: usize,
     pub ray_tracing: bool,
     pub pc_quality: bool,
     pub fast: bool,
@@ -209,6 +218,19 @@ pub(super) const OUTPUT_RESOLUTIONS: [(&str, &str); 13] = [
     ("5120x1440", "5120\u{00d7}1440 (32:9 Super UW)"),
     ("5120x2160", "5120\u{00d7}2160 (21:9 5K2K)"),
 ];
+/// HDR peak brightness presets (`VICTORY_HDR_MAX_NITS` value, label). Empty:
+/// what the monitor reports (its EDID, as Windows reads it), which OLEDs in
+/// a "True Black 400" mode and some TVs over- or under-state.
+pub(super) const HDR_PEAKS: [(&str, &str); 8] = [
+    ("", "Monitor's own"),
+    ("400", "400 nits"),
+    ("600", "600 nits"),
+    ("800", "800 nits"),
+    ("1000", "1000 nits"),
+    ("1500", "1500 nits"),
+    ("2000", "2000 nits"),
+    ("4000", "4000 nits"),
+];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
 pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
@@ -267,6 +289,8 @@ impl Default for Choices {
             ultrawide: false,
             series_s: false,
             borderless: false,
+            hdr: true,
+            hdr_peak: 0,
             ray_tracing: false,
             pc_quality: true,
             fast: true,
@@ -411,6 +435,12 @@ impl Choices {
         c.ultrawide = on("ultrawide", c.ultrawide);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
+        c.hdr = on("hdr", c.hdr);
+        if let Some(key) = own.get("hdr_peak")
+            && let Some(pos) = HDR_PEAKS.iter().position(|(k, _)| k == key)
+        {
+            c.hdr_peak = pos;
+        }
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.pc_quality = on("pc_quality", c.pc_quality);
         c.fast = on("fast", c.fast);
@@ -468,6 +498,7 @@ impl Choices {
         };
         let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
         let prompts = PROMPT_STYLES.get(self.prompts).map_or("", |(k, _)| *k);
+        let hdr_peak = HDR_PEAKS.get(self.hdr_peak).map_or("", |(k, _)| *k);
         let all = [
             ("exe", self.exe.as_str()),
             ("dlss", bit(self.dlss)),
@@ -477,6 +508,8 @@ impl Choices {
             ("ultrawide", bit(self.ultrawide)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
+            ("hdr", bit(self.hdr)),
+            ("hdr_peak", hdr_peak),
             ("ray_tracing", bit(self.ray_tracing)),
             ("pc_quality", bit(self.pc_quality)),
             ("fast", bit(self.fast)),
@@ -524,6 +557,9 @@ impl Choices {
         }
         if self.borderless {
             put(BORDERLESS);
+        }
+        if self.hdr {
+            put(HDR);
         }
         if self.skip_intro {
             put(SKIP_INTRO);
@@ -611,6 +647,12 @@ impl Choices {
         }
         if self.phone_youtube {
             set("VICTORY_PHONE_YOUTUBE", "1");
+        }
+        if self.hdr
+            && let Some(&(nits, _)) = HDR_PEAKS.get(self.hdr_peak)
+            && !nits.is_empty()
+        {
+            set("VICTORY_HDR_MAX_NITS", nits);
         }
         if self.log_stats {
             set("VICTORY_STATS_LOG", "1");
@@ -707,7 +749,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
@@ -734,6 +776,8 @@ mod tests {
             ultrawide: true,
             series_s: true,
             borderless: true,
+            hdr: false,
+            hdr_peak: 4,
             ray_tracing: true,
             pc_quality: false,
             fast: false,
@@ -981,6 +1025,35 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn hdr_follows_windows_by_default() {
+        // On by default: HDR10 whenever Windows HDR is on for the monitor
+        // (the game checks), the monitor's own peak.
+        let c = Choices::default();
+        assert!(c.hdr && c.hdr_peak == 0);
+        let s = c.settings(false);
+        assert_eq!(s["VICTORY_HDR10"], "auto");
+        assert!(!s.contains_key("VICTORY_HDR_MAX_NITS"));
+        // A launcher file from before HDR was offered gets it too.
+        assert!(Choices::read("borderless=1\n", "").hdr);
+        // A peak chosen is passed on, and kept.
+        let peak = HDR_PEAKS.iter().position(|(k, _)| *k == "1000").unwrap();
+        let c = Choices { hdr_peak: peak, ..Choices::default() };
+        assert_eq!(c.settings(false)["VICTORY_HDR_MAX_NITS"], "1000");
+        assert_eq!(Choices::read(&c.own(), "").hdr_peak, peak);
+        // Off: no HDR setting at all (an SDR run as before), peak or not.
+        let off = Choices { hdr: false, hdr_peak: peak, ..Choices::default() };
+        let s = off.settings(false);
+        assert!(!s.contains_key("VICTORY_HDR10") && !s.contains_key("VICTORY_HDR_MAX_NITS"));
+        assert!(!Choices::read(&off.own(), "").hdr);
+        // A peak not offered (a hand edit) is the monitor's own.
+        assert_eq!(Choices::read("hdr_peak=123\n", "").hdr_peak, 0);
+        // Typed overrides still win.
+        let typed = Choices { extra: "VICTORY_HDR10=0; VICTORY_HDR_PAPER_WHITE=250".into(), ..Choices::default() };
+        let s = typed.settings(false);
+        assert_eq!((s["VICTORY_HDR10"].as_str(), s["VICTORY_HDR_PAPER_WHITE"].as_str()), ("0", "250"));
     }
 
     #[test]

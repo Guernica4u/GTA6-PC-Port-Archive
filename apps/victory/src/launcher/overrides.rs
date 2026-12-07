@@ -60,6 +60,41 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         desc: "Explicit presentation resolution override (WxH or native).",
         hints: &["native", "2560x1440", "3440x1440"],
     },
+    OverrideSpec {
+        key: "VICTORY_HDR10",
+        default: "auto",
+        category: "Display & Camera",
+        desc: "HDR10 output when Windows HDR is on for the monitor (auto/1), or never (0). Set by the HDR10 output switch.",
+        hints: &["0", "auto"],
+    },
+    OverrideSpec {
+        key: "VICTORY_HDR_MAX_NITS",
+        default: "1000",
+        category: "Display & Camera",
+        desc: "HDR peak brightness the game tone-maps to, in nits (200-10000), in place of what the monitor reports.",
+        hints: &["600", "1000", "1500"],
+    },
+    OverrideSpec {
+        key: "VICTORY_HDR_PAPER_WHITE",
+        default: "203",
+        category: "Display & Camera",
+        desc: "HDR brightness of SDR white (F1/F3 overlay, Series S UI, SDR tone mapping) in nits (80-500). Live in F1.",
+        hints: &["150", "203", "300"],
+    },
+    OverrideSpec {
+        key: "VICTORY_HDR_METADATA",
+        default: "0",
+        category: "Display & Camera",
+        desc: "0 sends no HDR10 static metadata with the swap chain (default: the monitor's own peak as mastering/MaxCLL).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_HDR_PLANE_SPACE",
+        default: "0",
+        category: "Display & Camera",
+        desc: "0 ignores the colour space the game declares per frame; a 10-bit picture is then HDR whenever HDR mode was granted.",
+        hints: &["0", "1"],
+    },
     // --- Graphics & Lighting ---
     OverrideSpec {
         key: "VICTORY_AMBIENT",
