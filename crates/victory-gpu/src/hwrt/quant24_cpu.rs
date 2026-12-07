@@ -79,6 +79,11 @@ unsafe fn decode_avx2(vb:&[u8],count:usize,bias:[f32;3],scale:[f32;3],swizzle:u3
     let scales=scale.map(|v|_mm256_set1_ps(v));
     let biases=bias.map(|v|_mm256_set1_ps(v));
     let order=match swizzle {0=>[2,1,0],1=>[1,2,0],_=>[0,1,2]};
+    let abs_mask=_mm256_set1_epi32(0x7fff_ffff);
+    let far=_mm256_set1_epi32(super::FAR_BITS as i32);
+    let p0=_mm256_setr_epi32(0,0,0,1,1,1,2,2);
+    let p1=_mm256_setr_epi32(2,3,3,3,4,4,4,5);
+    let p2=_mm256_setr_epi32(5,5,6,6,6,7,7,7);
     let mut i=0;
     while i+8<=count {
         // SAFETY: eight vertices occupy 64 verified bytes; loadu requires no alignment.
@@ -97,21 +102,56 @@ unsafe fn decode_avx2(vb:&[u8],count:usize,bias:[f32;3],scale:[f32;3],swizzle:u3
             _mm256_fmadd_ps(_mm256_cvtepi32_ps(q1),scales[1],biases[1]),
             _mm256_fmadd_ps(_mm256_cvtepi32_ps(q2),scales[2],biases[2]),
         ];
-        let mut values=[[0.0f32;8];3];
-        for axis in 0..3 {
-            // SAFETY: each row contains eight writable floats.
-            unsafe{_mm256_storeu_ps(values[axis].as_mut_ptr(),xyz[order[axis]]);}
+        let [mut x,mut y,mut z]=order.map(|axis|xyz[axis]);
+        let ax=_mm256_and_si256(_mm256_castps_si256(x),abs_mask);
+        let ay=_mm256_and_si256(_mm256_castps_si256(y),abs_mask);
+        let az=_mm256_and_si256(_mm256_castps_si256(z),abs_mask);
+        let max=_mm256_max_epi32(_mm256_max_epi32(ax,ay),az);
+        let non_plain=_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(max,far))) as u32;
+        classes[PositionClass::Plain as usize]+=u64::from(8-non_plain.count_ones());
+        if non_plain!=0 {
+            // Integer bit comparisons exactly mirror position_class's
+            // priority: X NaN, Y/Z NaN, infinity, far, then plain.
+            let inf=_mm256_set1_epi32(super::INF_BITS as i32);
+            let x_nan=_mm256_cmpgt_epi32(ax,inf);
+            let any_nan=_mm256_cmpgt_epi32(max,inf);
+            let nan_bits=_mm256_movemask_ps(_mm256_castsi256_ps(any_nan)) as u32;
+            let x_bits=_mm256_movemask_ps(_mm256_castsi256_ps(x_nan)) as u32;
+            let inf_bits=_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(max,inf))) as u32;
+            classes[PositionClass::XNan as usize]+=u64::from(x_bits.count_ones());
+            classes[PositionClass::YzNan as usize]+=u64::from((nan_bits&!x_bits).count_ones());
+            classes[PositionClass::Infinite as usize]+=u64::from(inf_bits.count_ones());
+            classes[PositionClass::Far as usize]+=u64::from((non_plain&!(nan_bits|inf_bits)).count_ones());
+            let mask=_mm256_castsi256_ps(any_nan);
+            let nan=_mm256_castsi256_ps(_mm256_set1_epi32(NAN_BITS as i32));
+            x=_mm256_blendv_ps(x,nan,mask);
+            y=_mm256_blendv_ps(y,nan,mask);
+            z=_mm256_blendv_ps(z,nan,mask);
         }
-        let mut output=[0u8;96];
-        for lane in 0..8 {
-            let pos=classify([values[0][lane],values[1][lane],values[2][lane]],&mut classes);
-            if i==0&&lane==0{first=pos;}
-            for axis in 0..3 {
-                let at=lane*12+axis*4;
-                output[at..at+4].copy_from_slice(&pos[axis].to_le_bytes());
-            }
+        if i==0 {
+            first=[_mm_cvtss_f32(_mm256_castps256_ps128(x)),
+                _mm_cvtss_f32(_mm256_castps256_ps128(y)),
+                _mm_cvtss_f32(_mm256_castps256_ps128(z))];
         }
-        stage.extend_from_slice(&output);
+        let v0=_mm256_blend_ps::<0x24>(_mm256_blend_ps::<0x92>(
+            _mm256_permutevar8x32_ps(x,p0),_mm256_permutevar8x32_ps(y,p0)),
+            _mm256_permutevar8x32_ps(z,p0));
+        let v1=_mm256_blend_ps::<0x49>(_mm256_blend_ps::<0x24>(
+            _mm256_permutevar8x32_ps(x,p1),_mm256_permutevar8x32_ps(y,p1)),
+            _mm256_permutevar8x32_ps(z,p1));
+        let v2=_mm256_blend_ps::<0x92>(_mm256_blend_ps::<0x49>(
+            _mm256_permutevar8x32_ps(x,p2),_mm256_permutevar8x32_ps(y,p2)),
+            _mm256_permutevar8x32_ps(z,p2));
+        // SAFETY: reserve(count*12) above covers all 96 bytes.
+        // Unaligned stores initialize exactly the appended byte range.
+        unsafe {
+            let at=stage.len();
+            let dst=stage.as_mut_ptr().add(at).cast::<f32>();
+            _mm256_storeu_ps(dst,v0);
+            _mm256_storeu_ps(dst.add(8),v1);
+            _mm256_storeu_ps(dst.add(16),v2);
+            stage.set_len(at+96);
+        }
         i+=8;
     }
     while i<count {
