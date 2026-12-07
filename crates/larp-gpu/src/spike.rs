@@ -422,14 +422,16 @@ impl Recorder {
     /// A report is emitted at most once a minute: the five-second line calls
     /// this, and a sustained low frame rate must not flood the log.
     pub(crate) fn report(&mut self) -> Option<String> {
+        // Count every call, including quiet stretches: a summary one minute
+        // after the last one is due then, not one minute of reports later.
+        self.skip_reports = self.skip_reports.saturating_sub(1);
         if self.since_n == 0 && self.since_gaps == 0 {
             return None;
         }
         if self.skip_reports > 0 {
-            self.skip_reports -= 1;
             return None;
         }
-        self.skip_reports = 11;
+        self.skip_reports = 12;
         let mut parts = Vec::new();
         if self.since_n > 0 {
             let (worst, frame, cause) = self.since_worst.unwrap_or((0.0, 0, Cause::Mixed));
@@ -766,5 +768,24 @@ mod tests {
             assert!(record(&mut recorder).is_none());
         }
         assert!(record(&mut recorder).is_some());
+    }
+
+    #[test]
+    fn quiet_calls_count_toward_the_summary_interval() {
+        let mut recorder = Recorder::with(50, 8);
+        let record = |recorder: &mut Recorder| {
+            let (spike, _) = recorder
+                .frame(Duration::from_millis(100), 1, 2, Counters::default())
+                .expect("a 100 ms frame is a hitch");
+            recorder.note(&spike);
+            recorder.report()
+        };
+        assert!(record(&mut recorder).is_some(), "the first hitch reports");
+        // Twelve quiet polls (no hitches) still consume the minute's skips.
+        for _ in 0..12 {
+            assert!(recorder.report().is_none());
+        }
+        // The next hitch reports at once rather than waiting another minute.
+        assert!(record(&mut recorder).is_some(), "a hitch after a quiet minute reports");
     }
 }
