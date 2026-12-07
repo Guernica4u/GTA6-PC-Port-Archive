@@ -68,16 +68,31 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             (size, 0.0)
         };
         let mid = (8.0 + 9.0) - lift;
-        x += c.text(
-            x * k,
-            (mid - drawn * 0.62) * k,
-            size * k,
-            *weight,
-            *colour,
-            1.0,
-            Align::Left,
-            t,
-        ) / k;
+        // A figure has a room of its own, as wide as the widest figures of its kind: the panel
+        // keeps its width while the numbers move (more digits make it grow).
+        let at = (mid - drawn * 0.62) * k;
+        if *weight >= 600 {
+            let digit = ('0'..='9')
+                .map(|d| c.measure(size * k, *weight, &d.to_string()))
+                .fold(0.0, f32::max);
+            let dots = t.matches('.').count() as f32;
+            let digits = (t.chars().filter(char::is_ascii_digit).count() as f32).max(3.0);
+            let reserved = digit * digits + dots * c.measure(size * k, *weight, ".");
+            let room = reserved.max(c.measure(size * k, *weight, t)) / k;
+            c.text(
+                (x + room) * k,
+                at,
+                size * k,
+                *weight,
+                *colour,
+                1.0,
+                Align::Right,
+                t,
+            );
+            x += room;
+        } else {
+            x += c.text(x * k, at, size * k, *weight, *colour, 1.0, Align::Left, t) / k;
+        }
     }
     let w = (((x + pad) * k).ceil() as u32).min(c.w);
     let mut out = Canvas::new(w, h);
