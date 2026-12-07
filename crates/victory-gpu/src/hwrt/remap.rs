@@ -46,6 +46,16 @@ pub(super) fn build_entries_into(
     live: &[(u64, u64)],
     named: &mut Vec<usize>,
 ) {
+    build_entries_recorded(entries,cap,live,named,|_| {});
+}
+
+fn build_entries_recorded(
+    entries: &mut Vec<[u64; 2]>,
+    cap:u32,
+    live:&[(u64,u64)],
+    named:&mut Vec<usize>,
+    mut record_slot:impl FnMut(usize),
+) {
     let cap_usize = cap as usize;
     entries.clear();
     entries.resize(cap_usize, [0u64, 0u64]);
@@ -68,6 +78,7 @@ pub(super) fn build_entries_into(
             if entries[slot][0] == 0 {
                 entries[slot] = [key, host];
                 named.push(i);
+                record_slot(slot);
                 continue 'live;
             }
             slot = (slot + 1) & mask;
@@ -201,6 +212,8 @@ pub(super) struct TableCache<P, R> {
     snapshot: Option<Arc<Snapshot<P, R>>>,
     scratch_live: Vec<(u64, u64)>,
     scratch_named: Vec<usize>,
+    scratch_slots: Vec<u32>,
+    slot_cooldown: u32,
     pub(super) left_out: usize,
     pub(super) stats: RemapStats,
 }
@@ -216,6 +229,8 @@ impl<P, R> Default for TableCache<P, R> {
             snapshot: None,
             scratch_live: Vec::new(),
             scratch_named: Vec::new(),
+            scratch_slots: Vec::new(),
+            slot_cooldown: 0,
             left_out: 0,
             stats: RemapStats::default(),
         }
@@ -256,12 +271,36 @@ impl<P, R> TableCache<P, R> {
         self.scratch_live.clear();
         let unmade = fill_live(&mut self.scratch_live);
         let cap = table_cap(self.scratch_live.len());
-        build_entries_into(
-            &mut self.entries,
-            cap,
-            &self.scratch_live,
-            &mut self.scratch_named,
-        );
+        // Stable key order implies identical probe placement, even when
+        // host addresses changed. Never reuse partial or resized layouts.
+        let len=self.scratch_live.len();
+        let same_layout=self.cap==cap && self.scratch_slots.len()==len
+            && self.scratch_named.len()==len
+            && self.scratch_slots.iter().zip(&self.scratch_live).all(|(&slot,&(key,host))| {
+                let entry=&mut self.entries[slot as usize];
+                if entry[0]!=key {return false;}
+                entry[1]=host;
+                true
+            });
+        if !same_layout {
+            // A failed placement prediction pays for recording slots but
+            // gets no reuse. Back off during sustained key churn.
+            if !self.scratch_slots.is_empty() {
+                self.slot_cooldown=64;
+            }
+            self.scratch_slots.clear();
+            if self.slot_cooldown!=0 {
+                self.slot_cooldown-=1;
+                build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
+            } else if len<=SCRATCH_KEEP_MAX_SLOTS {
+                self.scratch_slots.reserve(len);
+                build_entries_recorded(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named,
+                    |slot|self.scratch_slots.push(slot as u32));
+            } else {
+                self.scratch_slots=Vec::new();
+                build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
+            }
+        }
         let live_len = self.scratch_live.len();
         if self.scratch_live.capacity() > SCRATCH_KEEP_MAX_SLOTS
             && live_len.saturating_mul(4) < self.scratch_live.capacity()
@@ -828,6 +867,75 @@ mod tests {
         assert!(!enabled(Some(OsStr::new(""))));
         assert!(!enabled(Some(OsStr::new("yes"))));
         assert!(enabled(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn stable_slots_preserve_exact_rebuild_and_fallback() {
+        let mut table=TableCache::<(),()>::default();
+        for n in [0,1,1024,1024,1024,1024,8192,0,2048] {
+            for mode in 0..5 {
+                let live:Vec<_>=(0..n).map(|i| {
+                    let k=if mode==3 {((n-i) as u64)*256} else if mode==4&&i%7==0 {0} else {(i as u64+1)*256};
+                    (k,(i as u64+1)*4096+mode as u64)
+                }).collect();
+                let (entries,named)=table_entries(table_cap(live.len()),&live);
+                assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
+                assert_eq!(table.entries,entries);
+            }
+        }
+        // Duplicate keys and forced probe overflow must not reuse a partial layout.
+        let live=vec![(256,4096);PROBES+4];
+        let (entries,named)=table_entries(table_cap(live.len()),&live);
+        for _ in 0..2 {
+            assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
+            assert_eq!(table.entries,entries);
+        }
+    }
+
+    #[test]
+    fn stable_slots_recover_after_churn_cooldown() {
+        let mut table=TableCache::<(),()>::default();
+        for i in 0..132 {
+            let key=if i==1 {512} else {256};
+            let live=[(key,4096+i)];
+            let (entries,named)=table_entries(table_cap(1),&live);
+            assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
+            assert_eq!(table.entries,entries);
+        }
+        assert_eq!(table.slot_cooldown,0);
+        assert_eq!(table.scratch_slots.len(),1);
+    }
+
+    #[test]
+    #[ignore="paired stable remap slot benchmark"]
+    fn stable_slots_rebuild_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("stable_1k",1024),("stable_32k",32768),("churn_32k",32768)] {
+            let input:Vec<_>=(0..n).map(|i|((i as u64+1)*256,(i as u64+1)*4096)).collect();
+            let changed:Vec<_>=input.iter().enumerate().map(|(i,&(k,v))|
+                (if scenario=="churn_32k"&&i==0 {k+0x100000000} else {k},v+256)).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut table=TableCache::<(),()>::default();
+                    let mut entries=Vec::new();let mut named=Vec::new();let mut live=Vec::new();
+                    table.build_entries_from_live(|out|{out.extend_from_slice(&input);0});
+                    build_entries_into(&mut entries,table_cap(n),&input,&mut named);
+                    let start=Instant::now();
+                    for i in 0..128 {
+                        let data=black_box(if i%2==0 {&changed} else {&input});
+                        if new {black_box(table.build_entries_from_live(|out|{out.extend_from_slice(data);0}));}
+                        else {
+                            live.clear();live.extend_from_slice(data);
+                            build_entries_into(&mut entries,table_cap(n),&live,&mut named);
+                            black_box((&entries,&named));
+                        }
+                    }
+                    println!("remap_stable_slots,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                    assert_eq!(table.entries,entries);
+                    assert_eq!(table.scratch_named,named);
+                }
+            }
+        }
     }
 
     #[test]
