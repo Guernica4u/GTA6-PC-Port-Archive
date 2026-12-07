@@ -30,6 +30,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_DYNAMIC_PERM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -15802,23 +15807,52 @@ impl<'a> Lower<'a> {
                             let bits = self.s.m.bin(c, Bin::Shl, index, three);
                             let x = self.s.m.bin(c, Bin::LShr, word, bits);
                             let mut byte = self.s.m.bin(c, Bin::And, x, ff);
-                            // 8-11: the sign of bytes 1, 3 of src1, then of src0.
-                            for (n, src, bit) in [(8, b, 15), (9, b, 31), (10, a, 15), (11, a, 31)]
-                            {
-                                let left = k(self, 31 - bit);
-                                let t = self.s.m.bin(c, Bin::Shl, src, left);
-                                let k31 = k(self, 31);
-                                let t = self.s.m.bin(c, Bin::AShr, t, k31);
-                                let t = self.s.m.bin(c, Bin::And, t, ff);
-                                let kn = k(self, n);
-                                let is = self.s.m.cmp(c, pred::EQ, sel, kn);
-                                byte = self.s.m.select(c, is, t, byte);
+                            let fast = true;
+                            #[cfg(all(test, windows))]
+                            let fast = TEST_DYNAMIC_PERM.get();
+                            if fast {
+                                // Codes 8..11 use bit 1 to choose the word and
+                                // bit 0 to choose its sign bit (15 or 31).
+                                let two = k(self, 2);
+                                let sign_word = self.s.m.bin(c, Bin::And, sel, two);
+                                let sign_word = self.s.m.cmp(c, pred::NE, sign_word, zero);
+                                let sign_word = self.s.m.select(c, sign_word, a, b);
+                                let one = k(self, 1);
+                                let half = self.s.m.bin(c, Bin::And, sel, one);
+                                let sign_shift = self.s.m.bin(c, Bin::Shl, half, four);
+                                let fifteen = k(self, 15);
+                                let sign_shift = self.s.m.bin(c, Bin::Or, sign_shift, fifteen);
+                                let sign = self.s.m.bin(c, Bin::LShr, sign_word, sign_shift);
+                                let sign = self.s.m.bin(c, Bin::And, sign, one);
+                                let sign = self.s.m.bin(c, Bin::Sub, zero, sign);
+                                let sign = self.s.m.bin(c, Bin::And, sign, ff);
+                                let eight = k(self, 8);
+                                let normal = self.s.m.cmp(c, pred::IULT, sel, eight);
+                                byte = self.s.m.select(c, normal, byte, sign);
+                                let twelve = k(self, 12);
+                                let reserved = self.s.m.cmp(c, pred::IUGE, sel, twelve);
+                                let above = self.s.m.cmp(c, pred::IUGT, sel, twelve);
+                                let reserved_byte = self.s.m.select(c, above, ff, zero);
+                                byte = self.s.m.select(c, reserved, reserved_byte, byte);
+                            } else {
+                                // 8-11: the sign of bytes 1, 3 of src1, then of src0.
+                                for (n, src, bit) in [(8, b, 15), (9, b, 31), (10, a, 15), (11, a, 31)]
+                                {
+                                    let left = k(self, 31 - bit);
+                                    let t = self.s.m.bin(c, Bin::Shl, src, left);
+                                    let k31 = k(self, 31);
+                                    let t = self.s.m.bin(c, Bin::AShr, t, k31);
+                                    let t = self.s.m.bin(c, Bin::And, t, ff);
+                                    let kn = k(self, n);
+                                    let is = self.s.m.cmp(c, pred::EQ, sel, kn);
+                                    byte = self.s.m.select(c, is, t, byte);
+                                }
+                                let (k12, z) = (k(self, 12), k(self, 0));
+                                let is12 = self.s.m.cmp(c, pred::EQ, sel, k12);
+                                byte = self.s.m.select(c, is12, z, byte);
+                                let above = self.s.m.cmp(c, pred::IUGT, sel, k12);
+                                byte = self.s.m.select(c, above, ff, byte);
                             }
-                            let (k12, z) = (k(self, 12), k(self, 0));
-                            let is12 = self.s.m.cmp(c, pred::EQ, sel, k12);
-                            byte = self.s.m.select(c, is12, z, byte);
-                            let above = self.s.m.cmp(c, pred::IUGT, sel, k12);
-                            byte = self.s.m.select(c, above, ff, byte);
                             let at = k(self, 8 * i);
                             let byte = self.s.m.bin(c, Bin::Shl, byte, at);
                             r = self.s.m.bin(c, Bin::Or, r, byte);
