@@ -388,7 +388,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());

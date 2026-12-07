@@ -3,12 +3,12 @@
 //! text entries.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
@@ -298,16 +298,35 @@ mod profile_redaction_tests {
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+/// CRC-32 state for data read in chunks.
+pub(crate) struct Crc32(u32);
+
+impl Crc32 {
+    pub(crate) fn new() -> Self {
+        Self(0xFFFF_FFFF)
     }
-    !crc
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let mut crc = self.0;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        self.0 = crc;
+    }
+
+    pub(crate) fn finish(self) -> u32 {
+        !self.0
+    }
+}
+
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finish()
 }
 
 /// Writes a standard uncompressed (Store) ZIP file containing `(name, bytes)` entries.
@@ -407,8 +426,45 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     Ok(())
 }
 
+/// The bytes of a streamed entry: in memory, or a file read as it is written.
+pub(crate) enum ZipData<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+/// One uncompressed entry for [`write_zip_stream`].
+pub(crate) struct ZipEntry<'a> {
+    pub name: String,
+    pub crc: u32,
+    pub size: u64,
+    pub data: ZipData<'a>,
+}
+
 pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
+    let streamed: Vec<ZipEntry<'_>> = entries
+        .iter()
+        .map(|(name, data)| ZipEntry {
+            name: name.clone(),
+            crc: crc32(data),
+            size: data.len() as u64,
+            data: ZipData::Bytes(data),
+        })
+        .collect();
+    write_zip_stream(dest, &streamed)
+}
+
+/// Writes a Store zip, streaming file entries from disk with a fixed buffer
+/// instead of holding them in memory.
+pub(crate) fn write_zip_stream(dest: &Path, entries: &[ZipEntry<'_>]) -> Result<()> {
+    let sizes: Vec<(&str, usize)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                usize::try_from(entry.size).unwrap_or(usize::MAX),
+            )
+        })
+        .collect();
     validate_zip_sizes(&sizes)?;
     // create_new closes the race between choosing a free name and creating it.
     let mut f = OpenOptions::new()
@@ -419,11 +475,11 @@ pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()
     let mut central = Vec::new();
     let mut offset = 0u32;
 
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let crc = crc32(data);
-        // Checked above by validate_zip_sizes: both fit in u32.
-        let size = u32::try_from(data.len()).expect("entry size validated before writing");
+    for entry in entries {
+        let name_bytes = entry.name.as_bytes();
+        let crc = entry.crc;
+        // Validated above: both fit in u32.
+        let size = u32::try_from(entry.size).expect("entry size validated before writing");
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
@@ -442,7 +498,11 @@ pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()
         local.extend_from_slice(name_bytes);
 
         f.write_all(&local)?;
-        f.write_all(data)?;
+        match &entry.data {
+            ZipData::Bytes(data) => f.write_all(data)?,
+            ZipData::File(path) => copy_file(path, &mut f, entry.size, crc)
+                .with_context(|| format!("archiving {}", path.display()))?,
+        }
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
@@ -464,8 +524,9 @@ pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_bytes);
 
-        // Checked above: the running offset cannot exceed u32::MAX.
-        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+        // Validated above: the running offset cannot exceed u32::MAX.
+        offset += u32::try_from(local.len() + entry.size as usize)
+            .expect("entry size validated before writing");
     }
 
     let cd_offset = offset;
@@ -484,6 +545,50 @@ pub(crate) fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()
     f.write_all(&cd_size.to_le_bytes())?;
     f.write_all(&cd_offset.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
+    Ok(())
+}
+
+/// Copies exactly `size` bytes from `reader` to `writer` through one bounded
+/// buffer, updating the entry's CRC-32 as it goes.
+fn copy_exact(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    size: u64,
+    crc: &mut Crc32,
+) -> io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut left = size;
+    while left > 0 {
+        let want = left.min(buffer.len() as u64) as usize;
+        let n = reader.read(&mut buffer[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file shrank while archiving",
+            ));
+        }
+        crc.update(&buffer[..n]);
+        writer.write_all(&buffer[..n])?;
+        left -= n as u64;
+    }
+    Ok(size)
+}
+
+fn copy_file(path: &Path, out: &mut impl Write, size: u64, crc: u32) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut actual = Crc32::new();
+    let copied = copy_exact(&mut reader, out, size, &mut actual)?;
+    if copied != size {
+        bail!("{} changed size while archiving", path.display());
+    }
+    let mut extra = [0u8; 1];
+    if reader.read(&mut extra)? != 0 {
+        bail!("{} grew while archiving", path.display());
+    }
+    if actual.finish() != crc {
+        bail!("{} changed while archiving (CRC mismatch)", path.display());
+    }
     Ok(())
 }
 
@@ -923,6 +1028,65 @@ mod zip_path_tests {
         assert!(write_zip(&dest, &[]).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep this archive");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{Crc32, copy_exact};
+    use std::io::{self, Read, Write};
+
+    struct Generated {
+        left: usize,
+        max_request: usize,
+    }
+
+    impl Read for Generated {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.max_request = self.max_request.max(buf.len());
+            let n = self.left.min(buf.len());
+            buf[..n].fill(b'x');
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    struct Discard {
+        written: usize,
+        max_write: usize,
+    }
+
+    impl Write for Discard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.max_write = self.max_write.max(buf.len());
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A large entry goes through a fixed 64 KiB buffer: the writer never
+    /// asks for, or writes, a whole file in one call.
+    #[test]
+    fn a_large_entry_streams_without_a_full_size_buffer() {
+        let size = 8 * 1024 * 1024;
+        let mut reader = Generated {
+            left: size,
+            max_request: 0,
+        };
+        let mut sink = Discard {
+            written: 0,
+            max_write: 0,
+        };
+        let mut crc = Crc32::new();
+        let copied = copy_exact(&mut reader, &mut sink, size as u64, &mut crc).unwrap();
+        assert_eq!(copied, size as u64);
+        assert_eq!(sink.written, size);
+        assert!(reader.max_request <= 64 * 1024);
+        assert!(sink.max_write <= 64 * 1024);
     }
 }
 

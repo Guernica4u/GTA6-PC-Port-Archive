@@ -8,8 +8,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -884,30 +884,52 @@ pub fn backup_at(root: &Path, out: &Path) -> Result<BackupReport> {
     larp_core::ensure_outside_repo(out)
         .with_context(|| format!("refusing to write {}", out.display()))?;
 
-    let mut files = Vec::new();
-    files_under(&saves, &mut files)?;
-    files_under(&storage, &mut files)?;
-    files.sort();
+    let canonical_root = fs::canonicalize(&root)
+        .with_context(|| format!("resolving {}", root.display()))?;
+    for dir in [&saves, &storage] {
+        let canonical =
+            fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            bail!(
+                "refusing to archive {}: it resolves outside {}",
+                dir.display(),
+                root.display()
+            );
+        }
+    }
 
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len() + 1);
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    files_under(&saves, &canonical_root, &mut files)?;
+    files_under(&storage, &canonical_root, &mut files)?;
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut entries: Vec<ziplogs::ZipEntry<'_>> = Vec::with_capacity(files.len() + 1);
     let mut manifest = String::from("# larp saves backup manifest v1\n# blake3\tsize\tpath\n");
     let mut bytes = 0u64;
-    for path in &files {
-        let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        bytes += data.len() as u64;
-        let hash = blake3::hash(&data);
-        let name = relative_name(&root, path);
-        manifest.push_str(&format!("{}\t{}\t{}\n", hash.to_hex(), data.len(), name));
-        entries.push((name, data));
+    for (path, name) in &files {
+        let (size, crc, hash) = digest_file(path)?;
+        bytes += size;
+        manifest.push_str(&format!("{hash}\t{size}\t{name}\n"));
+        entries.push(ziplogs::ZipEntry {
+            name: name.clone(),
+            crc,
+            size,
+            data: ziplogs::ZipData::File(path),
+        });
     }
     let manifest_bytes = manifest.into_bytes();
     let manifest_hash = blake3::hash(&manifest_bytes).to_hex().to_string();
-    entries.push((MANIFEST_ENTRY.to_owned(), manifest_bytes));
+    entries.push(ziplogs::ZipEntry {
+        name: MANIFEST_ENTRY.to_owned(),
+        crc: ziplogs::crc32(&manifest_bytes),
+        size: manifest_bytes.len() as u64,
+        data: ziplogs::ZipData::Bytes(&manifest_bytes),
+    });
 
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    ziplogs::write_zip(out, &entries)?;
+    ziplogs::write_zip_stream(out, &entries)?;
 
     Ok(BackupReport {
         path: out.to_path_buf(),
@@ -918,29 +940,67 @@ pub fn backup_at(root: &Path, out: &Path) -> Result<BackupReport> {
     })
 }
 
-fn files_under(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+/// Size, CRC-32 and BLAKE3 of one file, read in bounded chunks.
+fn digest_file(path: &Path) -> Result<(u64, u32, String)> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut crc = ziplogs::Crc32::new();
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        crc.update(&buffer[..n]);
+        hasher.update(&buffer[..n]);
+    }
+    Ok((size, crc.finish(), hasher.finalize().to_hex().to_string()))
+}
+
+fn files_under(dir: &Path, root: &Path, files: &mut Vec<(PathBuf, String)>) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
         let path = entry.path();
         let kind = entry
             .file_type()
             .with_context(|| format!("reading {}", path.display()))?;
+        // Never follow a link or junction: canonicalizing one is exactly how
+        // a backup could be steered outside the save root.
+        if kind.is_symlink() {
+            continue;
+        }
+        let canonical =
+            fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
+        if !canonical.starts_with(root) {
+            continue;
+        }
         if kind.is_dir() {
-            files_under(&path, files)?;
-        } else if kind.is_file() {
-            files.push(path);
+            files_under(&path, root, files)?;
+        } else if kind.is_file()
+            && let Some(name) = relative_name(root, &canonical)
+        {
+            files.push((path, name));
         }
     }
     Ok(())
 }
 
-fn relative_name(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+fn relative_name(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn backup_json(report: &BackupReport) -> String {
@@ -1037,6 +1097,42 @@ mod tests {
             fs::create_dir_all(parent).expect("the parent folder");
         }
         fs::write(path, bytes).expect("a scratch file");
+    }
+
+    #[cfg(windows)]
+    fn make_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[cfg(unix)]
+    fn make_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn make_file_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are unsupported",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn make_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    #[cfg(unix)]
+    fn make_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn make_dir_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are unsupported",
+        ))
     }
 
     fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
@@ -1281,6 +1377,58 @@ mod tests {
         assert!(err.to_string().contains(DATA_LOSS_WARNING));
         assert!(!base.join("out.zip").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_never_follows_a_link_outside_the_save_root() {
+        let base = scratch("backup-symlink");
+        let root = complete(&base.join(TITLE_FOLDER));
+        let outside_file = base.join("outside.txt");
+        put(&outside_file, b"outside-secret");
+        let outside_dir = base.join("outside-dir");
+        put(&outside_dir.join("leak.bin"), b"outside-leak");
+
+        let mut made_link = false;
+        let file_link = root.join("storage").join("escape.txt");
+        if make_file_symlink(&outside_file, &file_link).is_ok() {
+            made_link = true;
+        }
+        let dir_link = root.join("storage").join("escape-dir");
+        if make_dir_symlink(&outside_dir, &dir_link).is_ok() {
+            made_link = true;
+        }
+        if !made_link {
+            eprintln!("skipping symlink traversal test: symlinks are not permitted here");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let out = base.join("out.zip");
+        let report = backup_at(&root, &out).expect("a complete tree with links backs up");
+        let entries = read_zip(&fs::read(&out).unwrap());
+        let names = entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        assert!(names.contains(&"storage/cache.bin"));
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("escape") || n.contains("leak.bin"))
+        );
+        let secret = b"outside-secret";
+        assert!(!entries
+            .iter()
+            .any(|(_, data)| data.windows(secret.len()).any(|w| w == secret)));
+        assert_eq!(report.files, 4, "only regular files are archived");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relative_names_reject_parent_components() {
+        let root = Path::new("save-root");
+        assert_eq!(
+            relative_name(root, Path::new("save-root/a/b")).as_deref(),
+            Some("a/b")
+        );
+        assert_eq!(relative_name(root, Path::new("save-root/a/../b")), None);
     }
 
     #[test]
