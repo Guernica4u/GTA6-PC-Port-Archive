@@ -30,9 +30,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc,
+    VirtualProtect, VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -490,18 +491,34 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing an instruction in place (see [`replace_within_word`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
-/// Executable stub pools allocated within `jmp rel32` reach of patched `clzero` loops.
+/// Executable stub pools (`(base, used)`) and built per-site stubs (`(at, stub)`)
+/// allocated within `jmp rel32` reach of patched `clzero` loops.
 #[cfg(windows)]
-static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+struct StubStore {
+    pools: Vec<(usize, usize)>,
+    sites: Vec<(u64, u64)>,
+}
+
+#[cfg(windows)]
+static STUBS: std::sync::Mutex<StubStore> = std::sync::Mutex::new(StubStore {
+    pools: Vec::new(),
+    sites: Vec::new(),
+});
 #[cfg(windows)]
 const STUBS_LEN: usize = 64 << 10;
+
+/// Reads an opt-out environment switch that defaults to enabled unless set to `"0"`.
+#[cfg(windows)]
+fn env_default_on(var: &str) -> bool {
+    std::env::var_os(var).is_none_or(|v| v != "0")
+}
 
 /// Whether `monitorx` and `mwaitx` are replaced in place on first fault
 /// (`LARP_PATCH_WAITS=0` keeps emulating every execution).
 #[cfg(windows)]
 fn patches_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PATCH_WAITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| env_default_on("LARP_PATCH_WAITS"))
 }
 
 /// Whether 12-byte `clzero` zeroing loops are replaced on first fault with a
@@ -509,18 +526,20 @@ fn patches_waits() -> bool {
 #[cfg(windows)]
 fn patches_clzero() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PATCH_CLZERO").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| env_default_on("LARP_PATCH_CLZERO"))
 }
 
 /// True if `addr` lies inside one of our allocated stub pools.
+/// Uses a blocking lock (nothing held under `STUBS` allocates or faults) so a
+/// concurrent late-faulting thread never misses a valid stub due to contention.
+#[cfg(any(windows, test))]
 fn in_stubs(addr: u64) -> bool {
     #[cfg(windows)]
     {
-        let Ok(stubs) = STUBS.try_lock() else {
-            return false;
-        };
+        let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
         let addr = addr as usize;
-        stubs
+        store
+            .pools
             .iter()
             .any(|&(base, used)| addr >= base && addr < base + used)
     }
@@ -531,7 +550,13 @@ fn in_stubs(addr: u64) -> bool {
     }
 }
 
+#[cfg(not(any(windows, test)))]
+fn in_stubs(_addr: u64) -> bool {
+    false
+}
+
 /// `jmp rel32` from `at` to `to`, if reachable within signed 32-bit displacement.
+#[cfg(any(windows, test))]
 fn jmp_rel32(at: u64, to: u64) -> Option<[u8; 5]> {
     let rel = i32::try_from((to as i128) - (at as i128 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
@@ -541,6 +566,7 @@ fn jmp_rel32(at: u64, to: u64) -> Option<[u8; 5]> {
 /// Builds a plain-store replacement stub at `stub` for a 12-byte `clzero` loop
 /// at `at` (`clzero; add rax, 0x40; cmp rax, reg; jb at`), preserving every
 /// register and arithmetic flag, then jumping back to `at + 12`.
+#[cfg(any(windows, test))]
 fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<Vec<u8>> {
     if !matches!(cmp[0], 0x48 | 0x4c)
         || cmp[1] != 0x39
@@ -890,10 +916,11 @@ fn next_page_readable(rip: u64) -> bool {
 
 /// Zeroes one 64-byte line with ordinary stores when `writable_end` refused it
 /// because the page is committed but write-protected (for example, a write-watch
-/// guard page). Plain stores raise an access violation that the guard VEH can
-/// resolve, whereas returning false here would leave `STATUS_ILLEGAL_INSTRUCTION`
-/// unhandled. Returns false without writing for free, reserved, or `PAGE_NOACCESS`
-/// memory so genuinely invalid addresses still fault.
+/// guard page). Plain stores raise `STATUS_ACCESS_VIOLATION` so a write-watch
+/// VEH can unprotect guarded pages, while genuinely read-only committed pages
+/// still fault as an unhandled access violation (matching hardware `clzero`).
+/// Returns `false` without writing for `MEM_FREE`, `MEM_RESERVE`, or
+/// `PAGE_NOACCESS` pages so those remain unhandled illegal-instruction faults.
 ///
 /// # Safety
 /// `line` is 64-byte aligned and came from a faulting `clzero` instruction.
@@ -914,60 +941,141 @@ unsafe fn zero_through_fault(line: u64) -> bool {
     true
 }
 
-/// Allocates a 64 KiB RWX stub pool within `jmp rel32` reach of `at`.
+/// Walks `VirtualQuery` over `MEM_FREE` regions within `jmp rel32` reach of
+/// `at` and allocates a 64 KiB `PAGE_EXECUTE_READ` stub pool (W^X at rest).
+/// Runs outside the `STUBS` mutex so `in_stubs()` never blocks behind allocation.
 #[cfg(windows)]
 fn alloc_near(at: u64) -> Option<usize> {
-    let base = (at as usize) & !0xffff;
-    (0x10_0000usize..0x7000_0000)
-        .step_by(0x10_0000)
-        .flat_map(|d| [base.checked_sub(d), base.checked_add(d)])
-        .flatten()
-        .find_map(|place| {
-            // SAFETY: requests free virtual memory at a candidate hint address.
-            let got = unsafe {
-                VirtualAlloc(
-                    place as *const _,
-                    STUBS_LEN,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
-                )
-            } as usize;
-            (got != 0).then_some(got)
-        })
+    const GRAN: usize = 64 << 10;
+    const SPAN: usize = 0x7000_0000;
+    let base = (at as usize) & !(GRAN - 1);
+    let min_addr = base.saturating_sub(SPAN).max(GRAN);
+    let max_addr = base.saturating_add(SPAN);
+    let try_alloc = |candidate: usize| -> Option<usize> {
+        let aligned = candidate.next_multiple_of(GRAN);
+        if aligned < min_addr || aligned.saturating_add(STUBS_LEN) > max_addr {
+            return None;
+        }
+        // SAFETY: reserves and commits free virtual memory at an aligned free slot.
+        let got = unsafe {
+            VirtualAlloc(
+                aligned as *const _,
+                STUBS_LEN,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READ,
+            )
+        } as usize;
+        (got != 0).then_some(got)
+    };
+    // Probe forward from `base`, skipping whole existing regions via `VirtualQuery`.
+    let mut cursor = base;
+    while cursor < max_addr {
+        let Some(info) = query(cursor as u64) else {
+            break;
+        };
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.State == MEM_FREE {
+            let start = cursor.max(info.BaseAddress as usize).next_multiple_of(GRAN);
+            if start.saturating_add(STUBS_LEN) <= region_end {
+                if let Some(got) = try_alloc(start) {
+                    return Some(got);
+                }
+            }
+        }
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
+    }
+    // Probe backward from `base` if nothing was free above.
+    let mut cursor = base;
+    while cursor > min_addr {
+        let probe = cursor.saturating_sub(GRAN);
+        let Some(info) = query(probe as u64) else {
+            break;
+        };
+        let region_base = info.BaseAddress as usize;
+        let region_end = region_base.saturating_add(info.RegionSize);
+        if info.State == MEM_FREE {
+            let top = region_end.min(cursor) & !(GRAN - 1);
+            if let Some(start) = top.checked_sub(STUBS_LEN) {
+                if start >= region_base {
+                    if let Some(got) = try_alloc(start) {
+                        return Some(got);
+                    }
+                }
+            }
+        }
+        if region_base >= cursor {
+            break;
+        }
+        cursor = region_base;
+    }
+    None
 }
 
-/// Writes `body` into a stub pool reachable by `jmp rel32` from `at`.
+/// Writes `body` into a `PAGE_EXECUTE_READ` stub pool reachable by `jmp rel32`
+/// from `at`, reusing an already-built stub for `at` if one exists.
 #[cfg(windows)]
 fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<Vec<u8>>) -> Option<u64> {
     let reach = |place: usize| {
         jmp_rel32(at, place as u64).is_some()
             && jmp_rel32(at, (place + STUBS_LEN) as u64).is_some()
     };
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    let room = match stubs
-        .iter()
-        .position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)
-    {
-        Some(i) => i,
-        None => {
-            stubs.push((alloc_near(at)?, 0));
-            stubs.len() - 1
+    // Check for an existing stub or available pool under the lock first.
+    let needs_pool = {
+        let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, stub)) = store.sites.iter().find(|&&(site, _)| site == at) {
+            return Some(stub);
         }
+        !store
+            .pools
+            .iter()
+            .any(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)
     };
-    let (place, used) = &mut stubs[room];
+    // Allocate outside the `STUBS` lock so `in_stubs()` never stalls on `VirtualQuery`/`VirtualAlloc`.
+    let fresh_pool = if needs_pool {
+        Some(alloc_near(at)?)
+    } else {
+        None
+    };
+    let mut store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = store.sites.iter().find(|&&(site, _)| site == at) {
+        return Some(stub);
+    }
+    if let Some(pool) = fresh_pool {
+        store.pools.push((pool, 0));
+    }
+    let room = store
+        .pools
+        .iter()
+        .position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)?;
+    let (place, used) = &mut store.pools[room];
     let stub = (*place + *used) as u64;
     let code = body(stub)?;
     if *used + code.len() > STUBS_LEN {
         return None;
     }
-    // SAFETY: unexecuted region inside our allocated RWX stub pool.
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
-        if FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len()) == 0 {
-            return None;
+    // Temporarily flip only the written range to RWX while copying, then restore
+    // `PAGE_EXECUTE_READ` (W^X at rest, without ever removing execute permission
+    // from live stubs in the same pool).
+    let mut old = 0;
+    // SAFETY: unexecuted range inside our allocated stub pool.
+    let ok = unsafe {
+        if VirtualProtect(stub as *const _, code.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            false
+        } else {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+            let flushed = FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len()) != 0;
+            let _ = VirtualProtect(stub as *const _, code.len(), PAGE_EXECUTE_READ, &mut old);
+            flushed
         }
+    };
+    if !ok {
+        return None;
     }
     *used += code.len().next_multiple_of(16);
+    store.sites.push((at, stub));
     Some(stub)
 }
 
@@ -978,7 +1086,10 @@ fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<Vec<u8>>) -> Option<u64> {
 /// `at` points to the 12-byte loop that just faulted.
 #[cfg(windows)]
 unsafe fn patch_clzero_loop(at: u64, loop_bytes: &[u8]) -> bool {
-    if loop_bytes.len() != 12 || (at & 7) > 3 {
+    if loop_bytes.len() != 12
+        || (at & 7) > 3
+        || REPLACING.load(std::sync::atomic::Ordering::Acquire)
+    {
         return false;
     }
     // Standard 12-byte form: `0F 01 FC` (3B) + `48 83 C0 40` (4B) + `cmp rax, reg` (3B) + `72 F4` (2B).
@@ -1100,5 +1211,93 @@ mod tests {
         assert!(!unsafe { replace_within_word(aligned + 4, &[0xe9, 0, 0, 0, 0]) });
         // 3 bytes starting at offset 6 would cross the 8-byte boundary.
         assert!(!unsafe { replace_within_word(aligned + 6, &[0x0f, 0x1f, 0x00]) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn put_stub_reuses_site_sets_rx_protection_and_patch_executes_live() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // Allocate an executable page holding a callable wrapper:
+        //   mov rax, rcx        (48 89 C8)    -- start ptr
+        //   [offset 8, aligned]: 12-byte clzero loop (`cmp rax, rdx`):
+        //     clzero            (0F 01 FC)
+        //     add rax, 0x40     (48 83 C0 40)
+        //     cmp rax, rdx      (48 39 D0)
+        //     jb -12            (72 F4)
+        //   ret                 (C3)
+        // Pad 5 NOPs before offset 8 so the 12-byte loop starts at an 8-byte aligned address.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let code: [u8; 21] = [
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0x90, 0x90, 0x90, 0x90, 0x90, // pad to offset 8
+            0x0f, 0x01, 0xfc, // clzero
+            0x48, 0x83, 0xc0, 0x40, // add rax, 0x40
+            0x48, 0x39, 0xd0, // cmp rax, rdx
+            0x72, 0xf4, // jb -12
+            0xc3, // ret
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            FlushInstructionCache(GetCurrentProcess(), page as *const _, code.len());
+        }
+        let loop_at = page as u64 + 8;
+        let loop_bytes = &code[8..20];
+        assert!(unsafe { patch_clzero_loop(loop_at, loop_bytes) });
+        // Second call for the same site reuses the same stub address.
+        let stub1 = put_stub(loop_at, |_| None).expect("reused stub");
+        let stub2 = put_stub(loop_at, |_| None).expect("reused stub");
+        assert_eq!(stub1, stub2);
+        assert!(in_stubs(stub1));
+        // Stub pool must be PAGE_EXECUTE_READ (W^X at rest).
+        let info = query(stub1).expect("query stub");
+        assert_eq!(info.Protect & 0xff, PAGE_EXECUTE_READ);
+        // Classify must recognize the patched jmp rel32 as Op::Replaced.
+        let patched = unsafe { std::slice::from_raw_parts(loop_at as *const u8, 12) };
+        assert_eq!(classify(patched, loop_at).op, Some(Op::Replaced));
+
+        // Execute the patched function live on a 256-byte buffer (4 cache lines).
+        #[repr(align(64))]
+        struct AlignedBuf([u8; 256]);
+        let mut buf = AlignedBuf([0xAAu8; 256]);
+        let start = buf.0.as_mut_ptr() as u64;
+        let limit = start + 256;
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+        let end_rax = f(start, limit);
+        assert_eq!(end_rax, limit);
+        assert!(buf.0.iter().all(|&b| b == 0));
+
+        unsafe {
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zero_through_fault_zeroes_committed_and_rejects_noaccess() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let rw = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!rw.is_null());
+        unsafe { std::ptr::write_bytes(rw, 0xCC, 64) };
+        assert!(unsafe { zero_through_fault(rw as u64) });
+        assert!(unsafe { std::slice::from_raw_parts(rw, 64) }.iter().all(|&b| b == 0));
+
+        // Flip to PAGE_NOACCESS: zero_through_fault must return false without writing.
+        let mut old = 0;
+        assert_ne!(unsafe { VirtualProtect(rw as *const _, 4096, PAGE_NOACCESS, &mut old) }, 0);
+        assert!(!unsafe { zero_through_fault(rw as u64) });
+
+        unsafe {
+            VirtualFree(rw as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
