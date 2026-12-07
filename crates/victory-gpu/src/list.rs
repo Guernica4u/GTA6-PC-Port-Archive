@@ -1125,6 +1125,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        let private_target = to.private_copy_target();
         let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
@@ -1133,6 +1134,7 @@ extern "system" fn copy_texture_region(
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
+        let mut direct_source_bytes = None;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1142,26 +1144,37 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
-                // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
-                None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
-                        return;
-                    };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill(staging, data, bytes as usize);
-                    buffer
-                }
+            // Restrict the isolated region path to already ready, private
+            // committed textures. Keep initialization and twin paths unchanged.
+            let direct = if list.direct_texture_source_enabled()
+                && private_target && !crate::texture::title_written(to)
+                && crate::resource::twin(dst.resource).is_none() {
+                crate::resource::texture_copy_span(dst.resource).and_then(|span|
+                    list.direct_texture_source(data as u64,bytes,to,dst_sub,&src.footprint,
+                        span,true,[x,y,z],unsafe {source_box.as_ref()}.copied()))
+            } else {None};
+            let (buffer,offset) = if let Some((buffer,offset))=direct {
+                direct_source_bytes=Some(bytes);
+                (buffer,offset)
+            } else {
+                let buffer = match list.place_source(data as usize, bytes as usize) {
+                    Some(buffer) => buffer,
+                    None => {
+                        let Some((buffer, staging)) = list.upload(host, bytes) else {
+                            return;
+                        };
+                        list.defer_fill(staging, data, bytes as usize);
+                        buffer
+                    }
+                };
+                (buffer,0)
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = offset;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
             }
             _upload = buffer;
         } else {
@@ -1266,6 +1279,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        if let Some(bytes)=direct_source_bytes {list.finish_direct_texture_source(bytes);}
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
         twin_copies(list, dst.resource, Some(dst_sub));
@@ -1352,10 +1366,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
+    let (copy, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
         .ok_or("no host texture subresource")?;
-    let texture = &texture.texture;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let texture = &copy.texture;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1363,6 +1376,15 @@ fn read_back(
         crate::texture::upload(list, src.resource, texture);
     }
     ensure_state(list, src.resource, COPY_SOURCE);
+    if list.texture_to_placed(data as usize,bytes,texture,src_sub,&dst.footprint,
+        unsafe {source_box.as_ref()}.copied(), || {
+            if copy.private_copy_target() && crate::resource::twin(src.resource).is_none() {
+                crate::resource::texture_copy_span(src.resource)
+            } else { None }
+        }){
+        return Ok(());
+    }
+    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     from.footprint.offset = u64::from(src_sub);
