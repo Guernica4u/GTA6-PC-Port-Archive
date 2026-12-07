@@ -36,6 +36,10 @@ set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
+rem Safe Mode suppresses larp's mod loader and MFG Unlocker loader, not
+rem every third-party DLL Windows can load: a winmm.dll proxy beside
+rem larp.exe can still be loaded by NVIDIA's API even with the mod loader
+rem off. Remove that file if it is the suspect.
 echo Starting Larp normally first. If it exits with an error, it is started
 echo once more in Safe Mode (no mods, no MFG Unlocker, no frame generation,
 echo windowed, a separate pipeline cache, conservative budgets).
