@@ -27,7 +27,9 @@ The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cm
 
 ## Updating without recompiling shaders
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+To use a FULL zip, extract it to a new folder and copy `cache\`, `data\` and `game-dir.txt` from the old folder. Starting from an empty `cache\` forces a full shader recompile.
+
+To update an existing installation, close Larp and open the UPDATE zip. If the zip includes the complete `Larp\bin\shader-replace\` folder, move the installed `bin\shader-replace\` folder to a backup outside `bin\` first. Then extract the UPDATE over the existing installation, including all shader subfolders. Overlaying the shader files alone can leave replacements retired by the new release. On Blackwell, keep the packaged `nvidia-od\` variants. If you use custom replacements, keep them in the backup until you verify compatibility with the new release.
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
