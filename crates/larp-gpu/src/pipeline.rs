@@ -951,6 +951,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -995,6 +996,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
