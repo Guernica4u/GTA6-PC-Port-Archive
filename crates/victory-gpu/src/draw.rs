@@ -1870,6 +1870,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(spans.len());
     let mut next_unwatched = std::collections::HashMap::new();
     for &(shadow, from, to) in spans.values() {
+        shadow.mark_shared_blind();
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -3390,6 +3391,7 @@ impl State {
             return Some(gpu);
         }
         self.heap_buffers_done.set((use_id, gpu));
+        list.mark_reads_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
             return Some(gpu);
         }

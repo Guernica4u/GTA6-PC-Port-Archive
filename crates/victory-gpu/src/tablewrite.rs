@@ -83,6 +83,13 @@ pub(crate) fn made(handle: u64, key: u64) {
     }
 }
 
+/// Whether `tablewrite` currently holds active out-of-order descriptor slot notes
+/// from the current or previous frame that an earlier-translated list on another
+/// queue could still read.
+pub(crate) fn has_notes() -> bool {
+    NOTED.load(Ordering::Acquire) > 0
+}
+
 /// At a submission: the ranges to bring up to date before `list`, the
 /// first of the lists sent, for the views noted in this frame and the one
 /// before ([`made`]) whose slots still hold them: every submission until
@@ -115,6 +122,7 @@ pub(crate) fn due(list: &crate::host::HostList) -> Vec<(Arc<crate::shadow::Shado
         let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
             continue;
         };
+        shadow.mark_shared_blind();
         if let Some((from, to)) = shadow.refresh_range(list, address, len) {
             found.push((shadow, from, to));
         }

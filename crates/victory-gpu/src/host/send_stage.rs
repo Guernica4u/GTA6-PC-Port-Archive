@@ -74,6 +74,11 @@ pub(super) fn on() -> bool {
 pub(super) struct PreSync {
     pub(super) up_wait: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
     pub(super) sync: Option<ID3D12CommandList>,
+    /// Host queue (`GRAPHICS` or `COMPUTE`) that executes `sync` and owns `up_wait`.
+    pub(super) sync_queue: usize,
+    /// Cross-queue fence value `sync_queue` must wait on before `sync` executes (0: none).
+    pub(super) sync_wait_other: u64,
+    pub(super) sync_wait_why: usize,
     pub(super) extra: Vec<ID3D12CommandList>,
     pub(super) sent_as: u64,
 }
@@ -82,12 +87,12 @@ pub(super) struct PreSync {
 pub(super) struct Job {
     /// Target host queue (`crate::queues::GRAPHICS` or `COMPUTE`).
     pub(super) queue: usize,
-    /// If `pre_sync` runs on `GRAPHICS`, the compute fence value `GRAPHICS`
-    /// must wait for before uploading shadow bytes (0: none).
+    /// If `pre.extra` runs on `GRAPHICS`, the compute fence value `GRAPHICS`
+    /// must wait for before running `pre.extra` (0: none).
     pub(super) pre_wait_compute: u64,
-    /// If `pre_sync` runs on `GRAPHICS` and needs a fence signal behind it
-    /// (for a compute submission or `sends_at`), the graphics fence value to
-    /// signal after `pre_sync` (0: none).
+    /// If a `COMPUTE` submission placed `pre.extra` (or a graphics-only
+    /// `sync`) on `GRAPHICS`, the graphics fence value to signal after it
+    /// so `COMPUTE` waits behind it (0: none).
     pub(super) pre_sync_signal: u64,
     /// Fence value on `other(queue)` that `queue` must wait for before
     /// executing `lists` (0: none), and the wait reason (`crate::queues::WHY_*`).
@@ -296,33 +301,39 @@ fn send(host: &super::Host, job: Job) {
     // already on the queue) so the GPU starts shadow uploads + hashes while
     // we record preludes and wait for `heaps`.
     if let Some(pre) = pre_sync {
-        if pre_wait_compute > 0 {
-            host.order(crate::queues::GRAPHICS, pre_wait_compute, crate::queues::WHY_SEND);
+        if pre.sync.is_some() || pre.sent_as > 0 {
+            if pre.sync_wait_other > 0 {
+                host.order(pre.sync_queue, pre.sync_wait_other, pre.sync_wait_why);
+            }
+            let sync_q = host.queue_of(pre.sync_queue);
+            if let Some((fence, val)) = pre.up_wait {
+                // SAFETY: a fence of ours that the copy queue signals.
+                if let Err(e) = unsafe { sync_q.Wait(&fence, val) } {
+                    tracing::warn!(error = %e, "the queue could not wait for the up queue: waited on the CPU");
+                    // SAFETY: as above; a null event waits until the value is reached.
+                    let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
+                }
+            }
+            let done_compute = host.completed_compute_fence();
+            let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let compute_fence = if let Some(sync) = pre.sync {
+                // SAFETY: closed sync list for `pre.sync_queue`; live buffers held by the flight.
+                unsafe { sync_q.ExecuteCommandLists(&[Some(sync)]) };
+                if pre.sync_queue == crate::queues::COMPUTE { value } else { 0 }
+            } else {
+                0
+            };
+            order.record(pre.sent_as, pre.sync_queue, compute_fence, done_compute);
+            drop(order);
         }
-        let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((fence, val)) = pre.up_wait {
-            // SAFETY: a fence of ours that the copy queue signals.
-            if let Err(e) = unsafe { host.queue.Wait(&fence, val) } {
-                tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-                // SAFETY: as above; a null event waits until the value is reached.
-                let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
+        if !pre.extra.is_empty() {
+            if pre_wait_compute > 0 {
+                host.order(crate::queues::GRAPHICS, pre_wait_compute, crate::queues::WHY_SEND);
             }
-        }
-        if !pre.extra.is_empty() || pre.sync.is_some() {
-            let mut batch: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(pre.extra.len() + 1);
-            if let Some(sync) = pre.sync {
-                batch.push(Some(sync));
-            }
-            for cmd in pre.extra {
-                batch.push(Some(cmd));
-            }
-            // SAFETY: closed sync / pre-transition lists; live buffers/textures held by the flight.
+            let batch: Vec<Option<ID3D12CommandList>> = pre.extra.into_iter().map(Some).collect();
+            // SAFETY: closed DIRECT pre-transition lists; live textures held by the flight.
             unsafe { host.queue.ExecuteCommandLists(&batch) };
         }
-        if pre.sent_as > 0 {
-            *order = (*order).max(pre.sent_as);
-        }
-        drop(order);
         if pre_sync_signal > 0 {
             // SAFETY: our graphics queue and graphics fence; monotonic value.
             if let Err(e) = unsafe { host.queue.Signal(&host.fence, pre_sync_signal) } {

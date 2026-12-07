@@ -172,6 +172,10 @@ pub(crate) struct Shadow {
     /// Cached `crate::watch::write_combined` check for [`wc_no_back`]:
     /// `0` = unknown, `1` = no, `2` = yes.
     wc: std::sync::atomic::AtomicU8,
+    /// Whether this copy participates in blind descriptor-heap sweeps or
+    /// `tablewrite` / static-arena paths where cross-queue readers may omit
+    /// an explicit `Step::Refresh` in their own `FlightTouch.reads`.
+    shared_blind: std::sync::atomic::AtomicBool,
     /// Per-copy synced final-range generations (`crate::finals`).
     finals: crate::finals::Held,
 }
@@ -5016,6 +5020,20 @@ impl Shadow {
         self.gpu_only
     }
 
+    /// Marks this copy as readable through a shared bindless descriptor heap,
+    /// `tablewrite`, or static BVH arena without an explicit per-list
+    /// `Step::Refresh` on every consumer submission.
+    pub(crate) fn mark_shared_blind(&self) {
+        if !self.shared_blind.load(Ordering::Relaxed) {
+            self.shared_blind.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether [`Shadow::mark_shared_blind`] has been recorded for this copy.
+    pub(crate) fn is_shared_blind(&self) -> bool {
+        self.shared_blind.load(Ordering::Relaxed)
+    }
+
     /// Whether this copy is a loose window outside any placed buffer object.
     pub(crate) fn is_window(&self) -> bool {
         self.window
@@ -5076,6 +5094,7 @@ impl Shadow {
             shared_cap: 0,
             from_exact: false,
             wc: std::sync::atomic::AtomicU8::new(0),
+            shared_blind: std::sync::atomic::AtomicBool::new(false),
             finals: crate::finals::Held::default(),
         }
     }

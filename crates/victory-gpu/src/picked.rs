@@ -85,6 +85,7 @@ const KEY: usize = usize::MAX - 0x7a;
 /// `list` runs a shader that stores through a picked view.
 pub(crate) fn runs_in(list: &HostList) {
     list.first_use(KEY);
+    list.mark_reads_heap();
 }
 
 /// [`crate::pipeline::Translated::picks`]: not asked yet, asked, the answers.
