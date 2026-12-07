@@ -1518,7 +1518,7 @@ pub(super) fn bottom_graphs(
         O_WHITE,
         0.32,
     );
-    for (row, (label, value)) in [
+    let rows = [
         ("P95", dash(duration_text(s.p95_ms))),
         ("P99", dash(duration_text(s.p99_ms))),
         (tr("panel.max"), dash(duration_text(s.worst_session))),
@@ -1526,17 +1526,37 @@ pub(super) fn bottom_graphs(
             tr("panel.pacing"),
             dash(format!("±{}", duration_text(s.pacing_ms))),
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    // One size for the four lines, small enough that the longest label and its figure keep a gap
+    // between them in the room beside the graph (a longer word, or a longer figure, shrinks all).
+    let room = x(1650.0) - x(1543.0);
+    let fit = rows
+        .iter()
+        .map(|(label, value)| {
+            let need = c.measure(15.5 * kt, 400, label)
+                + c.measure(16.0 * kt, 700, value)
+                + 16.0 * kt;
+            (room / need).min(1.0)
+        })
+        .fold(1.0f32, f32::min)
+        .max(0.5);
+    for (row, (label, value)) in rows.into_iter().enumerate() {
         let mid = b(748.0 + row as f32 * 42.0);
-        text(&mut c, 1543.0, mid, 15.5, 400, O_SOFT, Align::Left, label);
+        text(
+            &mut c,
+            1543.0,
+            mid,
+            15.5 * fit,
+            400,
+            O_SOFT,
+            Align::Left,
+            label,
+        );
         text(
             &mut c,
             1650.0,
             mid,
-            16.0,
+            16.0 * fit,
             700,
             O_WHITE,
             Align::Right,
