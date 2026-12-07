@@ -382,7 +382,7 @@ function renderHeroArt(site) {
 const LIVE_REFRESH_MS = 5 * 60_000;
 function watchViewers() {
   const pill = $('#watching');
-  // The pill is commented out in index.html: without it, don't read the count at all (it cost egress and threw).
+  // Without the pill (index.html has had it commented out before), don't read the count at all (it cost egress and threw).
   if (!pill) return;
   let last = 0;
   const refresh = async () => {

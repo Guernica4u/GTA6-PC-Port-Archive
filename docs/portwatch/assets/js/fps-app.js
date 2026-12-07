@@ -3,6 +3,7 @@
 // been on real testers. Specs live in the address bar's #hash (never sent to a server) and in localStorage.
 import { GPUS, CPUS, guessGpu } from './lab-hardware.js';
 import { labNotice, LAB_PLATFORMS, labSystemMark, osFamily } from './lab-engine.js';
+import { hasSessionHint } from './lab-session.js';
 import { readSamples, fitHardware, machine, estimate, backtest, confidence, pooled } from './fps-estimate.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -93,6 +94,7 @@ async function load() {
 }
 // Signed in to the Lab: the PCs saved there, one click each. Signed out (or the Lab is down): nothing shows.
 async function loadRigs() {
+  if (!hasSessionHint()) return; // signed out: don't spend a Function call on it (lab-session.js)
   try {
     const me = await fetch('../api/lab/me', { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null));
     rigs = me?.signedIn ? (me.rigs || []).filter((r) => r.gpu) : [];

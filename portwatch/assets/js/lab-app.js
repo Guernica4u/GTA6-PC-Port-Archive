@@ -3,6 +3,7 @@
 import { GPUS, CPUS, parseDxDiag, parseFrameLog, parseBenchmarkSummary, LOG_RULE } from './lab-hardware.js';
 import { LADDER, LADDER_LABELS, PICTURE_STEPS, FEATURES, SETTINGS_RULE, UPSCALERS, LAB_TRACKS, RT_CHOICES, FIDELITY_FULL_FPS, POINTS, LAB_MIN_TESTERS, LAB_ENOUGH_TESTERS, modeTesters, modeMissing, modeCounts, modeToGo, LAB_PART_MARKS, testerPoints, labNotice, labGpus, labSystems, labSystemMark, checkReport } from './lab-engine.js';
 import { openStats, statsOpenFor, closeStats, ago } from './lab-stats.js';
+import { shouldAskLab, labAnswered } from './lab-session.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -89,10 +90,14 @@ function done(title, html, actions = [{ label: 'Done' }]) {
 
 async function load() {
   const [me, builds, community] = await Promise.all([
-    getJson('../api/lab/me').catch((e) => ({ signedIn: false, offline: e.message })),
-    getJson('../api/lab/builds').catch(() => ({ builds: [] })),
+    shouldAskLab()
+      ? getJson('../api/lab/me').then((m) => { labAnswered(); return m; }).catch((e) => ({ signedIn: false, offline: e.message }))
+      : { signedIn: false },
+    getJson('../api/lab/builds').catch((e) => ({ builds: [], offline: e.message })),
     getJson(`../data/community.json?ts=${Math.floor(Date.now() / 6e4)}`).catch(() => null),
   ]);
+  // Signed-out visitors skip /me, so a failed builds call is what tells them the API is down.
+  if (!me.signedIn && builds.offline) me.offline ||= builds.offline;
   Object.assign(state, { me, builds: builds.builds || [], endorsementsNeeded: builds.endorsementsNeeded || 5, community });
   // Who's signed in lives in the header (a chip with name, level and points, in the "Me" tab's place). The banner
   // under it is only for what needs saying: the API is down, a ban, or "log in first" on the pages that need it.

@@ -57,6 +57,8 @@ async function unseal(env, token) {
 }
 const cookie = (req, name) => (req.headers.get('Cookie') || '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === name)?.slice(1).join('=') || null;
 const setCookie = (name, value, maxAge) => `${name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+// Readable by the pages, so signed-out visitors don't call /me at all (assets/js/lab-session.js). Never trusted here.
+const hintCookie = (on) => `pwlab_in=${on ? 1 : ''}; Path=/; Max-Age=${on ? 30 * 86400 : 0}; Secure; SameSite=Lax`;
 
 const api = (env) => (env.FLUXER_API || 'https://fluxer.com/api/v1').replace(/\/$/, '');
 async function fluxer(env, path, init = {}) {
@@ -255,13 +257,14 @@ async function callback(req, env) {
   const session = await seal(env, { u: uid, exp: now + 30 * DAY });
   const headers = new Headers({ Location: saved.next || '/lab/' });
   headers.append('Set-Cookie', setCookie('pwlab', session, 30 * 86400));
+  headers.append('Set-Cookie', hintCookie(true));
   headers.append('Set-Cookie', setCookie('pwlab_oauth', '', 0));
   return new Response(null, { status: 302, headers });
 }
 
 async function me(req, env) {
   const user = await currentUser(req, env);
-  if (!user) return json({ signedIn: false });
+  if (!user) return json({ signedIn: false }, 200, cookie(req, 'pwlab_in') ? { 'Set-Cookie': hintCookie(false) } : {});
   const rigs = await env.LAB_DB.prepare('SELECT id, label, gpu, gpu_vram, cpu, ram, os FROM rigs WHERE user_id = ? ORDER BY id').bind(user.id).all();
   const reports = await env.LAB_DB.prepare(`SELECT r.id, r.build_id, b.name AS build_name, r.at, r.evidence, r.points, r.bonus FROM reports r JOIN builds b ON b.id = r.build_id
     WHERE r.user_id = ? ORDER BY r.at DESC LIMIT 50`).bind(user.id).all();
@@ -279,7 +282,7 @@ async function me(req, env) {
     user: { id: user.id, name: user.name, points: user.points, level: LEVELS[user.level], joinedAt: user.joined_at },
     next: nextLevelGap(stats, user.level), stats,
     rigs: rigs.results || [], reports: reports.results || [], rule: SETTINGS_RULE,
-  });
+  }, 200, { 'Set-Cookie': hintCookie(true) });
 }
 
 async function saveRig(req, env, user, ctx) {
@@ -1263,7 +1266,11 @@ export async function onRequest(context) {
   try {
     if (path === 'login' && method === 'GET') return login(req, env);
     if (path === 'callback' && method === 'GET') return callback(req, env);
-    if (path === 'logout' && method === 'POST') return json({ ok: true }, 200, { 'Set-Cookie': setCookie('pwlab', '', 0) });
+    if (path === 'logout' && method === 'POST') {
+      const res = json({ ok: true }, 200, { 'Set-Cookie': setCookie('pwlab', '', 0) });
+      res.headers.append('Set-Cookie', hintCookie(false));
+      return res;
+    }
     if (path === 'me' && method === 'GET') return me(req, env);
     if (path === 'builds' && method === 'GET') return builds(req, env);
     if (path.startsWith('user/') && method === 'GET') return publicUser(env, path.slice(5).replace(/\D/g, ''));
