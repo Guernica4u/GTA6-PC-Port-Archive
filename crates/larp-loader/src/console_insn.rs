@@ -30,9 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree,
     VirtualProtect, VirtualQuery,
 };
 #[cfg(windows)]
@@ -227,6 +227,7 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         {
             Some(Op::Replaced)
         }
+        #[cfg(windows)]
         Code::Jmp_rel32_64 if ins.len() == 5 && in_stubs(ins.near_branch_target()) => {
             Some(Op::Replaced)
         }
@@ -507,10 +508,12 @@ static STUBS: std::sync::Mutex<StubStore> = std::sync::Mutex::new(StubStore {
 #[cfg(windows)]
 const STUBS_LEN: usize = 64 << 10;
 
-/// Reads an opt-out environment switch that defaults to enabled unless set to `"0"`.
+/// Reads an opt-out environment switch that defaults to enabled unless
+/// explicitly turned off (`0`, `off`, `false`, `no`, or blank, ignoring case
+/// and surrounding whitespace via `larp_core::switch::on`).
 #[cfg(windows)]
 fn env_default_on(var: &str) -> bool {
-    std::env::var_os(var).is_none_or(|v| v != "0")
+    std::env::var_os(var).is_none() || larp_core::switch::on(var)
 }
 
 /// Whether `monitorx` and `mwaitx` are replaced in place on first fault
@@ -530,29 +533,16 @@ fn patches_clzero() -> bool {
 }
 
 /// True if `addr` lies inside one of our allocated stub pools.
-/// Uses a blocking lock (nothing held under `STUBS` allocates or faults) so a
-/// concurrent late-faulting thread never misses a valid stub due to contention.
-#[cfg(any(windows, test))]
+/// Uses a blocking lock so a concurrent late-faulting thread never misses a
+/// valid stub due to contention.
+#[cfg(windows)]
 fn in_stubs(addr: u64) -> bool {
-    #[cfg(windows)]
-    {
-        let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = addr as usize;
-        store
-            .pools
-            .iter()
-            .any(|&(base, used)| addr >= base && addr < base + used)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = addr;
-        false
-    }
-}
-
-#[cfg(not(any(windows, test)))]
-fn in_stubs(_addr: u64) -> bool {
-    false
+    let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = addr as usize;
+    store
+        .pools
+        .iter()
+        .any(|&(base, used)| addr >= base && addr < base + used)
 }
 
 /// `jmp rel32` from `at` to `to`, if reachable within signed 32-bit displacement.
@@ -563,33 +553,53 @@ fn jmp_rel32(at: u64, to: u64) -> Option<[u8; 5]> {
     Some([0xe9, a, b, c, d])
 }
 
+/// Fixed length of a plain-store `clzero` replacement stub built by [`clzero_stub`].
+#[cfg(any(windows, test))]
+const CLZERO_STUB_LEN: usize = 87;
+
+/// Whether `cmp` is a supported 3-byte `cmp rax, <reg != rax>` (`48/4C 39 C0..FF`)
+/// encoding for [`clzero_stub`].
+#[cfg(any(windows, test))]
+fn valid_clzero_cmp(cmp: [u8; 3]) -> bool {
+    matches!(cmp[0], 0x48 | 0x4c)
+        && cmp[1] == 0x39
+        && (cmp[2] & 0xc7) == 0xc0
+        && !(cmp[0] == 0x48 && cmp[2] == 0xc0)
+}
+
 /// Builds a plain-store replacement stub at `stub` for a 12-byte `clzero` loop
 /// at `at` (`clzero; add rax, 0x40; cmp rax, reg; jb at`), preserving every
 /// register and arithmetic flag, then jumping back to `at + 12`.
 #[cfg(any(windows, test))]
-fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<Vec<u8>> {
-    if !matches!(cmp[0], 0x48 | 0x4c)
-        || cmp[1] != 0x39
-        || (cmp[2] & 0xc7) != 0xc0
-        || (cmp[0] == 0x48 && cmp[2] == 0xc0)
-    {
+fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<[u8; CLZERO_STUB_LEN]> {
+    if !valid_clzero_cmp(cmp) {
         return None;
     }
-    let mut code = vec![
-        0x51, // push rcx
-        0x48, 0x89, 0xc1, // mov rcx, rax
-        0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
-    ];
+    let mut code = [0u8; CLZERO_STUB_LEN];
+    let mut len = 0usize;
+    let push = |buf: &mut [u8], pos: &mut usize, bytes: &[u8]| {
+        buf[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+        *pos += bytes.len();
+    };
+    push(
+        &mut code,
+        &mut len,
+        &[
+            0x51, // push rcx
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+        ],
+    );
     for k in 0u8..8 {
-        code.extend([0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8*k], 0
+        push(&mut code, &mut len, &[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8*k], 0
     }
-    code.push(0x59); // pop rcx
-    code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
-    code.extend(cmp);
-    let back = -(code.len() as i64 + 2);
-    code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb start
-    let end = stub + code.len() as u64;
-    code.extend(jmp_rel32(end, at + 12)?);
+    push(&mut code, &mut len, &[0x59, 0x48, 0x83, 0xc0, 0x40]); // pop rcx; add rax, 0x40
+    push(&mut code, &mut len, &cmp);
+    let back = -(len as i64 + 2);
+    push(&mut code, &mut len, &[0x72, i8::try_from(back).ok()? as u8]); // jb start
+    let end = stub + len as u64;
+    push(&mut code, &mut len, &jmp_rel32(end, at + 12)?);
+    debug_assert_eq!(len, CLZERO_STUB_LEN);
     Some(code)
 }
 
@@ -1014,48 +1024,89 @@ fn alloc_near(at: u64) -> Option<usize> {
     None
 }
 
+/// RAII guard for a freshly reserved 64 KiB stub pool allocated outside `STUBS`:
+/// calls `VirtualFree(..., MEM_RELEASE)` on drop unless committed into `StubStore`.
+#[cfg(windows)]
+struct PoolGuard {
+    base: usize,
+}
+
+#[cfg(windows)]
+impl PoolGuard {
+    fn new(base: usize) -> Self {
+        Self { base }
+    }
+
+    fn commit(mut self) -> usize {
+        let base = self.base;
+        self.base = 0;
+        base
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        if self.base != 0 {
+            // SAFETY: `self.base` was reserved/committed by `alloc_near` and never published in `STUBS`.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+}
+
 /// Writes `body` into a `PAGE_EXECUTE_READ` stub pool reachable by `jmp rel32`
 /// from `at`, reusing an already-built stub for `at` if one exists.
 #[cfg(windows)]
-fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<Vec<u8>>) -> Option<u64> {
+fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<[u8; CLZERO_STUB_LEN]>) -> Option<u64> {
+    put_stub_with(&STUBS, at, alloc_near, body)
+}
+
+#[cfg(windows)]
+fn put_stub_with(
+    stubs: &std::sync::Mutex<StubStore>,
+    at: u64,
+    alloc_pool: impl FnOnce(u64) -> Option<usize>,
+    body: impl FnOnce(u64) -> Option<[u8; CLZERO_STUB_LEN]>,
+) -> Option<u64> {
     let reach = |place: usize| {
         jmp_rel32(at, place as u64).is_some()
             && jmp_rel32(at, (place + STUBS_LEN) as u64).is_some()
     };
     // Check for an existing stub or available pool under the lock first.
     let needs_pool = {
-        let store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+        let store = stubs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, stub)) = store.sites.iter().find(|&&(site, _)| site == at) {
             return Some(stub);
         }
         !store
             .pools
             .iter()
-            .any(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)
+            .any(|&(place, used)| reach(place) && used + CLZERO_STUB_LEN <= STUBS_LEN)
     };
     // Allocate outside the `STUBS` lock so `in_stubs()` never stalls on `VirtualQuery`/`VirtualAlloc`.
-    let fresh_pool = if needs_pool {
-        Some(alloc_near(at)?)
+    // `PoolGuard` releases the region if another thread wins the race or writing fails.
+    let mut fresh_pool = if needs_pool {
+        Some(PoolGuard::new(alloc_pool(at)?))
     } else {
         None
     };
-    let mut store = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = stubs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, stub)) = store.sites.iter().find(|&&(site, _)| site == at) {
         return Some(stub);
     }
-    if let Some(pool) = fresh_pool {
-        store.pools.push((pool, 0));
-    }
-    let room = store
+    // Re-check whether another thread already made a reachable pool with room.
+    let existing = store
         .pools
         .iter()
-        .position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN)?;
-    let (place, used) = &mut store.pools[room];
-    let stub = (*place + *used) as u64;
+        .position(|&(place, used)| reach(place) && used + CLZERO_STUB_LEN <= STUBS_LEN);
+    let stub = match existing {
+        Some(room) => {
+            let (place, used) = store.pools[room];
+            (place + used) as u64
+        }
+        None => fresh_pool.as_ref()?.base as u64,
+    };
     let code = body(stub)?;
-    if *used + code.len() > STUBS_LEN {
-        return None;
-    }
     // Temporarily flip only the written range to RWX while copying, then restore
     // `PAGE_EXECUTE_READ` (W^X at rest, without ever removing execute permission
     // from live stubs in the same pool).
@@ -1066,7 +1117,8 @@ fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<Vec<u8>>) -> Option<u64> {
             false
         } else {
             std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
-            let flushed = FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len()) != 0;
+            let flushed =
+                FlushInstructionCache(GetCurrentProcess(), stub as *const _, code.len()) != 0;
             let _ = VirtualProtect(stub as *const _, code.len(), PAGE_EXECUTE_READ, &mut old);
             flushed
         }
@@ -1074,7 +1126,16 @@ fn put_stub(at: u64, body: impl FnOnce(u64) -> Option<Vec<u8>>) -> Option<u64> {
     if !ok {
         return None;
     }
-    *used += code.len().next_multiple_of(16);
+    let advance = code.len().next_multiple_of(16);
+    match existing {
+        Some(room) => {
+            store.pools[room].1 += advance;
+        }
+        None => {
+            let base = fresh_pool.take().expect("fresh pool present").commit();
+            store.pools.push((base, advance));
+        }
+    }
     store.sites.push((at, stub));
     Some(stub)
 }
@@ -1097,6 +1158,9 @@ unsafe fn patch_clzero_loop(at: u64, loop_bytes: &[u8]) -> bool {
         return false;
     }
     let cmp = [loop_bytes[7], loop_bytes[8], loop_bytes[9]];
+    if !valid_clzero_cmp(cmp) {
+        return false;
+    }
     let Some(stub) = put_stub(at, |s| clzero_stub(at, s, cmp)) else {
         return false;
     };
@@ -1216,7 +1280,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn put_stub_reuses_site_sets_rx_protection_and_patch_executes_live() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         // Allocate an executable page holding a callable wrapper:
         //   mov rax, rcx        (48 89 C8)    -- start ptr
         //   [offset 8, aligned]: 12-byte clzero loop (`cmp rax, rdx`):
@@ -1282,7 +1345,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn zero_through_fault_zeroes_committed_and_rejects_noaccess() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         let rw = unsafe {
             VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
         } as *mut u8;
@@ -1299,5 +1361,124 @@ mod tests {
         unsafe {
             VirtualFree(rw as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn put_stub_releases_unused_pool_on_same_site_and_room_races() {
+        let anchor = put_stub_releases_unused_pool_on_same_site_and_room_races as *const () as usize as u64;
+        let cmp = [0x48, 0x39, 0xd0];
+
+        // 1. Same-site race: another thread records `site` while we are allocating outside the lock.
+        let store = std::sync::Mutex::new(StubStore {
+            pools: Vec::new(),
+            sites: Vec::new(),
+        });
+        let mut leaked_candidate = 0usize;
+        let winner_stub = anchor + 0x100;
+        let got = put_stub_with(
+            &store,
+            anchor,
+            |at| {
+                let pool = alloc_near(at)?;
+                leaked_candidate = pool;
+                // Simulate winning thread publishing the same site before we re-lock.
+                store.lock().unwrap().sites.push((at, winner_stub));
+                Some(pool)
+            },
+            |s| clzero_stub(anchor, s, cmp),
+        );
+        assert_eq!(got, Some(winner_stub));
+        assert_ne!(leaked_candidate, 0);
+        assert!(store.lock().unwrap().pools.is_empty());
+        assert_eq!(
+            query(leaked_candidate as u64).expect("query released pool").State,
+            MEM_FREE,
+            "unused pool from same-site race must be released via VirtualFree"
+        );
+
+        // 2. Different-site race: another thread adds a reachable pool with room while we allocate.
+        let store = std::sync::Mutex::new(StubStore {
+            pools: Vec::new(),
+            sites: Vec::new(),
+        });
+        let existing_pool = alloc_near(anchor).expect("existing pool");
+        let mut redundant_pool = 0usize;
+        let got = put_stub_with(
+            &store,
+            anchor,
+            |at| {
+                let pool = alloc_near(at)?;
+                redundant_pool = pool;
+                // Simulate another thread pushing a pool with room before we re-lock.
+                store.lock().unwrap().pools.push((existing_pool, 0));
+                Some(pool)
+            },
+            |s| clzero_stub(anchor, s, cmp),
+        );
+        assert_eq!(got, Some(existing_pool as u64));
+        assert_eq!(store.lock().unwrap().pools.len(), 1);
+        assert_eq!(
+            query(redundant_pool as u64).expect("query redundant pool").State,
+            MEM_FREE,
+            "unused pool when existing pool already has room must be released"
+        );
+        unsafe { VirtualFree(existing_pool as *mut _, 0, MEM_RELEASE) };
+
+        // 3. Concurrent multi-threaded same-site race: all threads get the exact same stub and
+        // only one pool is retained; every losing thread's pool is freed.
+        let store = std::sync::Arc::new(std::sync::Mutex::new(StubStore {
+            pools: Vec::new(),
+            sites: Vec::new(),
+        }));
+        let allocated = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = store.clone();
+            let allocated = allocated.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                put_stub_with(
+                    &store,
+                    anchor,
+                    |at| {
+                        let pool = alloc_near(at)?;
+                        allocated.lock().unwrap().push(pool);
+                        // Force all threads that entered allocation to finish allocating before re-locking.
+                        barrier.wait();
+                        Some(pool)
+                    },
+                    |s| clzero_stub(anchor, s, cmp),
+                )
+            }));
+        }
+        let results: Vec<Option<u64>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winner = results[0].expect("winner stub");
+        assert!(results.iter().all(|&r| r == Some(winner)));
+        let kept_pools = store.lock().unwrap().pools.clone();
+        assert_eq!(kept_pools.len(), 1);
+        let kept_base = kept_pools[0].0;
+        for &pool in allocated.lock().unwrap().iter() {
+            if pool != kept_base {
+                assert_eq!(
+                    query(pool as u64).expect("query losing pool").State,
+                    MEM_FREE,
+                    "losing thread's pool must be released via VirtualFree"
+                );
+            }
+        }
+        unsafe { VirtualFree(kept_base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn patch_clzero_loop_rejects_unsupported_cmp_before_pool_alloc() {
+        // `cmp rax, rax` (48 39 C0) is invalid and must return false immediately.
+        let bad_loop: [u8; 12] = [
+            0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4,
+        ];
+        assert!(!valid_clzero_cmp([0x48, 0x39, 0xc0]));
+        assert!(!unsafe { patch_clzero_loop(0x1_4000_0000, &bad_loop) });
     }
 }
