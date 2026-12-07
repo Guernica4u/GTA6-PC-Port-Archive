@@ -5960,10 +5960,93 @@ impl HostHeap {
         cleared_slots
     }
 
+    /// Sweeps title descriptor slots (`0..self.count`) whose recorded view key
+    /// is in `forgotten` (already past the GPU fence of `Resource::drop`),
+    /// writing a type-matched null descriptor ([`super::NullDesc`]) and retiring
+    /// unique displaced COM handles via [`crate::host::retire_resources`].
+    ///
+    /// Runs asynchronously on `victory-later` right before `let_go_idle` sweeps
+    /// so released render targets, depth buffers, depth twins, UAVs, and
+    /// buffers (for instance after applying graphics settings) do not stay
+    /// pinned in VRAM by un-overwritten title slots, without ever touching
+    /// in-flight GPU descriptors or live bindless slots.
+    pub(crate) fn unpin_forgotten_title_slots(
+        &self,
+        forgotten: &std::collections::HashMap<u64, super::NullDesc>,
+    ) -> usize {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
+        use windows::core::Interface;
+
+        if self.sampler || forgotten.is_empty() {
+            return 0;
+        }
+        let count = (self.count as usize).min(self.kept.len());
+        if count == 0 {
+            return 0;
+        }
+        let mut dropped: Vec<ID3D12Resource> = Vec::new();
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut cleared_slots = 0usize;
+
+        for slot_idx in 0..count {
+            if self.kept[slot_idx].load(Ordering::Acquire).is_null() {
+                continue;
+            }
+            let slot = slot_idx as u32;
+            let made_key = self.made.get(slot).unwrap_or(0);
+            if made_key == 0 || !forgotten.contains_key(&made_key) {
+                continue;
+            }
+            // Re-verify under the slot lock so a concurrent live overwrite is
+            // never clobbered.
+            let _held = self.made.lock(slot);
+            if self.kept[slot_idx].load(Ordering::Acquire).is_null() {
+                continue;
+            }
+            if self.made.get(slot) != Some(made_key) {
+                continue;
+            }
+            let Some(&null_desc) = forgotten.get(&made_key) else {
+                continue;
+            };
+            self.quick_is(slot, 0);
+            self.made.set(slot, 0);
+            self.note_tlas_slot(slot, None);
+            let _ = self.note_buffer_with(slot, None, false, false, false);
+            write_null_desc(null_desc, self.at(slot));
+            self.put(slot);
+            self.clear_twin(slot);
+            let old = self.kept[slot_idx].swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                cleared_slots += 1;
+                // SAFETY: `self.kept[slot_idx]` owned this COM reference.
+                let res = unsafe { ID3D12Resource::from_raw(old) };
+                let raw = Interface::as_raw(&res) as usize;
+                if seen_ptrs.insert(raw) {
+                    dropped.push(res);
+                }
+            }
+        }
+        if cleared_slots != 0 {
+            let total = TITLE_KEPT_CLEARED.fetch_add(cleared_slots as u64, Ordering::Relaxed) + cleared_slots as u64;
+            tracing::debug!(
+                cleared_slots,
+                unique_resources = dropped.len(),
+                total,
+                "unpinned forgotten title descriptor slots"
+            );
+        }
+        if !dropped.is_empty() {
+            crate::host::retire_resources(dropped);
+        }
+        cleared_slots
+    }
+
     /// Opt-in telemetry breakdown (`VICTORY_MEM_BREAKDOWN=1`) of slots holding
     /// strong COM refs in `self.kept`:
-    /// `(title_slots, title_unique_ptrs, dyn_slots, dyn_unique_ptrs, dyn_cleared_total)`.
-    pub(crate) fn kept_breakdown(&self) -> (usize, usize, usize, usize, u64) {
+    /// `(title_slots, title_unique_ptrs, dyn_slots, dyn_unique_ptrs, dyn_cleared_total, title_cleared_total)`.
+    pub(crate) fn kept_breakdown(&self) -> (usize, usize, usize, usize, u64, u64) {
         use std::collections::HashSet;
         use std::sync::atomic::Ordering;
         let split = (self.count as usize).min(self.kept.len());
@@ -5991,6 +6074,7 @@ impl HostHeap {
             dyn_slots,
             dyn_unique.len(),
             DYN_KEPT_CLEARED.load(Ordering::Relaxed),
+            TITLE_KEPT_CLEARED.load(Ordering::Relaxed),
         )
     }
 
@@ -6679,6 +6763,11 @@ impl HostHeap {
         if self.made.get(index).unwrap_or(0) == key {
             return;
         }
+        // Guard against a concurrent `descriptor::forget` that invalidated this
+        // view after `mirror_cached_buffer_hit` / `fill` checked it unlocked.
+        if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
+            return;
+        }
         let meta = BufferMeta {
             stride: None,
             kind: 0,
@@ -6751,6 +6840,11 @@ impl HostHeap {
         };
         let _held = self.made.lock(index);
         if self.made.get(index).unwrap_or(0) == key {
+            return;
+        }
+        // Guard against a concurrent `descriptor::forget` that invalidated this
+        // view after `mirror_cached_buffer_hit` / `fill` checked it unlocked.
+        if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
             return;
         }
         let meta = BufferMeta {
@@ -6918,6 +7012,11 @@ impl HostHeap {
         let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
         let _held = self.made.lock(index);
         if self.made.get(index).unwrap_or(0) == key {
+            return;
+        }
+        // Guard against a concurrent `descriptor::forget` that invalidated this
+        // view after `mirror_cached_buffer_hit` / `fill` checked it unlocked.
+        if key != 0 && !super::record_live(key as u32, (key >> 32) as u32) {
             return;
         }
         self.note_buffer_meta(index, meta, true, note_change, tabled_read, true);
@@ -7144,6 +7243,9 @@ impl HostHeap {
     ) -> Option<View> {
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
+        // Guard against a concurrent `descriptor::forget` that invalidated this
+        // view between `view_at` (unlocked) and acquiring `self.made.lock`.
+        let view = view.filter(|_| key == 0 || super::record_live(key as u32, (key >> 32) as u32));
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -9987,6 +10089,51 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// Writes a pointer-free type-matched null descriptor ([`super::NullDesc`])
+/// for a released title resource slot, preserving exact SRV/UAV/buffer/3D/array/cube
+/// descriptor kind without dereferencing the freed `Resource`.
+fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match kind {
+        super::NullDesc::BufferSrv => null_buffer_view(at),
+        super::NullDesc::TextureSrv(Some(desc)) => null_like(&desc, at),
+        super::NullDesc::TextureSrv(None) | super::NullDesc::Default2D => null_view(at),
+        super::NullDesc::Cbv => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+        }
+        super::NullDesc::BufferUav => {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+        super::NullDesc::TextureUav(dimension) => {
+            let desc = null_uav_desc(dimension);
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+    }
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
@@ -10074,6 +10221,10 @@ fn null_made(which: usize) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 /// Total idle dynamic-slot COM resource references unpinned by
 /// [`HostHeap::unpin_free_dynamic_slots`].
 static DYN_KEPT_CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total stale/forgotten title-slot COM resource references unpinned by
+/// [`HostHeap::unpin_forgotten_title_slots`].
+static TITLE_KEPT_CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const NULL_SRV_RUN_LEN: u32 = 256;
 

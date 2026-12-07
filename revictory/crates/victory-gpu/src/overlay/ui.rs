@@ -2856,6 +2856,8 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         state.fsr_next = Some(picked);
     }
 
+    ray_tracing_section(ui, state, inspector);
+
     section_label(ui, "Post-Processing");
     for e in crate::live::entries().iter().filter(|e| e.group == "Post-processing") {
         entry_row(ui, state, e, Some(("Switches live on next frame", DIM)), inspector);
@@ -3039,7 +3041,7 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
     }
 }
 
-fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+fn ray_tracing_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     section_label(ui, "Ray Tracing");
     if crate::hwrt::ready() {
         let on = crate::hwrt::live_enabled();
@@ -3091,6 +3093,10 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
         }
     }
     ui.add_space(4.0);
+}
+
+fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    ray_tracing_section(ui, state, inspector);
 
     let settings = super::feed::title_settings();
     let Some(settings) = settings.as_ref() else {
@@ -3237,6 +3243,111 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
 // ============================================================================
 
 fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    section_label(ui, "Controller Mod Menu");
+
+    let mut mod_on = super::modmenu::is_enabled();
+    let cur_bind_mask = super::modmenu::bind_mask();
+    let cur_bind_label = super::modmenu::format_bind(cur_bind_mask);
+    let mod_sub = format!("Separate top-left GTA mod menu for controllers · Toggle: {cur_bind_label}");
+    let mod_active = glass_row(
+        ui,
+        state,
+        "overlay.mod_menu_enabled",
+        "Enable Controller Mod Menu",
+        Some((mod_sub.as_str(), DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        mod_on,
+        |ui| {
+            if vice_toggle(ui, &mut mod_on).changed() {
+                super::modmenu::set_enabled(mod_on);
+            }
+        },
+    );
+    if mod_active {
+        *inspector = InspectorInfo {
+            title: "Controller Mod Menu".to_owned(),
+            body: "Enables a separate top-left GTA-style floating Mod Menu built for controllers (D-Pad to navigate & adjust, A to select/toggle, B to go back/close). Left/right sticks and triggers stay free so you can keep moving or driving. Saved in overlay.txt (VICTORY_MOD_MENU=0 disables).".to_owned(),
+            reset_entry: None,
+        };
+    }
+
+    let capturing = super::modmenu::is_capturing_bind();
+    if capturing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        super::modmenu::cancel_bind_capture();
+    }
+    let capturing = super::modmenu::is_capturing_bind();
+    let preview_mask = super::modmenu::bind_capture_preview();
+    let is_custom_bind = cur_bind_mask != super::modmenu::btn::DEFAULT_TOGGLE;
+    let bind_sub_text = if capturing {
+        if preview_mask != 0 {
+            format!("Holding {} — release to save", super::modmenu::format_bind(preview_mask))
+        } else {
+            "Press any 1 button or 2-button combo on your controller…".to_owned()
+        }
+    } else {
+        "Supports any single controller button or 2-button combo".to_owned()
+    };
+    let bind_sub_color = if capturing { ROSE_TEXT } else { DIM };
+    let bind_active = glass_row(
+        ui,
+        state,
+        "overlay.mod_menu_bind",
+        "Controller Toggle Bind",
+        Some((bind_sub_text.as_str(), bind_sub_color)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        is_custom_bind || capturing,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if capturing {
+                    if chip_button(ui, "Cancel", false, true).clicked() {
+                        super::modmenu::cancel_bind_capture();
+                    }
+                    let pill_txt = if preview_mask != 0 {
+                        super::modmenu::format_bind(preview_mask)
+                    } else {
+                        "Listening…".to_owned()
+                    };
+                    egui::Frame::new()
+                        .fill(ROSE_SOFT)
+                        .stroke(Stroke::new(1.0_f32, ROSE_BORDER))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(pill_txt).size(11.0).strong().color(ROSE_TEXT));
+                        });
+                } else {
+                    if is_custom_bind && chip_button(ui, "↺", false, mod_on).on_hover_text("Reset to LB + D-Pad Right").clicked() {
+                        super::modmenu::reset_bind();
+                    }
+                    if chip_button(ui, "Bind", false, mod_on).clicked() {
+                        super::modmenu::start_bind_capture();
+                    }
+                    egui::Frame::new()
+                        .fill(GLASS_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_GLASS))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&cur_bind_label)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if mod_on { ROSE_TEXT } else { FAINT }),
+                            );
+                        });
+                }
+            });
+        },
+    );
+    if bind_active {
+        *inspector = InspectorInfo {
+            title: "Controller Toggle Bind".to_owned(),
+            body: "Click Bind, then press either a single controller button or hold a 2-button combo (like LB + D-Pad Right or LB + RB) and release to save. Saved in overlay.txt.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, "F3 Performance HUD");
 
     let mut hud_on = super::hud_shown();
@@ -4514,6 +4625,17 @@ fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspect
             }
         });
     }
+    if matches("mod menu controller gamepad trainer hotkey bind dpad") {
+        hits += 1;
+        show_sys_header(ui, &mut sys_matched);
+        let mut mod_on = super::modmenu::is_enabled();
+        let bind_hint = format!("Controller toggle: {} · Configure in HUD & Overlay", super::modmenu::format_bind(super::modmenu::bind_mask()));
+        glass_row(ui, state, "gsearch.modmenu", "Controller Mod Menu", Some((bind_hint.as_str(), DIM)), None, mod_on, |ui| {
+            if vice_toggle(ui, &mut mod_on).changed() {
+                super::modmenu::set_enabled(mod_on);
+            }
+        });
+    }
     if matches("speedometer speedo rpm gear mph kmh vehicle hud") {
         hits += 1;
         show_sys_header(ui, &mut sys_matched);
@@ -4536,31 +4658,17 @@ fn global_search_view(ui: &mut egui::Ui, state: &mut MenuState, q: &str, inspect
             }
         });
     }
-    if matches("fps cap frame rate limit 30 60 120 uncapped display fsr upscaler") {
+    if matches("fps cap frame rate limit 30 60 120 uncapped display fsr dlss upscaler ray tracing rt dxr") {
         hits += 1;
         show_sys_header(ui, &mut sys_matched);
         let mut go_display = false;
-        glass_row(ui, state, "gsearch.display", "Display & FPS settings", Some(("FPS cap, FSR upscaler, frame gen", DIM)), None, false, |ui| {
+        glass_row(ui, state, "gsearch.display", "Display & FPS settings", Some(("FPS cap, upscaler, frame gen, ray tracing", DIM)), None, false, |ui| {
             if chip_button(ui, "Open Display →", false, true).clicked() {
                 go_display = true;
             }
         });
         if go_display {
             state.tab = Tab::Display;
-            state.global_search.clear();
-        }
-    }
-    if matches("graphics quality shadows lighting reflections preset ultra high low") {
-        hits += 1;
-        show_sys_header(ui, &mut sys_matched);
-        let mut go_gfx = false;
-        glass_row(ui, state, "gsearch.gfx", "Graphics Quality settings", Some(("Live presets & title quality knobs", DIM)), None, false, |ui| {
-            if chip_button(ui, "Open Graphics →", false, true).clicked() {
-                go_gfx = true;
-            }
-        });
-        if go_gfx {
-            state.tab = Tab::Graphics;
             state.global_search.clear();
         }
     }
@@ -6942,9 +7050,9 @@ impl SidebarPage {
 
     fn subtitle(self) -> &'static str {
         match self {
-            SidebarPage::Display => "Frame rate cap, FSR upscaler & frame generation",
+            SidebarPage::Display => "Frame rate cap, upscaler, frame generation & ray tracing",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
-            SidebarPage::Overlay => "F3 performance HUD, speedometer & menu layout",
+            SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
             SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
@@ -7039,7 +7147,12 @@ fn visible_sidebar_pages() -> Vec<SidebarPage> {
     SidebarPage::ALL
         .into_iter()
         .filter(|p| match p.group() {
-            SidebarGroup::System => *p != SidebarPage::Achievements || crate::achieve::enabled(),
+            // Graphics Quality tab is hidden now that the native in-game
+            // Graphics menu is unlocked; live Ray Tracing lives on Display.
+            SidebarGroup::System => {
+                *p != SidebarPage::Graphics
+                    && (*p != SidebarPage::Achievements || crate::achieve::enabled())
+            }
             SidebarGroup::Trainer => cheats,
             SidebarGroup::Developer => dev,
         })

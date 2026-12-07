@@ -2211,3 +2211,105 @@ fn unpin_free_dynamic_slots_clears_released_and_preserves_live() {
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
 }
+
+#[test]
+fn unpin_forgotten_title_slots_clears_released_and_preserves_live() {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    let Some(host) = host() else { return };
+    let Some(heap) = HostHeap::new(false, 64) else { return };
+    let Some((dead_buf, _)) = host.shared_buffer(4096) else { return };
+    let Some((live_buf, _)) = host.shared_buffer(4096) else { return };
+
+    // Use unique synthetic resource addresses so parallel tests cannot collide.
+    let res_dead: usize = 0xDEAD_0000_0001_1000;
+    let res_live: usize = 0xDEAD_0000_0002_2000;
+    let [i_dead, gen_dead] = super::super::words_for(View::Shader(res_dead, None));
+    let [i_live, gen_live] = super::super::words_for(View::Shader(res_live, None));
+    let key_dead = u64::from(gen_dead) << 32 | u64::from(i_dead);
+    let key_live = u64::from(gen_live) << 32 | u64::from(i_live);
+
+    // Pin two title slots to `res_dead` and one title slot to `res_live`.
+    for slot in [0u32, 1u32] {
+        heap.made.set(slot, key_dead);
+        heap.quick_is(slot, key_dead);
+        heap.keep(slot, Some(dead_buf.clone()));
+    }
+    heap.made.set(2, key_live);
+    heap.quick_is(2, key_live);
+    heap.keep(2, Some(live_buf.clone()));
+
+    let empty = HashMap::new();
+    // Empty forgotten map must leave all title slots intact.
+    assert_eq!(heap.unpin_forgotten_title_slots(&empty), 0);
+    assert!(!heap.kept[0].load(Ordering::Acquire).is_null());
+    assert!(!heap.kept[1].load(Ordering::Acquire).is_null());
+    assert!(!heap.kept[2].load(Ordering::Acquire).is_null());
+
+    // Simulate title releasing `res_dead` (e.g. graphics settings listener freeing an old RT).
+    crate::descriptor::forget_resource(res_dead, false);
+    let mut forgotten = HashMap::new();
+    forgotten.insert(key_dead, super::super::NullDesc::TextureSrv(None));
+    assert_eq!(heap.unpin_forgotten_title_slots(&forgotten), 2);
+    assert!(heap.kept[0].load(Ordering::Acquire).is_null());
+    assert!(heap.kept[1].load(Ordering::Acquire).is_null());
+    assert_eq!(heap.made.get(0), Some(0));
+    assert_eq!(heap.made.get(1), Some(0));
+    // Live slot remains untouched.
+    assert!(!heap.kept[2].load(Ordering::Acquire).is_null());
+    assert_eq!(heap.made.get(2), Some(key_live));
+
+    // Second sweep is an idempotent no-op.
+    assert_eq!(heap.unpin_forgotten_title_slots(&forgotten), 0);
+
+    // Draining retirement queue releases the dead resource's COM refs completely.
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&dead_buf), 1);
+    assert!(crate::host::references(&live_buf) >= 2);
+
+    // Clean up `res_live` as well.
+    crate::descriptor::forget_resource(res_live, true);
+    let mut live_forgotten = HashMap::new();
+    live_forgotten.insert(key_live, super::super::NullDesc::BufferSrv);
+    assert_eq!(heap.unpin_forgotten_title_slots(&live_forgotten), 1);
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&live_buf), 1);
+    // SAFETY: plain device query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}
+
+#[test]
+fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    let Some(host) = host() else { return };
+    let Some(heap) = HostHeap::new(false, 64) else { return };
+    let Some((buf, _)) = host.shared_buffer(4096) else { return };
+
+    // Exercise every NullDesc variant (BufferSrv, BufferUav, 3D TextureUav, TextureSrv, Cbv)
+    // and verify the real D3D12 device stays healthy and releases COM refs cleanly.
+    let cases = [
+        (5u32, 0x1_0000_0005u64, super::super::NullDesc::BufferSrv),
+        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav),
+        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8))), // 3D UAV
+        (8u32, 0x1_0000_0008u64, super::super::NullDesc::TextureSrv(Some([28, 9, 0, 0, 0, 0, 0, 0, 0, 0]))), // Cube SRV
+        (9u32, 0x1_0000_0009u64, super::super::NullDesc::Cbv),
+    ];
+    let mut forgotten = HashMap::new();
+    for &(slot, key, desc) in &cases {
+        heap.made.set(slot, key);
+        heap.quick_is(slot, key);
+        heap.keep(slot, Some(buf.clone()));
+        forgotten.insert(key, desc);
+    }
+
+    assert_eq!(heap.unpin_forgotten_title_slots(&forgotten), cases.len());
+    for &(slot, _, _) in &cases {
+        assert!(heap.kept[slot as usize].load(Ordering::Acquire).is_null());
+        assert_eq!(heap.made.get(slot), Some(0));
+    }
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&buf), 1);
+    // SAFETY: plain device query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}

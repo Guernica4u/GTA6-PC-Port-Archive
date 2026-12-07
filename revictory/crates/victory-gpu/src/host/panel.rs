@@ -448,10 +448,11 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, bool, Option<u32>),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, bool, bool, Option<u32>),
     boot_logo_since: Option<Instant>,
     speedo_seq: u64,
     speedo_metric: bool,
+    modmenu_seq: u64,
     menu: MenuState,
     actions: Vec<Action>,
     /// Frame generation's rates, from the presenter (`crate::framegen`).
@@ -491,6 +492,7 @@ impl Panel {
             .is_some();
         let shown = overlay::menu_open()
             || overlay::picker::is_open()
+            || overlay::modmenu::is_open()
             || overlay::hud_shown()
             || overlay::speedo_shown()
             || overlay::boot_logo_shown()
@@ -525,10 +527,11 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false, false, false, false, None),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false, false, false, None),
             boot_logo_since: None,
             speedo_seq: 0,
             speedo_metric: false,
+            modmenu_seq: 0,
             menu: MenuState::default(),
             actions: Vec::new(),
             generation: None,
@@ -760,6 +763,7 @@ impl Panel {
         pixels_per_point: f32,
         menu: bool,
         picker: bool,
+        modmenu: bool,
         hud: bool,
         speedo: bool,
         speedo_metric: bool,
@@ -813,6 +817,9 @@ impl Panel {
             }
             if toast {
                 ui::achievement_toast(ctx);
+            }
+            if modmenu && !menu && !picker {
+                overlay::modmenu::draw(ctx, stats);
             }
             if menu && !picker && !ui::menu(ctx, stats, state, ambient_on, actions) {
                 closed = true;
@@ -875,9 +882,10 @@ impl Panel {
     ) -> bool {
         let back = target;
         self.last_size = (width, height);
-        let (menu, picker, hud, speedo) = (
+        let (menu, picker, modmenu, hud, speedo) = (
             overlay::menu_open(),
             overlay::picker::is_open(),
+            overlay::modmenu::is_open(),
             overlay::hud_shown(),
             overlay::speedo_shown(),
         );
@@ -888,7 +896,7 @@ impl Panel {
             && !picker
             && (!menu || crate::achieve::toast_is_preview());
         let toast_id = if toast { crate::achieve::active_toast_id() } else { None };
-        let boot_logo = overlay::boot_logo_shown() && !menu && !picker;
+        let boot_logo = overlay::boot_logo_shown();
         if boot_logo {
             self.boot_logo_since.get_or_insert_with(Instant::now);
         } else {
@@ -922,6 +930,7 @@ impl Panel {
             (width, height),
             menu,
             picker,
+            modmenu,
             hud,
             speedo,
             boot_logo,
@@ -931,12 +940,15 @@ impl Panel {
         let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
         let speedo_metric = overlay::speedo_metric();
         let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
+        let modmenu_seq = if modmenu { overlay::modmenu::dirty_seq() } else { 0 };
+        let modmenu_dirty = modmenu && modmenu_seq != self.modmenu_seq;
         let mark = rec_mark();
         let marked = self.mark != mark;
         if menu
             || picker
             || self.fresh
             || speedo_dirty
+            || modmenu_dirty
             || boot_animating
             || banner_visible
             || toast
@@ -947,6 +959,7 @@ impl Panel {
             self.mark = mark;
             self.speedo_seq = speedo_seq;
             self.speedo_metric = speedo_metric;
+            self.modmenu_seq = modmenu_seq;
             self.run(
                 host,
                 list,
@@ -954,6 +967,7 @@ impl Panel {
                 pixels_per_point,
                 menu,
                 picker,
+                modmenu,
                 hud,
                 speedo,
                 speedo_metric,

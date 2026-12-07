@@ -48,28 +48,14 @@ const fn joaat_lower(bytes: &[u8]) -> u32 {
 
 const HASH_BOOT_FLOW: u32 = joaat_lower(b"boot_flow"); // 0xbaab6434
 const HASH_SETTINGS_MENU: u32 = joaat_lower(b"settings_menu"); // 0x72417e17
-const APP_STATE_CLOSED: u32 = 0x4aa6_7983;
-
-/// Known non-IIS screens inside `boot_flow` that render their own full UI
-/// (calibration, legals, finalize setup, sign-in confirmation). Our centered
-/// welcome logo stays hidden on all of these.
-const EXCLUDED_BOOT_STATES: &[u32] = &[
-    joaat_lower(b"screen_boot_flow_hdr"), // 0x20e58783
-    joaat_lower(b"screen_boot_flow_sdr"),
-    joaat_lower(b"finalize_options"),
-    joaat_lower(b"screen_finalize_options"),
-    joaat_lower(b"screen_social_club_signin_confirm"),
-    joaat_lower(b"safezone_calibration"),
-    joaat_lower(b"screen_safezone_calibration"),
-    joaat_lower(b"screen_boot_flow_safezone"),
-    joaat_lower(b"boot_flow_legals"),
-    joaat_lower(b"screen_boot_flow_legals"),
-    joaat_lower(b"legals"),
-    joaat_lower(b"brightness_screen_boot_flow"),
-    joaat_lower(b"hdr_screen"),
-    joaat_lower(b"sdr_calibration"),
-    joaat_lower(b"screen_rockstar_store_terms_and_conditions"),
-];
+/// Verified `boot_flow` sub-screen state hash while sitting on the blank
+/// `#20202C` Initial Interaction Screen (`ACCOUNT PICKER (Y) / PLAYER (A)`).
+/// During early boot init and during the `.bik` intro movie after pressing A,
+/// `GetAppState(boot_flow)` returns `0xbaab6434` (`boot_flow` root), and on
+/// calibration/setup screens it returns their respective screen hashes — so an
+/// exact allowlist match guarantees the welcome logo ONLY appears on the IIS
+/// prompt screen and vanishes the instant A is pressed.
+const STATE_INITIAL_INTERACTION: u32 = 0x4511_6851;
 
 type IsUiAppActiveFn = unsafe extern "system" fn(*const c_void, u16, u32) -> u8;
 type GetUiAppStateFn = unsafe extern "system" fn(*const c_void, u16, *mut u32, u32);
@@ -125,9 +111,7 @@ impl Snapshot {
         !self.splash_open
             && self.boot_active
             && !self.settings_active
-            && self.boot_state != 0
-            && self.boot_state != APP_STATE_CLOSED
-            && !EXCLUDED_BOOT_STATES.contains(&self.boot_state)
+            && self.boot_state == STATE_INITIAL_INTERACTION
     }
 }
 
@@ -246,7 +230,7 @@ pub(crate) unsafe fn start(base: usize, build_hash: &str) {
                 let delay = if left_boot_flow {
                     Duration::from_millis(500)
                 } else {
-                    Duration::from_millis(50)
+                    Duration::from_millis(16)
                 };
                 std::thread::sleep(delay);
             }
@@ -261,23 +245,25 @@ mod tests {
     fn hashes_match_verified_game_constants() {
         assert_eq!(HASH_BOOT_FLOW, 0xbaab_6434);
         assert_eq!(HASH_SETTINGS_MENU, 0x7241_7e17);
-        assert_eq!(EXCLUDED_BOOT_STATES[0], 0x20e5_8783);
+        assert_eq!(STATE_INITIAL_INTERACTION, 0x4511_6851);
     }
 
     #[test]
-    fn welcome_gate_excludes_splash_settings_and_calibration() {
+    fn welcome_gate_only_matches_initial_interaction_screen() {
         let iis = Snapshot {
             splash_open: false,
             boot_active: true,
             settings_active: false,
-            boot_state: 0x1234_5678,
+            boot_state: STATE_INITIAL_INTERACTION,
         };
         assert!(iis.show_welcome());
         assert!(!Snapshot { splash_open: true, ..iis }.show_welcome());
         assert!(!Snapshot { boot_active: false, ..iis }.show_welcome());
         assert!(!Snapshot { settings_active: true, ..iis }.show_welcome());
         assert!(!Snapshot { boot_state: 0, ..iis }.show_welcome());
-        assert!(!Snapshot { boot_state: APP_STATE_CLOSED, ..iis }.show_welcome());
+        // `boot_flow` root state (pre-IIS init & .bik intro movie after pressing A).
+        assert!(!Snapshot { boot_state: HASH_BOOT_FLOW, ..iis }.show_welcome());
+        // Calibration / other boot_flow screens.
         assert!(!Snapshot { boot_state: 0x20e5_8783, ..iis }.show_welcome());
     }
 }

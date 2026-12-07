@@ -118,16 +118,30 @@ fn run(base: usize) {
     let mut start: Option<Vec<u32>> = None;
     // The wrong `taa` level already asked about (`enforce_taa`).
     let mut asked_taa: Option<u32> = None;
+    // One-shot startup apply of the Graphics menu's Low (Performance) preset
+    // when `VICTORY_PERFORMANCE_MODE=1`.
+    let mut applied_perf_mode = !performance_mode_on();
+    // Consecutive 1-second polls where `listener_ready(base)` held true so
+    // `Game Init` has finished populating all render-thread listener singletons.
+    let mut ready_polls: u32 = 0;
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
         let Some(now) = collection(base).and_then(levels) else { continue };
+        if listener_ready(base) {
+            ready_polls = ready_polls.saturating_add(1);
+        } else {
+            ready_polls = 0;
+        }
         enforce_taa(base, &now, &mut asked_taa);
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: the first values that are not all zero
         // and hold still over two looks are the run's start.
         if start.is_none() && last.as_ref() == Some(&now) && now.iter().any(|&v| v != 0) {
             start = Some(now.clone());
+        }
+        if !applied_perf_mode {
+            apply_performance_mode(base, &now, start.is_some(), ready_polls, &mut applied_perf_mode);
         }
         let at_start = start.as_deref().unwrap_or(&now);
         let knobs = KNOBS
@@ -153,8 +167,82 @@ fn run(base: usize) {
 /// `0xc0000005` reading `0x13`.
 const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
 
+/// Global pointer dereferenced without a null check (`[rcx+0xc68]` and
+/// `[rcx+0xc78]`) by the render-thread settings-rebuild callback at
+/// `+0x577d3c0` (faulting at `+0x577d480` reading `0xc68`) when
+/// `SetSystemSettingsAndApply` runs during early `Game Init` before the render
+/// graph finishes initializing.
+const RENDER_SETTINGS_SINGLETON: usize = 0x0861_5fe8;
+
 fn listener_ready(base: usize) -> bool {
-    base != 0 && peek(base + SETTINGS_LISTENER_SINGLETON, 8).is_some_and(|p| p >= 0x1_0000)
+    if base == 0 {
+        return false;
+    }
+    let Some(settings_ptr) = peek(base + SETTINGS_LISTENER_SINGLETON, 8) else {
+        return false;
+    };
+    if settings_ptr < 0x1_0000 {
+        return false;
+    }
+    let Some(render_ptr) = peek(base + RENDER_SETTINGS_SINGLETON, 8) else {
+        return false;
+    };
+    if render_ptr < 0x1_0000 {
+        return false;
+    }
+    peek(render_ptr as usize + 0xc68, 8).is_some_and(|p| p >= 0x1_0000)
+        && peek(render_ptr as usize + 0xc78, 8).is_some_and(|p| p >= 0x1_0000)
+}
+
+/// Whether launcher Performance mode (`VICTORY_PERFORMANCE_MODE=1`) is active,
+/// requesting a one-shot startup apply of the Graphics menu's Low (Performance)
+/// quality preset once the game's settings subsystem is ready.
+fn performance_mode_on() -> bool {
+    std::env::var("VICTORY_PERFORMANCE_MODE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Builds the knob changes for the Graphics menu's Low (`Performance`, tier 0)
+/// preset against `now` (`directionalShadowQuality=1` = 1280 px Low; every
+/// other non-`taa` knob `= 0`), skipping knobs already at their target value.
+fn low_preset_changes(now: &[u32]) -> Vec<(&'static str, u32)> {
+    let mut changes = Vec::new();
+    for (k, &live) in KNOBS.iter().zip(now.iter()) {
+        if k.name == taa::TAA {
+            continue;
+        }
+        let target = if k.name == "directionalShadowQuality" { 1 } else { 0 };
+        if live != target {
+            changes.push((k.name, target));
+        }
+    }
+    changes
+}
+
+/// Applies the Graphics menu's Low (Performance) preset once on startup when
+/// `VICTORY_PERFORMANCE_MODE=1` is set, after initial settings have loaded and
+/// the render-thread settings-rebuild singletons have been initialized for at
+/// least two consecutive polls (`ready_polls >= 2`). Leaves every knob unlocked
+/// for subsequent live edits in the F1 Graphics menu.
+fn apply_performance_mode(base: usize, now: &[u32], started: bool, ready_polls: u32, applied: &mut bool) {
+    if *applied
+        || !started
+        || ready_polls < 2
+        || !matches!(settings_hook::hooked(), Some(Ok(())))
+        || !listener_ready(base)
+        || UPDATE_CALLS.load(Relaxed) == 0
+        || victory_gpu::overlay::feed::title_settings_pending()
+    {
+        return;
+    }
+    let changes = low_preset_changes(now);
+    if !changes.is_empty() {
+        tracing::info!(
+            knobs = changes.len(),
+            "title settings: Performance mode active; applying Low (Performance) graphics quality preset on startup"
+        );
+        victory_gpu::overlay::feed::request_title_settings_quiet(changes);
+    }
+    *applied = true;
 }
 
 /// The title's TAA, held at the level the layer wants while an external
@@ -489,6 +577,29 @@ mod tests {
         // The bypass alone is a change of the layer's.
         assert_eq!(with_taa(Vec::new(), Some(0)), vec![("taa", 0)]);
         assert_eq!(KNOBS[taa_index().unwrap()].offset, 0x7c);
+    }
+
+    #[test]
+    fn performance_mode_low_preset_matches_graphics_menu_tier_zero() {
+        // Starting from all High (2): directionalShadowQuality -> 1 (1280px Low),
+        // every other non-TAA knob -> 0, and `taa` is never touched.
+        let high = vec![2u32; KNOBS.len()];
+        let changes = low_preset_changes(&high);
+        assert_eq!(changes.len(), KNOBS.len() - 1);
+        assert!(!changes.iter().any(|(name, _)| *name == taa::TAA));
+        assert!(changes.contains(&("directionalShadowQuality", 1)));
+        for &(name, val) in &changes {
+            if name == "directionalShadowQuality" {
+                assert_eq!(val, 1);
+            } else {
+                assert_eq!(val, 0, "{name} should target 0 in Low preset");
+            }
+        }
+        // Already at Low preset: produces zero redundant changes.
+        let mut already_low = vec![0u32; KNOBS.len()];
+        let dir_idx = KNOBS.iter().position(|k| k.name == "directionalShadowQuality").unwrap();
+        already_low[dir_idx] = 1;
+        assert!(low_preset_changes(&already_low).is_empty());
     }
 
     /// The request goes to the title's function with the manager and a copy

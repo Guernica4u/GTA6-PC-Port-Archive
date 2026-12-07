@@ -123,6 +123,8 @@ const VEHICLE_MOD_SLOT_TRACKER: u32 = 0x8c57_0222;
 const NEXT_WEATHER: usize = 0x237_20a0;
 const WEATHER_SET_IMMEDIATE: usize = 0x237_1e60;
 const WEATHER_CLEAR_OVERRIDE: usize = 0x237_2030;
+const WEATHER_CLEAR_FORCED: usize = 0x237_0e70;
+const WEATHER_TRY_SNAP_CALENDAR: usize = 0x237_0c10;
 #[cfg(test)]
 const WEATHER_OVERRIDE_INDEX: usize = 0xab4_6418;
 const WEATHER_FIND_BY_HASH: usize = 0x1cd_5210;
@@ -131,6 +133,9 @@ const WEATHER_TABLE: usize = 0xab4_5eb8;
 const WEATHER_FROM: usize = 0xab4_6190;
 const WEATHER_TO: usize = 0xab4_6194;
 const WEATHER_LOCKED: usize = 0xab4_61ac;
+const WEATHER_HOLD_UNTIL_EPOCH: usize = 0xab4_61c8;
+const WEATHER_FORCED: usize = 0xab4_61cc;
+const WEATHER_PAUSED: usize = 0xab4_61d0;
 const FORCE_LIGHTNING_FLASH: usize = 0x237_2290;
 const FORCE_LIGHTNING_STRIKE: usize = 0x338_7990;
 #[cfg(test)]
@@ -422,7 +427,7 @@ struct Check {
     hex: &'static str,
 }
 
-const CHECKS: [Check; 164] = [
+const CHECKS: [Check; 166] = [
     // Task queue & closure helpers
     Check {
         what: "task queue",
@@ -1138,6 +1143,16 @@ const CHECKS: [Check; 164] = [
         hex: "833de1437d0800785ec705d5437d08ffffffff8b0d83417d0885c9780aba0100",
     },
     Check {
+        what: "weather clear forced",
+        at: WEATHER_CLEAR_FORCED,
+        hex: "4883ec28c5f057c9b9ffffffff41b001c70542537d08ffffffffe821000000c6053a537d080031c94883c428e97fffffff",
+    },
+    Check {
+        what: "weather try snap calendar",
+        at: WEATHER_TRY_SNAP_CALENDAR,
+        hex: "5657534883ec4089d389cee820fdffff",
+    },
+    Check {
         what: "force lightning flash",
         at: FORCE_LIGHTNING_FLASH,
         hex: "c60509a8730701c3",
@@ -1288,8 +1303,8 @@ fn needs(cheat: Cheat) -> &'static [&'static str] {
         Cheat::DeleteVehicle => &["vehicle repair cheat", "delete entity", "resolve entity id"],
         Cheat::WarpIntoLastVehicle => &["warp ped into vehicle", "resolve entity id"],
         Cheat::NextWeather => &["next weather"],
-        Cheat::SetWeather { .. } => &["set weather immediate", "weather table"],
-        Cheat::ClearWeatherOverride => &["weather clear override", "weather table"],
+        Cheat::SetWeather { .. } => &["set weather immediate", "weather try snap calendar", "weather table"],
+        Cheat::ClearWeatherOverride => &["weather clear override", "weather clear forced", "weather table"],
         Cheat::ForceLightning(_) => &["force lightning flash", "force lightning strike", "player world pos", "get ground z"],
         Cheat::CityBlackout(_) => &["powergrid get zone power"],
         Cheat::SetVisualMode { .. } => &["timecycle set modifier", "timecycle clear modifier"],
@@ -3394,9 +3409,18 @@ fn vehicle_jump(base: usize) -> Result<String, String> {
 }
 
 fn clear_weather_override(base: usize) -> Result<String, String> {
-    type ClearWeather = unsafe extern "system" fn();
-    // SAFETY: verified `WEATHER_CLEAR_OVERRIDE` (`0x142372030`).
-    unsafe { game::<ClearWeather>(base, WEATHER_CLEAR_OVERRIDE)() };
+    type ClearFn = unsafe extern "system" fn();
+    // `WEATHER_CLEAR_FORCED` (`0x142370e70`) resets `WEATHER_FORCED = -1`,
+    // `OVERTIME_TARGET = -1`, `WEATHER_PAUSED = 0`, and `HAS_HOLD_RELEASE = 0`
+    // so `CWeather::Update` resumes Leonida's dynamic calendar (`WEATHER_CLEAR_OVERRIDE`
+    // alone is a no-op whenever `WEATHER_OVERRIDE_INDEX < 0`).
+    // SAFETY: verified `WEATHER_CLEAR_FORCED` (`0x142370e70`) and `WEATHER_CLEAR_OVERRIDE` (`0x142372030`).
+    unsafe {
+        game::<ClearFn>(base, WEATHER_CLEAR_FORCED)();
+        game::<ClearFn>(base, WEATHER_CLEAR_OVERRIDE)();
+        std::ptr::write_volatile((base + WEATHER_LOCKED) as *mut u8, 0);
+        std::ptr::write_volatile((base + WEATHER_HOLD_UNTIL_EPOCH) as *mut i32, 0);
+    }
     refresh_weather_catalog(base);
     Ok("Weather override cleared (dynamic weather cycle resumed).".to_owned())
 }
@@ -3539,8 +3563,18 @@ fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, 
         return Err(format!("Weather index {index} out of range (table has {count} entries)."));
     }
     type SetImmediate = unsafe extern "system" fn(u32, u32);
+    type TrySnapCalendar = unsafe extern "system" fn(u32, u8);
     // SAFETY: verified at load; flags bit 0 = lock weather.
-    unsafe { game::<SetImmediate>(base, WEATHER_SET_IMMEDIATE)(index, u32::from(lock)) };
+    // `WEATHER_SET_IMMEDIATE` always writes `WEATHER_FORCED = index`, which disables
+    // Leonida's dynamic calendar even when `lock == false`. When unlocked, snap the
+    // calendar via `WEATHER_TRY_SNAP_CALENDAR(index, 1)` (`WORLD_SetWeatherTypePersist`)
+    // so dynamic weather continues progressing naturally.
+    unsafe {
+        game::<SetImmediate>(base, WEATHER_SET_IMMEDIATE)(index, u32::from(lock));
+        if !lock {
+            game::<TrySnapCalendar>(base, WEATHER_TRY_SNAP_CALENDAR)(index, 1);
+        }
+    }
     refresh_weather_catalog(base);
     let label = feed::weathers()
         .entries
@@ -7686,7 +7720,10 @@ fn refresh_weather_catalog(base: usize) -> usize {
     let table = peek(base + WEATHER_TABLE, 8).unwrap_or(0) as usize;
     let from = peek(base + WEATHER_FROM, 4).unwrap_or(0) as u32;
     let to = peek(base + WEATHER_TO, 4).unwrap_or(0) as u32;
-    let locked = peek(base + WEATHER_LOCKED, 1).unwrap_or(0) != 0;
+    let locked_flag = peek(base + WEATHER_LOCKED, 1).unwrap_or(0) != 0;
+    let forced = peek(base + WEATHER_FORCED, 4).map(|v| v as u32 as i32).unwrap_or(-1);
+    let paused = peek(base + WEATHER_PAUSED, 1).unwrap_or(0) != 0;
+    let locked = locked_flag || forced >= 0 || paused;
     let mut entries = Vec::with_capacity(count);
     if count > 0 && table != 0 {
         for i in 0..count {
@@ -8675,11 +8712,15 @@ mod tests {
         assert_eq!(target(RUN_IN_PHASE, 0xe, 0x12), 0x6e0_8b2c);
         assert_eq!(target(NEXT_WEATHER, 0xe9, 0xed), WEATHER_FROM);
         assert_eq!(target(NEXT_WEATHER, 0xf8, 0xfc), WEATHER_TO);
-        // Immediate weather setter globals
+        // Immediate weather setter & clear-forced globals
         assert_eq!(target(WEATHER_SET_IMMEDIATE, 8, 12), WEATHER_COUNT);
+        assert_eq!(target(WEATHER_SET_IMMEDIATE, 29, 37), WEATHER_HOLD_UNTIL_EPOCH);
         assert_eq!(target(WEATHER_SET_IMMEDIATE, 61, 65), WEATHER_FROM);
         assert_eq!(target(WEATHER_SET_IMMEDIATE, 67, 71), WEATHER_TO);
+        assert_eq!(target(WEATHER_SET_IMMEDIATE, 73, 77), WEATHER_FORCED);
         assert_eq!(target(WEATHER_SET_IMMEDIATE, 89, 93), WEATHER_LOCKED);
+        assert_eq!(target(WEATHER_CLEAR_FORCED, 18, 26), WEATHER_FORCED);
+        assert_eq!(target(WEATHER_CLEAR_FORCED, 33, 38), WEATHER_PAUSED);
         // Weather table lookup globals
         assert_eq!(target(WEATHER_FIND_BY_HASH, 42, 46), WEATHER_COUNT);
         assert_eq!(target(WEATHER_FIND_BY_HASH, 59, 63), WEATHER_TABLE);

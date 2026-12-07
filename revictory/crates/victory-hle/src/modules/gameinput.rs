@@ -264,6 +264,137 @@ fn drive_phone_pad(pad: PadState) {
     prev.buttons = pad.buttons;
 }
 
+/// Drives the controller-first floating Mod Menu (`victory_gpu::overlay::modmenu`)
+/// and live controller bind capture from the primary physical gamepad (slot 0).
+///
+/// - When bind capture is active (F1 → HUD & Overlay), captures the next single
+///   button or 2-button combo and masks buttons from reaching the game.
+/// - Otherwise, detects the user's bound toggle button/combo and, while the Mod
+///   Menu is open, translates D-Pad (with hold-repeat), A, and B into menu
+///   navigation while masking only those navigation/toggle buttons so sticks
+///   and triggers remain free for movement and driving.
+#[cfg(windows)]
+fn drive_modmenu_pad(pad: &mut PadState, captured: bool, phone_capturing: bool) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use victory_gpu::overlay::modmenu::{self, Nav};
+
+    struct ModPad {
+        prev_buttons: u32,
+        swallow_until_release: u32,
+        repeat_dir: Option<(u32, Instant, Instant)>,
+    }
+    static MOD_PAD: Mutex<ModPad> = Mutex::new(ModPad {
+        prev_buttons: 0,
+        swallow_until_release: 0,
+        repeat_dir: None,
+    });
+
+    let raw = pad.buttons;
+    let mut st = MOD_PAD.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Live controller bind capture in F1 -> HUD & Overlay runs even while F1 captures input.
+    if modmenu::is_capturing_bind() {
+        let committed = modmenu::feed_bind_capture(raw);
+        if committed {
+            st.swallow_until_release |= raw;
+        }
+        st.prev_buttons = raw;
+        st.repeat_dir = None;
+        pad.buttons = 0;
+        return;
+    }
+
+    // Release any previously swallowed buttons once physically let go.
+    st.swallow_until_release &= raw;
+
+    if captured || phone_capturing || !modmenu::is_enabled() {
+        st.repeat_dir = None;
+        st.prev_buttons = raw;
+        pad.buttons &= !st.swallow_until_release;
+        return;
+    }
+
+    let bind = modmenu::bind_mask();
+    let combo_now = (raw & bind) == bind;
+    let combo_prev = (st.prev_buttons & bind) == bind;
+    if combo_now && !combo_prev {
+        modmenu::push_nav(Nav::Toggle);
+        st.swallow_until_release |= bind;
+        st.repeat_dir = None;
+        st.prev_buttons = raw;
+        pad.buttons &= !st.swallow_until_release;
+        return;
+    }
+
+    if modmenu::is_open() {
+        let now = Instant::now();
+        let pressed = raw & !st.prev_buttons;
+
+        if pressed & A != 0 {
+            modmenu::push_nav(Nav::Confirm);
+            st.swallow_until_release |= A;
+        }
+        if pressed & B != 0 {
+            let still_open = modmenu::push_nav(Nav::Back);
+            st.swallow_until_release |= B;
+            if !still_open {
+                st.repeat_dir = None;
+            }
+        }
+
+        if modmenu::is_open() {
+            const DIRS: [(u32, Nav); 4] = [
+                (UP, Nav::Up),
+                (DOWN, Nav::Down),
+                (LEFT, Nav::Left),
+                (RIGHT, Nav::Right),
+            ];
+            let mut fired_edge = false;
+            for &(bit, nav) in &DIRS {
+                if pressed & bit != 0 {
+                    modmenu::push_nav(nav);
+                    st.repeat_dir = Some((bit, now, now));
+                    st.swallow_until_release |= bit;
+                    fired_edge = true;
+                    break;
+                }
+            }
+            if !fired_edge
+                && let Some((bit, started, last)) = st.repeat_dir
+            {
+                if raw & bit == 0 {
+                    st.repeat_dir = None;
+                } else {
+                    let held_for = now.saturating_duration_since(started);
+                    if held_for >= Duration::from_millis(300) {
+                        let interval = if held_for >= Duration::from_millis(700) {
+                            Duration::from_millis(50)
+                        } else {
+                            Duration::from_millis(95)
+                        };
+                        if now.saturating_duration_since(last) >= interval {
+                            if let Some(&(_, nav)) = DIRS.iter().find(|&&(b, _)| b == bit) {
+                                modmenu::push_nav(nav);
+                            }
+                            st.repeat_dir = Some((bit, started, now));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mask navigation buttons from the game while the Mod Menu is open,
+        // leaving sticks, triggers, bumpers, X/Y, Menu/View free for gameplay.
+        pad.buttons &= !(UP | DOWN | LEFT | RIGHT | A | B | st.swallow_until_release);
+    } else {
+        st.repeat_dir = None;
+        pad.buttons &= !st.swallow_until_release;
+    }
+
+    st.prev_buttons = raw;
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -800,17 +931,18 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| {
                 source.pad(slot).map(|mut pad| {
                     #[cfg(windows)]
-                    if phone_capturing && slot == 0 {
-                        drive_phone_pad(pad);
-                    } else if slot == 0
-                        && SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        if pad.buttons & B != 0 {
-                            pad.buttons &= !B;
-                        } else {
-                            SWALLOW_B_UNTIL_RELEASE
-                                .store(false, std::sync::atomic::Ordering::Release);
+                    if slot == 0 {
+                        if phone_capturing {
+                            drive_phone_pad(pad);
+                        } else if SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+                            if pad.buttons & B != 0 {
+                                pad.buttons &= !B;
+                            } else {
+                                SWALLOW_B_UNTIL_RELEASE
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                            }
                         }
+                        drive_modmenu_pad(&mut pad, captured, phone_capturing);
                     }
                     if captured { PadState::default() } else { pad }
                 })

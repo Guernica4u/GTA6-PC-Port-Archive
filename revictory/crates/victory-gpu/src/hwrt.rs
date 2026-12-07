@@ -1183,8 +1183,37 @@ impl UploadSlabPool {
     }
 }
 
+/// Shared ownership of a BLAS's GPU buffer and budget ledger entry across
+/// [`HostAs`] (`as_map`) and [`Shown`] (`shown` + every TLAS's [`BlasRefs`]).
+/// The buffer is retired for recycling into `blas_pool` ONLY when the very last
+/// owner drops it, preventing a buffer still live in a TLAS or command list
+/// from ever being recycled and overwritten.
+struct BlasSlot {
+    buffer: Option<ID3D12Resource>,
+    bucket: u64,
+    memory: Arc<BlasMemory>,
+}
+
+// SAFETY: D3D12 resources and `Arc<BlasMemory>` are free-threaded.
+unsafe impl Send for BlasSlot {}
+// SAFETY: as above.
+unsafe impl Sync for BlasSlot {}
+
+impl Drop for BlasSlot {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            retire(BlasRecycle {
+                buffer: Some(buffer),
+                bucket: self.bucket,
+                _memory: self.memory.clone(),
+            });
+        }
+    }
+}
+
 /// Retired BLAS `DEFAULT` buffer: returned to `blas_pool` ONLY when dropped
-/// inside `retire(...)` after all GPU fences referencing it have completed.
+/// inside `retire(...)` after all GPU fences referencing it have completed AND
+/// no other live COM holder (`references(&buffer) == 1`) remains.
 struct BlasRecycle {
     buffer: Option<ID3D12Resource>,
     bucket: u64,
@@ -1197,6 +1226,7 @@ unsafe impl Send for BlasRecycle {}
 impl Drop for BlasRecycle {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take()
+            && crate::host::references(&buffer) == 1
             && let Some(mgr) = manager()
         {
             let over = mgr
@@ -1204,7 +1234,9 @@ impl Drop for BlasRecycle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .give_capped(self.bucket, buffer, BLAS_POOL_SPARE);
-            drop(over);
+            if let Some(over) = over {
+                retire_resource(over);
+            }
         }
     }
 }
@@ -2288,8 +2320,9 @@ struct HostAs {
     num_descs: u32,
     /// A TLAS: the BLASes its last build may name ([`BlasRefs`]).
     refs: Mutex<Option<Arc<BlasRefs>>>,
-    /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
-    memory: Option<Arc<BlasMemory>>,
+    /// A BLAS: shared buffer/ledger lifetime ([`BlasSlot`]), declared after
+    /// `buffer` so `buffer` drops first.
+    slot: Option<Arc<BlasSlot>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2300,16 +2333,11 @@ unsafe impl Sync for HostAs {}
 impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
-        // Defer GPU resource release past in-flight submissions; a BLAS's
-        // buffer is returned to `blas_pool` once all fences complete, and its
-        // bytes are counted freed then too.
-        match self.memory.take() {
-            Some(memory) => retire(BlasRecycle {
-                buffer: Some(self.buffer.clone()),
-                bucket: self.size,
-                _memory: memory,
-            }),
-            None => retire_resource(self.buffer.clone()),
+        // For a BLAS, `BlasSlot::drop` retires and recycles `buffer` ONLY once
+        // `HostAs`, `Shown`, and every TLAS `BlasRefs` have dropped it.
+        // For a TLAS (`slot.is_none()`), retire `buffer` directly.
+        if self.slot.is_none() {
+            retire_resource(self.buffer.clone());
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
@@ -2366,7 +2394,7 @@ struct Shown {
     #[allow(dead_code)]
     buffer: ID3D12Resource,
     #[allow(dead_code)]
-    memory: Option<Arc<BlasMemory>>,
+    slot: Option<Arc<BlasSlot>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2379,7 +2407,7 @@ impl HostAs {
         Arc::new(Shown {
             gpu_va: self.gpu_va,
             buffer: self.buffer.clone(),
-            memory: self.memory.clone(),
+            slot: self.slot.clone(),
         })
     }
 }
@@ -2921,7 +2949,7 @@ impl HwRtManager {
             geom_keys: Vec::new(),
             num_descs: 0,
             refs: Mutex::new(None),
-            memory: None,
+            slot: None,
         }))
     }
 
@@ -3049,8 +3077,8 @@ impl HwRtManager {
                 if let Some(entry) = map.get(&key)
                     && entry.kind == AsKind::Blas
                 {
-                    if let Some(m) = &entry.memory {
-                        m.evicted.store(true, Ordering::Relaxed);
+                    if let Some(s) = &entry.slot {
+                        s.memory.evicted.store(true, Ordering::Relaxed);
                     }
                     bytes = entry.size;
                     gone.push(map.remove(&key));
@@ -3220,6 +3248,13 @@ impl HwRtManager {
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
+        let slot = (kind == AsKind::Blas).then(|| {
+            Arc::new(BlasSlot {
+                buffer: Some(buffer.clone()),
+                bucket: alloc_size,
+                memory: Arc::new(BlasMemory::new(alloc_size, &LEDGER)),
+            })
+        });
         let entry = Arc::new(HostAs {
             kind,
             buffer,
@@ -3231,7 +3266,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
-            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            slot,
         });
         let replaced_tlas = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());

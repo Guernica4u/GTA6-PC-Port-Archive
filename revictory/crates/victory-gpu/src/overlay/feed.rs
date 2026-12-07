@@ -1058,6 +1058,7 @@ pub fn set_custom_tunable_name(hash: u32, label: String) {
 /// Publishes the live vehicle list discovered from the game's metadata store.
 pub fn publish_vehicles(entries: Vec<VehicleEntry>) {
     *VEHICLE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+    super::modmenu::notify_external_change();
 }
 
 pub fn vehicles() -> Vec<VehicleEntry> {
@@ -1067,6 +1068,7 @@ pub fn vehicles() -> Vec<VehicleEntry> {
 /// Publishes the live NPC / ped model list discovered from `CModelInfo`.
 pub fn publish_peds(entries: Vec<PedEntry>) {
     *PED_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+    super::modmenu::notify_external_change();
 }
 
 pub fn peds() -> Vec<PedEntry> {
@@ -1076,6 +1078,7 @@ pub fn peds() -> Vec<PedEntry> {
 /// Publishes the live weapon list discovered from the game's weapon metadata store.
 pub fn publish_weapons(entries: Vec<WeaponEntry>) {
     *WEAPON_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+    super::modmenu::notify_external_change();
 }
 
 pub fn weapons() -> Vec<WeaponEntry> {
@@ -1090,6 +1093,7 @@ pub fn publish_weathers(entries: Vec<WeatherEntry>, current_from: u32, current_t
         current_to,
         locked,
     };
+    super::modmenu::notify_external_change();
 }
 
 pub fn weathers() -> WeatherCatalog {
@@ -1099,16 +1103,17 @@ pub fn weathers() -> WeatherCatalog {
 /// Publishes the live outfits and clothing items for the current character.
 pub fn publish_clothing(catalog: ClothingCatalog) {
     *CLOTHING_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = catalog;
+    super::modmenu::notify_external_change();
 }
 
 pub fn clothing() -> ClothingCatalog {
     CLOTHING_CATALOG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether the Cheats tab is on (`VICTORY_CHEATS`, else the menu's saved
-/// choice; off by default).
+/// Whether cheats can run: either the F1 Cheats tab (`VICTORY_CHEATS`) or
+/// the Controller Mod Menu is enabled.
 pub fn cheats_enabled() -> bool {
-    crate::live::CHEATS.get()
+    crate::live::CHEATS.get() || super::modmenu::is_enabled()
 }
 
 /// Whether each cheat can be made (`Err`: why not, shown in the menu).
@@ -1128,6 +1133,8 @@ pub fn last_cheat_outcome(cheat: Cheat) -> Option<(Outcome, String)> {
 /// What came of a cheat asked for, for the menu (and the log, by the
 /// caller).
 pub fn cheat_outcome(cheat: Cheat, outcome: Outcome, text: String) {
+    let ok = matches!(outcome, Outcome::Applied);
+    super::modmenu::on_cheat_outcome(ok, &text);
     let mut cheats = CHEATS.lock().unwrap_or_else(|e| e.into_inner());
     cheats.done.retain(|d| d.0.kind() != cheat.kind());
     cheats.done.push((cheat, outcome, text, Instant::now()));

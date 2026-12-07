@@ -758,6 +758,7 @@ fn sweep() {
     // it did beside the recording threads. One at a time.
     static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let go = || {
+        crate::descriptor::unpin_forgotten_title_slots();
         crate::descriptor::unpin_free_dynamic_slots();
         crate::shadow::let_go_idle();
         crate::texture::let_go_idle();

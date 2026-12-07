@@ -20,6 +20,7 @@
 
 pub mod feed;
 pub mod input;
+pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;
 #[cfg(all(test, feature = "diagnostics"))]
@@ -273,6 +274,9 @@ pub(crate) fn set_pipeline_banner(shown: bool) {
 pub(crate) fn set_menu(open: bool) {
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;
+    }
+    if !open {
+        modmenu::cancel_bind_capture();
     }
     feed::set_menu_open(overlay_active());
     tracing::info!(open, "overlay: the menu (F1); while open the title gets no keyboard or mouse unless pass-through is on");

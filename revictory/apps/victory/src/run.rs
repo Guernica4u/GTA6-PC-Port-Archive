@@ -701,6 +701,8 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
+        // Launch-build CWeather progression bugfixes (VICTORY_WEATHER_FIX, on by default).
+        unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };

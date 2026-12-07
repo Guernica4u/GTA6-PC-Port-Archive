@@ -144,6 +144,9 @@ pub(super) struct Choices {
     pub borderless: bool,
     pub ray_tracing: bool,
     pub pc_quality: bool,
+    /// Auto-apply the Graphics menu's Low (Performance) quality preset once on
+    /// startup (`VICTORY_PERFORMANCE_MODE=1`, on by default).
+    pub performance_mode: bool,
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
@@ -269,6 +272,7 @@ impl Default for Choices {
             borderless: false,
             ray_tracing: false,
             pc_quality: true,
+            performance_mode: true,
             fast: true,
             stream: true,
             soft: true,
@@ -413,6 +417,7 @@ impl Choices {
         c.borderless = on("borderless", c.borderless);
         c.ray_tracing = on("ray_tracing", c.ray_tracing);
         c.pc_quality = on("pc_quality", c.pc_quality);
+        c.performance_mode = on("performance_mode", c.performance_mode);
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
@@ -479,6 +484,7 @@ impl Choices {
             ("borderless", bit(self.borderless)),
             ("ray_tracing", bit(self.ray_tracing)),
             ("pc_quality", bit(self.pc_quality)),
+            ("performance_mode", bit(self.performance_mode)),
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
@@ -630,6 +636,15 @@ impl Choices {
         if self.series_s && (eff_w, eff_h) != self.chosen_output() {
             set("VICTORY_OUTPUT", "1920x1080");
         }
+        if self.performance_mode {
+            // Remove PC_QUALITY's hardcoded VICTORY_TITLE_QUALITY binary lock so
+            // Performance mode can apply the full Low preset cleanly at startup
+            // while keeping VICTORY_SMALL_CULL / VICTORY_LOD_SCALE and leaving
+            // live F1 Graphics edits unlocked. Explicit overrides in `self.extra`
+            // still apply below.
+            out.remove("VICTORY_TITLE_QUALITY");
+            out.insert("VICTORY_PERFORMANCE_MODE".to_owned(), "1".to_owned());
+        }
         out.extend(extra(&self.extra));
         out
     }
@@ -736,6 +751,7 @@ mod tests {
             borderless: true,
             ray_tracing: true,
             pc_quality: false,
+            performance_mode: false,
             fast: false,
             stream: false,
             soft: false,
@@ -897,10 +913,19 @@ mod tests {
         assert_eq!(opt["VICTORY_INPLACE"], "1");
         assert_eq!(opt["VICTORY_SMALL_CULL"], "1.35");
         assert_eq!(opt["VICTORY_LOD_SCALE"], "0.85");
-        assert!(opt["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
+        // Performance mode is on by default: sets VICTORY_PERFORMANCE_MODE=1 and
+        // drops PC_QUALITY's hardcoded VICTORY_TITLE_QUALITY binary lock so the Low
+        // preset applies cleanly across all knobs while staying live-editable in F1.
+        assert_eq!(opt["VICTORY_PERFORMANCE_MODE"], "1");
+        assert!(!opt.contains_key("VICTORY_TITLE_QUALITY"));
+        // With Performance mode off and PC High quality on, VICTORY_TITLE_QUALITY applies.
+        let pc_only = Choices { performance_mode: false, ..Choices::default() }.settings(false);
+        assert!(!pc_only.contains_key("VICTORY_PERFORMANCE_MODE"));
+        assert!(pc_only["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
-        let stock_q = Choices { pc_quality: false, ..Choices::default() }.settings(false);
+        let stock_q = Choices { pc_quality: false, performance_mode: false, ..Choices::default() }.settings(false);
         assert!(!stock_q.contains_key("VICTORY_TITLE_QUALITY"));
+        assert!(!stock_q.contains_key("VICTORY_PERFORMANCE_MODE"));
         assert!(!stock_q.contains_key("VICTORY_SMALL_CULL"));
         assert!(!stock_q.contains_key("VICTORY_LOD_SCALE"));
         let opt_rt = Choices { ray_tracing: true, ..Choices::default() }.settings(false);
