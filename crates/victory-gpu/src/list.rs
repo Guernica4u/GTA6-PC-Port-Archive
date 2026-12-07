@@ -749,12 +749,55 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+// Hold every resolved backing until ownership has been transferred to
+// the list. The common single-resource and two-endpoint cases allocate
+// nothing. Do not lock Deferred once per barrier in a batch.
+#[cfg(windows)]
+#[derive(Default)]
+struct BarrierOwners {
+    first:Option<std::sync::Arc<crate::resource::HostTexture>>,
+    second:Option<std::sync::Arc<crate::resource::HostTexture>>,
+    rest:Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+#[cfg(windows)]
+impl BarrierOwners {
+    // Resolve the current backing under its publication lock every time,
+    // but clone only if this exact Arc is not already held by the batch.
+    fn resolve(&self, resource: This, uav: bool) -> Option<(This, Option<std::sync::Arc<crate::resource::HostTexture>>)> {
+        use windows::core::Interface;
+        crate::resource::barrier_copy(resource, uav, |copy| {
+            let held = self.first.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy))
+                || self.second.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, copy));
+            (copy.texture.as_raw().cast_const().cast(), (!held).then(|| copy.clone()))
+        })
+    }
+
+    fn push(&mut self,copy:std::sync::Arc<crate::resource::HostTexture>) {
+        for slot in [&mut self.first,&mut self.second] {
+            match slot {
+                Some(held) if std::sync::Arc::ptr_eq(held,&copy)=>return,
+                None=>{*slot=Some(copy);return;}
+                _=>{}
+            }
+        }
+        // Large batches are deduplicated by the list's map, not a
+        // quadratic scan of the temporary array.
+        self.rest.push(copy);
+    }
+    fn finish(self,list:&crate::host::HostList) {
+        list.keep_barrier_copies(self.first.into_iter().chain(self.second).chain(self.rest));
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn host_barrier(list: &crate::host::HostList, b: &Barrier, owners:&mut BarrierOwners) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    #[cfg(test)]
+    if DR20_BARRIER_LEGACY.get() && matches!(b.kind,1|2) {
+        return host_barrier_legacy(b);
+    }
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -774,6 +817,30 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
+        1|2 => {
+            let (first_raw, first) = if b.first.is_null() {(b.first, None)} else {
+                owners.resolve(b.first, b.kind == 2)?
+            };
+            let (second_raw, second) = if b.kind == 1 && b.second != 0 {
+                let (raw, owner) = owners.resolve(b.second as This, false)?;
+                (raw as u64, owner)
+            } else {(b.second, None)};
+            for copy in first.into_iter().chain(second) {owners.push(copy);}
+            Some(Barrier{first:first_raw,second:second_raw,..*b})
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(test,windows))]
+thread_local! {
+    static DR20_BARRIER_LEGACY:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+}
+#[cfg(all(test,windows))]
+fn host_barrier_legacy(b:&Barrier)->Option<Barrier> {
+    use windows::core::Interface;
+    let host=|r:This|crate::resource::host_resource(r).map(|h|h.as_raw().cast_const().cast());
+    match b.kind {
         1 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -801,7 +868,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        _ => None,
+        _=>None,
     }
 }
 
@@ -815,6 +882,18 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(windows)]
+fn record_host_barriers(list: &crate::host::HostList, host: &[Barrier]) {
+    if host.is_empty() { return; }
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+    // SAFETY: identical layout, borrowed pointers to live resources.
+    let host = unsafe {
+        std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+    };
+    unsafe { list.list.barriers(host) };
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -826,6 +905,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        #[cfg(test)]
+        let legacy = DR20_BARRIER_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy = false;
+        // A batch consisting exclusively of global UAV barriers has no
+        // translated resource, buffer fallback or owner to collect.
+        // Preserve the complete original byte sequence and order.
+        if !legacy && barriers.iter().all(|b| b.kind == 2 && b.first.is_null()) {
+            record_host_barriers(list, barriers);
+            return 0;
+        }
         let mut stack = [UAV_BARRIER; 16];
         let mut overflow = Vec::new();
         let mut len = 0usize;
@@ -835,14 +925,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 len += 1;
             } else {
                 if overflow.is_empty() {
+                    if !legacy { overflow.reserve_exact(barriers.len().saturating_add(1)); }
                     overflow.extend_from_slice(&stack[..len]);
                 }
                 overflow.push(b);
             }
         };
         let mut buf_uav = false;
+        let mut owners=BarrierOwners::default();
         for b in barriers {
-            if let Some(hb) = host_barrier(list, b) {
+            if let Some(hb) = host_barrier(list, b,&mut owners) {
                 push(hb);
             }
             if !buf_uav
@@ -853,6 +945,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 buf_uav = true;
             }
         }
+        owners.finish(list);
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if buf_uav {
@@ -865,20 +958,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         } else {
             &overflow
         };
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.barriers(host) };
-        }
+        record_host_barriers(list, host);
     }
     0
 }
@@ -2671,4 +2751,147 @@ mod tests {
             assert_eq!(release(object), 0);
         }
     }
+}
+
+#[cfg(all(test,windows))]
+mod dr20_barrier_lifetime {
+    use super::*;
+    #[test]
+    fn unsubmitted_resource_barriers_retain_their_host_copy() {
+        let host=crate::host::host().expect("WARP host");
+        let target=crate::resource::dr20_test_uav_texture();
+        let copy=crate::resource::host_copy(target).expect("actual host UAV texture");
+        let weak=std::sync::Arc::downgrade(&copy);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let b=Barrier {kind:2,flags:0,first:target,second:0,last:0};
+        assert_eq!(barrier(this,1,&b),0);
+        close(this);
+        drop(copy);
+        let release=crate::object::slot::<extern "system" fn(This)->u32>(target,0x10);
+        assert_eq!(release(target),0);
+        assert!(weak.upgrade().is_some(),"initial retirement lag");
+        // Advance the actual synchronous submission/retirement sequence
+        // past the 128-submission lag without ever submitting the recorded
+        // UAV barrier. The command can still be submitted by the title.
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        let alive=weak.upgrade().is_some();
+        println!("DR20_BARRIER_OWNER_AFTER_LAG alive={alive}");
+        // The baseline has already demonstrated failure. Only submit
+        // after verifying that the exact original backing is still alive.
+        assert!(alive,"unsubmitted UAV barrier outlived its exact host texture owner");
+        host.execute(&[host_list(this).unwrap()]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        drop(recorded);
+        assert!(weak.upgrade().is_none(),"list owner must be released after recording is destroyed");
+    }
+
+    #[test]
+    fn dr20_alias_and_twin_owners_survive_unsubmitted_recording() {
+        let host=crate::host::host().expect("WARP host");
+        let ([a,b],_heap)=crate::resource::dr20_test_alias_pair();
+        // D32_FLOAT with depth and unordered-access flags: actual colour twin.
+        let depth=crate::resource::dr20_test_barrier_texture(40,6);
+        let owners=[
+            crate::resource::host_copy(a).expect("alias before"),
+            crate::resource::host_copy(b).expect("alias after"),
+            crate::resource::twin(depth).expect("depth colour twin").colour.clone(),
+        ];
+        let weak=owners.each_ref().map(std::sync::Arc::downgrade);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let barriers=[
+            Barrier{kind:1,flags:0,first:a,second:b as u64,last:0},
+            Barrier{kind:2,flags:0,first:depth,second:0,last:0},
+        ];
+        assert_eq!(barrier(this,2,barriers.as_ptr()),0);
+        close(this);
+        drop(owners);
+        for resource in [a,b,depth] {
+            assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+        }
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        assert!(weak.iter().all(|w|w.upgrade().is_some()),"exact alias endpoints and twin backing must outlive recording");
+        host.execute(&[host_list(this).unwrap()]);
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        drop(recorded);
+        assert!(weak.iter().all(|w|w.upgrade().is_none()),"no permanent owner after list destruction");
+        println!("DR20_BARRIER_ALIAS_TWIN exact retained and released");
+    }
+
+    #[test]
+    fn dr20_barrier_repeated_resolution_keeps_only_exact_owners() {
+        let target = crate::resource::dr20_test_uav_texture();
+        let copy = crate::resource::host_copy(target).unwrap();
+        let mut owners = BarrierOwners::default();
+        let before = std::sync::Arc::strong_count(&copy);
+        let (raw, first) = owners.resolve(target, true).unwrap();
+        owners.push(first.unwrap());
+        for _ in 0..64 {
+            let (again, duplicate) = owners.resolve(target, true).unwrap();
+            assert_eq!(again, raw);
+            assert!(duplicate.is_none());
+        }
+        assert_eq!(std::sync::Arc::strong_count(&copy), before + 1);
+        drop(owners);
+        assert_eq!(std::sync::Arc::strong_count(&copy), before);
+        assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(target, 0x10)(target), 0);
+        println!("DR20_BARRIER_REPEATED_OWNER exact");
+    }
+
+    #[test]
+    fn dr20_barrier_full_record_submit_elapsed() {
+        let host=crate::host::host().expect("WARP host");
+        let a=crate::resource::dr20_test_uav_texture();
+        let ([alias_a,alias_b],_heap)=crate::resource::dr20_test_alias_pair();
+        let mut failures=Vec::new();
+        for (kind,barrier_value) in [
+            ("global",UAV_BARRIER),
+            ("uav",Barrier{kind:2,flags:0,first:a,second:0,last:0}),
+            ("alias",Barrier{kind:1,flags:0,first:alias_a,second:alias_b as u64,last:0})
+        ] {
+            let measure=|legacy| {
+                DR20_BARRIER_LEGACY.set(legacy);
+                let started=std::time::Instant::now();
+                for _ in 0..16 {
+                    let mut list=boxed(0,std::ptr::null(),false);
+                    let this:This=std::ptr::from_mut(&mut *list).cast();
+                    let mut barriers=[barrier_value;32];
+                    if kind=="alias" {
+                        // Alternate overlapping resources, not repeated
+                        // invalid activation of one endpoint.
+                        for i in (1..32).step_by(2) {
+                            barriers[i]=Barrier{kind:1,flags:0,first:alias_b,second:alias_a as u64,last:0};
+                        }
+                    }
+                    assert_eq!(barrier(this,32,barriers.as_ptr()),0);
+                    close(this);
+                    host.execute(&[host_list(this).unwrap()]);
+                }
+                let elapsed=started.elapsed().as_nanos();
+                DR20_BARRIER_LEGACY.set(false);
+                assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+                elapsed
+            };
+            measure(true);measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let c=measure(false);(measure(true),c)};
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_BARRIER_PAIR kind={kind} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_BARRIER_GATE kind={kind} paired_pct={median:+.6}");
+            if median>0.0 {failures.push((kind,median));}
+        }
+        for r in [a,alias_a,alias_b] {assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(r,0x10)(r),0);}
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
+
 }
