@@ -1189,3 +1189,63 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     }
     Ok(out)
 }
+
+/// `LARP_LOOP_REPORT`'s words, in a build with the `diagnostics` feature
+/// (without it the report is always off): `cargo test -p larp-shader
+/// --features diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod loop_report_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// [`super::loop_report`] to say: `on` or `off`.
+    const EXPECT: &str = "LARP_LOOP_REPORT_TEST_EXPECT";
+
+    /// Starts this test binary again for this test, with `LARP_LOOP_REPORT`
+    /// set to `value` (the switch is read once per process, so each value is
+    /// tried in a process of its own), and returns what it printed if it
+    /// did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "emit::loop_report_tests::loop_report_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("LARP_LOOP_REPORT", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `off`, `false`, `no`, an empty value and a `0` with whitespace
+    /// around it leave the report off, as `0` does; they were read as on,
+    /// as any value but the exact text `0` was. `1` and `on` turn it on.
+    #[test]
+    fn loop_report_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::loop_report()),
+            Ok("off") => assert!(!super::loop_report()),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", " 0 ", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
+}
