@@ -2425,7 +2425,9 @@ struct Deferred {
     // Native descriptor slots survive all executions until recording reset.
     native_raw: Vec<crate::records::NativeRawLease>,
     native_textures: Vec<crate::records::NativeTextureLease>,
-    native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
+    native_raw_cache: hashbrown::HashMap<Vec<crate::records::NativeRawKey>, u32, std::hash::RandomState>,
+    #[cfg(test)]
+    dev2_legacy_native_raw_cache: std::collections::HashMap<Vec<crate::records::NativeRawKey>, u32>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6438,10 +6440,80 @@ impl HostList {
         self.deferred().native_textures.extend(leases);
     }
 
+    #[inline]
+    fn native_raw_cache_enabled() -> bool {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"))
+    }
+
     pub(crate) fn prepare_native_raw(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        if let [p] = prepared {
+            #[cfg(feature = "diagnostics")]
+            let started = crate::records::native_profile_start();
+            let key = crate::records::native_raw_key_one(p);
+            #[cfg(feature = "diagnostics")]
+            crate::records::native_profile_end(started,"exact_key_validation",1,key.is_some());
+            return self.prepare_native_raw_singleton(key?, || crate::records::native_raw_publish_borrowed_one(p));
+        }
         #[cfg(feature = "diagnostics")]
         let started = crate::records::native_profile_start();
-        let key = crate::records::native_raw_key(prepared);
+        // The native ABI admits at most eight resources. Validate into a
+        // bounded stack array; do not allocate an owned key on a cache hit.
+        if prepared.is_empty() || prepared.len() > 8 { return None; }
+        let mut keys = [std::mem::MaybeUninit::<crate::records::NativeRawKey>::uninit(); 8];
+        for (k, p) in keys.iter_mut().zip(prepared) {
+            let Some(key) = crate::records::native_raw_key_one(p) else {
+                #[cfg(feature = "diagnostics")]
+                crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),false);
+                return None;
+            };
+            k.write(key);
+        }
+        // SAFETY: the loop initialized exactly prepared.len() entries; the key is Copy.
+        let key = unsafe { std::slice::from_raw_parts(keys.as_ptr().cast::<crate::records::NativeRawKey>(), prepared.len()) };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),true);
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let mut deferred = self.deferred();
+        // A separate control retains the native shader and all admission,
+        // validation, allocation and retirement work, but bypasses reuse.
+        let cache = Self::native_raw_cache_enabled();
+        // Borrow the exact key for a single lookup; allocate only on a miss.
+        if cache && deferred.native_raw_cache.len() < 1024 {
+            match deferred.native_raw_cache.entry_ref(key) {
+                hashbrown::hash_map::EntryRef::Occupied(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",prepared.len(),true);
+                    return Some(*entry.get());
+                }
+                hashbrown::hash_map::EntryRef::Vacant(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",prepared.len(),false);
+                    let lease = crate::records::native_raw_publish(prepared)?;
+                    let index = lease.index();
+                    entry.insert(index);
+                    deferred.native_raw.push(lease);
+                    return Some(index);
+                }
+            }
+        }
+        let hit = if cache { deferred.native_raw_cache.get(key).copied() } else { None };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,
+            if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
+        if let Some(index) = hit { return Some(index); }
+        let lease = crate::records::native_raw_publish(prepared)?;
+        let index = lease.index();
+        deferred.native_raw.push(lease);
+        Some(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dev2_prepare_native_raw_legacy(&self, prepared: &[crate::records::NativeRawPrepared]) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let key = crate::records::dev2_native_raw_key_legacy(prepared);
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,"exact_key_validation",prepared.len(),key.is_some());
         let key = key?;
@@ -6452,7 +6524,7 @@ impl HostList {
         // validation, allocation and retirement work, but bypasses reuse.
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache = *CACHE.get_or_init(|| std::env::var("VICTORY_NATIVE_ABI_CACHE").as_deref() != Ok("0"));
-        let hit = if cache { deferred.native_raw_cache.get(&key).copied() } else { None };
+        let hit = if cache { deferred.dev2_legacy_native_raw_cache.get(&key).copied() } else { None };
         #[cfg(feature = "diagnostics")]
         crate::records::native_profile_end(started,
             if cache { "cache_lookup" } else { "cache_bypassed" },prepared.len(),hit.is_some());
@@ -6461,9 +6533,56 @@ impl HostList {
         let index = lease.index();
         deferred.native_raw.push(lease);
         // Keep the cache bounded even for long recordings with unique tables.
-        if cache && deferred.native_raw_cache.len() < 1024 {
-            deferred.native_raw_cache.insert(key, index);
+        if cache && deferred.dev2_legacy_native_raw_cache.len() < 1024 {
+            deferred.dev2_legacy_native_raw_cache.insert(key, index);
         }
+        Some(index)
+    }
+
+    pub(crate) fn prepare_native_raw_minimum_owned(&self, prepared: crate::records::NativeRawPrepared) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let key = crate::records::native_raw_key_one(&prepared);
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,"exact_key_validation",1,key.is_some());
+        self.prepare_native_raw_singleton(key?, || crate::records::native_raw_publish_one(prepared))
+    }
+
+    #[inline]
+    fn prepare_native_raw_singleton(&self, key: crate::records::NativeRawKey,
+        publish: impl FnOnce() -> Option<crate::records::NativeRawLease>) -> Option<u32>
+    {
+        #[cfg(feature = "diagnostics")]
+        let started = crate::records::native_profile_start();
+        let mut deferred = self.deferred();
+        let cache = Self::native_raw_cache_enabled();
+        let key = std::slice::from_ref(&key);
+        if cache && deferred.native_raw_cache.len() < 1024 {
+            match deferred.native_raw_cache.entry_ref(key) {
+                hashbrown::hash_map::EntryRef::Occupied(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",1,true);
+                    return Some(*entry.get());
+                }
+                hashbrown::hash_map::EntryRef::Vacant(entry) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::records::native_profile_end(started,"cache_lookup",1,false);
+                    let lease = publish()?;
+                    let index = lease.index();
+                    entry.insert(index);
+                    deferred.native_raw.push(lease);
+                    return Some(index);
+                }
+            }
+        }
+        let hit = if cache { deferred.native_raw_cache.get(key).copied() } else { None };
+        #[cfg(feature = "diagnostics")]
+        crate::records::native_profile_end(started,
+            if cache { "cache_lookup" } else { "cache_bypassed" },1,hit.is_some());
+        if let Some(index) = hit { return Some(index); }
+        let lease = publish()?;
+        let index = lease.index();
+        deferred.native_raw.push(lease);
         Some(index)
     }
 
