@@ -814,17 +814,17 @@ impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
+    fn entry(&mut self, view: std::borrow::Cow<'_, View>) -> [u32; 2] {
+        let i = match self.index.get(view.as_ref()) {
             Some(&i) => i,
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view.as_ref().clone();
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view.as_ref().clone(), 1));
                         self.list.len() as u32 - 1
                     }
                 };
@@ -832,8 +832,8 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 #[cfg(windows)]
-                crate::records::entry_made(i, Some(&view));
-                self.index.insert(view, i);
+                crate::records::entry_made(i, Some(view.as_ref()));
+                self.index.insert(view.into_owned(), i);
                 i
             }
         };
@@ -843,8 +843,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> Option<[u32; 2]> {
+    match view {
         View::Constant(address, size) => {
             #[cfg(windows)]
             let size = &if *size >= 1 << 14 {
@@ -857,14 +857,14 @@ fn words_for(view: View) -> [u32; 2] {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return words;
+                return Some(words);
             }
         }
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             #[cfg(windows)]
             if resource[0] == 1 {
-                if let Some((offset, len)) = crate::descriptor::host::buffer_range(&view) {
+                if let Some((offset, len)) = crate::descriptor::host::buffer_range(view) {
                     crate::um::cpu_pointer(
                         address.saturating_add(offset),
                         len,
@@ -890,17 +890,22 @@ fn words_for(view: View) -> [u32; 2] {
                 if let Some(shape) = shape {
                     #[cfg(feature = "diagnostics")]
                     NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
+                    return Some(placed_words(shape, address));
                 }
             }
         }
         _ => {}
     }
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
-        return words;
-    }
-    views_write().entry(view)
+    views_read().entry_of(view)
+}
+
+fn owned_words_for(view: View) -> [u32; 2] {
+    words_for(&view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Owned(view)))
+}
+
+fn borrowed_words_for(view: &View) -> [u32; 2] {
+    words_for(view).unwrap_or_else(|| views_write().entry(std::borrow::Cow::Borrowed(view)))
 }
 
 const SEEN: usize = 512;
@@ -1168,7 +1173,14 @@ fn record(handle: u64, view: View) {
     }
     #[cfg(windows)]
     if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
-        let [i, generation] = words_for(view.clone());
+        #[cfg(not(test))]
+        let [i, generation] = borrowed_words_for(&view);
+        #[cfg(test)]
+        let [i, generation] = if DR17_EAGER_VIEW.get() {
+            owned_words_for(view.clone())
+        } else {
+            borrowed_words_for(&view)
+        };
         let mut word = crate::records::describe(&view, i, generation);
         // Words 4 to 7 first: a shader that reads them never meets the new
         // key beside an old record's. A buffer's range
@@ -1190,7 +1202,7 @@ fn record(handle: u64, view: View) {
         mirror(handle);
         return;
     }
-    let [i, generation] = words_for(view);
+    let [i, generation] = owned_words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     let words = [VIEW_TAG, i, generation];
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
@@ -2004,4 +2016,109 @@ mod tests {
         assert_eq!(drained, vec![(0x1000, 0xA000, true), (0x2000, 0xB000, true)]);
         assert!(take_replaced_textures().is_empty());
     }
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static DR17_EAGER_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dr17_borrow_view_lifecycle() {
+    use std::{hint::black_box, time::Instant};
+    let resource = crate::resource::test_buffer(65536);
+    assert!(!resource.is_null());
+    let owner = resource as usize;
+    let fallback = |n: u32| {
+        let mut desc = [42,1,5768,0,0,0,16,0,0,0];
+        desc[4] = n;
+        View::Shader(owner, Some(desc))
+    };
+    let mut placed_desc = [0u32; 16];
+    (placed_desc[1], placed_desc[2], placed_desc[4], placed_desc[6], placed_desc[8]) = (1, 0x1688, 3, 0x40, 1);
+    (placed_desc[10], placed_desc[11]) = (0x21000000, 0x32);
+    let placed_resource: [u32;14] = std::array::from_fn(|k| match k {
+        0 => 1, 1 | 13 => 0, _ => 0x3a00 + k as u32,
+    });
+    let cases = [View::Constant(0x100001000,256), View::Placed(false,placed_resource,placed_desc),
+        fallback(0), View::Sampler([0;13]), View::ConsoleSampler([0;27])];
+    let mut first = [0u64;4];
+    let mut second = [0u64;4];
+    let a = first.as_mut_ptr() as u64;
+    let b = second.as_mut_ptr() as u64;
+    for v in &cases {
+        first.fill(0); second.fill(0);
+        DR17_EAGER_VIEW.set(true); record(a,v.clone());
+        DR17_EAGER_VIEW.set(false); record(b,v.clone());
+        assert_eq!(first,second);
+        assert_eq!(view(a),view(b));
+    }
+    // Concurrent first publication: all threads must observe one generation.
+    forget(owner);
+    let gate = std::sync::Barrier::new(4);
+    let keys = std::thread::scope(|scope| {
+        let gate = &gate;
+        let handles: Vec<_> = (0..4).map(|id| {
+            let v = fallback(0);
+            scope.spawn(move || {
+                let mut slot = [0u64;4];
+                let at = slot.as_mut_ptr() as u64;
+                DR17_EAGER_VIEW.set(id%2 == 0);
+                gate.wait();
+                record(at,v.clone());
+                let key = slot;
+                for _ in 0..1024 {
+                    record(at,v.clone());
+                    assert_eq!(slot,key);
+                }
+                key
+            })
+        }).collect();
+        handles.into_iter().map(|h|h.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert!(keys.iter().all(|k| *k == keys[0]));
+    let old = unsafe { (keys[0].as_ptr() as *const [u32;3]).read_unaligned() };
+    forget(owner);
+    assert!(view_of(old[1],old[2]).is_none());
+    record(b,fallback(0));
+    assert_ne!(second,keys[0]);
+
+    let run = |candidate: bool, case: &str| {
+        DR17_EAGER_VIEW.set(!candidate);
+        forget(owner);
+        let mut slots = vec![[0u64;4];1024];
+        let inputs: Vec<_> = (0..1024).map(|i| match case {
+            "inline" => cases[i%2].clone(),
+            "cold" => fallback(i as u32),
+            "mixed" if i%4 == 0 => fallback(i as u32),
+            "mixed" => cases[i%3].clone(),
+            _ => fallback(0),
+        }).collect();
+        if case != "cold" && case != "mixed" {
+            record(slots[0].as_mut_ptr() as u64,inputs[0].clone());
+            record(slots[1].as_mut_ptr() as u64,inputs[1].clone());
+        }
+        let began = Instant::now();
+        for (v,slot) in inputs.iter().zip(&mut slots) {
+            record(black_box(slot.as_mut_ptr() as u64),black_box(v.clone()));
+        }
+        let ns = began.elapsed().as_nanos();
+        for (v,slot) in inputs.iter().zip(&slots) {
+            assert_eq!(view(slot.as_ptr() as u64),Some(v.clone()));
+        }
+        ns
+    };
+    for case in ["inline","hit","cold","mixed"] {
+        for candidate in [false,true] { run(candidate,case); }
+        for block in 0..8 {
+            for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let ns = run(candidate,case);
+                println!("DR17_VIEW case={case} block={block} candidate={candidate} ns={ns}");
+            }
+        }
+    }
+    DR17_EAGER_VIEW.set(false);
+    forget(owner);
+    assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
 }
