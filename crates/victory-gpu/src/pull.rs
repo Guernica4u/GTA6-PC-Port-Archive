@@ -408,6 +408,46 @@ thread_local! {
 /// read of the processor's reads what it holds then: lists of the host's
 /// still running may write it meanwhile either way.
 pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
+    read_with(src, len, |at, data, n| {
+        // SAFETY: the caller provides len writable bytes, the mapped
+        // readback is independent of the destination.
+        unsafe { std::ptr::copy_nonoverlapping(data, dst.add(at), n) };
+    })
+}
+
+/// The fills name disjoint, recording-owned upload destinations, and a
+/// contiguous source span. They were admitted in a single submission batch.
+/// Scatter each completed readback piece directly into those destinations.
+pub(crate) fn read_fills(fills: &[(usize, usize, usize)]) -> bool {
+    let Some(&(_, src, _)) = fills.first() else { return false; };
+    let mut end = src;
+    for &(_, from, len) in fills {
+        if from != end || len < LEAST { return false; }
+        let Some(next) = end.checked_add(len) else { return false; };
+        end = next;
+    }
+    let (mut index, mut offset) = (0, 0);
+    read_with(src, end - src, |_, data, n| {
+        scatter_fill_piece(fills, &mut index, &mut offset, data, n);
+    })
+}
+
+fn scatter_fill_piece(fills: &[(usize, usize, usize)], index: &mut usize,
+    offset: &mut usize, data: *const u8, n: usize) {
+    let mut done = 0;
+    while done < n {
+        let (dst, _, len) = fills[*index];
+        let count = (len - *offset).min(n - done);
+        // SAFETY: each destination is a separate writable upload region;
+        // never form one pointer spanning different host allocations.
+        unsafe { std::ptr::copy_nonoverlapping(data.add(done), (dst as *mut u8).add(*offset), count); }
+        done += count;
+        *offset += count;
+        if *offset == len { *index += 1; *offset = 0; }
+    }
+}
+
+fn read_with(src: usize, len: usize, mut consume: impl FnMut(usize, *const u8, usize)) -> bool {
     if len < LEAST || !on() {
         return false;
     }
@@ -431,7 +471,7 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
         }
         let reader = cell.as_mut().expect("a reader was made");
         setup |= reader.grow(host, len);
-        let outcome = pieces(reader, queue, src, dst, len);
+        let outcome = pieces(reader, queue, src, len, &mut consume);
         if outcome == Err(true) {
             // The card may still write this thread's buffer: it is not used,
             // nor freed, again.
@@ -462,8 +502,8 @@ fn pieces(
     reader: &Reader,
     queue: &Queue,
     src: usize,
-    dst: *mut u8,
     len: usize,
+    consume: &mut impl FnMut(usize, *const u8, usize),
 ) -> Result<(), bool> {
     let mut at = 0;
     while at < len {
@@ -479,9 +519,8 @@ fn pieces(
             }
             return Err(late);
         }
-        // SAFETY: `n` bytes of the mapped buffer the copy just filled, into
-        // the caller's `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(reader.data, dst.add(at), n) };
+        // The mapped readback remains live until consume returns.
+        consume(at, reader.data, n);
         at += n;
     }
     Ok(())
@@ -490,6 +529,24 @@ fn pieces(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_fill_scatter_crosses_destination_and_piece_boundaries() {
+        let mut a = [0xcd; 7];
+        let mut b = [0xcd; 9];
+        let mut c = [0xcd; 5];
+        let fills = [(a.as_mut_ptr() as usize, 0, 7),
+            (b.as_mut_ptr() as usize, 7, 9), (c.as_mut_ptr() as usize, 16, 5)];
+        let input: Vec<u8> = (0..21).collect();
+        let (mut index, mut offset) = (0, 0);
+        for chunk in input.chunks(4) {
+            scatter_fill_piece(&fills,&mut index,&mut offset,chunk.as_ptr(),chunk.len());
+        }
+        assert_eq!((index,offset),(3,0));
+        assert_eq!(&a,&input[..7]);
+        assert_eq!(&b,&input[7..16]);
+        assert_eq!(&c,&input[16..]);
+    }
 
     #[test]
     fn early_verdict_turns_off_only_clear_losses() {
