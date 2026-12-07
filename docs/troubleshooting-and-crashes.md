@@ -77,6 +77,15 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** Run `configure.cmd` first, check `Larp\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `larp.exe` directly, the equivalent runtime setting is the `LARP_GAME_DIR` environment variable.
 
+### F. `larp verify` Reports "unsupported build" or an Incomplete Dump
+- **Check the dump before launching:** run `& "C:\path\to\Larp\bin\larp.exe" verify` (it uses `LARP_GAME_DIR`), or pass the folder explicitly:
+  ```powershell
+  & "C:\path\to\Larp\bin\larp.exe" verify "D:\path\to\game" --strict
+  ```
+- **`unsupported build`:** the BLAKE3 hash of `game_scarlett_master.exe` is not the supported Xbox Series master. Replace the executable/dump with a complete supported package; other builds have no hooks and are not runnable.
+- **`ttdb graphics` / `rpf` `FAIL` or `WARN`:** the line names the missing or short file and its one-line fix. Restore `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) and the top-level `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, …) from a complete dump, keeping them beside `game_scarlett_master.exe`.
+- `--json` prints the same result as one object (`build`, `hash`, `checks`, `exit_status`) for scripts; without it the report is human-readable. `--strict` makes warnings (such as a missing `MicrosoftGame.config` or an optional archive) exit `1`.
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset

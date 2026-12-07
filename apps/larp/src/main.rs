@@ -23,6 +23,7 @@ mod shader;
 mod startup_report;
 mod subrender;
 mod translate;
+mod verify;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -168,6 +169,17 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Check whether a game dump is a supported, complete build.
+    Verify {
+        /// The game folder; defaults to `LARP_GAME_DIR`.
+        game_dir: Option<PathBuf>,
+        /// Print one JSON object instead of the text report.
+        #[arg(long)]
+        json: bool,
+        /// Also exit 1 on warnings.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Report startup timings from the latest play.log without starting the game.
@@ -313,6 +325,19 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Verify {
+            game_dir,
+            json,
+            strict,
+        } => {
+            let code = verify::run(game_dir, json, strict)?;
+            if code != 0 {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(i32::from(code));
+            }
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
@@ -331,8 +356,45 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{Cli, Command, describe_game_dir, parse_budget_mb, title_profile_paths};
     use clap::Parser;
+
+    #[test]
+    fn verify_defaults_to_the_environment_and_takes_flags() {
+        let cli = Cli::try_parse_from(["larp", "verify"]).expect("verify");
+        match cli.command {
+            Command::Verify {
+                game_dir,
+                json,
+                strict,
+            } => {
+                assert_eq!(game_dir, None);
+                assert!(!json);
+                assert!(!strict);
+            }
+            _ => panic!("not verify"),
+        }
+        let cli = Cli::try_parse_from([
+            "larp",
+            "verify",
+            "D:\\dump",
+            "--json",
+            "--strict",
+        ])
+        .expect("verify with flags");
+        match cli.command {
+            Command::Verify {
+                game_dir,
+                json,
+                strict,
+            } => {
+                assert_eq!(game_dir.as_deref(), Some(std::path::Path::new("D:\\dump")));
+                assert!(json);
+                assert!(strict);
+            }
+            _ => panic!("not verify"),
+        }
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
