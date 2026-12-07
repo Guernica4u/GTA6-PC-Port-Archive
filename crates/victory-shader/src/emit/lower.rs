@@ -30,6 +30,13 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_CBV_ROW_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static TEST_CBV_ROW_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static TEST_CBV_ROW_BATCH_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -10331,8 +10338,18 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
+        let mut row_residue = None;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
+            let fast = true;
+            #[cfg(all(test, windows))]
+            let fast = TEST_CBV_ROW_REUSE.get();
+            if fast && count > 1 && extra.is_none() {
+                let (bits, low) = self.s.m.low_bits_of(so, 8);
+                if bits >= 4 {
+                    row_residue = Some(low.wrapping_add(*offset as u32) & 15);
+                }
+            }
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
@@ -10490,6 +10507,56 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A wide scalar load is a batch of independent immutable rows.
+        // On the non-wrapping path, expose contiguous row offsets to the
+        // host compiler. Only the exceptional wrapping path needs masks.
+        if let Some(residue) = row_residue.filter(|_| constant.is_none()) {
+            let nrows = (residue + 4 * (count - 1)) / 16 + 1;
+            if nrows >= 4 {
+                let four = self.s.m.i32(4);
+                let origin = self.s.m.bin(c, Bin::LShr, addr, four);
+                let max_origin = self.s.m.i32(0x0fff_ffff - (nrows - 1));
+                let nowrap = self.s.m.cmp(c, pred::IULE, origin, max_origin);
+                let (linear, wrapping, join) = (
+                    self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block()
+                );
+                self.s.m.terminate(c, Term::CondBr(nowrap, linear, wrapping));
+                let mut arms = Vec::with_capacity(2);
+                for (block, wrap) in [(linear, false), (wrapping, true)] {
+                    let mut batch = Vec::with_capacity(nrows as usize);
+                    let row_mask = self.s.m.i32(0x0fff_ffff);
+                    for row in 0..nrows {
+                        let delta = self.s.m.i32(row);
+                        let index = self.s.m.bin(block, Bin::Add, origin, delta);
+                        let index = if wrap && row != 0 {
+                            self.s.m.bin(block, Bin::And, index, row_mask)
+                        } else { index };
+                        let value = self.s.op(block, "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, index]);
+                        batch.push(value);
+                    }
+                    let mut values = Vec::with_capacity(count as usize);
+                    for k in 0..count {
+                        let byte = residue + 4 * k;
+                        values.push(self.s.m.extract(block, batch[(byte >> 4) as usize], (byte >> 2) & 3));
+                    }
+                    self.s.m.terminate(block, Term::Br(join));
+                    arms.push(values);
+                }
+                self.cur = join;
+                #[cfg(all(test, windows))]
+                {
+                    TEST_CBV_ROW_BATCH_HITS.set(TEST_CBV_ROW_BATCH_HITS.get() + nrows);
+                    TEST_CBV_ROW_HITS.set(TEST_CBV_ROW_HITS.get() + count - nrows);
+                }
+                for k in 0..count {
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, vec![(arms[0][k as usize], linear), (arms[1][k as usize], wrapping)]);
+                    self.write(inst, Reg::S(code + k as u8), phi, None);
+                }
+                return Ok(());
+            }
+        }
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -10507,6 +10574,28 @@ impl<'a> Lower<'a> {
                                 59,
                                 &[h, ri],
                             );
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                }
+                None if row_residue.is_some() => {
+                    let byte = row_residue.unwrap() + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => {
+                            #[cfg(all(test, windows))]
+                            TEST_CBV_ROW_HITS.set(TEST_CBV_ROW_HITS.get() + 1);
+                            r
+                        }
+                        None => {
+                            // Preserve wrapping byte-domain row addresses.
+                            let off = self.s.m.i32(4 * k);
+                            let a = self.s.m.bin(c, Bin::Add, addr, off);
+                            let four = self.s.m.i32(4);
+                            let ri = self.s.m.bin(c, Bin::LShr, a, four);
+                            let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly,
+                                self.s.t.cbuf_ret, 59, &[h, ri]);
                             rows.insert(byte >> 4, r);
                             r
                         }
