@@ -1087,6 +1087,32 @@ mod copy {
         assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
     }
 
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn a_copy_whose_drawing_fails_still_keeps_the_card_buffer() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("LARP D3D12 host");
+        let (back, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 256).expect("a resource");
+        // SAFETY: plain creations on our device; the list is never executed.
+        let (_allocator, list) = unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            (allocator, list)
+        };
+        let painter: super::Painter = std::sync::Arc::new(|_, _| Some((4, 4, std::sync::Arc::new(vec![[0u8; 4]; 16]))));
+        super::put_content(Place::Middle, super::Content::Painted(painter, true));
+        // An output too small for the picture: its rows are copied, and it is not drawn.
+        let kept = record(host, &list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1).expect("the copy's buffers");
+        let card = DRAWN[Place::Middle as usize].lock().unwrap().as_ref().and_then(|d| d.card.as_ref().map(|c| c.0.clone()));
+        super::take_away(Place::Middle);
+        let card = card.expect("a buffer on the card");
+        assert!(kept.iter().any(|b| b.as_raw() == card.as_raw()));
+        // SAFETY: our open list.
+        unsafe { list.Close().unwrap() };
+    }
+
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
 
@@ -1135,7 +1161,7 @@ mod copy {
             if let Some(b) = record_one(host, list, back, format, texel, width, height, place, &mut keep) {
                 buffers.push(b);
             }
-            // (An upload a changed picture's rows were copied from, kept even if its drawing failed.)
+            // (Both ends of a copy of changed rows, kept even if the drawing failed.)
             buffers.append(&mut keep);
         }
         (!buffers.is_empty()).then_some(buffers)
@@ -1222,6 +1248,8 @@ mod copy {
                                 )]);
                             }
                             keep.push(upload);
+                            // (And its destination: the drawing may fail, and the place let go of it.)
+                            keep.push(card.clone());
                             d.last = Some(rgba.clone());
                             card.clone()
                         }
