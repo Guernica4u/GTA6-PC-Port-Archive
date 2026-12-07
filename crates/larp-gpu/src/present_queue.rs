@@ -28,6 +28,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+use crate::dlssfg::{Tried, free_or_new, settle};
+
 pub(crate) struct PresentQueue {
     queue: ID3D12CommandQueue,
     /// Signalled on the graphics queue, waited for on this one.
@@ -227,32 +229,21 @@ impl PresentQueue {
         // SAFETY: our fence.
         let done = unsafe { self.after.GetCompletedValue() };
         let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
-        let index = match plain.lists.iter().position(|(_, _, sent)| *sent <= done) {
-            Some(index) => index,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)> {
-                        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok((allocator, list, 0))
-                    })()
-                };
-                match made {
-                    Ok(made) => {
-                        plain.lists.push(made);
-                        plain.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "presents: no list for the title's present");
-                        return false;
-                    }
-                }
-            }
+        let new = || {
+            // SAFETY: plain object creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)> {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list, 0))
+                })()
+            };
+            made.inspect_err(|e| tracing::warn!(error = %e, "presents: no list for the title's present")).ok()
         };
-        let (allocator, list, sent) = &mut plain.lists[index];
+        let Some(index) = free_or_new(&mut plain.lists, done, |l| &mut l.2, new) else { return false };
+        let (allocator, list, _) = &mut plain.lists[index];
         // SAFETY: the list's last run has finished (`after` passed its
         // value); both textures are in the present state, and this queue
         // runs it behind the graphics queue's work that drew `staging`.
@@ -274,16 +265,17 @@ impl PresentQueue {
                 Ok(())
             })()
         };
-        match ran {
-            Ok(()) => {
-                *sent = value;
-                true
-            }
+        // Nothing after the send can fail here: `presented` signals `value`
+        // behind it.
+        let tried = match ran {
+            Ok(()) => Tried::Sent(value),
             Err(e) => {
-                tracing::warn!(error = %e, "presents: the title's picture was not copied into the swap chain's buffer");
-                false
+                tracing::warn!(error = %e, "presents: the title's picture was not copied into the swap chain's buffer; the list is dropped");
+                Tried::Unsent
             }
-        }
+        };
+        settle(&mut plain.lists, index, tried, |l| &mut l.2);
+        tried == Tried::Sent(value)
     }
 
     /// Waits until everything sent to this queue so far has run (bounded:

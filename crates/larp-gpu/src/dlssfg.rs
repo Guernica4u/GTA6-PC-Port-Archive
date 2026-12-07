@@ -89,8 +89,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1415,26 +1415,30 @@ impl Presenting {
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        let recorded = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                own.list.Close()
             })()
         };
-        match ran {
-            Ok(()) => {
+        let tried = match recorded.map(|()| host.run_own(&own.list, &self.fence, self.sent + 1)) {
+            Ok(Ok(())) => {
                 self.sent += 1;
-                own.sent = self.sent;
-                true
+                Tried::Sent(self.sent)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
+                tracing::warn!(error = %e, "frame generation: a list of ours was not recorded; it is dropped");
+                Tried::Unsent
             }
-        }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                Tried::Unsignalled
+            }
+        };
+        settle(&mut self.lists, index, tried, |l| &mut l.sent);
+        matches!(tried, Tried::Sent(_))
     }
 
     /// As [`Self::run`], on the present queue behind our graphics fence's
@@ -1449,32 +1453,46 @@ impl Presenting {
         side.retiring.retain(|(value, _)| *value > finished);
         let Some(index) = free_list(host, &mut side.lists, finished) else { return false };
         let own = &mut side.lists[index];
+        let queue = present.queue();
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs; the fence it
         // waits for was signalled on the graphics queue before.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
                 own.list.Close()?;
-                let queue = present.queue();
                 queue.Wait(&made_on, made_by)?;
-                queue.ExecuteCommandLists(&[Some(own.list.cast()?)]);
-                queue.Signal(&side.fence, side.sent + 1)
+                own.list.cast()
             })()
         };
-        match ran {
-            Ok(()) => {
-                side.sent += 1;
-                own.sent = side.sent;
-                true
+        let tried = match recorded {
+            Ok(closed) => {
+                // SAFETY: a closed list, on our queue, with our fence's
+                // next value signalled behind it.
+                let signalled = unsafe {
+                    queue.ExecuteCommandLists(&[Some(closed)]);
+                    queue.Signal(&side.fence, side.sent + 1)
+                };
+                match signalled {
+                    Ok(()) => {
+                        side.sent += 1;
+                        Tried::Sent(side.sent)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no signal behind a list of ours on the present queue");
+                        Tried::Unsignalled
+                    }
+                }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run on the present queue");
-                false
+                tracing::warn!(error = %e, "frame generation: a list of ours did not run on the present queue; it is dropped");
+                Tried::Unsent
             }
-        }
+        };
+        settle(&mut side.lists, index, tried, |l| &mut l.sent);
+        matches!(tried, Tried::Sent(_))
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1794,29 +1812,95 @@ impl Presenting {
 /// A list of `lists` whose last run has finished by our fence's `finished`,
 /// or a new one: its index.
 fn free_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
-    if let Some(i) = lists.iter().position(|l| l.sent <= finished) {
+    free_or_new(lists, finished, |l| &mut l.sent, || {
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            (|| -> windows::core::Result<OwnList> {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                Ok(OwnList { allocator, list, sent: 0 })
+            })()
+        };
+        made.inspect_err(|e| tracing::warn!(error = %e, "frame generation: no host list")).ok()
+    })
+}
+
+/// In a pool of lists, each with `sent`, the value of the pool's fence
+/// behind its last run: the index of one whose run has finished by
+/// `finished`, or else of the one `new` adds.
+pub(crate) fn free_or_new<T>(
+    lists: &mut Vec<T>,
+    finished: u64,
+    sent: impl Fn(&mut T) -> &mut u64,
+    new: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    if let Some(i) = lists.iter_mut().position(|l| *sent(l) <= finished) {
         return Some(i);
     }
-    // SAFETY: plain object creation.
-    let made = unsafe {
-        (|| -> windows::core::Result<OwnList> {
-            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList =
-                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            list.Close()?;
-            Ok(OwnList { allocator, list, sent: 0 })
-        })()
-    };
-    match made {
-        Ok(list) => {
-            lists.push(list);
-            Some(lists.len() - 1)
+    lists.push(new()?);
+    Some(lists.len() - 1)
+}
+
+/// What became of a try to record a list of a pool and send it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// Sent, with this value of the pool's fence signalled behind it.
+    Sent(u64),
+    /// Not sent: what failed came before (the resets, the recording,
+    /// `Close()`, a wait).
+    Unsent,
+    /// Perhaps sent, with no value signalled behind it.
+    Unsignalled,
+}
+
+/// Puts list `index` of a pool ([`free_or_new`]) back after a try:
+/// - sent: free again once the fence passes the value behind it;
+/// - unsent: dropped with its allocator. A list whose `Close()` failed can
+///   never be reset again, so one kept would fail every later try; its
+///   last run has finished, so nothing runs it, and the next try gets a
+///   new pair;
+/// - unsignalled: it may run, and no value says when it has finished: kept,
+///   never free again.
+pub(crate) fn settle<T>(lists: &mut Vec<T>, index: usize, tried: Tried, sent: impl Fn(&mut T) -> &mut u64) {
+    match tried {
+        Tried::Sent(value) => *sent(&mut lists[index]) = value,
+        Tried::Unsent => {
+            lists.swap_remove(index);
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "frame generation: no host list");
-            None
-        }
+        Tried::Unsignalled => *sent(&mut lists[index]) = u64::MAX,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_whose_recording_failed_is_never_tried_again() {
+    fn sent(l: &mut (u32, u64)) -> &mut u64 {
+        &mut l.1
+    }
+    let mut made = 0;
+    let mut new = || {
+        made += 1;
+        Some((made, 0))
+    };
+    let mut lists = Vec::new();
+    // `Close()` fails on the first list: the next try gets a new one.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    settle(&mut lists, i, Tried::Unsent, sent);
+    assert!(lists.is_empty());
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (2, 0));
+    settle(&mut lists, i, Tried::Sent(1), sent);
+    // While that one runs, a third; the signal behind it fails.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (3, 0));
+    settle(&mut lists, i, Tried::Unsignalled, sent);
+    // The second is free again once its run has finished; the third never is.
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), Some(0));
+    settle(&mut lists, 0, Tried::Sent(2), sent);
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), None);
+    assert_eq!(lists, [(2, 2), (3, u64::MAX)]);
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
