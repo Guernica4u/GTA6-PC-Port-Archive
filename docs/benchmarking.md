@@ -68,7 +68,7 @@ title.
 | `-ColdCache` | off | Use a new cache folder inside this run's output folder. The normal runtime cache is not read or written. |
 | `-LarpExe` | `RuntimeDir\bin\larp.exe` | Override the larp executable. |
 | `-DryRun` | off | Write synthetic logs and exercise report output without launching the title. Paths are still validated. |
-| `-DryRunScenario` | `default` | Synthetic log variant for `-DryRun` (`startup-stopped`, `playable-first-frame`, `clean-no-markers`). Test-only; real runs ignore it. |
+| `-DryRunScenario` | `default` | Synthetic log variant for `-DryRun` (`startup-stopped`, `playable-first-frame`, `clean-no-markers`, `driver-cache`). Test-only; real runs ignore it. |
 
 ## Environment used for the run
 
@@ -196,6 +196,103 @@ The harness records only fields actually found in the log:
 that the cache did not have" count. A warm run normally has a low number; a
 cold run has a high number.
 
+### Frame-report samples (`logs.play_log.frames`)
+
+The frame line is logged about every **5 seconds** and aggregates every second
+since the previous line. The report stores each line's `fps`, `ms`, `draws`,
+`making`, `dropped` and `busy` values, plus `min`, `max`, `mean`, `p95` and
+`p99`
+for each series.
+
+**Caveat:** those percentiles are over 5-second report samples, not per-frame
+times. A 5-sample run cannot produce a real per-frame p99. Use the sample
+percentiles only to compare runs with the same window and the same number of
+reported lines. The report says this explicitly with
+`frames.kind = "frame_report_samples"`, `frames.sample_seconds = 5`, and a
+`frames.caveat` string.
+
+The line comes from the `larp_gpu::host` target:
+
+```text
+61.0 fps, 16.4 ms/frame (...), 11 draws/frame; dropped per frame: 0 without a
+host pipeline (89338 being made), 0 indirect executions; the card about 12% busy
+```
+
+A card busy percent is left `null` when the line says the busy share is
+unknown (no card clock). Nothing is invented.
+
+### Pipeline waits in play (`logs.play_log.pipeline_waits`)
+
+Two lines are parsed:
+
+- `pipeline: a draw or dispatch waited for its pipeline in play` (a long wait
+  after input is released). Fields include `ms`, `made_by_this_thread`,
+  `compute`, `lasting`, `nth`, `frame`, `pso`, `quad`, `created_in_play`,
+  `created_in_play_from_blob`, `from_blob_driver_ms`,
+  `from_blob_longest_ms`, `created_in_play_compiled`, `compiled_driver_ms`,
+  `compiled_longest_ms`, and `blocked_ms_total`.
+- `pipelines: title threads waited for pipelines being made` (an episode of
+  one or more title-thread waits). Fields include `waits`, `longest_s`,
+  `still_being_made`, `pipelines_made_meanwhile`, `made_by_title_threads`, and
+  `blocked_ms_total`.
+
+The report keeps `count`, summed `total_ms`, `longest_ms`, first/last redacted
+excerpts, and every per-sample record under `samples`, `draw_waits.samples`,
+and `title_waits.samples`. Title episodes are logged at debug level, so release
+runs may only have draw/dispatch waits.
+
+### Shader translation (`logs.play_log.translation`)
+
+The parser recognizes:
+
+- a `shader translation cache` line with `entries`, `bytes`, `capacity_mib`,
+  `unbounded`, `hits`, `misses`, `evictions`, and `reloads`;
+- report/drain fields `shader_cache_entries`, `shader_cache_mb`,
+  `shader_cache_capacity_mb`, `shader_cache_unbounded`, `shader_cache_hits`,
+  `shader_cache_misses`, `shader_cache_evictions`, `shader_cache_reloads`,
+  `translating_s`, and `waiting_for_translations_s`.
+
+These are debug-build fields. If none is present the section reports
+`found = false`, `status = "missing"`, and a reason; values stay `null` instead
+of becoming zero. The `shader translation cache` line is not emitted by every
+build at this head, so the parser accepts either form independently.
+
+### Memory (`logs.play_log.memory`)
+
+- `memory: process {private} MB private and resident` lines are sampled. The
+  report keeps all samples and the maximum private/resident MB. On this build
+  the single number is the process's private working set (private memory that is
+  resident), so both peaks use it. A future two-number
+  `... MB private and {resident} MB resident` form is also accepted.
+- `Windows commit headroom fell below ...` and `resident graphics pipelines:
+  Windows commit headroom is low ...` are counted as `commit_events`, with
+  first/last excerpts and the numeric fields each line provides.
+- There is **no continuous commit-headroom series** in this build. The report
+  marks `continuous_commit_headroom.status = "needs-instrumentation"` and does
+  not interpolate or guess a curve.
+
+### Threads (`logs.play_log.threads`)
+
+`host pipeline workers: started` is copied from the existing pipeline section.
+`thread placement:` lines are summarized as `bound`, `none`, `reasons`,
+`bound_mask`/`free_mask`, bound `title_threads`/`frame_threads`,
+`binds_refused`, and `LARP_CORES`/`LARP_BG_CORES`/`priority` **only when the
+line actually contains them**. No priority or core setting is invented.
+
+### Driver cache (`logs.play_log.driver_cache`)
+
+Lines containing `driver cache`, `driver-cache`, `PSO precompile`, or
+`LARP_PSO_PRECOMPILE` are captured. PR #966 is not merged in this build, so
+without such a line the section is `found = false`, `status = "needs-pr"`, and
+the evidence matrix says so.
+
+### Adapter context (`context`)
+
+The first `host device: selected ... adapter=... vendor=... vram_mb=...` line is
+added to the report `context` beside build, console, settings and cache mode.
+The adapter name may contain spaces, so it is parsed up to the `vendor=` field.
+
+
 ### Shader cache and replacements
 
 - `shaders.cache.hits` / `misses`: translated shaders found on disk versus
@@ -246,6 +343,39 @@ means the run changed a file. The harness itself never writes these files.
 `logs.crashes_log` records the selected `crashes.log`, its entry count,
 exception codes, last exception excerpt, and whether it changed during the run.
 
+## Performance evidence matrix
+
+`performance_evidence.matrix` maps each relevant PR to the report fields that
+support it and gives it one status:
+
+- `captured`: the relevant log line or report value was found.
+- `missing`: the field was absent. This is common for debug-only lines in
+  release runs. Absence is not filled with zero.
+- `needs-pr`: the feature is not merged yet (currently #966, driver cache).
+- `needs-hardware`: the harness cannot validate it without the title on real
+  hardware.
+
+The default mapping is:
+
+| PR | Evidence | How status is decided |
+|---|---|---|
+| #1880 | phase/build/settings/cache | `captured` when the build line is found; phase, settings and cache mode always come from the harness |
+| #2056 | startup-wait env, input release, pipeline waits | `captured` with an input-released marker or any pipeline-wait sample |
+| #2469 | commit-low events, memory peaks | `captured` with memory lines or commit-low events; continuous headroom remains `needs-instrumentation` |
+| #2457 | frame samples p99/max, pipeline waits | `captured` with frame samples or pipeline waits |
+| #2072 | workers/placement | `captured` with a worker or thread-placement line |
+| #2016 | translation stats/reloads/retranslation time | `captured` with any translation cache/stat/timing field |
+| #966 | driver cache | `captured` only if a driver-cache/precompile line exists; otherwise `needs-pr` |
+| #2514 | needs restart scenario | always `missing`: the harness runs one launch and does not restart |
+| #1945 | memory peaks/startup | `captured` with a memory line |
+| #2505 | frame samples p99/max (supporting) | `captured` with frame samples |
+| #2416, #2256, #1983 | placement/frame samples (supporting) | `captured` with placement lines or frame samples |
+| #627, #1956, #1883 | hardware-only validation | always `needs-hardware`; no game run is performed |
+
+`summary.md` renders the matrix with counted `captured`/`missing`/`needs-pr`/
+`needs-hardware` entries. The statuses describe whether evidence was captured
+by this run, not whether the underlying PR is correct or merged.
+
 ## Warm versus cold cache
 
 - A **warm** run uses the runtime's normal `cache\`. It measures the state the
@@ -280,10 +410,15 @@ often absent:
 - shader cache hits and misses;
 - the detailed pipeline blob report and its timings;
 - explicit title start or first-frame lines;
-- some replacement-shader counts.
+- some replacement-shader counts;
+- the shader translation cache line and `shader_cache_*` fields;
+- title-thread pipeline-wait episodes (`pipelines: title threads waited ...`);
+- thread-placement detail lines (diagnostics builds).
 
-The report calls these out under `missing`. They are not invented or filled
-with zero.
+The report calls these out under `missing`, and the performance evidence matrix
+uses `missing` or `needs-instrumentation` rather than inventing a value. In
+particular, frame p95/p99 are sample-based, and continuous commit headroom is
+not available at this head.
 
 `-DryRun` writes synthetic info-level and debug-level lines so report generation
 and parsing can be checked without a game. Its numbers are fixtures, not
@@ -328,6 +463,12 @@ They cover:
 - stable JSON schema and metric values across two dry runs;
 - `run.phase` classification for a stopped startup run, a first-frame run, and
   a clean exit with no markers;
+- frame-report sample parsing and sample-based p95/p99 statistics;
+- pipeline draw/dispatch and title-thread wait parsing;
+- translation, memory, thread-placement, driver-cache and adapter context
+  parsing;
+- the performance evidence matrix, including `missing`/`needs-pr`/
+  `needs-hardware` statuses and no false `captured` when a line is absent;
 - `-Baseline` comparison output, including a startup-phase baseline;
 - refusal of an `OutDir` below `.larp-root`;
 - that a dry run does not create or replace the runtime's cache/data files.

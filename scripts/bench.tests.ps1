@@ -165,6 +165,74 @@ try {
         Check 'summary redacts usernames from excerpts' (-not $summary1.Contains('BenchUser'))
         Check 'summary redacts absolute paths from excerpts' (-not $summary1.Contains('C:\Users\BenchUser'))
         Check 'summary redacts paths with spaces from excerpts' (-not $summary1.Contains('Larp Folder'))
+
+        # --- detailed performance evidence --------------------------------
+        Check 'frame-report samples are counted' ($report1.logs.play_log.frames.count -eq 5)
+        Check 'frame samples say they are 5-second reports' ($report1.logs.play_log.frames.sample_seconds -eq 5)
+        Check 'frame sample fps parsed' ($report1.logs.play_log.frames.samples[0].fps -eq 61)
+        Check 'frame sample making count parsed' ($report1.logs.play_log.frames.samples[0].making -eq 89338)
+        Check 'frame sample dropped count parsed' ($report1.logs.play_log.frames.samples[1].dropped -eq 1)
+        Check 'frame sample busy percent parsed' ($report1.logs.play_log.frames.samples[0].busy -eq 12)
+        Check 'frame sample p99 is sample-based' ($report1.logs.play_log.frames.fps.p99 -eq 62)
+        Check 'frame sample max is recorded' ($report1.logs.play_log.frames.fps.max -eq 62)
+        Check 'frame caveat names the 5-second sample' ($report1.logs.play_log.frames.caveat -match '5 seconds')
+
+        Check 'pipeline wait samples are counted' ($report1.logs.play_log.pipeline_waits.count -eq 3)
+        Check 'draw-dispatch waits are counted' ($report1.logs.play_log.pipeline_waits.draw_waits.count -eq 2)
+        Check 'title-thread wait episodes are counted' ($report1.logs.play_log.pipeline_waits.title_waits.count -eq 1)
+        Check 'pipeline wait total ms is summed' ($report1.logs.play_log.pipeline_waits.total_ms -eq 5431)
+        Check 'pipeline wait longest is recorded' ($report1.logs.play_log.pipeline_waits.longest_ms -eq 1800)
+        Check 'pipeline wait first excerpt is recorded' (-not [string]::IsNullOrEmpty($report1.logs.play_log.pipeline_waits.first_excerpt))
+        Check 'pipeline wait last excerpt is recorded' (-not [string]::IsNullOrEmpty($report1.logs.play_log.pipeline_waits.last_excerpt))
+        Check 'draw wait fields are parsed' ($report1.logs.play_log.pipeline_waits.draw_waits.samples[1].created_in_play_compiled -eq 4)
+        Check 'title wait fields are parsed' ($report1.logs.play_log.pipeline_waits.title_waits.samples[0].still_being_made -eq 0)
+
+        Check 'shader translation cache line is parsed' ($report1.logs.play_log.translation.cache.entries -eq 1500)
+        Check 'shader cache report fields are parsed' ($report1.logs.play_log.translation.shader_cache.hits -eq 120000)
+        Check 'translation time fields are parsed' ($report1.logs.play_log.translation.timing.translating_s -eq 12)
+        Check 'translation is marked captured' ($report1.logs.play_log.translation.status -eq 'captured')
+
+        Check 'memory peak private is recorded' ($report1.logs.play_log.memory.max_private_mb -eq 3072)
+        Check 'memory peak resident is recorded' ($report1.logs.play_log.memory.max_resident_mb -eq 3072)
+        Check 'commit-low events are counted' ($report1.logs.play_log.memory.commit_events.count -eq 2)
+        Check 'commit-low first excerpt is recorded' (-not [string]::IsNullOrEmpty($report1.logs.play_log.memory.commit_events.first_excerpt))
+        Check 'continuous commit headroom is marked needs-instrumentation' ($report1.logs.play_log.memory.continuous_commit_headroom.status -eq 'needs-instrumentation')
+
+        Check 'thread placement is parsed' ($report1.logs.play_log.threads.placement.found -eq $true)
+        Check 'thread placement is marked bound' ($report1.logs.play_log.threads.placement.bound -eq $true)
+        Check 'bound title thread count is parsed' ($report1.logs.play_log.threads.placement.title_threads -eq 12)
+        Check 'bound frame thread count is parsed' ($report1.logs.play_log.threads.placement.frame_threads -eq 2)
+        Check 'priority is not invented' ($null -eq $report1.logs.play_log.threads.placement.priority)
+        Check 'LARP_BG_CORES is not invented' ($null -eq $report1.logs.play_log.threads.placement.larp_bg_cores)
+
+        Check 'driver cache is marked needs-pr by default' ($report1.logs.play_log.driver_cache.status -eq 'needs-pr')
+        Check 'driver cache is not falsely captured' ($report1.logs.play_log.driver_cache.found -eq $false)
+
+        Check 'adapter name is added to context' ($report1.context.adapter.name -match 'RTX 4090')
+        Check 'adapter vendor is added to context' ($report1.context.adapter.vendor -eq '0x10de')
+        Check 'adapter VRAM is added to context' ($report1.context.adapter.vram_mb -eq 24564)
+        Check 'context includes build and cache' (($report1.context.build.hash -eq 'b99f876b74d4a77f') -and ($report1.context.cache.mode -eq 'synthetic (dry run)'))
+
+        $evidence = $report1.performance_evidence
+        Check 'performance evidence matrix has every mapped PR' (@($evidence.matrix).Count -eq 16)
+        Check 'performance evidence counts captured' ($evidence.summary.captured -eq 11)
+        Check 'performance evidence counts needs-pr' ($evidence.summary.needs_pr -eq 1)
+        Check 'performance evidence counts needs-hardware' ($evidence.summary.needs_hardware -eq 3)
+        Check 'PR 2016 is captured when translation stats exist' ((@($evidence.matrix) | Where-Object { $_.pr -eq 2016 }).status -eq 'captured')
+        Check 'PR 966 is needs-pr without a driver cache line' ((@($evidence.matrix) | Where-Object { $_.pr -eq 966 }).status -eq 'needs-pr')
+        Check 'PR 2514 is missing without a restart scenario' ((@($evidence.matrix) | Where-Object { $_.pr -eq 2514 }).status -eq 'missing')
+        Check 'hardware-only PRs are needs-hardware' ((@($evidence.matrix) | Where-Object { $_.pr -in @(627, 1956, 1883) -and $_.status -eq 'needs-hardware' }).Count -eq 3)
+
+        Check 'summary has a performance evidence section' ($summary1.Contains('## Performance evidence'))
+        Check 'summary shows the evidence status counts' ($summary1.Contains('Captured:'))
+        Check 'summary renders the frame sample table' ($summary1.Contains('Frame samples'))
+        Check 'summary states the sample-based caveat' ($summary1.Contains('sample-based'))
+        Check 'summary renders pipeline wait totals' ($summary1.Contains('Pipeline waits in play'))
+        Check 'summary renders translation diagnostics' ($summary1.Contains('Shader translation'))
+        Check 'summary renders memory peaks' ($summary1.Contains('## Memory'))
+        Check 'summary renders thread placement' ($summary1.Contains('## Threads'))
+        Check 'summary renders the driver-cache status' ($summary1.Contains('## Driver cache'))
+        Check 'summary renders the adapter context' ($summary1.Contains('RTX 4090'))
     }
 
     # --- run phase: stopped during startup compilation ---------------------
@@ -240,6 +308,32 @@ try {
     Check 'unknown phase reason is recorded' (-not [string]::IsNullOrEmpty($report7.run.phase_reason))
     Check 'unknown summary says markers were missing' ($summary7.Contains('markers were missing'))
     Check 'unknown summary says the phase could not be classified' ($summary7.Contains('could not be classified'))
+    Check 'clean scenario has no frame samples' ($report7.logs.play_log.frames.count -eq 0)
+    Check 'clean scenario reports translation missing' ($report7.logs.play_log.translation.status -eq 'missing')
+    Check 'clean scenario has no false translation capture' ($report7.logs.play_log.translation.found -eq $false)
+    Check 'clean scenario reports driver cache needs-pr' ($report7.logs.play_log.driver_cache.status -eq 'needs-pr')
+    Check 'clean scenario does not capture PR 2016' ((@($report7.performance_evidence.matrix) | Where-Object { $_.pr -eq 2016 }).status -eq 'missing')
+    Check 'clean scenario does not capture PR 2056' ((@($report7.performance_evidence.matrix) | Where-Object { $_.pr -eq 2056 }).status -eq 'missing')
+    Check 'clean scenario still captures phase/build/cache for PR 1880' ((@($report7.performance_evidence.matrix) | Where-Object { $_.pr -eq 1880 }).status -eq 'captured')
+
+    # --- driver-cache fixture: only an actual driver cache line captures it ---
+    $out9 = Join-Path $root 'out9'
+    $run9 = Invoke-Bench -Arguments @{
+        RuntimeDir      = $runtime
+        GameDir         = $game
+        Profile         = 'series-x'
+        Seconds         = 5
+        OutDir          = $out9
+        Label           = 'driver-cache'
+        DryRun          = $true
+        DryRunScenario  = 'driver-cache'
+    }
+    Check 'driver-cache scenario exits 0' ($run9.code -eq 0) $run9.output
+    $report9Path = Get-ReportPath $out9
+    $report9 = [System.IO.File]::ReadAllText($report9Path) | ConvertFrom-Json
+    Check 'driver cache lines are parsed' ($report9.logs.play_log.driver_cache.count -eq 2)
+    Check 'driver cache is captured when logged' ($report9.logs.play_log.driver_cache.status -eq 'captured')
+    Check 'PR 966 is captured only with a driver cache line' ((@($report9.performance_evidence.matrix) | Where-Object { $_.pr -eq 966 }).status -eq 'captured')
 
     # --- JSON stability ----------------------------------------------------
     $out2 = Join-Path $root 'out2'
