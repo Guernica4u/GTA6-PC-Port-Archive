@@ -1,9 +1,9 @@
 //! What a wait for a pipeline met (diagnostics builds): why a draw or
 //! dispatch stood for one, said in a debug line for each wait in play
-//! ([`WaitDetail`]) and added up in a line of the diagnostics report
-//! ([`report`]). The release build's info line for the first waits
-//! ([`super::wait_for`]) is as it was; the facts here only read what the wait
-//! and the making already did.
+//! ([`WaitDetail`]). The totals (in-play creations by blob and compile,
+//! blocked time) are the release build's ([`super::wait_for`]'s info line and
+//! `blobs::in_play_counts`); this adds only what one wait met, and reads what
+//! the wait and the making already did.
 //!
 //! Everything a line says is collected into a [`WaitDetail`] before it is
 //! rendered, so the tests read the fields and not the text.
@@ -131,8 +131,6 @@ impl Load {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WaitDetail {
     pub(super) ms: u64,
-    /// Waits in play so far, this one included.
-    pub(super) nth: u64,
     pub(super) made_by_this_thread: bool,
     pub(super) compute: bool,
     pub(super) lasting: bool,
@@ -159,12 +157,10 @@ impl WaitDetail {
         began: Instant,
         waited: Duration,
         here: bool,
-        nth: u64,
     ) -> WaitDetail {
         let created = *p.seen.created.lock().unwrap_or_else(|e| e.into_inner());
         WaitDetail {
             ms: waited.as_millis() as u64,
-            nth,
             made_by_this_thread: here,
             compute: p.computes(),
             lasting: p.lasting(),
@@ -182,7 +178,6 @@ impl WaitDetail {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         tracing::debug!(
             ms = self.ms,
-            nth = self.nth,
             made_by_this_thread = self.made_by_this_thread,
             compute = self.compute,
             lasting = self.lasting,
@@ -198,127 +193,15 @@ impl WaitDetail {
             title_threads_making = self.load.title_threads_making,
             queued = self.load.queued,
             shaders = %self.shaders,
-            "pipeline: a draw or dispatch waited for its pipeline in play (each wait; the info line has the first 16 and then powers of two)"
+            "pipeline: a draw or dispatch waited for its pipeline in play (each wait; the info line has the first 16 and then powers of two, with the totals)"
         );
     }
 }
 
-/// The waits in play since the last report, added up.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Totals {
-    pub(super) waits: u64,
-    pub(super) ms: u64,
-    pub(super) longest_ms: u64,
-    /// Those made on the title's own thread.
-    pub(super) made_here: u64,
-    /// By what the making met in the blob store.
-    pub(super) blobs: ByBlob,
-}
-
-/// A count for each thing a making can meet in the blob store ([`Meeting`]),
-/// and for a making that says nothing of it (`unknown`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ByBlob {
-    pub(super) loaded: u64,
-    pub(super) absent: u64,
-    pub(super) damaged: u64,
-    pub(super) refused: u64,
-    pub(super) no_store: u64,
-    pub(super) unknown: u64,
-}
-
-impl ByBlob {
-    fn add(&mut self, met: Option<Meeting>) {
-        let slot = match met {
-            Some(Meeting::Loaded) => &mut self.loaded,
-            Some(Meeting::Absent) => &mut self.absent,
-            Some(Meeting::Damaged) => &mut self.damaged,
-            Some(Meeting::Refused) => &mut self.refused,
-            Some(Meeting::NoStore) => &mut self.no_store,
-            None => &mut self.unknown,
-        };
-        *slot += 1;
-    }
-}
-
-/// Waits in play over the run, and the sum since the last report.
-#[derive(Default)]
-pub(super) struct Tally {
-    ever: u64,
-    since: Totals,
-}
-
-impl Tally {
-    pub(super) const fn new() -> Tally {
-        Tally {
-            ever: 0,
-            since: Totals {
-                waits: 0,
-                ms: 0,
-                longest_ms: 0,
-                made_here: 0,
-                blobs: ByBlob {
-                    loaded: 0,
-                    absent: 0,
-                    damaged: 0,
-                    refused: 0,
-                    no_store: 0,
-                    unknown: 0,
-                },
-            },
-        }
-    }
-
-    /// Adds `detail`; its place among the run's waits.
-    pub(super) fn add(&mut self, detail: &WaitDetail) -> u64 {
-        self.ever += 1;
-        let t = &mut self.since;
-        t.waits += 1;
-        t.ms += detail.ms;
-        t.longest_ms = t.longest_ms.max(detail.ms);
-        t.made_here += u64::from(detail.made_by_this_thread);
-        t.blobs
-            .add(detail.making.and_then(|m| m.tried).map(|b| b.found));
-        self.ever
-    }
-
-    /// The sum since the last call, and starts the next.
-    pub(super) fn take(&mut self) -> Totals {
-        std::mem::take(&mut self.since)
-    }
-}
-
-static TALLY: Mutex<Tally> = Mutex::new(Tally::new());
-
-/// Counts a wait and says its line ([`WaitDetail`]); `p` made by this
-/// thread or not (`here`), after `waited` from `began`.
+/// Says the line of a wait ([`WaitDetail`]); `p` made by this thread or not
+/// (`here`), after `waited` from `began`.
 pub(super) fn waited(p: &Pending, load: Load, began: Instant, waited: Duration, here: bool) {
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let detail = WaitDetail::collect(p, load, began, waited, here, tally.ever + 1);
-    tally.add(&detail);
-    drop(tally);
-    detail.say();
-}
-
-/// The diagnostics report's line: the waits in play since the last report.
-pub(crate) fn report() {
-    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if t.waits == 0 {
-        return;
-    }
-    tracing::debug!(
-        waits = t.waits,
-        total_ms = t.ms,
-        longest_ms = t.longest_ms,
-        made_by_title_threads = t.made_here,
-        blob_loaded = t.blobs.loaded,
-        blob_absent = t.blobs.absent,
-        blob_damaged = t.blobs.damaged,
-        blob_refused = t.blobs.refused,
-        blob_no_store = t.blobs.no_store,
-        blob_unknown = t.blobs.unknown,
-        "pipelines: draws and dispatches waited for pipelines in play since the last report (every wait of 250 ms or more)"
-    );
+    WaitDetail::collect(p, load, began, waited, here).say();
 }
 
 #[cfg(test)]
@@ -352,7 +235,7 @@ mod tests {
     }
 
     fn detail(p: &Pending, waited_ms: u64, here: bool) -> WaitDetail {
-        WaitDetail::collect(p, load(), Instant::now(), ms(waited_ms), here, 1)
+        WaitDetail::collect(p, load(), Instant::now(), ms(waited_ms), here)
     }
 
     #[test]
@@ -372,9 +255,8 @@ mod tests {
         };
         p.seen.begin_making();
         p.seen.note_made(Some(tried), ms(1500));
-        let d = WaitDetail::collect(&p, load(), began, ms(910), true, 7);
+        let d = WaitDetail::collect(&p, load(), began, ms(910), true);
         assert_eq!(d.ms, 910);
-        assert_eq!(d.nth, 7);
         assert!(d.made_by_this_thread);
         assert_eq!(d.ms_since_created, Some(70));
         assert_eq!(
@@ -412,7 +294,7 @@ mod tests {
         let first = Instant::now();
         p.seen.note_created(first);
         p.seen.note_created(first + ms(490));
-        let d = WaitDetail::collect(&p, load(), first + ms(500), ms(260), false, 1);
+        let d = WaitDetail::collect(&p, load(), first + ms(500), ms(260), false);
         assert_eq!(d.ms_since_created, Some(500));
     }
 
@@ -437,80 +319,6 @@ mod tests {
                 tried: None,
                 whole: ms(3)
             })
-        );
-        let mut tally = Tally::new();
-        tally.add(&d);
-        assert_eq!(
-            tally.take().blobs,
-            ByBlob {
-                unknown: 1,
-                ..ByBlob::default()
-            }
-        );
-    }
-
-    #[test]
-    fn the_report_adds_up_waits_and_starts_over() {
-        let p = pending("pixel", "px");
-        let loaded = Tried {
-            found: Meeting::Loaded,
-            load: ms(5),
-            compile: Duration::ZERO,
-        };
-        p.seen.note_made(Some(loaded), ms(6));
-        let mut tally = Tally::new();
-        assert_eq!(tally.add(&detail(&p, 300, true)), 1);
-        assert_eq!(tally.add(&detail(&p, 900, false)), 2);
-        assert_eq!(tally.add(&detail(&p, 500, true)), 3);
-        let t = tally.take();
-        assert_eq!(
-            (t.waits, t.ms, t.longest_ms, t.made_here),
-            (3, 1700, 900, 2)
-        );
-        assert_eq!(
-            t.blobs,
-            ByBlob {
-                loaded: 3,
-                ..ByBlob::default()
-            }
-        );
-        assert_eq!(tally.take(), Totals::default());
-        // The run's count goes on across reports.
-        assert_eq!(tally.add(&detail(&p, 260, false)), 4);
-        let t = tally.take();
-        assert_eq!((t.waits, t.ms, t.longest_ms, t.made_here), (1, 260, 260, 0));
-    }
-
-    #[test]
-    fn a_wait_is_counted_by_what_its_making_met() {
-        let mut tally = Tally::new();
-        for found in [
-            Meeting::Absent,
-            Meeting::Absent,
-            Meeting::Damaged,
-            Meeting::Refused,
-            Meeting::NoStore,
-        ] {
-            let p = pending("pixel", "px");
-            let tried = Tried {
-                found,
-                load: Duration::ZERO,
-                compile: ms(1),
-            };
-            p.seen.note_made(Some(tried), ms(2));
-            tally.add(&detail(&p, 300, true));
-        }
-        tally.add(&detail(&pending("pixel", "other"), 300, true));
-        assert_eq!(
-            tally.take().blobs,
-            ByBlob {
-                absent: 2,
-                damaged: 1,
-                refused: 1,
-                no_store: 1,
-                unknown: 1,
-                loaded: 0
-            }
         );
     }
 

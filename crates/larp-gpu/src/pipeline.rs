@@ -1016,12 +1016,6 @@ pub(crate) fn blobs_report() {
     blobs::report();
 }
 
-/// The diagnostics report's line of the waits for pipelines in play (`make::waits_report`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn waits_report() {
-    make::waits_report();
-}
-
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
 /// quad, and their kills (`larp_shader::emit::live_quad_kills`).
 #[cfg(feature = "diagnostics")]
