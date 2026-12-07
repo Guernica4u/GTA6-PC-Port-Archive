@@ -7073,7 +7073,8 @@ impl HwRtManager {
 
 
     fn flush_sanitize_graph(&self, list: &HostList, work: &mut Work) {
-        for graph in std::mem::take(&mut work.sanitize_graphs) {
+        // Retain the bounded batch storage without enlarging individual graphs.
+        for graph in work.sanitize_graphs.drain(..) {
             self.record_graph(list, graph);
         }
     }
@@ -10736,6 +10737,71 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn sanitation_drain_retains_capacity_and_order() {
+        for groups in 0..=8usize {
+            let mut queue=Vec::new();
+            for i in 0..groups {queue.push(vec![i]);}
+            let capacity=queue.capacity();
+            let storage=queue.as_ptr();
+            for _ in 0..32 {
+                assert_eq!(queue.drain(..).flatten().collect::<Vec<_>>(),(0..groups).collect::<Vec<_>>());
+                assert!(queue.is_empty());
+                assert_eq!(queue.capacity(),capacity);
+                assert_eq!(queue.as_ptr(),storage);
+                for i in 0..groups {queue.push(vec![i]);}
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired sanitation outer storage benchmark"]
+    fn sanitize_outer_storage_bench() {
+        use std::{hint::black_box,time::Instant};
+        // The modeled graph retains the same task Vec and four pointer-sized
+        // fields in both arms. Only outer queue ownership differs.
+        type Graph=(usize,usize,u64,u64,Vec<SanitizeTask>);
+        for n in [1usize,2,5,7] {
+            for groups in [1usize,4,8] {
+                let tasks:Vec<_>=(0..n).map(|i| SanitizeTask::checked(
+                    i as u64*2048,i as u64*2048,65536,65536,65,20,0,0).unwrap()).collect();
+                let arm=|reuse:bool| {
+                    let mut queue:Vec<Graph>=Vec::new();
+                    let mut digest=0u64;
+                    let mut record=|g:Graph,i:u64| {
+                        for t in black_box(&g.4) {
+                            digest=digest.wrapping_add(u64::from(t.dst)+i+g.2+g.3);
+                        }
+                        black_box(admit_sanitize_graph(&g.4));
+                    };
+                    let start=Instant::now();
+                    for i in 0..16384u64 {
+                        for g in 0..groups {
+                            let mut group=vec![black_box(tasks[0])];
+                            for &t in &tasks[1..] {group.push(black_box(t));}
+                            queue.push((g,g,g as u64,g as u64,group));
+                        }
+                        if reuse {
+                            for graph in queue.drain(..) {record(graph,i);}
+                        } else {
+                            for graph in std::mem::take(&mut queue) {record(graph,i);}
+                        }
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;
+                assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);
+                        assert_eq!(digest,expected);
+                        println!("sanitize_outer,{n}_{groups},{block},{new},{ns},{digest}");
+                    }
+                }
+            }
         }
     }
 
