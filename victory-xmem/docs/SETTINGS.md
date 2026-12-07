@@ -137,6 +137,7 @@ takes precedence over `VICTORY_WARM_JOBS`.
 | `VICTORY_GLASS_DIRT_OPACITY` | unset | 0.2 to 0.6 | Removes grey vertical drips on house window glass; 0.4 keeps average brightness |
 | `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |
 | `VICTORY_KILL_CONTINUE` | unset | 0, 1 | Keeps killed pixels in their quad, for blinking frosted-glass lines |
+| `VICTORY_INDIRECT_SPLIT_AFTER_WRITE` | `1` | 0, 1 | An indirect draw recorded after a compute shader that writes buffers gets its own clamp pass, after that write, instead of one clamped before the title's culling rewrote its arguments (vehicle bodies missing or black, [#523](https://github.com/lobomfz/VIctory-xmem/issues/523)). Dispatches are not split. `0`: as before |
 
 ### Experimental speed switches
 
@@ -164,8 +165,11 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_AUTO_ENTER=1` | A plain play run taps Enter for the first minutes too (the same tap benchmarks and first runs use to get past the start screens); the taps stop as soon as real content renders |
 | `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `VICTORY_BENCH_ROUTE` | `downtown`, or the experimental `drive`: a route for benchmark runs; see [Benchmark routes](../README.md#benchmark-routes). Off without it |
+| `VICTORY_BENCH_GROUND_WAIT` | Ground streaming timeout before route start, 60–300 seconds, default 60; use the same value in both A/B arms. The existing overall 600-second benchmark route-start limit is unchanged. |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |
+| `VICTORY_LATE_MOST=<n>` | Soft cap on host command lists in flight before the submission thread waits for landings (64 to 512, default 256). Bounded by the 512-list idle pool (`list::IDLE_MOST`) to avoid settle churn and keep dynamic descriptor usage bounded on `PORTABLE_VIEWS` hosts |

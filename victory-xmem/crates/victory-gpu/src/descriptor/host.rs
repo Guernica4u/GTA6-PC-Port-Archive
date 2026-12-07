@@ -630,10 +630,8 @@ pub(crate) struct Spans {
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
 }
 
-/// The first bytes of a placed texture that are its own: the 4 KiB block
-/// its smallest levels share. (Of 129
-/// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// The largest prefix of a placed texture assumed to contain its smallest
+/// levels. Compact textures can take less than this and share a page.
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -668,15 +666,11 @@ impl Spans {
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views cannot be there
     /// with it are stale: they are returned, and forgotten. Those are the
-    /// views that start within [`HEAD`] bytes of it, at another address or
-    /// with another length: no two textures share the block of their
-    /// smallest levels, and a view that only reaches into the address range
-    /// of an older texture's larger levels says nothing. (Any overlap at
-    /// full size was the rule until run 188, where it made null the slots
-    /// of textures packed that way: each view written took its neighbours
-    /// out of the queue and off the card, for good.) Otherwise (a draw made
-    /// the slot from what it held) a view that clashes with other spans is
-    /// left out.
+    /// views whose prefixes overlap, using at most [`HEAD`] bytes of each
+    /// span. Views of the same span can coexist. Limiting the prefix lets
+    /// larger mip ranges overlap and keeps disjoint compact textures in
+    /// the same page. A draw's view that clashes with other spans is left
+    /// out without marking them stale.
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
         let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| {
             span.is_some_and(|s| s.0 == end)
@@ -688,11 +682,15 @@ impl Spans {
         if end <= start {
             return Vec::new();
         }
-        // The spans the view cannot be there with.
+        // Find overlaps between the two prefixes. The upper bound caps the
+        // new prefix and the filter caps each older prefix.
+        let head_end = end.min(start.saturating_add(HEAD));
         let clashing: Vec<u64> = self
             .by_start
-            .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-            .map(|(at, _)| *at)
+            .range(start.saturating_sub(HEAD - 1)..head_end)
+            .filter_map(|(&at, (end, _))| {
+                (start < (*end).min(at.saturating_add(HEAD))).then_some(at)
+            })
             .collect();
         let mut stale = Vec::new();
         for at in clashing {
@@ -6441,6 +6439,23 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    #[test]
+    fn disjoint_compact_textures_share_a_page() {
+        let a = 0xd_4bae_f300;
+        let b = a + 0x800;
+        let bytes = 0x100;
+        for order in [[(1, a), (2, b)], [(2, b), (1, a)]] {
+            let mut spans = Spans::default();
+            for (slot, start) in order {
+                assert!(spans.note(slot, start, start + bytes, true).is_empty());
+            }
+            assert_eq!(spans.slots_in(a, b + bytes), [1, 2]);
+            assert!(spans.note(3, a + bytes, a + 2 * bytes, true).is_empty());
+            assert_eq!(spans.note(4, a + 0x80, a + bytes, true), [1]);
+            assert_eq!(spans.slots_in(a, b + bytes), [4, 3, 2]);
+        }
     }
 
     /// A texture written where another starts replaces it: at the same

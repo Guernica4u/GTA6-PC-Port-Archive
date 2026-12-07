@@ -225,7 +225,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
 /// profile cpu-1), and the most upload memory they may keep between them.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+pub(crate) const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 =

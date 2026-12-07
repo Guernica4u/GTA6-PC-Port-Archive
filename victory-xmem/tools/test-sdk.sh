@@ -12,9 +12,21 @@ set -eu
 while (( $# )); do
   case "$1" in
     -winsysroot) sdk=$2; shift;;
-    /Fe*) out=${1#/Fe};;
+    /Fo*) out=${1#/Fo};;
   esac
   shift
+done
+[ -f "$sdk/Windows Kits/complete" ] || exit 1
+printf 'test' > "$out"
+SH
+cat > "$work/bin/lld-link" <<'SH'
+#!/bin/bash
+set -eu
+for a in "$@"; do
+  case "$a" in
+    /winsysroot:*) sdk=${a#/winsysroot:};;
+    /out:*) out=${a#/out:};;
+  esac
 done
 [ -f "$sdk/Windows Kits/complete" ] || exit 1
 printf 'test' > "$out"
@@ -36,7 +48,7 @@ case "$SDK_TEST_MODE" in
   complete) touch "$out/Windows Kits/complete";;
 esac
 SH
-chmod +x "$work/bin/clang-cl" "$work/archive/pkg/xwin"
+chmod +x "$work/bin/clang-cl" "$work/bin/lld-link" "$work/archive/pkg/xwin"
 export PATH="$work/bin:$PATH"
 tar -czf "$work/xwin.tar.gz" -C "$work/archive" pkg
 XWIN=(unused unused)

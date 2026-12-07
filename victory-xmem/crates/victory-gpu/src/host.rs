@@ -485,11 +485,17 @@ fn newest_submission() -> u64 {
 /// and not yet sent may name them.
 const BURY_LAG: u64 = 128;
 
+fn retirement_cutoff(finished: u64) -> Option<u64> {
+    finished.checked_sub(BURY_LAG)
+}
+
 /// Drops what waited for submissions up to `finished` ([`BURY_LAG`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(BURY_LAG);
+    let Some(finished) = retirement_cutoff(finished) else {
+        return;
+    };
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,6 +507,14 @@ fn bury(finished: u64) {
         };
         drop(done);
     }
+}
+
+#[test]
+fn retirement_waits_for_the_initial_submission_lag() {
+    assert_eq!(retirement_cutoff(0), None);
+    assert_eq!(retirement_cutoff(BURY_LAG - 1), None);
+    assert_eq!(retirement_cutoff(BURY_LAG), Some(0));
+    assert_eq!(retirement_cutoff(BURY_LAG + 1), Some(1));
 }
 
 /// Objects let go ([`retire`]) since the start.
@@ -2573,7 +2587,9 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::landable;
+    use super::{
+        LATE_MOST, LATE_MOST_MAX, LATE_MOST_MIN, LateMostParse, landable, parse_late_most,
+    };
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2594,12 +2610,136 @@ mod relay_tests {
         assert_eq!(landable(&line[3..], 5), 0);
         assert_eq!(landable(&line[3..], 6), 2);
     }
+
+    #[test]
+    fn parse_late_most_handles_bounds_and_invalid_values() {
+        assert_eq!(parse_late_most(None), (LATE_MOST, LateMostParse::Default));
+        assert_eq!(
+            parse_late_most(Some("")),
+            (LATE_MOST, LateMostParse::Default)
+        );
+        assert_eq!(
+            parse_late_most(Some("   ")),
+            (LATE_MOST, LateMostParse::Default)
+        );
+        assert_eq!(
+            parse_late_most(Some("0")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 0 })
+        );
+        assert_eq!(
+            parse_late_most(Some("1")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 1 })
+        );
+        assert_eq!(
+            parse_late_most(Some("63")),
+            (LATE_MOST_MIN, LateMostParse::Clamped { asked: 63 })
+        );
+        assert_eq!(parse_late_most(Some("64")), (64, LateMostParse::Exact));
+        assert_eq!(parse_late_most(Some(" 512 ")), (512, LateMostParse::Exact));
+        assert_eq!(
+            parse_late_most(Some("513")),
+            (LATE_MOST_MAX, LateMostParse::Clamped { asked: 513 })
+        );
+        assert_eq!(
+            parse_late_most(Some("2048")),
+            (LATE_MOST_MAX, LateMostParse::Clamped { asked: 2048 })
+        );
+        assert_eq!(
+            parse_late_most(Some("abc")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("-1")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("0x200")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("512.0")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+        assert_eq!(
+            parse_late_most(Some("99999999999999999999999999")),
+            (LATE_MOST, LateMostParse::Invalid)
+        );
+    }
 }
 
 /// The most host lists in the air before the flights are settled: their dynamic
 /// descriptor slots, upload memory and scratch chunks are held until then, and
 /// a frame's lists held all at once ran the slots out before (run 45).
 const LATE_MOST: usize = 256;
+const LATE_MOST_MIN: usize = 64;
+/// Bounded by [`crate::list::IDLE_MOST`]'s list count (512 idle host lists) so
+/// a full settle does not drop and churn host lists, and keeps dynamic
+/// descriptor slot usage bounded on `PORTABLE_VIEWS` hosts.
+const LATE_MOST_MAX: usize = 512;
+const _: () = assert!(LATE_MOST_MIN <= LATE_MOST && LATE_MOST <= LATE_MOST_MAX);
+const _: () = assert!(LATE_MOST_MAX <= crate::list::IDLE_MOST.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateMostParse {
+    /// Unset or empty: using [`LATE_MOST`].
+    Default,
+    /// Parsed and already within [`LATE_MOST_MIN`]..=[`LATE_MOST_MAX`].
+    Exact,
+    /// Parsed, but outside the allowed range and clamped to the returned limit.
+    Clamped { asked: usize },
+    /// Could not be parsed as a `usize`: fell back to [`LATE_MOST`].
+    Invalid,
+}
+
+/// Parses `VICTORY_LATE_MOST` into `(limit, status)`.
+fn parse_late_most(raw: Option<&str>) -> (usize, LateMostParse) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (LATE_MOST, LateMostParse::Default);
+    };
+    match trimmed.parse::<usize>() {
+        Ok(asked) => {
+            let clamped = asked.clamp(LATE_MOST_MIN, LATE_MOST_MAX);
+            if clamped == asked {
+                (clamped, LateMostParse::Exact)
+            } else {
+                (clamped, LateMostParse::Clamped { asked })
+            }
+        }
+        Err(_) => (LATE_MOST, LateMostParse::Invalid),
+    }
+}
+
+/// Runtime cap for host lists in the air (`VICTORY_LATE_MOST`,
+/// [`LATE_MOST_MIN`]..=[`LATE_MOST_MAX`]; default [`LATE_MOST`]).
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("VICTORY_LATE_MOST").ok();
+        let (limit, status) = parse_late_most(raw.as_deref());
+        match status {
+            LateMostParse::Default | LateMostParse::Exact => {}
+            LateMostParse::Clamped { asked } => {
+                tracing::warn!(
+                    asked,
+                    using = limit,
+                    min = LATE_MOST_MIN,
+                    max = LATE_MOST_MAX,
+                    "VICTORY_LATE_MOST out of range; clamping"
+                );
+            }
+            LateMostParse::Invalid => {
+                tracing::warn!(
+                    value = raw.as_deref().unwrap_or(""),
+                    default = LATE_MOST,
+                    min = LATE_MOST_MIN,
+                    max = LATE_MOST_MAX,
+                    "VICTORY_LATE_MOST could not be parsed; using default"
+                );
+            }
+        }
+        limit
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -2761,7 +2901,7 @@ struct Sent {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 4. the title blocks on a fence without an event;
-/// 5. the flights hold [`LATE_MOST`] host lists.
+/// 5. the flights hold [`late_most`] host lists (default [`LATE_MOST`], 256).
 ///
 /// The present is none of them: the copy to the back buffer is sent as a
 /// flight of its own (`Host::execute_own`, a list of its own for each
@@ -3509,7 +3649,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3650,7 +3790,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -4361,6 +4501,7 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let limit = late_most();
         let (most, backlog) = {
             let mut line = line();
             let Line {
@@ -4386,7 +4527,7 @@ impl Host {
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
             let backlog = landed.len() > (BURY_LAG as usize) * 4;
-            (*flying >= LATE_MOST, backlog)
+            (*flying >= limit, backlog)
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4394,7 +4535,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }

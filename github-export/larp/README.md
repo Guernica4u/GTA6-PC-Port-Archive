@@ -6,10 +6,10 @@ Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 
 | File | Contents | Items |
 |---|---|---|
-| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 1,617 |
-| `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 1,298 |
-| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 9,950 |
-| `review_comments.jsonl.gz` | inline code-review comments | 111 |
+| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 1,655 |
+| `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 1,323 |
+| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 10,558 |
+| `review_comments.jsonl.gz` | inline code-review comments | 119 |
 | `labels.jsonl.gz` | labels | 45 |
 
 Not included: PR approval reviews and images attached to comments (only their links).

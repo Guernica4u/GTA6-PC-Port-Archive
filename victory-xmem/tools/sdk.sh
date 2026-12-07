@@ -9,10 +9,14 @@ sdk_ready() (
 #include <stdlib.h>
 int main(void) { return GetCurrentProcessId() == 0; }
 C
+  # Compiled and linked in two steps: clang-cl's own link step asks for its
+  # clang_rt.builtins, which a clang-cl without Windows runtimes (ROCm's)
+  # does not have, and the SDK is not at fault then.
   env -u INCLUDE -u LIB -u LIBPATH clang-cl --target=x86_64-pc-windows-msvc \
-    -fuse-ld=lld-link -winsysroot "$sdk" /nologo /MD /TC "$probe/check.c" \
-    "/Fo$probe/check.obj" "/Fe$probe/check.exe" /link "/winsysroot:$sdk" kernel32.lib \
+    -winsysroot "$sdk" /nologo /MD /TC /c "$probe/check.c" "/Fo$probe/check.obj" \
     >/dev/null 2>&1 || return 1
+  env -u LIB -u LIBPATH lld-link /nologo "/winsysroot:$sdk" "/out:$probe/check.exe" \
+    "$probe/check.obj" kernel32.lib >/dev/null 2>&1 || return 1
   [ -s "$probe/check.exe" ]
 )
 
