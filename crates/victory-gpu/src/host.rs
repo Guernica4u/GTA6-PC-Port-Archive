@@ -1645,6 +1645,25 @@ struct TwinUse {
 }
 
 // No array, mip, stencil plane, MSAA, read-only DSV or uncertain view.
+enum TwinOverwrite<'a> {
+    Clear(&'a ID3D12Resource, &'a D3D12_DEPTH_STENCIL_VIEW_DESC),
+    Copy { dst: &'a ID3D12Resource, src: &'a ID3D12Resource, source: crate::object::This },
+}
+
+fn full_depth_copy(d: &D3D12_RESOURCE_DESC, s: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && s.Dimension == d.Dimension
+        && d.Width != 0 && d.Height != 0
+        && s.Width == d.Width && s.Height == d.Height
+        && d.DepthOrArraySize == 1 && s.DepthOrArraySize == 1
+        && d.MipLevels == 1 && s.MipLevels == 1
+        && d.SampleDesc.Count == 1 && s.SampleDesc.Count == 1
+        && d.SampleDesc.Quality == s.SampleDesc.Quality
+        && d.Format == s.Format
+        && matches!(d.Format.0, 39 | 40 | 53 | 55)
+        && d.Flags.0 & 2 != 0 && s.Flags.0 & 2 != 0
+}
+
 fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width != 0 && d.Height != 0
@@ -5437,11 +5456,23 @@ impl HostList {
         count: u32,
     ) -> bool {
         let overwrite = if flags == 1 && count == 0 && (0.0..=1.0).contains(&depth) {
-            view.map(|v| (texture, v))
+            view.map(|v| TwinOverwrite::Clear(texture, v))
         } else {
             None
         };
         self.twin_use_inner(resource, false, true, overwrite)
+    }
+
+    /// CopyResource completely replaces the destination, if its exact private
+    /// depth allocation and a compatible independent source can be proved.
+    pub(crate) fn twin_copy_destination(
+        &self,
+        resource: crate::object::This,
+        source: crate::object::This,
+        dst: &ID3D12Resource,
+        src: &ID3D12Resource,
+    ) -> bool {
+        self.twin_use_inner(resource, false, true, Some(TwinOverwrite::Copy { dst, src, source }))
     }
 
     fn twin_use_inner(
@@ -5449,7 +5480,7 @@ impl HostList {
         resource: crate::object::This,
         colour: bool,
         write: bool,
-        overwrite: Option<(&ID3D12Resource, &D3D12_DEPTH_STENCIL_VIEW_DESC)>,
+        overwrite: Option<TwinOverwrite<'_>>,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
@@ -5458,6 +5489,17 @@ impl HostList {
         };
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
+        };
+        // Resolve resource identity before taking the list's twin lock.
+        let copy_proof = match &overwrite {
+            Some(TwinOverwrite::Copy { dst, src, source }) =>
+                dst.as_raw() == depth.texture.as_raw()
+                    && dst.as_raw() != src.as_raw()
+                    && twin.colour.texture.as_raw() != src.as_raw()
+                    && twin.plane.is_none() && twin.through.is_none()
+                    && crate::resource::private_depth_copy_pair(resource, *source, dst, src)
+                    && full_depth_copy(&unsafe { dst.GetDesc() }, &unsafe { src.GetDesc() }),
+            _ => false,
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -5472,10 +5514,13 @@ impl HostList {
                 late: false,
             });
         let was = (u.needs, u.behind, u.writing);
-        let full = u.behind[side] != Some(false) && overwrite.is_some_and(|(texture, view)| {
-            texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
-                && full_depth_view(&unsafe { texture.GetDesc() }, view)
-        });
+        let full = u.behind[side] != Some(false) && match overwrite {
+            Some(TwinOverwrite::Clear(texture, view)) =>
+                texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none()
+                    && twin.through.is_none() && full_depth_view(&unsafe { texture.GetDesc() }, view),
+            Some(TwinOverwrite::Copy { .. }) => copy_proof,
+            None => false,
+        };
         let copy = if full {
             // Previous reads keep their prelude needs. This use doesn't read
             // any old depth texels, even when the colour twin is newer.
