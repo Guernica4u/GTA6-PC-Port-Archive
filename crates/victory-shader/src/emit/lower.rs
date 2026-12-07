@@ -2173,6 +2173,11 @@ thread_local! {
 #[cfg(all(test, windows))]
 pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(super) static TEST_SIGNED_BFE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 /// Override the detected wave width for the current translation worker.
 /// `None` follows the host, including an adapter first opened by that worker.
 pub fn set_thread_max_wave(lanes: Option<u32>) {
@@ -15594,7 +15599,24 @@ impl<'a> Lower<'a> {
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                let fast = name == "v_bfe_i32";
+                #[cfg(all(test, windows))]
+                let fast = fast && TEST_SIGNED_BFE.get();
+                if fast {
+                    // The vector opcode has a five-bit width. Left shifting
+                    // discards all bits above the field; no preliminary mask.
+                    let off = m31(self, off);
+                    let shifted = self.s.m.bin(c, Bin::AShr, a, off);
+                    let zero = k(self, 0);
+                    let left = self.s.m.bin(c, Bin::Sub, zero, w);
+                    let left = m31(self, left);
+                    let field = self.s.m.bin(c, Bin::Shl, shifted, left);
+                    let field = self.s.m.bin(c, Bin::AShr, field, left);
+                    let empty = self.s.m.cmp(c, pred::EQ, w, zero);
+                    self.s.m.select(c, empty, zero, field)
+                } else {
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
