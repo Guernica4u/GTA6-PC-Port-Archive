@@ -12,8 +12,8 @@ use std::ptr::NonNull;
 use larp_formats::texture;
 
 use crate::object::{
-    self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
-    guid,
+    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK,
+    Table, This, guid,
 };
 
 /// The interfaces every device child also answers for.
@@ -835,7 +835,7 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied().map(Some), |_, _| ())) };
     out
 }
 
@@ -893,6 +893,22 @@ const _: () = {
 };
 
 impl ResourceDesc1 {
+    fn is_sampler_feedback(&self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
+        };
+        self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE.0 as u32
+            || self.format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE.0 as u32
+    }
+
+    /// Projects a non-sampler-feedback `D3D12_RESOURCE_DESC1` onto the 56-byte
+    /// [`ResourceDesc`]. `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are
+    /// rejected at every [`ResourceDesc1`] entry point (`u64::MAX` from
+    /// [`allocation_info2`], [`E_NOTIMPL`] from [`create_committed3`] and
+    /// [`create_at_address`]) before calling `as_desc`, so
+    /// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
+    /// resources.
     fn as_desc(self) -> ResourceDesc {
         ResourceDesc {
             dimension: self.dimension,
@@ -932,7 +948,10 @@ impl ResourceDesc1 {
 /// padding after `dimension`) is left untouched via `MaybeUninit<u32>` so
 /// uninitialized struct padding bytes are never read as `u32`, and word 13
 /// (`SamplerFeedbackMipRegion.Width` in `DESC1`, tail padding in `DESC`) is
-/// zeroed.
+/// zeroed. `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are rejected at every
+/// [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`) before reaching
+/// `desc1_words`, so `SamplerFeedbackMipRegion` is never discarded on
+/// sampler-feedback resources.
 unsafe fn desc1_words(desc: *const ResourceDesc1) -> [u32; 14] {
     // SAFETY: caller ensures `desc` points to a readable 64-byte `ResourceDesc1`.
     let raw = unsafe {
@@ -953,6 +972,7 @@ unsafe fn desc1_words(desc: *const ResourceDesc1) -> [u32; 14] {
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -974,7 +994,13 @@ pub(crate) extern "system" fn allocation_info2(
     let total = place(
         (0..count).map(|i| {
             // SAFETY: the title passes `count` contiguous 64-byte descriptions.
-            unsafe { descs.add(i).read_unaligned() }.as_desc()
+            let desc1 = unsafe { descs.add(i).read_unaligned() };
+            if desc1.is_sampler_feedback() {
+                tracing::warn!(?desc1, "sampler feedback resources are not supported");
+                None
+            } else {
+                Some(desc1.as_desc())
+            }
         }),
         |i, info| {
             if !each.is_null() {
@@ -989,9 +1015,9 @@ pub(crate) extern "system" fn allocation_info2(
 }
 
 /// Resources placed one after another: the whole footprint, telling `each`
-/// where every resource goes. Unknown sizes give the documented `u64::MAX`.
+/// where every resource goes. Unknown sizes give `u64::MAX`.
 fn place(
-    descs: impl Iterator<Item = ResourceDesc>,
+    descs: impl Iterator<Item = Option<ResourceDesc>>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -999,8 +1025,13 @@ fn place(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(&desc) else {
-            tracing::warn!(?desc, "no size for this resource");
+        let Some((desc, one)) = desc.and_then(|desc| {
+            let Some(one) = footprint(&desc) else {
+                tracing::warn!(?desc, "no size for this resource");
+                return None;
+            };
+            Some((desc, one))
+        }) else {
             each(
                 i,
                 AllocationInfo1 {
@@ -2757,8 +2788,21 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: when non-null, the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
-    let desc = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }.as_desc());
+    let desc = if desc.is_null() {
+        None
+    } else {
+        // SAFETY: when non-null, the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+        let desc1 = unsafe { desc.read_unaligned() };
+        if desc1.is_sampler_feedback() {
+            tracing::warn!(?desc1, "sampler feedback resources are not supported");
+            if !out.is_null() {
+                // SAFETY: checked non-null; the title passes room for a pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return E_NOTIMPL;
+        }
+        Some(desc1.as_desc())
+    };
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2786,7 +2830,10 @@ pub(crate) extern "system" fn create_committed3(
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
-/// description; its sampler feedback region is not needed.
+/// description; `DXGI_FORMAT_SAMPLER_FEEDBACK_*` descriptors are rejected at
+/// every [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`), so
+/// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
+/// resources.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
@@ -2799,10 +2846,20 @@ pub(crate) extern "system" fn create_at_address(
     if desc.is_null() {
         return E_INVALIDARG;
     }
+    // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
+    let desc1 = unsafe { desc.read_unaligned() };
+    if desc1.is_sampler_feedback() {
+        tracing::warn!(?desc1, "sampler feedback resources are not supported");
+        if !out.is_null() {
+            // SAFETY: checked non-null; the title passes room for a pointer.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        return E_NOTIMPL;
+    }
     // Read raw words from the caller's `D3D12_RESOURCE_DESC1` pointer before
     // `as_desc()` constructs a Rust `ResourceDesc` with uninitialized padding.
     // SAFETY: `desc` is non-null; the title passes a readable 64-byte `D3D12_RESOURCE_DESC1`.
-    let (words, desc) = unsafe { (desc1_words(desc), desc.read_unaligned().as_desc()) };
+    let (words, desc) = (unsafe { desc1_words(desc) }, desc1.as_desc());
     if address == 0 {
         return E_INVALIDARG;
     }
@@ -3703,9 +3760,13 @@ mod resource_desc1_tests {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
         D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+        DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE, DXGI_SAMPLE_DESC,
+    };
 
     use super::*;
 
@@ -4084,5 +4145,206 @@ mod resource_desc1_tests {
         assert_eq!(resource(placed_out).desc.width, 4096);
         assert_eq!(gpu_address(placed_out), addr);
         assert_eq!(resource_release(placed_out), 0);
+    }
+
+    #[test]
+    fn desc1_entry_points_reject_sampler_feedback_formats() {
+        let valid_buf = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: Default::default(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: Default::default(),
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let valid_tex = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: Default::default(),
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let backing = [0u8; 4096];
+        let addr = backing.as_ptr() as u64;
+        let sentinel: This = (&raw const heap).cast::<Object>();
+
+        for format in [
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+            DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
+        ] {
+            let feedback_tex = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: 512,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 4,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 4,
+                    Height: 4,
+                    Depth: 1,
+                },
+            };
+            let descs = [valid_buf, feedback_tex, valid_tex];
+
+            #[repr(align(8))]
+            struct MisalignedBuf([u8; 4 + 3 * 64]);
+            let mut unaligned = MisalignedBuf([0u8; 4 + 3 * 64]);
+            // SAFETY: `descs` is 192 initialized bytes copied into `unaligned.0[4..196]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    descs.as_ptr().cast::<u8>(),
+                    unaligned.0.as_mut_ptr().add(4),
+                    size_of_val(&descs),
+                );
+            }
+            let unaligned_array_ptr =
+                unsafe { unaligned.0.as_ptr().add(4) }.cast::<ResourceDesc1>();
+            let unaligned_feedback_ptr = unsafe { unaligned_array_ptr.add(1) };
+            assert_eq!(unaligned_array_ptr as usize % 8, 4);
+            assert_eq!(unaligned_feedback_ptr as usize % 8, 4);
+            assert!(!unsafe { unaligned_array_ptr.read_unaligned() }.is_sampler_feedback());
+            assert!(unsafe { unaligned_feedback_ptr.read_unaligned() }.is_sampler_feedback());
+
+            let mut single_total = AllocationInfo {
+                size: 123,
+                alignment: 456,
+            };
+            let mut single_each = AllocationInfo1 {
+                offset: 1,
+                alignment: 2,
+                size: 3,
+            };
+            allocation_info2(
+                &mut single_total,
+                std::ptr::null(),
+                0,
+                1,
+                unaligned_feedback_ptr,
+                &mut single_each,
+            );
+            assert_eq!(
+                single_total,
+                AllocationInfo {
+                    size: u64::MAX,
+                    alignment: 0,
+                }
+            );
+            assert_eq!(
+                single_each,
+                AllocationInfo1 {
+                    offset: u64::MAX,
+                    alignment: 0,
+                    size: u64::MAX,
+                }
+            );
+
+            let mut multi_total = AllocationInfo {
+                size: 123,
+                alignment: 456,
+            };
+            let mut multi_each = [AllocationInfo1 {
+                offset: 11,
+                alignment: 22,
+                size: 33,
+            }; 3];
+            allocation_info2(
+                &mut multi_total,
+                std::ptr::null(),
+                0,
+                descs.len() as u32,
+                unaligned_array_ptr,
+                multi_each.as_mut_ptr(),
+            );
+            assert_eq!(
+                multi_total,
+                AllocationInfo {
+                    size: u64::MAX,
+                    alignment: 0,
+                }
+            );
+            assert_eq!(
+                multi_each[0],
+                AllocationInfo1 {
+                    offset: 0,
+                    alignment: KIB_64,
+                    size: KIB_64,
+                }
+            );
+            assert_eq!(
+                multi_each[1],
+                AllocationInfo1 {
+                    offset: u64::MAX,
+                    alignment: 0,
+                    size: u64::MAX,
+                }
+            );
+
+            let casts = [28u32];
+            let mut committed_out: This = sentinel;
+            assert_eq!(
+                create_committed3(
+                    std::ptr::null(),
+                    &heap,
+                    0,
+                    unaligned_feedback_ptr,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    casts.len() as u32,
+                    casts.as_ptr(),
+                    &RESOURCE_IIDS[0],
+                    &mut committed_out,
+                ),
+                E_NOTIMPL
+            );
+            assert!(committed_out.is_null());
+
+            let mut placed_out: This = sentinel;
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(),
+                    addr,
+                    unaligned_feedback_ptr,
+                    0,
+                    std::ptr::null(),
+                    &RESOURCE_IIDS[0],
+                    &mut placed_out,
+                ),
+                E_NOTIMPL
+            );
+            assert!(placed_out.is_null());
+        }
     }
 }
