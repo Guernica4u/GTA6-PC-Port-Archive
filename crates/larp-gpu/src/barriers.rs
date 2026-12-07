@@ -1069,17 +1069,21 @@ impl HostBarrierSite {
 
     /// Narrowed Enhanced `D3D12_GLOBAL_BARRIER` masks for this call site.
     ///
-    /// - `SYNC_ALL_SHADING` covers all shader stages per D3D12 Enhanced Barriers
-    ///   (vertex/mesh, pixel, compute, and raytracing — including shaders dispatched
-    ///   via `ExecuteIndirect` or `DispatchRays`, and `larp-gpu` ray tracing runs
-    ///   inline `TraceRayInline` inside compute/pixel shaders). `CompareToInflightFetch`
-    ///   narrows to `SYNC_COMPUTE_SHADING` because its sole producer is the immediately
-    ///   preceding internal `compare` compute dispatch on the same list.
+    /// - `SYNC_ALL_SHADING` covers graphics (vertex/mesh/pixel) and compute shader
+    ///   stages, including UAV writes from shaders launched by `ExecuteIndirect`
+    ///   (`D3D12_BARRIER_SYNC_EXECUTE_INDIRECT` only scopes read-only indirect
+    ///   argument fetches). In D3D12 Enhanced Barriers, `D3D12_BARRIER_SYNC_RAYTRACING`
+    ///   (`DispatchRays`) is a separate sync scope not included in `SYNC_ALL_SHADING`;
+    ///   it is omitted here because `larp-gpu` never issues `DispatchRays` on the host
+    ///   (all host ray tracing runs inline `TraceRayInline` inside compute/pixel
+    ///   shaders). `CompareToInflightFetch` narrows further to `SYNC_COMPUTE_SHADING`
+    ///   because its sole producer is the immediately preceding internal `compare`
+    ///   compute dispatch on the same list.
     /// - `PreludeFillCopy` only needs RAW on the source `shadow.buffer`: scratch chunks
     ///   are returned to `SPARE` only after all submissions of their prior `HostList`
-    ///   have completed on the GPU (`HostList::reset` / `Scratch::drop`), and `prelude()`
-    ///   runs before the new list's draws, so no earlier submission is reading the
-    ///   destination chunk.
+    ///   have completed on the GPU (`HostList::clear` via `reset`/`release`, and
+    ///   `Scratch::drop`), and `prelude()` runs before the new list's draws, so no
+    ///   earlier submission is reading the destination chunk.
     pub(crate) const fn global(self) -> Global {
         match self {
             Self::ReadbackCopy | Self::PreludeFillCopy | Self::CardConstantsCopy => HOST_COPY_AFTER_WRITE,
