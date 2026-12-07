@@ -269,7 +269,7 @@ pub fn collect(game_dir: &Path) -> Facts {
     let ttdb_dir = game_dir.join(TTDB_DIR);
     facts.ttdb_dir = ttdb_dir.is_dir();
     facts.ttdb_ttpf = if facts.ttdb_dir {
-        count_files(&ttdb_dir, "ttpf")
+        count_children(&ttdb_dir, "ttpf")
     } else {
         0
     };
@@ -551,6 +551,26 @@ fn file_len(path: &Path) -> Option<u64> {
         .map(|meta| meta.len())
 }
 
+/// Files with `extension` directly in `dir`, following a directory link to
+/// it. Used for the platform tables: `data\ttdb\graphics\ttdb_graphics.ttpf`
+/// is checked separately and must not make a missing platform table look
+/// complete.
+fn count_children(dir: &Path, extension: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case(extension))
+        })
+        .count()
+}
+
 /// Files with `extension` below `dir`, following directory links (a symlink
 /// farm is a supported way to assemble a dump).
 fn count_files(dir: &Path, extension: &str) -> usize {
@@ -670,9 +690,10 @@ mod tests {
             .expect("the ttdb file")
             .set_len(TTDB_GRAPHICS_BYTES)
             .expect("the ttdb size");
-        // The graphics table plus the rest of the supported dump's set.
+        // The graphics table plus the full set of platform tables, which are
+        // counted on their own (the graphics file is not one of the 46).
         let ttdb_dir = ttdb_dir_path(&dir);
-        for index in 1..TTDB_EXPECTED_TTPF {
+        for index in 1..=TTDB_EXPECTED_TTPF {
             touch(&ttdb_dir.join(format!("table_{index}.ttpf")));
         }
         touch(
@@ -917,6 +938,26 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_graphics_table_is_not_counted_as_one_of_the_platform_tables() {
+        let dir = fake_dump("graphics-not-a-platform-table");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(status(&report, "ttdb-tables"), Status::Pass, "{report:?}");
+        // One platform table short, graphics file still present: 46 files
+        // below data\ttdb, but only 45 platform tables.
+        std::fs::remove_file(ttdb_dir_path(&dir).join("table_46.ttpf"))
+            .expect("removing one platform table");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(status(&report, "ttdb-tables"), Status::Warn, "{report:?}");
+        assert!(
+            report.checks.iter().any(|check| {
+                check.id == "ttdb-tables" && check.detail.contains("has 45 .ttpf table(s)")
+            }),
+            "{report:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
