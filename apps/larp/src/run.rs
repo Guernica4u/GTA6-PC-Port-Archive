@@ -281,6 +281,13 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // A run that ends at a known present (`LARP_THROUGH_PRESENT`, see `through_present`
+    // below): the same number of frames on both sides of a comparison, and a benchmark that
+    // ends where the scene is settled instead of whenever the window is closed. Started
+    // before the title runs, so it watches every present from the first frame.
+    if let Some(frames) = through_present() {
+        larp_hle::modules::lifecycle::stop_after_presents(frames);
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -288,6 +295,20 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Whether a `LARP_THROUGH_PRESENT` value names a stop: a positive integer, trimmed. Empty,
+/// `0`, a negative number, a float or junk names none. Pure, so the rule is unit-tested.
+fn parse_through_present(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim).and_then(|v| v.parse::<u64>().ok()).filter(|&frames| frames > 0)
+}
+
+/// `LARP_THROUGH_PRESENT`: the number of presents the run ends at. Only a positive integer
+/// means a stop; unset, empty, `0`, a negative number or junk means the run ends as it does
+/// today. A value set from a `.cmd` file keeps its spaces, so it is trimmed first, as the
+/// other values read from the environment are.
+fn through_present() -> Option<u64> {
+    parse_through_present(std::env::var("LARP_THROUGH_PRESENT").ok().as_deref())
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
@@ -808,5 +829,26 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(test)]
+mod through_present_tests {
+    use super::parse_through_present;
+
+    #[test]
+    fn a_positive_number_names_the_stop() {
+        assert_eq!(parse_through_present(Some("400")), Some(400));
+        assert_eq!(parse_through_present(Some(" 400 ")), Some(400));
+        assert_eq!(parse_through_present(Some("1")), Some(1));
+        assert_eq!(parse_through_present(Some("\t60\n")), Some(60));
+    }
+
+    #[test]
+    fn nothing_or_junk_names_no_stop() {
+        assert_eq!(parse_through_present(None), None);
+        for v in ["", "0", "-1", "-0", "abc", "1.5", "0 ", "off", "1e3"] {
+            assert_eq!(parse_through_present(Some(v)), None, "{v:?} should not stop a run");
+        }
     }
 }

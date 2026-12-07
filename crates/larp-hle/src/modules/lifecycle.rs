@@ -351,6 +351,29 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     });
 }
 
+/// Ends the run once the title has shown `frames` presents (`LARP_THROUGH_PRESENT`), as the
+/// console ends a suspended title: the routines run, the compiled pipelines are saved for the
+/// next run, then the process ends ([`end_title`], [`end`]).
+///
+/// A fixed number of presents is what an A/B run needs: the same length on both sides of a
+/// comparison, and a benchmark that ends where the scene is settled rather than whenever the
+/// window is closed. The watch is a thread that looks at the present counter
+/// (`larp_gpu::queue::presented`, the frame number the frame line prints) every 50 ms, not a
+/// hook in the present path: nothing in the hot path is added, and a run that never reaches
+/// the number just runs on.
+pub fn stop_after_presents(frames: u64) {
+    if frames == 0 {
+        return;
+    }
+    tracing::info!(frames, "run: ends at {frames} presents (LARP_THROUGH_PRESENT)");
+    std::thread::spawn(move || {
+        while larp_gpu::queue::presented() < frames {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        end_title("through present", Box::new(|| {}));
+    });
+}
+
 /// Set in the environment of a relaunched `larp`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";

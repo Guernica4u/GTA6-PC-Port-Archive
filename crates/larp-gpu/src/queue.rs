@@ -962,8 +962,9 @@ pub fn on_present(hook: fn()) {
     let _ = ON_PRESENT.set(hook);
 }
 
-/// Frames presented so far ([`FRAMES`]).
-pub(crate) fn presented() -> u64 {
+/// Frames presented so far ([`FRAMES`]). Public for the run's own stop: a fixed number of
+/// presents is what an A/B run compares (`LARP_THROUGH_PRESENT`, `larp-hle` lifecycle).
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
