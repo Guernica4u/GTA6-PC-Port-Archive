@@ -70,13 +70,17 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `VICTORY_INDOOR_HOLD` (PR #82's `VICTORY_AMBIENT_HOLD`; ported from Darner's
 // DARNER_AMBIENT_HOLD, #305): the room's slow mean's share of a point's light
 // (0: the title's 0.2), and a mean that falls four times slower than it rises,
-// so a lamp leaving the view no longer darkens the room at once.
+// so a lamp leaving the view no longer darkens the room at once. An indoor
+// control: the slower fall only applies to an interior-heavy view and the
+// raised share is blended by the pixel's interior weight, so an outdoor night
+// keeps the title's values.
 #ifndef HOLD
 #define HOLD 0.0
 #endif
 // `VICTORY_PROBE_NEUTRAL` (ported from Darner's DARNER_PROBE_NEUTRAL): replaces
 // diffuse screen-probe light with neutral irradiance where the estimate finds
-// none. Unset or 0: the title's estimate.
+// none, blended by the pixel's interior weight so it is an indoor control.
+// Unset or 0: the title's estimate.
 #ifndef PROBE_NEUTRAL
 #define PROBE_NEUTRAL 0.0
 #endif
@@ -374,9 +378,12 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
     float eff_jump = in_room && jump > 0.0 ? max(jump, 12.0) : jump;
     bool jumped = eff_jump > 0.0 && max(a / b, b / a) > eff_jump;
+    // `HOLD`'s slower fall is an indoor control: only an interior-heavy view
+    // keeps the room's light, so an outdoor night still falls at the title's
+    // rate instead of lingering at the day's brightness.
     float share = robust && a > b
         ? 1.0 - pow(1.0 - follow, 0.25)
-        : (HOLD > 0.0 ? follow * 0.25 : follow);
+        : (HOLD > 0.0 && in_room ? follow * 0.25 : follow);
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
     cells[CELLS] = float4(slow, age);
@@ -715,17 +722,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     around(p, size, c.z, noise, q, w);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
+    float int_sum = 0;
     for (int k = 0; k < 4; k++) {
         uint at0 = q[k] * 3u;
         sr += w[k] * points[at0];
         sg += w[k] * points[at0 + 1u];
         sb += w[k] * points[at0 + 2u];
         sum += w[k];
+        // The gathered cells carry `is_interior ? -z : z` in `.w` (see
+        // `place_ext`); this pass runs without a stencil, so that sign is
+        // absent here and `is_interior` stays 0: the title's values stand.
+        int_sum += w[k] * (cells[CELLS + 1 + q[k]].w < 0.0 ? 1.0 : 0.0);
     }
+    float is_interior = sum > 0.0 ? saturate(int_sum / sum) : 0.0;
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found_u = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found_u = clamp(found_u, 0.2 * all, 2.5 * all);
-    found_u = lerp(found_u, cells[CELLS].rgb, MEAN_SHARE) * level;
+    found_u = lerp(found_u, cells[CELLS].rgb, lerp(0.2, MEAN_SHARE, is_interior)) * level;
 
     float3 was = unpack(light[p]);
     bool is_bad = garbage(was);
@@ -757,12 +770,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * ao_sum / N);
     }
     float3 found = found_u * open;
-#if PROBE_NEUTRAL_ON
-    // Neutral irradiance where the estimate would otherwise leave the probe's
-    // memory standing (DARNER_PROBE_NEUTRAL).
-    light[p] = pack(float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open));
-    return;
-#endif
     float estimate = max(dot(found, LUMA), 1e-6);
     float top = max(estimate * most_r, typical * most);
     float lack = saturate(1.0 - typical / estimate);
@@ -772,7 +779,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
         was *= top / max(has, 1e-6);
     }
     float3 written = lift > 0.0 ? max(was, found * lift) : was;
-    if (is_bad || clamped || lift > 0.0) {
+    bool modified = is_bad || clamped || lift > 0.0;
+#if PROBE_NEUTRAL_ON
+    // Neutral irradiance where the estimate would otherwise leave the probe's
+    // memory standing (DARNER_PROBE_NEUTRAL), blended by the interior weight so
+    // an outdoor probe keeps the title's estimate.
+    float3 neutral = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
+    written = lerp(written, neutral, is_interior);
+    modified = modified || is_interior > 0.0;
+#endif
+    if (modified) {
         light[p] = pack(written);
     }
     if (is_probe) {

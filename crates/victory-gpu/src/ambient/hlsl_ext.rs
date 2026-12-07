@@ -43,7 +43,8 @@ pub(super) const SOURCE_EXT: &str = r#"
 #define EXTRA_LIGHTS 128
 #define MAX_LIGHTS 32
 #define EXTRA_DEPTH 1152
-// Ported from Darner's indoor controls; see hlsl_core.rs for the meanings.
+// Ported from Darner's indoor controls; see hlsl_core.rs for the meanings and
+// for how each is gated by the pixel's interior weight.
 #ifndef HOLD
 #define HOLD 0.0
 #endif
@@ -1152,9 +1153,11 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
 #if PROBE_NEUTRAL_ON
     // Neutral irradiance where the estimate would otherwise leave the probe's
-    // memory standing (DARNER_PROBE_NEUTRAL); the rough-specular cleanup below
-    // still runs.
-    written = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
+    // memory standing (DARNER_PROBE_NEUTRAL), blended by the interior weight so
+    // an outdoor probe keeps the title's estimate; the rough-specular cleanup
+    // below still runs.
+    float3 neutral = float3(1.0, 0.99, 0.96) * (PROBE_NEUTRAL * open);
+    written = lerp(written, neutral, int_w);
 #endif
     if (modified || any(abs(written - was) > 1e-5)) {
         light[p] = pack(written);

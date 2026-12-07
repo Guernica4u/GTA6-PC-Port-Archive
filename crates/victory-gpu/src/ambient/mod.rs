@@ -581,7 +581,10 @@ fn air() -> f32 {
 }
 
 /// The indoor-lighting controls ported from Darner (PR #82), all off by
-/// default so the title's own values stand:
+/// default so the title's own values stand. Every one is an *indoor* control:
+/// it is blended by the pixel's interior weight (`is_interior` in `raise`,
+/// `int_w` in `raise_ext`, `in_room` in `mean`), so an outdoor night keeps the
+/// title's probe and share untouched.
 ///
 /// - `VICTORY_INDOOR_HOLD` (PR #82's `VICTORY_AMBIENT_HOLD`): the room's slow
 ///   mean's share of a point's light, with the mean falling four times slower
@@ -661,32 +664,43 @@ impl Indoor {
         )
     }
 
-    /// `MEAN_SHARE`: the room's slow mean's share of a point's light (the
-    /// title's 0.2 unless `HOLD` asks for more).
+    /// `MEAN_SHARE` in `raise`, blended by the pixel's interior weight: the
+    /// title's 0.2 outdoors, `HOLD`'s raised share indoors.
     #[cfg(test)]
-    fn mean_share(self) -> f32 {
-        if self.hold > 0.0 { self.hold } else { 0.2 }
+    fn mean_share(self, int_w: f32) -> f32 {
+        let inside = if self.hold > 0.0 { self.hold } else { 0.2 };
+        lerp(0.2, inside, int_w)
     }
 
     /// `share` in `mean`: the slow mean falls four times slower when `HOLD`
-    /// asks it to (`brighter`: the room's light rose this frame, as before).
+    /// asks it to, but only for an interior-heavy view (`interior`, the
+    /// shader's `in_room`). `brighter`: the room's light rose this frame.
     #[cfg(test)]
-    fn slow_share(self, follow: f32, brighter: bool) -> f32 {
+    fn slow_share(self, follow: f32, brighter: bool, interior: bool) -> f32 {
         if brighter {
             1.0 - (1.0 - follow).powf(0.25)
-        } else if self.hold > 0.0 {
+        } else if self.hold > 0.0 && interior {
             follow * 0.25
         } else {
             follow
         }
     }
 
-    /// What a probe point gets instead of the estimate when `PROBE_NEUTRAL` is
-    /// on (`None`: the estimate stays).
+    /// What a probe point's estimate becomes when `PROBE_NEUTRAL` is on:
+    /// neutral irradiance blended in by the interior weight, so outdoors
+    /// (`int_w` 0) the estimate is returned untouched.
     #[cfg(test)]
-    fn probe_replacement(self, open: f32) -> Option<[f32; 3]> {
+    fn probe_neutral(self, estimate: [f32; 3], open: f32, int_w: f32) -> [f32; 3] {
+        if self.neutral <= 0.0 {
+            return estimate;
+        }
         let at = self.neutral * open;
-        (self.neutral > 0.0).then_some([at, 0.99 * at, 0.96 * at])
+        let neutral = [at, 0.99 * at, 0.96 * at];
+        [
+            lerp(estimate[0], neutral[0], int_w),
+            lerp(estimate[1], neutral[1], int_w),
+            lerp(estimate[2], neutral[2], int_w),
+        ]
     }
 
     /// `cap` in `clear_air`: with `AIR_ROOM`, the lesser of the room's light
@@ -701,6 +715,13 @@ impl Indoor {
         } else {
             air * lerp(room, seen, far).max(title)
         }
+    }
+
+    /// `found_u`'s blend in `raise_ext`: the title's 0.15 outdoors, the raised
+    /// interior share (`max(0.45, HOLD)`) indoors, blended by `int_w`.
+    #[cfg(test)]
+    fn room_share(self, int_w: f32) -> f32 {
+        lerp(0.15, self.interior_room_share(), int_w)
     }
 
     /// The interior share `raise_ext` blends the room's base in with: the
@@ -2079,13 +2100,15 @@ mod tests {
     fn indoor_controls_off_leave_the_titles_values() {
         let off = Indoor::from_lookup(|_| None);
         assert_eq!(off, Indoor::default());
-        assert_eq!(off.mean_share(), 0.2);
-        assert_eq!(off.slow_share(0.04, false), 0.04);
-        let rise = off.slow_share(0.04, true);
+        assert_eq!(off.mean_share(0.0), 0.2);
+        assert_eq!(off.mean_share(1.0), 0.2);
+        assert_eq!(off.slow_share(0.04, false, true), 0.04);
+        let rise = off.slow_share(0.04, true, true);
         assert!((rise - (1.0 - 0.96_f32.powf(0.25))).abs() < 1e-6);
-        assert_eq!(off.probe_replacement(0.5), None);
+        assert_eq!(off.probe_neutral([0.3, 0.31, 0.29], 0.5, 1.0), [0.3, 0.31, 0.29]);
         assert_eq!(off.air_cap(2.5, 0.3, 1.2, 0.25, 0.9), 2.5 * 0.9);
-        assert_eq!(off.interior_room_share(), 0.45);
+        assert_eq!(off.room_share(0.0), 0.15);
+        assert_eq!(off.room_share(1.0), 0.45);
         // The off `#define`s are the shaders' own defaults, so an unset switch
         // leaves the title's values untouched.
         assert_eq!(
@@ -2101,12 +2124,11 @@ mod tests {
     #[test]
     fn indoor_controls_replace_probe_and_room_light() {
         let on = Indoor { hold: 0.6, neutral: 1.0, air_room: true };
-        assert_eq!(on.mean_share(), 0.6);
-        assert_eq!(on.slow_share(0.04, false), 0.01);
+        assert_eq!(on.mean_share(1.0), 0.6);
+        assert_eq!(on.slow_share(0.04, false, true), 0.01);
         assert_eq!(on.interior_room_share(), 0.6);
-        let probe = on.probe_replacement(0.5).expect("the probe is replaced");
-        assert_eq!(probe, [0.5, 0.495, 0.48]);
-        assert_eq!(on.probe_replacement(0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(on.room_share(1.0), 0.6);
+        assert_eq!(on.probe_neutral([0.3, 0.3, 0.3], 0.5, 1.0), [0.5, 0.495, 0.48]);
         // A room mean raised by a lamp does not fill a dark interior: the near
         // air is held to the surface actually seen.
         assert_eq!(on.air_cap(2.5, 4.0, 0.2, 0.5, 0.9), 0.5);
@@ -2114,6 +2136,35 @@ mod tests {
             on.defines(),
             "#define HOLD 0.6\n#define PROBE_NEUTRAL 1.0\n#define PROBE_NEUTRAL_ON 1\n#define AIR_ROOM 1\n"
         );
+    }
+
+    #[test]
+    fn all_switches_on_leave_an_outdoor_sample_alone() {
+        // The in-game regression: all four switches on, an outdoor night street.
+        // At `int_w` 0 the probe, the mean's share and the mean's fall are the
+        // title's again; only interiors see the neutral probe and held mean.
+        let on = Indoor { hold: 0.5, neutral: 1.0, air_room: true };
+        let probe = [0.3, 0.31, 0.29];
+        assert_eq!(on.mean_share(0.0), 0.2);
+        assert_eq!(on.room_share(0.0), 0.15);
+        assert_eq!(on.slow_share(0.04, false, false), 0.04);
+        assert_eq!(on.probe_neutral(probe, 0.5, 0.0), probe);
+
+        // The interior sample gets the neutral probe and the held mean.
+        assert_eq!(on.mean_share(1.0), 0.5);
+        assert_eq!(on.room_share(1.0), 0.5);
+        assert_eq!(on.probe_neutral(probe, 0.5, 1.0), [0.5, 0.495, 0.48]);
+
+        // A blended doorway edge falls strictly between the two.
+        let edge = on.probe_neutral(probe, 0.5, 0.5);
+        let inside = on.probe_neutral(probe, 0.5, 1.0);
+        for i in 0..3 {
+            assert!(edge[i] > probe[i] && edge[i] < inside[i], "{edge:?}");
+        }
+        let mean = on.mean_share(0.5);
+        assert!(mean > 0.2 && mean < 0.5, "{mean}");
+        let room = on.room_share(0.5);
+        assert!(room > 0.15 && room < 0.5, "{room}");
     }
 
     #[test]
