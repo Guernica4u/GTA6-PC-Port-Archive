@@ -3135,6 +3135,19 @@ fn scratch_twin() -> bool {
 /// the start; since the last frame line, preludes that copied and the bytes.
 pub(crate) static SCRATCH_TWIN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+thread_local! {
+    /// What a list's prelude gathers ([`HostList::prelude`]), with its capacity kept.
+    static PRELUDE_BUFS: std::cell::RefCell<PreludeBufs> = std::cell::RefCell::new(PreludeBufs::default());
+}
+
+/// The scratch chunks in the card's memory a prelude copies up (twin, its
+/// upload buffer, bytes used), and the barriers it records.
+#[derive(Default)]
+struct PreludeBufs {
+    twins: Vec<(ID3D12Resource, ID3D12Resource, u64)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
@@ -11133,20 +11146,21 @@ impl HostList {
         // the bytes used of each, from its upload buffer. A chunk before
         // the one in use is copied whole (the list went on for want of room
         // at its end).
-        let twins: Vec<(ID3D12Resource, ID3D12Resource, u64)> = {
+        // The vectors are the thread's, kept with their capacity from one
+        // prelude to the next, as this path runs for every list submitted.
+        let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            s.chunks
-                .iter()
-                .enumerate()
-                .take(s.current + 1)
-                .filter_map(|(i, (c, size))| {
-                    let len = if i < s.current { *size } else { s.used };
-                    let upload = c.upload.as_ref()?;
-                    (len > 0).then(|| (c.buffer.clone(), upload.clone(), len))
-                })
-                .collect()
-        };
+            for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
+                let len = if i < s.current { *size } else { s.used };
+                if let Some(upload) = c.upload.as_ref().filter(|_| len > 0) {
+                    bufs.twins.push((c.buffer.clone(), upload.clone(), len));
+                }
+            }
+        }
+        let PreludeBufs { twins, barriers } = &mut bufs;
         if fills.is_empty() && twins.is_empty() {
+            PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
@@ -11165,14 +11179,16 @@ impl HostList {
                 if !twins.is_empty() {
                     SCRATCH_TWIN[2].fetch_add(1, Ordering::Relaxed);
                     SCRATCH_TWIN[3].fetch_add(twins.iter().map(|t| t.2).sum::<u64>(), Ordering::Relaxed);
-                    for (twin, upload, len) in &twins {
+                    for (twin, upload, len) in twins.iter() {
                         list.CopyBufferRegion(twin, 0, upload, 0, *len);
                     }
-                    let read: Vec<D3D12_RESOURCE_BARRIER> = twins
-                        .iter()
-                        .map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                        .collect();
-                    list.ResourceBarrier(&read);
+                    barriers.clear();
+                    barriers.extend(
+                        twins
+                            .iter()
+                            .map(|(t, _, _)| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
+                    );
+                    list.ResourceBarrier(barriers);
                 }
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
@@ -11192,22 +11208,26 @@ impl HostList {
                             chunks.push(chunk);
                         }
                     }
-                    let back: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                        .iter()
-                        .filter(|c| twins.iter().any(|(t, _, _)| t.as_raw() == c.as_raw()))
-                        .map(|c| transition(c, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST))
-                        .collect();
-                    if !back.is_empty() {
-                        list.ResourceBarrier(&back);
+                    barriers.clear();
+                    barriers.extend(
+                        chunks
+                            .iter()
+                            .filter(|c| twins.iter().any(|(t, _, _)| t.as_raw() == c.as_raw()))
+                            .map(|c| transition(c, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)),
+                    );
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(barriers);
                     }
                     for (chunk, at, shadow, from, len) in &fills {
                         list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
                     }
-                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                        .iter()
-                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                        .collect();
-                    list.ResourceBarrier(&read);
+                    barriers.clear();
+                    barriers.extend(
+                        chunks
+                            .iter()
+                            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)),
+                    );
+                    list.ResourceBarrier(barriers);
                 }
                 crate::cardzones::layer_close(list);
                 list.Close()
@@ -11217,6 +11237,10 @@ impl HostList {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
+        // The buffers' references are let go; only the capacity is kept.
+        bufs.twins.clear();
+        bufs.barriers.clear();
+        PRELUDE_BUFS.with(|b| *b.borrow_mut() = bufs);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
         list.cast().ok()
