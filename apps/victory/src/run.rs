@@ -673,6 +673,13 @@ pub fn run(
         // checked; a different build is left on the right stick.
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // The mouse on the world map (VICTORY_MAP_MOUSE=1; off by default):
+        // the map's cursor follows the Windows pointer, a click drops or picks
+        // a waypoint, drag pans, the wheel zooms around the cursor, and the
+        // other buttons press the pad's X, B, LB and RB. Build hash and hook
+        // bytes are checked; a different build keeps the title's map.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, &hash) };
         // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
         // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
         // read from the title's entity state, and the auto-center call site's

@@ -597,6 +597,30 @@ extern "system" fn window_proc(
     if message == wm::WM_INPUT {
         super::gameinput::raw_mouse_input(lparam);
     }
+    // The world map's mouse (`VICTORY_MAP_MOUSE=1`): the map's cursor follows
+    // the pointer, clicks drop or pick a waypoint, drags pan and the wheel
+    // zooms. The title still gets every message.
+    #[cfg(windows)]
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_XBUTTONUP
+            | wm::WM_MOUSEWHEEL
+    ) {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    }
+    // No button-up messages are coming once the window loses the focus.
+    #[cfg(windows)]
+    if message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xffff) == 0) {
+        crate::mapmouse::on_focus_lost();
+    }
     // A CJK input method may re-attach itself whenever the window is focused;
     // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
     if message == wm::WM_SETFOCUS {

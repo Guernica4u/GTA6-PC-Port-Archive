@@ -511,6 +511,31 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// The world map's clicks as pad input (`VICTORY_MAP_MOUSE=1`): A, B, X, LB,
+/// RB and, where the title has no zoom call, the triggers.
+#[cfg(windows)]
+fn map_mouse_pad() -> PadState {
+    let map = crate::mapmouse::pad();
+    let mut buttons = 0u32;
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    PadState {
+        buttons,
+        left_trigger: f32::from(u8::from(map.left_trigger)),
+        right_trigger: f32::from(u8::from(map.right_trigger)),
+        ..Default::default()
+    }
+}
+
 /// Whether the title sees one pad that is always there, fed by the keyboard
 /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
@@ -820,6 +845,12 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
+        // The world map's clicks (`VICTORY_MAP_MOUSE=1`) press the pad as in
+        // play; the title still reads nothing while the overlay's menu is up.
+        #[cfg(windows)]
+        if !captured {
+            mouse = merged(mouse, map_mouse_pad());
+        }
         if let Some(bench) = crate::bench::pad_state() {
             let synth = PadState {
                 buttons: bench.buttons,
@@ -1611,6 +1642,8 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The world map has the pointer (`VICTORY_MAP_MOUSE=1`).
+        map_pointer: crate::mapmouse::PointerHandoff,
     }
 
     impl Drop for Host {
@@ -1684,6 +1717,7 @@ mod host {
 
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
             self.unclip_cursor();
+            self.map_pointer.forget();
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
@@ -1846,6 +1880,45 @@ mod host {
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
                 self.just_locked = self.mouse_locked;
+                return PadState::default();
+            }
+            // The world map (`VICTORY_MAP_MOUSE=1`): while it is open the
+            // pointer is let go once, and it is taken back once when the map
+            // closes. The map's own messages move its cursor, and its clicks,
+            // drag and wheel drive the map (`crate::mapmouse`).
+            let map_hwnd = foreground_window();
+            let on_map = crate::mapmouse::is_map_active();
+            match self.map_pointer.sync(on_map, self.mouse_locked) {
+                crate::mapmouse::PointerChange::Release => {
+                    self.set_mouse_locked(false, map_hwnd);
+                    self.raw_live = false;
+                    self.just_locked = false;
+                    self.mouse_look.reset();
+                    self.mouse_last_poll = None;
+                    // A button held when the map opened is the map's click,
+                    // not a press in play when the map closes.
+                    self.mouse_buttons.reset();
+                    tracing::info!(
+                        "map mouse: the world map is open; the pointer is let go (VICTORY_MAP_MOUSE=1)"
+                    );
+                }
+                crate::mapmouse::PointerChange::Take => {
+                    if let Some(hwnd) = map_hwnd {
+                        self.set_mouse_locked(true, Some(hwnd));
+                        self.just_locked = self.mouse_locked;
+                        self.mouse_look.reset();
+                        self.mouse_last_poll = None;
+                        tracing::info!("map mouse: the world map closed; the pointer is taken back");
+                    } else {
+                        // No focus to capture into; nothing to take back.
+                        self.map_pointer.forget();
+                    }
+                }
+                crate::mapmouse::PointerChange::None => {}
+            }
+            if on_map {
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
                 return PadState::default();
             }
             if !gta_kbm() || !active {
