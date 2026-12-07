@@ -155,35 +155,65 @@ pub struct Diagnostic {
     pub text: String,
 }
 
+/// A stage of the probe that failed, and why. `stage` is a short label
+/// (`device creation`, `adapter enumeration`, `feature query
+/// D3D12_OPTIONS5`, ...); `reason` is redacted when rendered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportFailure {
+    pub stage: String,
+    pub reason: String,
+}
+
+/// Another hardware adapter DXGI enumerated. Shown even when no device can
+/// be made, so a report from a machine with no usable D3D12 device still
+/// names its hardware.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterSummary {
+    pub description: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+/// What a device probe could collect. The live probe builds this from
+/// [`create_host_device`](crate::host::create_host_device); tests build it
+/// directly, so every failure path renders without real hardware.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Probe {
+    /// Every hardware adapter DXGI enumerated, selected or not.
+    pub adapters: Vec<AdapterSummary>,
+    /// The adapter the device was made on, if a device was made.
+    pub adapter: Option<AdapterInfo>,
+    pub features: Option<Features>,
+    /// Stages that failed; empty for a complete report.
+    pub failures: Vec<ReportFailure>,
+}
+
 /// Everything `larp gpu-report` prints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub larp_version: &'static str,
     pub os: OsInfo,
     pub adapter: Option<AdapterInfo>,
+    /// Every hardware adapter DXGI enumerated, selected or not.
+    pub adapters: Vec<AdapterSummary>,
     pub features: Option<Features>,
     pub agility: Option<AgilityRuntime>,
     /// The version of `D3D12\D3D12Core.dll` beside the executable.
     pub agility_core_version: Option<[u16; 4]>,
     pub libraries: Vec<LibraryInfo>,
     pub diagnostics: Vec<Diagnostic>,
-    /// Why no device could be made (`None` on success).
-    pub device_error: Option<String>,
+    /// The stages that failed. Non-empty means the report is partial.
+    pub failures: Vec<ReportFailure>,
+    /// True when a device or feature query failed; the report still renders.
+    pub partial: bool,
 }
 
 impl Capabilities {
-    /// Probes this machine. A failed device query is reported in
-    /// [`Capabilities::device_error`], not returned as an error: the report
-    /// still says what the machine and its files look like.
+    /// Probes this machine. Failures are recorded in [`Capabilities::failures`]
+    /// rather than returned: the report still says what the machine, its
+    /// adapters and its files look like.
     pub fn collect(agility: Option<AgilityRuntime>) -> Self {
-        let (adapter, features, device_error) = match open_device() {
-            Ok((device, desc, adapter3)) => {
-                let adapter = adapter_info(&device, &desc, adapter3.as_ref());
-                let features = Features::query(&device);
-                (Some(adapter), Some(features), None)
-            }
-            Err(error) => (None, None, Some(error)),
-        };
+        let probe = probe();
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -192,17 +222,38 @@ impl Capabilities {
             .and_then(|dir| std::fs::read(dir.join("D3D12").join("D3D12Core.dll")).ok())
             .and_then(|bytes| crate::dlssfg::file_version(&bytes));
         let libraries = libraries_beside(exe_dir.as_deref());
-        let diagnostics = diagnostics(adapter.as_ref(), features.as_ref(), agility.as_ref(), &libraries, device_error.as_deref());
+        Self::assemble(probe, agility, os_info(), agility_core_version, libraries)
+    }
+
+    /// Builds a report from a probe and the parts that do not need a device.
+    /// Tests use this with synthetic probes; `collect` uses it with the live
+    /// probe, registry and file scan.
+    fn assemble(
+        probe: Probe,
+        agility: Option<AgilityRuntime>,
+        os: OsInfo,
+        agility_core_version: Option<[u16; 4]>,
+        libraries: Vec<LibraryInfo>,
+    ) -> Self {
+        let diagnostics = diagnostics(
+            probe.adapter.as_ref(),
+            probe.features.as_ref(),
+            agility.as_ref(),
+            &libraries,
+        );
+        let partial = !probe.failures.is_empty();
         Self {
             larp_version: env!("CARGO_PKG_VERSION"),
-            os: os_info(),
-            adapter,
-            features,
+            os,
+            adapter: probe.adapter,
+            adapters: probe.adapters,
+            features: probe.features,
             agility,
             agility_core_version,
             libraries,
             diagnostics,
-            device_error,
+            failures: probe.failures,
+            partial,
         }
     }
 
@@ -212,8 +263,8 @@ impl Capabilities {
         out.push_str("# larp GPU report\n\n");
         out.push_str(&format!("- **larp**: {}\n", self.larp_version));
         out.push_str(&format!("- **OS**: {}\n", self.os_name()));
-        if self.device_error.is_some() {
-            out.push_str("- **Host device**: not available (see Diagnostics)\n");
+        if self.partial {
+            out.push_str("- **Host device**: partial report (see Failures)\n");
         } else {
             out.push_str("- **Host device**: D3D12 device created\n");
         }
@@ -241,9 +292,38 @@ impl Capabilities {
                     None => row(&mut out, "BAR1 (CPU-visible VRAM, NVAPI)", "not reported"),
                 }
             }
-            None => out.push_str("(no adapter was queried)\n"),
+            None => out.push_str("(no adapter was selected; no D3D12 device was made)\n"),
         }
-        out.push_str("\n## D3D12 features\n\n");
+        if !self.adapters.is_empty() {
+            out.push_str("\nHardware adapters DXGI enumerated (the first is the one the host would prefer):\n\n");
+            for adapter in &self.adapters {
+                out.push_str(&format!(
+                    "- {} ({:#06x}:{:#06x})\n",
+                    cell(&redact(&adapter.description)),
+                    adapter.vendor_id,
+                    adapter.device_id
+                ));
+            }
+        } else if self.adapter.is_none() {
+            out.push_str("(no hardware adapter was enumerated)\n");
+        }
+        out.push_str("\n## Failures\n\n");
+        if self.failures.is_empty() {
+            out.push_str("No probe stage failed.\n");
+        } else {
+            for failure in &self.failures {
+                out.push_str(&format!(
+                    "- **FAIL** (`{}`): {}\n",
+                    cell(&failure.stage),
+                    cell(&redact(&failure.reason))
+                ));
+            }
+        }
+        out.push_str("\n## D3D12 features");
+        if self.partial && self.features.is_some() {
+            out.push_str(" (partial)");
+        }
+        out.push_str("\n\n");
         match &self.features {
             Some(f) => {
                 out.push_str("| Feature | Value |\n|---|---|\n");
@@ -339,10 +419,15 @@ impl Capabilities {
                 ),
             ),
             ("larp_version", Json::Str(self.larp_version.to_owned())),
+            ("partial", Json::Bool(self.partial)),
             ("os", self.os_json()),
             (
                 "adapter",
                 self.adapter.as_ref().map(AdapterInfo::json).unwrap_or(Json::Null),
+            ),
+            (
+                "adapters",
+                Json::Arr(self.adapters.iter().map(AdapterSummary::json).collect()),
             ),
             (
                 "features",
@@ -377,8 +462,18 @@ impl Capabilities {
                 ),
             ),
             (
-                "device_error",
-                self.device_error.as_ref().map(|e| Json::Str(redact(e))).unwrap_or(Json::Null),
+                "failures",
+                Json::Arr(
+                    self.failures
+                        .iter()
+                        .map(|failure| {
+                            Json::obj(vec![
+                                ("stage", Json::Str(failure.stage.clone())),
+                                ("reason", Json::Str(redact(&failure.reason))),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
         ];
         let count = fields.len();
@@ -423,7 +518,11 @@ impl Capabilities {
 }
 
 impl Features {
-    fn query(device: &ID3D12Device) -> Self {
+    /// Queries the host device's tiers, collecting a failure per query that
+    /// does not answer. The returned values are D3D12's defaults for the
+    /// failed queries; the caller marks the report partial.
+    fn query(device: &ID3D12Device) -> (Self, Vec<ReportFailure>) {
+        let mut failures = Vec::new();
         let levels = [
             D3D_FEATURE_LEVEL_11_0,
             D3D_FEATURE_LEVEL_11_1,
@@ -436,35 +535,36 @@ impl Features {
             pFeatureLevelsRequested: levels.as_ptr(),
             MaxSupportedFeatureLevel: D3D_FEATURE_LEVEL_11_0,
         };
-        let level_ok = unsafe {
+        // SAFETY: a live device; writes `level_query` of the given size.
+        let feature_level = match unsafe {
             device.CheckFeatureSupport(
                 D3D12_FEATURE_FEATURE_LEVELS,
                 (&raw mut level_query).cast(),
                 size_of::<D3D12_FEATURE_DATA_FEATURE_LEVELS>() as u32,
             )
-        }
-        .is_ok();
-        let feature_level = if level_ok {
-            feature_level_text(level_query.MaxSupportedFeatureLevel.0)
-        } else {
-            "unknown".to_owned()
+        } {
+            Ok(()) => feature_level_text(level_query.MaxSupportedFeatureLevel.0),
+            Err(error) => {
+                failures.push(feature_failure("FEATURE_LEVELS", &error));
+                "unknown".to_owned()
+            }
         };
 
-        let shader_model = shader_model(device);
+        let shader_model = shader_model(device, &mut failures);
         let options: D3D12_FEATURE_DATA_D3D12_OPTIONS =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS, "D3D12_OPTIONS", &mut failures);
         let options1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS1, "D3D12_OPTIONS1", &mut failures);
         let options5: D3D12_FEATURE_DATA_D3D12_OPTIONS5 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS5).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS5, "D3D12_OPTIONS5", &mut failures);
         let options7: D3D12_FEATURE_DATA_D3D12_OPTIONS7 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS7, "D3D12_OPTIONS7", &mut failures);
         let options12: D3D12_FEATURE_DATA_D3D12_OPTIONS12 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS12).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS12, "D3D12_OPTIONS12", &mut failures);
         let options16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
+            query(device, D3D12_FEATURE_D3D12_OPTIONS16, "D3D12_OPTIONS16", &mut failures);
 
-        Self {
+        let features = Self {
             feature_level,
             shader_model,
             tiled_resources_tier: options.TiledResourcesTier.0 as u32,
@@ -475,7 +575,8 @@ impl Features {
             gpu_upload_heap: options16.GPUUploadHeapSupported.as_bool(),
             wave_lane_min: options1.WaveLaneCountMin,
             wave_lane_max: options1.WaveLaneCountMax,
-        }
+        };
+        (features, failures)
     }
 
     fn shader_model_text(&self) -> String {
@@ -532,6 +633,16 @@ impl AgilityRuntime {
             ("requested_sdk_version", Json::Num(u64::from(self.requested_sdk_version))),
             ("system_sdk_version", Json::Num(u64::from(self.system_sdk_version))),
             ("source", Json::Str(redact(&self.source))),
+        ])
+    }
+}
+
+impl AdapterSummary {
+    fn json(&self) -> Json {
+        Json::obj(vec![
+            ("description", Json::Str(redact(&self.description))),
+            ("vendor_id", Json::Num(u64::from(self.vendor_id))),
+            ("device_id", Json::Num(u64::from(self.device_id))),
         ])
     }
 }
@@ -746,31 +857,126 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-fn shader_model(device: &ID3D12Device) -> Option<u32> {
+fn shader_model(device: &ID3D12Device, failures: &mut Vec<ReportFailure>) -> Option<u32> {
     // Querying a high model returns the highest the device has, so one query
     // at 6.9 is enough; the loop only matters where a runtime rejects a
     // model it does not know.
+    let mut last_error = None;
     for requested in [D3D_SHADER_MODEL_6_9, D3D_SHADER_MODEL_6_0] {
         let mut query = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: requested };
-        let ok = unsafe {
+        // SAFETY: writes `query` of the given size.
+        match unsafe {
             device.CheckFeatureSupport(
                 D3D12_FEATURE_SHADER_MODEL,
                 (&raw mut query).cast(),
                 size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
             )
+        } {
+            Ok(()) => return Some(query.HighestShaderModel.0 as u32),
+            Err(error) => last_error = Some(error),
         }
-        .is_ok();
-        if ok {
-            return Some(query.HighestShaderModel.0 as u32);
-        }
+    }
+    if let Some(error) = last_error {
+        failures.push(feature_failure("SHADER_MODEL", &error));
     }
     None
 }
 
-fn query<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+/// One feature query, with its failure recorded instead of silently
+/// defaulting. A failed query leaves D3D12's default value in its fields;
+/// the report is marked partial and names the stage.
+fn query<T: Default>(
+    device: &ID3D12Device,
+    feature: D3D12_FEATURE,
+    name: &'static str,
+    failures: &mut Vec<ReportFailure>,
+) -> T {
     let mut value = T::default();
-    let ok = unsafe { device.CheckFeatureSupport(feature, (&raw mut value).cast(), size_of::<T>() as u32) }.is_ok();
-    ok.then_some(value)
+    // SAFETY: a live device; writes `value` of the given size.
+    match unsafe { device.CheckFeatureSupport(feature, (&raw mut value).cast(), size_of::<T>() as u32) } {
+        Ok(()) => value,
+        Err(error) => {
+            failures.push(feature_failure(name, &error));
+            value
+        }
+    }
+}
+
+fn feature_failure(name: &str, error: &windows::core::Error) -> ReportFailure {
+    ReportFailure {
+        stage: format!("feature query {name}"),
+        reason: error.to_string(),
+    }
+}
+
+/// Every hardware adapter DXGI enumerates, in the order the host would
+/// prefer them. Software and remote adapters are left out. `Err` is a
+/// failure stage the report still shows (factory unavailable, or none).
+fn enumerate_adapters() -> Result<Vec<AdapterSummary>, String> {
+    // SAFETY: plain DXGI enumeration with valid descriptions.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .map_err(|error| format!("DXGI factory unavailable: {error}"))?;
+        let mut adapters = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let Ok(adapter) =
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            else {
+                break;
+            };
+            index += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            adapters.push(AdapterSummary {
+                description: adapter_name(&desc),
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+            });
+        }
+        if adapters.is_empty() {
+            return Err("DXGI reports no hardware adapter".to_owned());
+        }
+        Ok(adapters)
+    }
+}
+
+/// The live probe: enumerate adapters first (so a failed device still names
+/// the hardware), then the host device, then its feature queries. Failures
+/// are collected, never returned.
+fn probe() -> Probe {
+    let mut failures = Vec::new();
+    let adapters = match enumerate_adapters() {
+        Ok(adapters) => adapters,
+        Err(reason) => {
+            failures.push(ReportFailure { stage: "adapter enumeration".to_owned(), reason });
+            Vec::new()
+        }
+    };
+    match open_device() {
+        Ok((device, desc, adapter3)) => {
+            let adapter = adapter_info(&device, &desc, adapter3.as_ref());
+            let (features, feature_failures) = Features::query(&device);
+            failures.extend(feature_failures);
+            Probe {
+                adapters,
+                adapter: Some(adapter),
+                features: Some(features),
+                failures,
+            }
+        }
+        Err(reason) => {
+            failures.push(ReportFailure { stage: "device creation".to_owned(), reason });
+            Probe {
+                adapters,
+                adapter: None,
+                features: None,
+                failures,
+            }
+        }
+    }
 }
 
 type Device = (ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>);
@@ -1146,7 +1352,6 @@ fn diagnostics(
     features: Option<&Features>,
     agility: Option<&AgilityRuntime>,
     libraries: &[LibraryInfo],
-    device_error: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let warn = |out: &mut Vec<Diagnostic>, text: String| out.push(Diagnostic { level: "warn", text });
@@ -1164,50 +1369,46 @@ fn diagnostics(
             );
         }
     };
-    if let Some(error) = device_error {
-        out.push(Diagnostic { level: "fail", text: format!("no D3D12 host device: {error}") });
-        unreadable(&mut out);
-        return out;
-    }
-    let Some(features) = features else { return out };
-    if features.raytracing_tier < D3D12_RAYTRACING_TIER_1_1.0 as u32 {
-        warn(
-            &mut out,
-            format!(
-                "raytracing tier is {}; the layer's ray tracing path expects DXR 1.1 (inline ray queries and the tier-1.1 vertex formats). \
-                 This is a diagnostic only: #1830 owns the runtime DXR fail-fast policy",
-                tier_text(features.raytracing_tier)
+    if let Some(features) = features {
+        if features.raytracing_tier < D3D12_RAYTRACING_TIER_1_1.0 as u32 {
+            warn(
+                &mut out,
+                format!(
+                    "raytracing tier is {}; the layer's ray tracing path expects DXR 1.1 (inline ray queries and the tier-1.1 vertex formats). \
+                     This is a diagnostic only: #1830 owns the runtime DXR fail-fast policy",
+                    tier_text(features.raytracing_tier)
+                ),
+            );
+        }
+        match features.shader_model {
+            Some(model) if model < 102 => warn(
+                &mut out,
+                format!(
+                    "highest shader model is {}.{}; 6.6 or newer is needed by the layer's translated shaders",
+                    model >> 4,
+                    model & 0xf
+                ),
             ),
-        );
-    }
-    match features.shader_model {
-        Some(model) if model < 102 => warn(
-            &mut out,
-            format!(
-                "highest shader model is {}.{}; 6.6 or newer is needed by the layer's translated shaders",
-                model >> 4,
-                model & 0xf
-            ),
-        ),
-        None => warn(&mut out, "the device reports no shader model".to_owned()),
-        _ => {}
-    }
-    if !features.enhanced_barriers {
-        warn(
-            &mut out,
-            "D3D12 enhanced barriers are not supported (D3D12_OPTIONS12.EnhancedBarriersSupported); the host device needs them"
-                .to_owned(),
-        );
-    }
-    if !features.gpu_upload_heap {
-        info(
-            &mut out,
-            "GPU upload heaps are not supported (D3D12_OPTIONS16.GPUUploadHeapSupported); uploads go through system memory"
-                .to_owned(),
-        );
-    }
-    if features.mesh_shader_tier == 0 {
-        info(&mut out, "mesh shaders are not supported by this device".to_owned());
+            None => warn(&mut out, "the device reports no shader model".to_owned()),
+            _ => {}
+        }
+        if !features.enhanced_barriers {
+            warn(
+                &mut out,
+                "D3D12 enhanced barriers are not supported (D3D12_OPTIONS12.EnhancedBarriersSupported); the host device needs them"
+                    .to_owned(),
+            );
+        }
+        if !features.gpu_upload_heap {
+            info(
+                &mut out,
+                "GPU upload heaps are not supported (D3D12_OPTIONS16.GPUUploadHeapSupported); uploads go through system memory"
+                    .to_owned(),
+            );
+        }
+        if features.mesh_shader_tier == 0 {
+            info(&mut out, "mesh shaders are not supported by this device".to_owned());
+        }
     }
     if let Some(adapter) = adapter
         && adapter.bar1_bytes.is_some_and(|bytes| bytes <= crate::nvapi::MIN_EXPANDED_BAR_BYTES)
@@ -1266,6 +1467,227 @@ fn diagnostics(
 mod tests {
     use super::*;
 
+    /// A small JSON reader for the report shape: enough to prove every
+    /// fixture is syntactically valid and to inspect strings after escapes.
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum JsonValue {
+        Null,
+        Bool(bool),
+        Number,
+        String(String),
+        Array(Vec<JsonValue>),
+        Object(Vec<(String, JsonValue)>),
+    }
+
+    struct JsonParser<'a> {
+        text: &'a str,
+        at: usize,
+    }
+
+    fn parse_json(text: &str) -> Result<JsonValue, String> {
+        let mut parser = JsonParser { text, at: 0 };
+        parser.ws();
+        let value = parser.value()?;
+        parser.ws();
+        if parser.at != text.len() {
+            return Err(format!("trailing data at byte {}", parser.at));
+        }
+        Ok(value)
+    }
+
+    fn json_strings(value: &JsonValue) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_json_strings(value, &mut out);
+        out
+    }
+
+    fn collect_json_strings(value: &JsonValue, out: &mut Vec<String>) {
+        match value {
+            JsonValue::String(text) => out.push(text.clone()),
+            JsonValue::Array(items) => items.iter().for_each(|item| collect_json_strings(item, out)),
+            JsonValue::Object(fields) => {
+                for (key, value) in fields {
+                    out.push(key.clone());
+                    collect_json_strings(value, out);
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number => {}
+        }
+    }
+
+    impl<'a> JsonParser<'a> {
+        fn peek(&self) -> Option<char> {
+            self.text[self.at..].chars().next()
+        }
+
+        fn bump(&mut self) -> Option<char> {
+            let ch = self.peek()?;
+            self.at += ch.len_utf8();
+            Some(ch)
+        }
+
+        fn ws(&mut self) {
+            while matches!(self.peek(), Some(' ' | '\n' | '\r' | '\t')) {
+                self.bump();
+            }
+        }
+
+        fn value(&mut self) -> Result<JsonValue, String> {
+            self.ws();
+            match self.peek() {
+                Some('{') => self.object(),
+                Some('[') => self.array(),
+                Some('"') => Ok(JsonValue::String(self.string()?)),
+                Some('t') => {
+                    self.literal("true")?;
+                    Ok(JsonValue::Bool(true))
+                }
+                Some('f') => {
+                    self.literal("false")?;
+                    Ok(JsonValue::Bool(false))
+                }
+                Some('n') => {
+                    self.literal("null")?;
+                    Ok(JsonValue::Null)
+                }
+                Some(ch) if ch == '-' || ch.is_ascii_digit() => self.number(),
+                other => Err(format!("unexpected {other:?} at byte {}", self.at)),
+            }
+        }
+
+        fn object(&mut self) -> Result<JsonValue, String> {
+            self.bump();
+            let mut fields = Vec::new();
+            self.ws();
+            if self.peek() == Some('}') {
+                self.bump();
+                return Ok(JsonValue::Object(fields));
+            }
+            loop {
+                self.ws();
+                let key = self.string()?;
+                self.ws();
+                if self.bump() != Some(':') {
+                    return Err(format!("expected ':' at byte {}", self.at));
+                }
+                fields.push((key, self.value()?));
+                self.ws();
+                match self.bump() {
+                    Some(',') => continue,
+                    Some('}') => return Ok(JsonValue::Object(fields)),
+                    other => return Err(format!("expected ',' or '}}', got {other:?}")),
+                }
+            }
+        }
+
+        fn array(&mut self) -> Result<JsonValue, String> {
+            self.bump();
+            let mut items = Vec::new();
+            self.ws();
+            if self.peek() == Some(']') {
+                self.bump();
+                return Ok(JsonValue::Array(items));
+            }
+            loop {
+                items.push(self.value()?);
+                self.ws();
+                match self.bump() {
+                    Some(',') => continue,
+                    Some(']') => return Ok(JsonValue::Array(items)),
+                    other => return Err(format!("expected ',' or ']', got {other:?}")),
+                }
+            }
+        }
+
+        fn string(&mut self) -> Result<String, String> {
+            if self.bump() != Some('"') {
+                return Err(format!("expected string at byte {}", self.at));
+            }
+            let mut out = String::new();
+            loop {
+                let ch = self.bump().ok_or_else(|| "unterminated string".to_owned())?;
+                match ch {
+                    '"' => return Ok(out),
+                    '\\' => {
+                        let escaped = self.bump().ok_or_else(|| "unterminated escape".to_owned())?;
+                        match escaped {
+                            '"' | '\\' | '/' => out.push(escaped),
+                            'b' => out.push('\u{8}'),
+                            'f' => out.push('\u{c}'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                let mut code = 0u32;
+                                for _ in 0..4 {
+                                    let digit = self
+                                        .bump()
+                                        .and_then(|d| d.to_digit(16))
+                                        .ok_or_else(|| "bad \\u escape".to_owned())?;
+                                    code = code * 16 + digit;
+                                }
+                                out.push(char::from_u32(code).ok_or_else(|| "bad code point".to_owned())?);
+                            }
+                            other => return Err(format!("bad escape \\{other}")),
+                        }
+                    }
+                    ch if (ch as u32) < 0x20 => return Err("raw control character in string".to_owned()),
+                    ch => out.push(ch),
+                }
+            }
+        }
+
+        fn number(&mut self) -> Result<JsonValue, String> {
+            if self.peek() == Some('-') {
+                self.bump();
+            }
+            let mut digits = 0;
+            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                self.bump();
+                digits += 1;
+            }
+            if digits == 0 {
+                return Err(format!("bad number at byte {}", self.at));
+            }
+            if self.peek() == Some('.') {
+                self.bump();
+                let mut fraction = 0;
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.bump();
+                    fraction += 1;
+                }
+                if fraction == 0 {
+                    return Err("bad fraction".to_owned());
+                }
+            }
+            if matches!(self.peek(), Some('e' | 'E')) {
+                self.bump();
+                if matches!(self.peek(), Some('+' | '-')) {
+                    self.bump();
+                }
+                let mut exponent = 0;
+                while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
+                    self.bump();
+                    exponent += 1;
+                }
+                if exponent == 0 {
+                    return Err("bad exponent".to_owned());
+                }
+            }
+            Ok(JsonValue::Number)
+        }
+
+        fn literal(&mut self, literal: &str) -> Result<(), String> {
+            if self.text[self.at..].starts_with(literal) {
+                self.at += literal.len();
+                Ok(())
+            } else {
+                Err(format!("expected {literal} at byte {}", self.at))
+            }
+        }
+    }
+
     fn sample_capabilities() -> Capabilities {
         Capabilities {
             larp_version: "0.1.0",
@@ -1291,6 +1713,11 @@ mod tests {
                 driver_date: Some("2024-11-15".to_owned()),
                 bar1_bytes: Some(24 << 30),
             }),
+            adapters: vec![AdapterSummary {
+                description: "NVIDIA GeForce RTX 4070 Ti SUPER".to_owned(),
+                vendor_id: 0x10de,
+                device_id: 0x2705,
+            }],
             features: Some(Features {
                 feature_level: "12_2".to_owned(),
                 shader_model: Some(103),
@@ -1320,7 +1747,8 @@ mod tests {
                 level: "warn",
                 text: "raytracing tier is 1.0; larp's ray tracing needs DXR 1.1".to_owned(),
             }],
-            device_error: None,
+            failures: Vec::new(),
+            partial: false,
         }
     }
 
@@ -1352,6 +1780,11 @@ mod tests {
                 driver_date: Some("2026-05-12".to_owned()),
                 bar1_bytes: None,
             }),
+            adapters: vec![AdapterSummary {
+                description: "AMD Radeon RX 7900 XTX".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+            }],
             features: Some(Features {
                 wave_lane_max: 64,
                 ..sample_capabilities().features.unwrap()
@@ -1393,15 +1826,23 @@ mod tests {
                 },
             ],
             diagnostics: Vec::new(),
-            device_error: None,
+            failures: Vec::new(),
+            partial: false,
         }
     }
 
-    /// The report a machine with no usable D3D12 adapter produces: no
-    /// adapter, no feature table, and a FAIL line, while the library table
-    /// still names what could and could not be inspected.
-    fn device_failure_fixture() -> Capabilities {
-        let libraries = vec![
+    fn fixture_os() -> OsInfo {
+        OsInfo {
+            name: "Windows 10 Pro".to_owned(),
+            display_version: Some("22H2".to_owned()),
+            build: Some("19045".to_owned()),
+            ubr: Some(5487),
+            arch: "x86_64",
+        }
+    }
+
+    fn fixture_libraries() -> Vec<LibraryInfo> {
+        vec![
             LibraryInfo {
                 library: "FSR loader",
                 file: "amd_fidelityfx_loader_dx12.dll",
@@ -1423,30 +1864,115 @@ mod tests {
                 location: None,
                 version: None,
             },
-        ];
-        let device_error =
-            "adapter #1 (Microsoft Basic Render Driver) does not make a D3D12 device".to_owned();
-        Capabilities {
-            larp_version: "0.1.0",
-            os: OsInfo {
-                name: "Windows 10 Pro".to_owned(),
-                display_version: Some("22H2".to_owned()),
-                build: Some("19045".to_owned()),
-                ubr: Some(5487),
-                arch: "x86_64",
-            },
+        ]
+    }
+
+    fn assembled(probe: Probe) -> Capabilities {
+        Capabilities::assemble(probe, None, fixture_os(), None, fixture_libraries())
+    }
+
+    /// A machine with no usable D3D12 device: the enumerated hardware is
+    /// still listed, the stage and reason are recorded, and the libraries
+    /// are still inspected.
+    fn device_failure_fixture() -> Capabilities {
+        assembled(Probe {
+            adapters: vec![AdapterSummary {
+                description: "AMD Radeon RX 580".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x67df,
+            }],
             adapter: None,
             features: None,
-            agility: Some(AgilityRuntime {
-                requested_sdk_version: 616,
-                system_sdk_version: 616,
-                source: "no D3D12\\D3D12Core.dll beside larp.exe".to_owned(),
+            failures: vec![ReportFailure {
+                stage: "device creation".to_owned(),
+                reason: "adapter #1 (AMD Radeon RX 580) does not make a D3D12 device".to_owned(),
+            }],
+        })
+    }
+
+    /// A machine whose D3D12 runtime is missing: enumeration may still name
+    /// hardware, but no device can be made.
+    fn missing_runtime_fixture() -> Capabilities {
+        assembled(Probe {
+            adapters: vec![AdapterSummary {
+                description: "NVIDIA GeForce RTX 3060".to_owned(),
+                vendor_id: 0x10de,
+                device_id: 0x2504,
+            }],
+            adapter: None,
+            features: None,
+            failures: vec![ReportFailure {
+                stage: "device creation".to_owned(),
+                reason: "D3D12CreateDevice failed: 0x8007007E (The specified module could not be found)".to_owned(),
+            }],
+        })
+    }
+
+    /// DXGI enumerates no hardware adapter at all.
+    fn no_hardware_fixture() -> Capabilities {
+        assembled(Probe {
+            adapters: Vec::new(),
+            adapter: None,
+            features: None,
+            failures: vec![
+                ReportFailure {
+                    stage: "adapter enumeration".to_owned(),
+                    reason: "DXGI reports no hardware adapter".to_owned(),
+                },
+                ReportFailure {
+                    stage: "device creation".to_owned(),
+                    reason: "D3D12CreateDevice returned no device".to_owned(),
+                },
+            ],
+        })
+    }
+
+    /// A device made, but a feature query failed: the values that were read
+    /// are still reported, and the report is partial.
+    fn feature_failure_fixture() -> Capabilities {
+        assembled(Probe {
+            adapters: vec![AdapterSummary {
+                description: "AMD Radeon RX 7900 XTX".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+            }],
+            adapter: Some(AdapterInfo {
+                description: "AMD Radeon RX 7900 XTX".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+                ..Default::default()
             }),
-            agility_core_version: None,
-            diagnostics: diagnostics(None, None, None, &libraries, Some(&device_error)),
-            libraries,
-            device_error: Some(device_error),
-        }
+            features: Some(Features {
+                feature_level: "unknown".to_owned(),
+                ..sample_capabilities().features.unwrap()
+            }),
+            failures: vec![ReportFailure {
+                stage: "feature query D3D12_OPTIONS5".to_owned(),
+                reason: "E_FAIL".to_owned(),
+            }],
+        })
+    }
+
+    /// A description from an `AdapterDesc` that exercises JSON escaping and
+    /// redaction: quotes, backslashes, a newline, non-ASCII, and a profile
+    /// path.
+    fn wild_description_fixture() -> Capabilities {
+        let description = "Radeon \"RX\" \\ 7900 XTX\nC:\\Users\\alice\\GPU — café".to_owned();
+        assembled(Probe {
+            adapters: vec![AdapterSummary {
+                description: description.clone(),
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+            }],
+            adapter: Some(AdapterInfo {
+                description,
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+                ..Default::default()
+            }),
+            features: Some(sample_capabilities().features.unwrap()),
+            failures: Vec::new(),
+        })
     }
 
     #[test]
@@ -1529,7 +2055,9 @@ mod tests {
             "\"agility\"",
             "\"libraries\"",
             "\"diagnostics\"",
-            "\"device_error\": null",
+            "\"failures\": []",
+            "\"adapters\"",
+            "\"partial\": false",
             "\"status\": \"found\"",
         ] {
             assert!(json.contains(field), "missing {field}\n{json}");
@@ -1543,44 +2071,88 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_device_query_is_a_report_and_not_an_error() {
-        let mut capabilities = sample_capabilities();
-        capabilities.adapter = None;
-        capabilities.features = None;
-        capabilities.device_error = Some("no adapter".to_owned());
-        capabilities.diagnostics = diagnostics(None, None, None, &[], capabilities.device_error.as_deref());
-        assert_eq!(capabilities.diagnostics[0].level, "fail");
-        let markdown = capabilities.to_markdown();
-        assert!(markdown.contains("**FAIL**"));
-        assert!(markdown.contains("not available"));
-        let json = capabilities.to_json();
-        assert!(json.contains("\"adapter\": null"));
-        assert!(json.contains("\"device_error\": \"no adapter\""));
-    }
-
-    #[test]
     fn device_failure_fixture_renders_fail_and_library_states() {
         let capabilities = device_failure_fixture();
+        assert!(capabilities.partial);
         let markdown = capabilities.to_markdown();
+        assert!(markdown.contains("## Failures"), "{markdown}");
         assert!(
-            markdown.contains(
-                "**FAIL**: no D3D12 host device: adapter #1 (Microsoft Basic Render Driver) does not make a D3D12 device"
-            ),
+            markdown.contains("**FAIL** (`device creation`): adapter #1 (AMD Radeon RX 580) does not make a D3D12 device"),
             "{markdown}"
         );
+        assert!(markdown.contains("AMD Radeon RX 580 (0x1002:0x67df)"), "{markdown}");
         assert!(markdown.contains("| DLSS frame generation | nvngx_dlssg.dll | unreadable | beside larp.exe | not inspected |"), "{markdown}");
         assert!(markdown.contains("present in beside larp.exe but could not be read"), "{markdown}");
         assert!(markdown.contains("| FSR loader | amd_fidelityfx_loader_dx12.dll | found | fsr\\ | 2.2.1.0 |"), "{markdown}");
         assert!(markdown.contains("| Streamline PCL | sl.pcl.dll | missing | - | - |"), "{markdown}");
-        assert!(markdown.contains("(no adapter was queried)"), "{markdown}");
+        assert!(markdown.contains("(no adapter was selected; no D3D12 device was made)"), "{markdown}");
         assert!(markdown.contains("(no device was queried)"), "{markdown}");
         let json = capabilities.to_json();
+        assert!(parse_json(&json).is_ok(), "{json}");
         assert!(json.contains("\"adapter\": null"));
         assert!(json.contains("\"features\": null"));
-        assert!(json.contains("\"device_error\": \"adapter #1"));
+        assert!(json.contains("\"partial\": true"));
+        assert!(json.contains("\"stage\": \"device creation\""));
+        assert!(json.contains("\"reason\": \"adapter #1 (AMD Radeon RX 580)"));
+        assert!(json.contains("\"description\": \"AMD Radeon RX 580\""));
         assert!(json.contains("\"status\": \"unreadable\""));
         assert!(json.contains("\"status\": \"missing\""));
         assert!(json.contains("\"status\": \"found\""));
+    }
+
+    #[test]
+    fn missing_runtime_and_no_hardware_fixtures_still_emit_json() {
+        for capabilities in [missing_runtime_fixture(), no_hardware_fixture()] {
+            let markdown = capabilities.to_markdown();
+            let json = capabilities.to_json();
+            assert!(capabilities.partial);
+            assert!(parse_json(&json).is_ok(), "{json}");
+            assert!(json.contains("\"partial\": true"));
+            assert!(json.contains("\"adapter\": null"));
+            assert!(markdown.contains("partial report"), "{markdown}");
+            assert!(markdown.contains("## Failures"), "{markdown}");
+            assert!(markdown.contains("**FAIL**"), "{markdown}");
+            assert!(!markdown.contains("C:\\"), "{markdown}");
+        }
+        let no_hardware = no_hardware_fixture().to_json();
+        assert!(no_hardware.contains("\"adapters\": []"), "{no_hardware}");
+        assert!(no_hardware.contains("\"stage\": \"adapter enumeration\""), "{no_hardware}");
+    }
+
+    #[test]
+    fn a_feature_query_failure_keeps_the_capabilities_it_read() {
+        let capabilities = feature_failure_fixture();
+        assert!(capabilities.partial);
+        let json = capabilities.to_json();
+        assert!(parse_json(&json).is_ok(), "{json}");
+        assert!(json.contains("\"stage\": \"feature query D3D12_OPTIONS5\""), "{json}");
+        assert!(json.contains("\"feature_level\": \"unknown\""), "{json}");
+        assert!(json.contains("\"raytracing_tier\""), "{json}");
+        let markdown = capabilities.to_markdown();
+        assert!(markdown.contains("## D3D12 features (partial)"), "{markdown}");
+        assert!(markdown.contains("`feature query D3D12_OPTIONS5`"), "{markdown}");
+    }
+
+    #[test]
+    fn wild_adapter_descriptions_are_redacted_and_json_escaped() {
+        let capabilities = wild_description_fixture();
+        let json = capabilities.to_json();
+        let parsed = parse_json(&json).expect("valid JSON");
+        assert!(json.contains("\\\"RX\\\""), "{json}");
+        assert!(json.contains("\\\\ 7900"), "{json}");
+        assert!(json.contains("\\nC:\\\\Users\\\\<user>\\\\GPU"), "{json}");
+        assert!(json.contains("café"), "{json}");
+        assert!(!json.contains("alice"), "{json}");
+        let strings = json_strings(&parsed);
+        for expected in ["Radeon \"RX\" \\ 7900 XTX", "café", "<user>"] {
+            assert!(strings.iter().any(|text| text.contains(expected)), "missing {expected:?}");
+        }
+        assert!(strings.iter().all(|text| !text.contains("alice")));
+        let markdown = capabilities.to_markdown();
+        assert!(markdown.contains("<user>"), "{markdown}");
+        assert!(!markdown.contains("alice"), "{markdown}");
+        // A newline from the description must not break the Markdown table.
+        assert!(!markdown.contains("Radeon \"RX\" \\ 7900 XTX\nC:"), "{markdown}");
     }
 
     #[test]
@@ -1606,7 +2178,6 @@ mod tests {
             capabilities.features.as_ref(),
             capabilities.agility.as_ref(),
             &capabilities.libraries,
-            None,
         );
         let markdown = capabilities.to_markdown();
         let json = capabilities.to_json();
@@ -1696,7 +2267,7 @@ mod tests {
             enhanced_barriers: false,
             ..Default::default()
         };
-        let diagnostics = diagnostics(None, Some(&features), None, &[], None);
+        let diagnostics = diagnostics(None, Some(&features), None, &[]);
         let texts: Vec<&str> = diagnostics.iter().map(|d| d.text.as_str()).collect();
         assert!(!texts.iter().any(|text| text.contains("12_1") || text.contains("feature level")), "{texts:?}");
         assert!(texts.iter().any(|text| text.contains("raytracing tier is 1.0")), "{texts:?}");

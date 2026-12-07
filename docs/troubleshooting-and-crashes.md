@@ -205,7 +205,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    & "C:\path\to\Larp\bin\larp.exe" gpu-report --out "$env:TEMP\larp-gpu-report.md"
    ```
-   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) with no absolute paths or usernames. Add `--json` for a single machine-readable object.
+   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) with no absolute paths or usernames. Add `--json` for a single machine-readable object. If device creation or a feature query fails, the report is still written in full (with the enumerated adapters, the failing stage and the redacted reason, and `"partial": true` in JSON), then the command exits non-zero so scripts can notice the partial probe.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
@@ -224,6 +224,6 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 - computer/host names or domains (free-form strings are scrubbed to `<host>` / `<domain>`)
 - serial numbers, machine GUIDs, Windows product IDs, MAC addresses, IP addresses or account identifiers
 
-It **intentionally includes** the fields support needs: adapter description, vendor/device/subsystem IDs, revision, the per-boot LUID, dedicated/shared VRAM and BAR1 sizes, driver version and date, Windows edition/build, D3D12 feature level/shader model plus the tiers a triage decision uses (tiled resources, DXR, mesh shaders, enhanced barriers, relaxed format casting, GPU upload heap, wave lanes), Agility SDK versions, and upscaler library file names, relative folders and file versions. On a multi-GPU system the Adapter section names the adapter the host device was made on (looked up by the device's own LUID).
+It **intentionally includes** the fields support needs: adapter description, vendor/device/subsystem IDs, revision, the per-boot LUID, dedicated/shared VRAM and BAR1 sizes, driver version and date, Windows edition/build, D3D12 feature level/shader model plus the tiers a triage decision uses (tiled resources, DXR, mesh shaders, enhanced barriers, relaxed format casting, GPU upload heap, wave lanes), Agility SDK versions, and upscaler library file names, relative folders and file versions. On a multi-GPU system the Adapter section names the adapter the host device was made on (looked up by the device's own LUID) and lists every hardware adapter DXGI enumerated; failure reasons are scrubbed through the same redaction.
 
-This is a **diagnostic report, not an acceptance gate**: missing capabilities are shown as WARN/FAIL lines and the command still exits 0. PR #1830 owns the runtime DXR fail-fast policy; the DXR line here is for triage only.
+This is a **diagnostic report, not an acceptance gate**: missing capabilities are shown as WARN/FAIL lines. A probe that could not complete (no D3D12 runtime, no hardware adapter, a failed feature query) is written in full and marked partial, then exits non-zero; capability gaps alone do not fail the command. PR #1830 owns the runtime DXR fail-fast policy; the DXR line here is for triage only.
