@@ -9208,6 +9208,81 @@ impl HostList {
         true
     }
 
+    /// Marks a depth texture (`resource`) as wholly overwritten by the upcoming
+    /// command (`CopyResource` or a full-resource `ClearDepthStencilView`), so
+    /// neither the list prelude nor any earlier write to its twin pulls stale
+    /// texels from the twin first, and leaves the twin marked behind.
+    pub(crate) fn twin_overwrite(&self, resource: crate::object::This) -> bool {
+        let Some(twin) = crate::resource::twin(resource) else {
+            return false;
+        };
+        let Some(depth) = crate::resource::host_copy(resource) else {
+            return false;
+        };
+        self.twin_overwrite_with(depth, twin);
+        true
+    }
+
+    /// Marks `resource` as wholly overwritten when `whole(&twin)` holds, or
+    /// falls back to [`HostList::twin_use`] for partial depth writes.
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        whole: impl FnOnce(&crate::resource::Twin) -> bool,
+    ) -> bool {
+        let Some(twin) = crate::resource::twin(resource) else {
+            return false;
+        };
+        if whole(&twin) {
+            let Some(depth) = crate::resource::host_copy(resource) else {
+                return false;
+            };
+            self.twin_overwrite_with(depth, twin);
+            true
+        } else {
+            self.twin_use(resource, false, true)
+        }
+    }
+
+    fn twin_overwrite_with(
+        &self,
+        depth: std::sync::Arc<crate::resource::HostTexture>,
+        twin: std::sync::Arc<crate::resource::Twin>,
+    ) {
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let u = twins
+            .entry(std::sync::Arc::as_ptr(&twin) as usize)
+            .or_insert_with(|| TwinUse {
+                depth: depth.clone(),
+                twin: twin.clone(),
+                needs: [false; 2],
+                behind: [None; 2],
+                writing: false,
+                late: false,
+            });
+        let was = (u.needs, u.behind, u.writing, u.late);
+        u.behind = [Some(false), Some(true)];
+        u.writing = false;
+        u.late = false;
+        let changed = was != (u.needs, u.behind, u.writing, u.late);
+        drop(twins);
+        if changed {
+            self.changed_something();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn twin_state(
+        &self,
+        resource: crate::object::This,
+    ) -> Option<([bool; 2], [Option<bool>; 2], bool)> {
+        let twin = crate::resource::twin(resource)?;
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        twins
+            .get(&(std::sync::Arc::as_ptr(&twin) as usize))
+            .map(|u| (u.needs, u.behind, u.late))
+    }
+
     /// Whether a pass of ours set its own pipeline and targets since the
     /// title's were last set again ([`HostList::twin_use`]); cleared.
     pub(crate) fn take_title_state_lost(&self) -> bool {

@@ -1945,3 +1945,207 @@ fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
     submit(reads(streamed));
     assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
 }
+
+#[cfg(windows)]
+#[test]
+fn copy_resource_and_region_overwriting_depth_skip_twin_pull() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _one = crate::watch::one_test_at_a_time();
+    let Some(_) = crate::host::host() else {
+        return;
+    };
+    let null = std::ptr::null();
+    let mut dst_f53 = null;
+    let mut src_f53 = null;
+    let desc_twin = ResourceDesc {
+        flags: 6,
+        ..texture(4, 4, 53, 1)
+    };
+    let desc_plain = ResourceDesc {
+        flags: 2,
+        ..texture(4, 4, 53, 1)
+    };
+    assert_eq!(
+        create_committed(null, &PROPERTIES, 0, &desc_twin, 0, null.cast(), &RESOURCE_IIDS[0], &mut dst_f53),
+        S_OK
+    );
+    assert_eq!(
+        create_committed(null, &PROPERTIES, 0, &desc_plain, 0, null.cast(), &RESOURCE_IIDS[0], &mut src_f53),
+        S_OK
+    );
+    assert!(host_resource(dst_f53).is_some() && host_resource(src_f53).is_some());
+    let tw = twin(dst_f53).expect("depth+uav f53 gets a colour twin");
+
+    let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed]);
+    let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+    let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+    let mut queue = null;
+    assert_eq!(crate::queue::create(null, [0u32; 4].as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+    let new_list = || {
+        let (mut alloc, mut list) = (null, null);
+        assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut alloc), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, alloc, null, &list_iid, &mut list), S_OK);
+        list
+    };
+    let close_submit = |list: This| {
+        let _ = crate::list::thin::for_external(list);
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        crate::queue::before_sync();
+    };
+
+    // 1. CopyResource(dst, src) with stale depth (`twin.behind == 1`):
+    //    must NOT pull `twin -> dst`, and must mark `twin` behind (`2`).
+    tw.behind.store(1, Relaxed);
+    let pulls_before = TWINS[2].load(Relaxed);
+    let list = new_list();
+    slot::<extern "system" fn(This, This, This)>(list, 0x88)(list, dst_f53, src_f53);
+    close_submit(list);
+    assert_eq!(TWINS[2].load(Relaxed), pulls_before, "full CopyResource must not pull twin -> dst");
+    assert_eq!(tw.behind.load(Relaxed), 2);
+
+    // 2. Full single-subresource CopyTextureRegion(dst, src) on 1-mip, 1-slice f53:
+    //    must also skip `twin -> dst` pull and mark `twin` behind (`2`).
+    #[repr(C)]
+    struct Location {
+        resource: This,
+        kind: u32,
+        footprint: PlacedFootprint,
+    }
+    let zero_sub = |resource: This| Location {
+        resource,
+        kind: 0,
+        footprint: PlacedFootprint {
+            offset: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            row_pitch: 0,
+        },
+    };
+    tw.behind.store(1, Relaxed);
+    let pulls_before = TWINS[2].load(Relaxed);
+    let list = new_list();
+    let (to_loc, from_loc) = (zero_sub(dst_f53), zero_sub(src_f53));
+    slot::<extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8)>(
+        list, 0x80,
+    )(list, &to_loc, 0, 0, 0, &from_loc, null.cast());
+    close_submit(list);
+    assert_eq!(TWINS[2].load(Relaxed), pulls_before, "full CopyTextureRegion must not pull twin -> dst");
+    assert_eq!(tw.behind.load(Relaxed), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn clear_dsv_whole_vs_partial_and_depth_stencil_twin_pull() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _one = crate::watch::one_test_at_a_time();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let null = std::ptr::null();
+
+    // Verify HostList::twin_overwrite state machine directly.
+    let mut arr_res = null;
+    let arr_desc = ResourceDesc {
+        depth_or_array_size: 3,
+        flags: 6,
+        ..texture(8, 8, 53, 1)
+    };
+    assert_eq!(
+        create_committed(null, &PROPERTIES, 0, &arr_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut arr_res),
+        S_OK
+    );
+    let mut ds_res = null;
+    let ds_desc = ResourceDesc {
+        flags: 6,
+        ..texture(8, 8, 44, 1)
+    };
+    assert_eq!(
+        create_committed(null, &PROPERTIES, 0, &ds_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut ds_res),
+        S_OK
+    );
+    assert!(host_resource(arr_res).is_some() && host_resource(ds_res).is_some());
+    let arr_twin = twin(arr_res).expect("f53 depth+uav array has twin");
+    let ds_twin = twin(ds_res).expect("f44 depth+stencil+uav has twin");
+    assert!(arr_twin.through.is_none());
+    assert!(ds_twin.through.is_some());
+
+    {
+        let hl = host.new_list().unwrap();
+        assert!(hl.twin_use(arr_res, true, true));
+        hl.twins_written();
+        assert_eq!(hl.twin_state(arr_res), Some(([false, true], [Some(true), Some(false)], false)));
+        assert!(hl.twin_overwrite(arr_res));
+        // Overwrite clears depth staleness and marks the twin behind without setting `needs[0]`.
+        assert_eq!(hl.twin_state(arr_res), Some(([false, true], [Some(false), Some(true)], false)));
+
+        let hl2 = host.new_list().unwrap();
+        assert!(hl2.twin_overwrite(arr_res));
+        assert_eq!(hl2.twin_state(arr_res), Some(([false, false], [Some(false), Some(true)], false)));
+    }
+
+    let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed]);
+    let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+    let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+    let mut queue = null;
+    assert_eq!(crate::queue::create(null, [0u32; 4].as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+    let submit_clear = |handle: u64, flags: u32, count: u32, rects: *const [i32; 4]| {
+        let (mut alloc, mut list) = (null, null);
+        assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut alloc), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, alloc, null, &list_iid, &mut list), S_OK);
+        slot::<extern "system" fn(This, u64, u32, f32, u8, u32, *const [i32; 4])>(list, 0x198)(
+            list, handle, flags, 1.0, 0, count, rects,
+        );
+        let _ = crate::list::thin::for_external(list);
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        crate::queue::before_sync();
+    };
+
+    // DSV descriptors (`[Format, ViewDimension, Flags, MipSlice, FirstArraySlice, ArraySize]`).
+    let mut dsv_slots = [[0u64; 16]; 3];
+    let whole_arr_dsv = [55u32, 4, 0, 0, 0, 3];
+    let one_slice_dsv = [55u32, 4, 0, 0, 1, 1];
+    let single_ds_dsv = [45u32, 3, 0, 0, 0, 0];
+    let whole_arr_h = dsv_slots[0].as_mut_ptr() as u64;
+    let one_slice_h = dsv_slots[1].as_mut_ptr() as u64;
+    let single_ds_h = dsv_slots[2].as_mut_ptr() as u64;
+    crate::descriptor::create_dsv(null, arr_res, &whole_arr_dsv, whole_arr_h);
+    crate::descriptor::create_dsv(null, arr_res, &one_slice_dsv, one_slice_h);
+    crate::descriptor::create_dsv(null, ds_res, &single_ds_dsv, single_ds_h);
+
+    // 1. Whole 3-slice array DSV clear (depth flag 1, no rects) skips twin -> depth pull.
+    arr_twin.behind.store(1, Relaxed);
+    let before = TWINS[2].load(Relaxed);
+    submit_clear(whole_arr_h, 1, 0, null.cast());
+    assert_eq!(TWINS[2].load(Relaxed), before, "whole-array ClearDSV skips twin pull");
+    assert_eq!(arr_twin.behind.load(Relaxed), 2);
+
+    // 2. Partial slice DSV clear (`ArraySize = 1` of 3) MUST still pull twin -> depth.
+    arr_twin.behind.store(1, Relaxed);
+    let before = TWINS[2].load(Relaxed);
+    submit_clear(one_slice_h, 1, 0, null.cast());
+    assert_eq!(TWINS[2].load(Relaxed), before + 1, "partial-slice ClearDSV must keep twin pull");
+
+    // 3. Whole-array DSV clear with rect MUST still pull twin -> depth.
+    let rect = [0i32, 0, 4, 4];
+    arr_twin.behind.store(1, Relaxed);
+    let before = TWINS[2].load(Relaxed);
+    submit_clear(whole_arr_h, 1, 1, &rect);
+    assert_eq!(TWINS[2].load(Relaxed), before + 1, "rect ClearDSV must keep twin pull");
+
+    // 4. Depth+stencil texture (`twin.through.is_some()`): depth-only clear (`flags == 1`)
+    //    leaves stencil untracked -> MUST pull stencil twin -> depth; `flags == 3` skips it.
+    ds_twin.behind.store(1, Relaxed);
+    let before = TWINS[2].load(Relaxed);
+    submit_clear(single_ds_h, 1, 0, null.cast());
+    assert_eq!(TWINS[2].load(Relaxed), before + 1, "depth-only clear on D+S must pull stencil twin");
+
+    ds_twin.behind.store(1, Relaxed);
+    let before = TWINS[2].load(Relaxed);
+    submit_clear(single_ds_h, 3, 0, null.cast());
+    assert_eq!(TWINS[2].load(Relaxed), before, "full D+S clear skips stencil twin pull");
+    assert_eq!(ds_twin.behind.load(Relaxed), 2);
+}

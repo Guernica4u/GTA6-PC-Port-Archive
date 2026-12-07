@@ -1193,8 +1193,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
+            // Depth textures shaders also write: full copies overwrite all of
+            // `dst` when `!same`, so `dst` needs no pull from its twin first.
+            if same {
+                list.twin_use(dst, false, true);
+            } else {
+                list.twin_overwrite(dst);
+            }
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
@@ -1265,7 +1270,9 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_COPY_LOCATION,
+        };
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
@@ -1316,10 +1323,12 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        let src_2d: Option<(u64, u32)>;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
+            src_2d = src.footprint.extent_2d();
             let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
                 return;
             };
@@ -1368,10 +1377,33 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            // SAFETY: `texture` is a live host resource.
+            let sd = unsafe { texture.GetDesc() };
+            let mip = (src.footprint.offset as u32) % u32::from(sd.MipLevels.max(1));
+            src_2d = (sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                .then_some(((sd.Width >> mip).max(1), (sd.Height >> mip).max(1)));
         }
-        // A depth texture shaders also write: what they wrote, first (the
-        // source above too).
-        list.twin_use(dst.resource, false, true);
+        // SAFETY: `to` is a live host texture.
+        let dst_desc = unsafe { to.GetDesc() };
+        // Full single-subresource 2D overwrite of a non-planar texture: skips
+        // pulling stale twin contents and skips pre-zeroing/pre-uploading `dst`.
+        let whole_dst = !same
+            && dst.kind != FOOTPRINT
+            && (dst.footprint.offset as u32) == 0
+            && (x, y, z) == (0, 0, 0)
+            && source_box.is_null()
+            && dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && dst_desc.MipLevels == 1
+            && dst_desc.DepthOrArraySize == 1
+            && !matches!(dst_desc.Format.0, 19..=22 | 44..=47 | 103..=108)
+            && src_2d == Some((dst_desc.Width, dst_desc.Height));
+        // A depth texture shaders also write: what they wrote, first (unless
+        // this copy overwrites every texel and plane of `dst`).
+        if whole_dst {
+            list.twin_clear(dst.resource, |twin| twin.through.is_none());
+        } else {
+            list.twin_use(dst.resource, false, true);
+        }
         // The first copy into a texture of the title's: what it does not
         // write is zeros, as in a texture that was an allocation of its own
         // (`VICTORY_COPY_OVER_TITLE=title`: what title memory holds, which
@@ -1389,7 +1421,7 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        if !whole_dst && over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
@@ -1733,14 +1765,17 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        let dsv_desc = record.depth_desc();
+        // A depth texture shaders also write: pull from twin only when this
+        // clear leaves any subresource, rectangle, or untracked plane untouched.
+        list.twin_clear(record.resource, |twin| {
+            clear_dsv_covers_whole_twin(texture, dsv_desc.as_ref(), flags, rects.is_some(), twin)
+        });
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, dsv_desc.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -1749,6 +1784,57 @@ extern "system" fn clear_dsv(
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
+}
+
+#[cfg(windows)]
+fn clear_dsv_covers_whole_twin(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    dsv: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    flags: u32,
+    rects_present: bool,
+    twin: &crate::resource::Twin,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if rects_present {
+        return false;
+    }
+    let plane_mask = if twin.through.is_some() { 3 } else { 1 };
+    if (flags & plane_mask) != plane_mask {
+        return false;
+    }
+    // SAFETY: `texture` is a live host resource.
+    let desc = unsafe { texture.GetDesc() };
+    if desc.MipLevels != 1 {
+        return false;
+    }
+    let Some(d) = dsv else {
+        return true;
+    };
+    if (d.Flags.0 & 3) != 0 {
+        return false;
+    }
+    let slices = u32::from(desc.DepthOrArraySize);
+    match d.ViewDimension {
+        D3D12_DSV_DIMENSION_TEXTURE1D | D3D12_DSV_DIMENSION_TEXTURE2D | D3D12_DSV_DIMENSION_TEXTURE2DMS => {
+            slices == 1
+        }
+        D3D12_DSV_DIMENSION_TEXTURE1DARRAY => {
+            // SAFETY: matched `ViewDimension == TEXTURE1DARRAY`.
+            let a = unsafe { d.Anonymous.Texture1DArray };
+            a.FirstArraySlice == 0 && a.ArraySize >= slices
+        }
+        D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: matched `ViewDimension == TEXTURE2DARRAY`.
+            let a = unsafe { d.Anonymous.Texture2DArray };
+            a.FirstArraySlice == 0 && a.ArraySize >= slices
+        }
+        D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+            // SAFETY: matched `ViewDimension == TEXTURE2DMSARRAY`.
+            let a = unsafe { d.Anonymous.Texture2DMSArray };
+            a.FirstArraySlice == 0 && a.ArraySize >= slices
+        }
+        _ => false,
+    }
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses

@@ -697,6 +697,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Width and height of a single 2D slice footprint.
+    pub(crate) fn extent_2d(&self) -> Option<(u64, u32)> {
+        (self.depth == 1).then_some((u64::from(self.width), self.height))
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
