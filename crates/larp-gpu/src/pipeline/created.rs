@@ -1214,7 +1214,10 @@ mod tests {
         let shaders_path = dir.join(SHADERS_FILE);
         std::fs::write(&shaders_path, &shaders).unwrap();
         let catalog = Catalog::open_with(&shaders_path, true, shader_whole).unwrap();
+        #[cfg(windows)]
         assert!(catalog.mapped());
+        #[cfg(not(windows))]
+        assert!(!catalog.mapped(), "a mapping request is the owned fallback off Windows");
         assert_eq!(catalog.len(), shaders.len());
         let mut seen = 0;
         assert_eq!(
@@ -1233,7 +1236,10 @@ mod tests {
         let recipes_path = dir.join(FILE);
         std::fs::write(&recipes_path, &recipes).unwrap();
         let catalog = Catalog::open_with(&recipes_path, true, list_whole).unwrap();
+        #[cfg(windows)]
         assert!(catalog.mapped());
+        #[cfg(not(windows))]
+        assert!(!catalog.mapped(), "a mapping request is the owned fallback off Windows");
         assert_eq!(catalog.len(), recipes.len());
         let (listed, whole) = parse(catalog.bytes());
         assert_eq!(listed.len(), 2);
@@ -1300,7 +1306,10 @@ mod tests {
         let file = catalog_file(TAG, &[first.clone()]);
         std::fs::write(&path, &file).unwrap();
         let catalog = Catalog::open_with(&path, true, list_whole).unwrap();
+        #[cfg(windows)]
         assert!(catalog.mapped());
+        #[cfg(not(windows))]
+        assert!(!catalog.mapped(), "a mapping request is the owned fallback off Windows");
         let snapshot = catalog.len();
         let second = recipe(&[(1, 9)]);
         let whole = append(&path, snapshot as u64, TAG, [second.as_slice()].into_iter()).unwrap();
@@ -1323,7 +1332,10 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
         let mapped = Catalog::open_with(&path, true, shader_whole).unwrap();
         let copied = Catalog::open_with(&path, false, shader_whole).unwrap();
+        #[cfg(windows)]
         assert!(mapped.mapped());
+        #[cfg(not(windows))]
+        assert!(!mapped.mapped(), "a mapping request is the owned fallback off Windows");
         assert!(!copied.mapped());
         assert_eq!(mapped.bytes(), copied.bytes());
         assert_eq!(mapped.len(), copied.len());
@@ -1353,6 +1365,173 @@ mod tests {
         assert_eq!(repaired.len(), end as usize);
         assert_eq!(parse(&repaired).1, end);
         assert_eq!(parse(&repaired).0.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process's private bytes, working set, and their peaks; zeroes
+    /// where the system does not report them.
+    #[cfg(windows)]
+    fn process_counters() -> (u64, u64, u64, u64) {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+            return (0, 0, 0, 0);
+        }
+        (
+            c.PagefileUsage as u64,
+            c.WorkingSetSize as u64,
+            c.PeakPagefileUsage as u64,
+            c.PeakWorkingSetSize as u64,
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn process_counters() -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
+    /// Reads a file through a small buffer: its pages are in the system's
+    /// cache without the test holding the catalog in private memory.
+    fn warm_file(path: &Path) {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).unwrap();
+        let mut buffer = [0u8; 64 << 10];
+        while file.read(&mut buffer).unwrap() > 0 {}
+    }
+
+    fn write_synthetic_shaders(path: &Path, containers: usize, len: usize) -> u64 {
+        use std::io::Write as _;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        out.write_all(SHADERS_TAG).unwrap();
+        let mut written = SHADERS_TAG.len() as u64;
+        let mut data = vec![0u8; len];
+        for container in 0..containers {
+            let mut x = (container as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            for word in data.chunks_exact_mut(8) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                word.copy_from_slice(&x.to_le_bytes());
+            }
+            out.write_all(&(len as u32).to_le_bytes()).unwrap();
+            out.write_all(&data).unwrap();
+            written += 4 + len as u64;
+        }
+        out.flush().unwrap();
+        written
+    }
+
+    fn write_synthetic_recipes(path: &Path, recipes: usize, state_len: usize) -> u64 {
+        use std::io::Write as _;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        out.write_all(TAG).unwrap();
+        let mut written = TAG.len() as u64;
+        let mut body = Vec::new();
+        for recipe in 0..recipes {
+            body.clear();
+            body.push(1);
+            body.push(0);
+            body.extend_from_slice(&(recipe as u64).to_le_bytes());
+            body.push(1);
+            body.extend_from_slice(&2u32.to_le_bytes());
+            body.extend_from_slice(&(state_len as u32).to_le_bytes());
+            body.resize(body.len() + state_len, recipe as u8);
+            out.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(&body).unwrap();
+            written += 4 + body.len() as u64;
+        }
+        out.flush().unwrap();
+        written
+    }
+
+    #[test]
+    #[ignore = "offline synthetic benchmark: writes about 95 MB to the temp folder"]
+    fn compare_synthetic_catalog_mmap() {
+        const CONTAINERS: usize = 16_384;
+        const CONTAINER_LEN: usize = 4_096;
+        const RECIPES: usize = 32_000;
+        const STATE_LEN: usize = 1_000;
+        let dir = temp_dir("synthetic-bench");
+        let shaders_path = dir.join(SHADERS_FILE);
+        let recipes_path = dir.join(FILE);
+        let shaders_len = write_synthetic_shaders(&shaders_path, CONTAINERS, CONTAINER_LEN);
+        let recipes_len = write_synthetic_recipes(&recipes_path, RECIPES, STATE_LEN);
+        warm_file(&shaders_path);
+        warm_file(&recipes_path);
+        // A fresh process per mode gives each its own peak counters; unset
+        // measures both in one process, in this order.
+        let modes = match std::env::var("LARP_SYNTHETIC_CATALOG_MMAP").ok().as_deref() {
+            Some("1") => vec![true],
+            Some("0") => vec![false],
+            _ => vec![true, false],
+        };
+        let mut expected = None;
+        for mmap in modes {
+            let (private_before, working_before, peak_private_before, peak_working_before) = process_counters();
+            let began = std::time::Instant::now();
+            let shaders = Catalog::open_with(&shaders_path, mmap, shader_whole).unwrap();
+            let recipes = Catalog::open_with(&recipes_path, mmap, list_whole).unwrap();
+            let opened = began.elapsed();
+            let began = std::time::Instant::now();
+            let (stored, _) = ListedShaders::new(shaders.bytes());
+            let mut fingerprint = blake3::Hasher::new();
+            let mut keys: Vec<u64> = stored.0.keys().copied().collect();
+            keys.sort_unstable();
+            for hash in keys {
+                fingerprint.update(&hash.to_le_bytes());
+            }
+            let mut listed = 0u64;
+            visit_listed(recipes.bytes(), |record| {
+                listed += 1;
+                for &(stage, hash) in record.shaders() {
+                    fingerprint.update(stage.as_bytes());
+                    fingerprint.update(&hash.to_le_bytes());
+                }
+                std::hint::black_box(&record);
+            });
+            let parsed = began.elapsed();
+            let (private_after, working_after, peak_private_after, peak_working_after) = process_counters();
+            assert_eq!(shaders.len() as u64, shaders_len);
+            assert_eq!(recipes.len() as u64, recipes_len);
+            assert_eq!(stored.0.len(), CONTAINERS);
+            assert_eq!(listed as usize, RECIPES);
+            let digest = fingerprint.finalize().to_hex()[..16].to_owned();
+            if let Some((expected_digest, expected_shaders, expected_recipes)) = &expected {
+                assert_eq!(&digest, expected_digest);
+                assert_eq!(shaders_len, *expected_shaders);
+                assert_eq!(recipes_len, *expected_recipes);
+            } else {
+                expected = Some((digest.clone(), shaders_len, recipes_len));
+            }
+            let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+            println!(
+                "SYNTHETIC_CATALOG mmap={} mapped={} catalog_bytes={} shaders_bytes={} pipelines_bytes={} \
+                 containers={} recipes={} open_ms={:.1} parse_ms={:.1} total_ms={:.1} private_delta_mib={:.1} \
+                 working_delta_mib={:.1} peak_private_delta_mib={:.1} peak_working_delta_mib={:.1} fingerprint={}",
+                u8::from(mmap),
+                u8::from(shaders.mapped() && recipes.mapped()),
+                shaders_len + recipes_len,
+                shaders_len,
+                recipes_len,
+                CONTAINERS,
+                RECIPES,
+                opened.as_secs_f64() * 1000.0,
+                parsed.as_secs_f64() * 1000.0,
+                (opened + parsed).as_secs_f64() * 1000.0,
+                mib(private_after.saturating_sub(private_before)),
+                mib(working_after.saturating_sub(working_before)),
+                mib(peak_private_after.saturating_sub(peak_private_before)),
+                mib(peak_working_after.saturating_sub(peak_working_before)),
+                digest,
+            );
+            drop(stored);
+            drop((recipes, shaders));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
