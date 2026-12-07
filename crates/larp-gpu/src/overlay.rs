@@ -888,7 +888,6 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     /// (its shaders did not compile) or a format the pass does not take, the
     /// line is drawn as every other place is.
     pub(super) fn pending(format: DXGI_FORMAT) -> bool {
-        static ATTEMPTS: Attempts = Attempts(Mutex::new(Vec::new()));
         if !takes(format) {
             return false;
         }
@@ -899,8 +898,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         };
         ATTEMPTS.wait(format.0, built, Instant::now(), || {
             let make = move || {
-                let made = crate::host::host().is_some_and(|host| retry(host, format));
-                ATTEMPTS.end(format.0, made, Instant::now());
+                // Reports at its drop, so a panic counts as a failure too.
+                let mut ends = Ends { format: format.0, made: false };
+                ends.made = crate::host::host().is_some_and(|host| retry(host, format));
             };
             std::thread::Builder::new().name("larp-overlay-blend".into()).spawn(make).is_ok()
         })
@@ -917,6 +917,20 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
     /// The background attempts at the blend pipeline, by format.
     struct Attempts(Mutex<Vec<(i32, Attempt)>>);
+
+    static ATTEMPTS: Attempts = Attempts(Mutex::new(Vec::new()));
+
+    /// An attempt's report to [`ATTEMPTS`], made when it is dropped.
+    struct Ends {
+        format: i32,
+        made: bool,
+    }
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            ATTEMPTS.end(self.format, self.made, Instant::now());
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Attempt {
@@ -982,7 +996,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
 
-        use super::Attempts;
+        use super::{ATTEMPTS, Attempt, Attempts, Ends};
 
         #[test]
         fn a_failed_attempt_is_tried_again_after_the_backoff() {
@@ -1024,6 +1038,22 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             assert!(!started.get());
             assert!(attempts.wait(24, false, t0 + Duration::from_secs(1), start));
             assert!(started.get());
+        }
+
+        #[test]
+        fn an_attempt_that_panics_counts_as_a_failure() {
+            // A number no DXGI format has, so the process's other attempts are not touched.
+            const FORMAT: i32 = 9_999;
+            assert!(ATTEMPTS.wait(FORMAT, false, Instant::now(), || true));
+            let panicked = std::thread::spawn(|| {
+                let _ends = Ends { format: FORMAT, made: false };
+                panic!("the attempt panics");
+            })
+            .join();
+            assert!(panicked.is_err());
+            let all = ATTEMPTS.0.lock().unwrap();
+            let state = all.iter().find(|a| a.0 == FORMAT).map(|a| a.1);
+            assert!(matches!(state, Some(Attempt::Failed { failed: 1, .. })), "{state:?}");
         }
 
         #[test]
