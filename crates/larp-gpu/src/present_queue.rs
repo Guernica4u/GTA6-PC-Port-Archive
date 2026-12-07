@@ -1,5 +1,6 @@
-//! The swap chain's own queue (`LARP_PRESENT_QUEUE`, on unless `0`; not
-//! with Streamline's swap chain, which is made on its queue proxy).
+//! The swap chain's own queue (`LARP_PRESENT_QUEUE`; unset, on with an
+//! NVIDIA card alone: [`wanted`]; not with Streamline's swap chain, which
+//! is made on its queue proxy).
 //!
 //! A present runs on the queue its swap chain was made on, behind every
 //! list sent to that queue before it. On the title's graphics queue, where
@@ -190,8 +191,35 @@ unsafe impl Sync for PresentQueue {}
 
 static QUEUE: OnceLock<Option<PresentQueue>> = OnceLock::new();
 
-fn wanted() -> bool {
-    std::env::var("LARP_PRESENT_QUEUE").map_or(true, |v| v.trim() != "0")
+/// Whether the swap chain goes on a queue of its own, for
+/// `LARP_PRESENT_QUEUE`'s `value`: `0` never, any other value (`1`,
+/// `fallback`) always, unset (or empty) with an NVIDIA card alone. The
+/// pacing was measured against `0` on NVIDIA cards only (Windows, and Wine
+/// with vkd3d-proton); on AMD and other cards it stays as before until it
+/// is measured there.
+fn wanted(value: Option<&str>, nvidia: bool) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => nvidia,
+        Some("0") => false,
+        Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_present_queue_is_on_by_default_with_nvidia_alone() {
+    // Unset: with NVIDIA alone.
+    assert!(wanted(None, true));
+    assert!(!wanted(None, false));
+    assert!(!wanted(Some(""), false));
+    // `0`: never.
+    assert!(!wanted(Some("0"), true));
+    assert!(!wanted(Some(" 0 "), true));
+    // `1` and `fallback`: with any card.
+    for value in ["1", "fallback"] {
+        assert!(wanted(Some(value), true), "{value}");
+        assert!(wanted(Some(value), false), "{value}");
+    }
 }
 
 /// `LARP_PRESENT_QUEUE=fallback`: the swap chain on this queue, frame
@@ -203,12 +231,18 @@ pub(crate) fn fallback_forced() -> bool {
 }
 
 /// The present queue, made the first time (`None`: not wanted, or the host
-/// refused it; the swap chain is then made on the graphics queue).
-pub(crate) fn make(device: &ID3D12Device) -> Option<&'static PresentQueue> {
+/// refused it; the swap chain is then made on the graphics queue). `nvidia`:
+/// the host's card is an NVIDIA one ([`wanted`]).
+pub(crate) fn make(device: &ID3D12Device, nvidia: bool) -> Option<&'static PresentQueue> {
     QUEUE
         .get_or_init(|| {
-            if !wanted() {
-                tracing::info!("presents: on the graphics queue (LARP_PRESENT_QUEUE=0)");
+            let value = std::env::var("LARP_PRESENT_QUEUE").ok();
+            if !wanted(value.as_deref(), nvidia) {
+                if value.as_deref().map(str::trim) == Some("0") {
+                    tracing::info!("presents: on the graphics queue (LARP_PRESENT_QUEUE=0)");
+                } else {
+                    tracing::info!("presents: on the graphics queue (not an NVIDIA card; LARP_PRESENT_QUEUE=1 puts them on a queue of their own)");
+                }
                 return None;
             }
             // SAFETY: plain object creation.

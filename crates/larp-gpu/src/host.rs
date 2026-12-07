@@ -14598,7 +14598,7 @@ impl Host {
                 }
                 // On a queue of its own if it can be (`crate::present_queue`).
                 None => {
-                    let queue = crate::present_queue::make(&self.device)
+                    let queue = crate::present_queue::make(&self.device, self.is_discrete_nvidia())
                         .map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
                     factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
                 }
