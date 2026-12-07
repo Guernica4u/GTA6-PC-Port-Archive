@@ -70,6 +70,8 @@ pub(crate) enum Role {
     /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
     /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glasses/eyes).
     ReflectedIn,
+    /// Checkerboard resolves write the diffuse UAV at a different slot.
+    ResolveCheckerboard,
 }
 
 fn reflect_in() -> &'static [String] {
@@ -115,6 +117,13 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Miss)
     } else if variant(b"CS_ResolveScreenSpace_") {
         Some(Role::ScreenHits)
+    } else if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
+        || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
+    {
+        Some(Role::ResolveCheckerboard)
+    } else if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+        // An unknown checkerboard variant must not write the ordinary UAV.
+        None
     } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
@@ -138,6 +147,17 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+
+// Checkerboard binding reported by ReVIctory b1d65e8 and VIctoryART b011483.
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
+
+pub(crate) fn resolve_light_at(role: Role) -> (u8, u32) {
+    if role == Role::ResolveCheckerboard { LIGHT_CB } else { LIGHT }
+}
+
+pub(crate) fn is_resolve(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::ResolveCheckerboard)
+}
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -979,7 +999,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        let bit = 1 << role as u32;
+        let metric_role = if is_resolve(role) { Role::Resolve } else { role };
+        let bit = 1 << metric_role as u32;
         if *said & bit == 0 {
             *said |= bit;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
@@ -1058,7 +1079,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size[1].div_ceil(8),
                 1,
             ),
-            Role::Resolve => {
+            Role::Resolve | Role::ResolveCheckerboard => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
@@ -1171,6 +1192,136 @@ mod tests {
         );
         assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped"), Some(Role::ResolveCheckerboard));
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped"), Some(Role::ResolveCheckerboard));
+        assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_unknown"), None);
+    }
+
+
+    // Synthetic descriptor contract, not captured title shader metadata.
+    // The production resolve selector and ambient shader must update only
+    // the intended image; both UAVs are the same format/extent.
+    #[test]
+    fn dr19_checkerboard_actual_ambient_oracle() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        assert!(on());
+        assert_eq!(set(),Set::Constant(0.25));
+        let texture=|format| {
+            let mut out:Option<ID3D12Resource>=None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,
+                        DepthOrArraySize:1,MipLevels:1,Format:format,
+                        SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                        Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,..Default::default()
+                    },D3D12_RESOURCE_STATE_UNORDERED_ACCESS,None,&mut out).unwrap();
+            }
+            out.unwrap()
+        };
+        let images=[texture(DXGI_FORMAT_R32_UINT),texture(DXGI_FORMAT_R32_UINT)];
+        let depth=texture(DXGI_FORMAT_R32_FLOAT);
+        let make_heap=|flags| -> ID3D12DescriptorHeap {
+            unsafe {device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:4,Flags:flags,
+                ..Default::default()
+            }).unwrap()}
+        };
+        let visible=make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        let cpu_heap=make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+        let stride=unsafe{device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
+        let cpu=|heap:&ID3D12DescriptorHeap,i:u32| D3D12_CPU_DESCRIPTOR_HANDLE{
+            ptr:unsafe{heap.GetCPUDescriptorHandleForHeapStart()}.ptr+(stride*i) as usize};
+        let gpu=|i:u32| D3D12_GPU_DESCRIPTOR_HANDLE{
+            ptr:unsafe{visible.GetGPUDescriptorHandleForHeapStart()}.ptr+u64::from(stride*i)};
+        unsafe {
+            for heap in [&visible,&cpu_heap] {
+                for (i,image) in images.iter().chain(std::iter::once(&depth)).enumerate() {
+                    device.CreateUnorderedAccessView(image,None::<&ID3D12Resource>,None,cpu(heap,i as u32));
+                }
+                device.CreateShaderResourceView(&depth,None,cpu(heap,3));
+            }
+        }
+        let mut readback:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:2048,Height:1,
+                    DepthOrArraySize:1,MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                    Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let readback=readback.unwrap();
+        let mut expected_light=None;
+        for (name,target) in [
+            ("CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped",0usize),
+            ("CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped",0),
+            ("CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped",1),
+            ("CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped",1)
+        ] {
+            let role=role(name.as_bytes()).expect("resolve role");
+            let slot=resolve_light_at(role);
+            let selected=match slot { (1,176)=>0,(1,184)=>1,_=>panic!("invalid resolve slot") };
+            let list=host.new_list().unwrap();
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(visible.clone())]);
+                for (i,image) in images.iter().enumerate() {
+                    list.list.ClearUnorderedAccessViewUint(gpu(i as u32),cpu(&cpu_heap,i as u32),
+                        image,&[0xdead0000+i as u32;4],&[]);
+                }
+                list.list.ClearUnorderedAccessViewFloat(gpu(2),cpu(&cpu_heap,2),&depth,&[0.5;4],&[]);
+                list.list.ResourceBarrier(&[crate::host::transition(&depth,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            }
+            assert!(after(&list,role,&Views {
+                image:gpu(selected),depth:gpu(3),size:[4,4],slices:1,depth_size:[4,4]
+            }),"actual ambient dispatch");
+            unsafe {
+                for (i,image) in images.iter().enumerate() {
+                    list.list.ResourceBarrier(&[crate::host::transition(image,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let dst=D3D12_TEXTURE_COPY_LOCATION{
+                        pResource:std::mem::transmute_copy(&readback),
+                        Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                            Offset:1024*i as u64,
+                            Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_UINT,Width:4,Height:4,Depth:1,RowPitch:256}
+                        }}
+                    };
+                    let src=D3D12_TEXTURE_COPY_LOCATION{
+                        pResource:std::mem::transmute_copy(image),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                    };
+                    list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                    list.list.ResourceBarrier(&[crate::host::transition(image,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                list.list.ResourceBarrier(&[crate::host::transition(&depth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr=std::ptr::null_mut();
+            let results:[[u32;16];2]=unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                readback.Map(0,None,Some(&mut ptr)).unwrap();
+                let values=std::array::from_fn(|i| std::array::from_fn(|p| ptr.cast::<u32>().add(i*256+(p/4)*64+p%4).read_volatile()));
+                readback.Unmap(0,None);
+                values
+            };
+            assert!(results[selected as usize].iter().all(|&x|x!=0xdead0000+selected),
+                "ambient pass did not execute");
+            println!("DR19_AMBIENT_EXECUTED name={name} selected={selected} expected={target}");
+            assert_eq!(results[1-target],[0xdead0000+(1-target) as u32;16],"unrelated UAV overwritten: {name}");
+            if let Some(expected)=expected_light {
+                assert_eq!(results[target],expected,"resolve result changed: {name}");
+            } else {
+                expected_light=Some(results[target]);
+            }
+        }
     }
 
     /// The passes compile with the system's compiler and the host takes them.
