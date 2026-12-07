@@ -129,7 +129,19 @@ fn pad_has_activity(pad: &PadState) -> bool {
 /// controller input and should be restored immediately.
 #[cfg(windows)]
 pub(crate) fn note_mouse_activity() -> bool {
+    if !overlay_captured() {
+        victory_core::pad::note_input_device(victory_core::pad::ActiveDevice::KeyboardMouse);
+    }
     GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
+}
+
+/// Whether `vk` is a gameplay key (excluding overlay / function hotkeys like
+/// F1/F3/F6-F12 so toggling the overlay never flips prompts from gamepad to KBM).
+#[cfg(windows)]
+fn is_gameplay_key(vk: u8) -> bool {
+    // Exclude F1..=F12 (0x70..=0x7B), PrintScreen/ScrollLock/Pause (0x2C, 0x91, 0x13),
+    // and lock toggle keys (CapsLock/NumLock).
+    !(0x70..=0x7B).contains(&vk) && !matches!(vk, 0x13 | 0x14 | 0x2C | 0x90 | 0x91)
 }
 
 /// Returns true while GTA mouse-look lock (`~` / `F2`), Free-Cam flight mouse
@@ -1696,43 +1708,57 @@ mod host {
         }
 
         /// The HID pad in this slot: the one it had while that one is still
-        /// connected, else the oldest one in no slot yet.
-        fn hid(&mut self, slot: usize) -> Option<PadState> {
-            let connected = self.hid.connected();
-            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+        /// connected, else the oldest one in no slot yet. Returns `(pad, is_sony)`.
+        fn hid(&mut self, slot: usize) -> Option<(PadState, bool)> {
+            let connected = self.hid.connected_with_kind();
+            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _, _)| c == id));
             let id = kept.or_else(|| {
                 connected
                     .iter()
-                    .map(|&(id, _)| id)
+                    .map(|&(id, _, _)| id)
                     .find(|id| !self.hid_slots.contains(&Some(*id)))
             });
             self.hid_slots[slot] = id;
-            connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
+            connected
+                .into_iter()
+                .find(|&(c, _, _)| Some(c) == id)
+                .map(|(_, pad, is_sony)| (pad, is_sony))
         }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
-            let mut pad = match self.xinput(slot) {
+            let (mut pad, device_kind) = match self.xinput(slot) {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
                     self.hid_slots[slot] = None;
-                    pad
+                    (pad, victory_core::pad::ActiveDevice::Xbox)
                 }
-                None => self.hid(slot)?,
+                None => {
+                    let (pad, is_sony) = self.hid(slot)?;
+                    let kind = if is_sony {
+                        victory_core::pad::ActiveDevice::PlayStation
+                    } else {
+                        victory_core::pad::ActiveDevice::Xbox
+                    };
+                    (pad, kind)
+                }
             };
             if pad_has_activity(&pad)
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
-                && let Some(hwnd) = foreground_window()
-                && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
             {
-                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
-                // SAFETY: asynchronous post to our own process's foreground window.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                victory_core::pad::note_input_device(device_kind);
+                if let Some(hwnd) = foreground_window()
+                    && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
+                {
+                    let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                    // SAFETY: asynchronous post to our own process's foreground window.
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                    }
                 }
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1763,6 +1789,11 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
+                if !overlay_captured() && held.iter().any(|&vk| is_gameplay_key(vk)) {
+                    victory_core::pad::note_input_device(
+                        victory_core::pad::ActiveDevice::KeyboardMouse,
+                    );
+                }
                 down.extend(held);
             }
             down.into_iter()
@@ -1985,7 +2016,7 @@ mod host {
             let right_y = (right_y + axis(Action::LookUp, Action::LookDown)).clamp(-1.0, 1.0);
             // The mouse's buttons drive whatever the bindings give them; by
             // default left is shoot (RT), right aim (LT), middle look behind.
-            PadState {
+            let state = PadState {
                 left_x,
                 left_y,
                 right_x,
@@ -1993,7 +2024,13 @@ mod host {
                 buttons: button_bits(&bindings, &held),
                 left_trigger: f32::from(u8::from(pressed(Action::Aim))),
                 right_trigger: f32::from(u8::from(pressed(Action::Shoot))),
+            };
+            if raw.0.abs() > 2 || raw.1.abs() > 2 || pad_has_activity(&state) {
+                victory_core::pad::note_input_device(
+                    victory_core::pad::ActiveDevice::KeyboardMouse,
+                );
             }
+            state
         }
     }
 

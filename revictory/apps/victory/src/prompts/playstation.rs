@@ -727,6 +727,48 @@ fn redrawn(
 
 /// `movie` with PlayStation symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
+pub(crate) fn playstation_bodies(
+    movie: &Movie<'_>,
+    icons: &[super::IconEntry],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Vec<ShapeBody> {
+    let glyphs: HashMap<char, Glyph> = "LR123"
+        .chars()
+        .filter_map(|character| Some((character, glyph(character)?)))
+        .collect();
+    // The plain disc of the sticks' own icons (a stick's L or R), for the
+    // clicks' L3 and R3: its back shape's smaller side.
+    let stick_disc = icons
+        .iter()
+        .find(|icon| {
+            controls(icon.number).is_some_and(|controls| {
+                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
+            })
+        })
+        .and_then(|icon| look(movie, icon.shapes.first()?.1))
+        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
+    icons
+        .iter()
+        .filter_map(|icon| {
+            let redraw = redraw(controls(icon.number)?)?;
+            let shapes: Vec<u16> = icon.shapes.iter().map(|&(_, id)| id).collect();
+            // What each redrawn icon was made of, once (the title reads the movie once): a
+            // shape drawn in a colour that does not suit it is found from here.
+            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(movie, shape)).map(|(_, rgba)| rgba);
+            tracing::debug!(
+                icon = icon.number,
+                ?redraw,
+                shapes = shapes.len(),
+                back = ?colour(shapes.first()),
+                front = ?colour(shapes.last()),
+                "prompts: PlayStation icon"
+            );
+            redrawn(movie, redraw, &shapes, &glyphs, stick_disc)
+        })
+        .flatten()
+        .collect()
+}
+
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
@@ -736,40 +778,7 @@ pub(crate) fn playstation(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR123"
-        .chars()
-        .filter_map(|character| Some((character, glyph(character)?)))
-        .collect();
-    // The plain disc of the sticks' own icons (a stick's L or R), for the
-    // clicks' L3 and R3: its back shape's smaller side.
-    let stick_disc = icons
-        .iter()
-        .find(|(number, _)| {
-            controls(*number).is_some_and(|controls| {
-                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
-            })
-        })
-        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
-        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
-    let bodies: Vec<ShapeBody> = icons
-        .iter()
-        .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::debug!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
-            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
-        })
-        .flatten()
-        .collect();
+    let bodies = playstation_bodies(&movie, &icons, glyph);
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }

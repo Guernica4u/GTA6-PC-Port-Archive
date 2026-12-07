@@ -135,26 +135,36 @@ pub(crate) fn set_toast_style(style: ToastStyle) {
     }
 }
 
-/// Resolves `style` against `VICTORY_PROMPTS` (`prompts_env`).
-pub(crate) fn resolve_style(style: ToastStyle, prompts_env: Option<&str>) -> ResolvedStyle {
+/// Resolves `style` against `VICTORY_PROMPTS` (`prompts_env`) and the live
+/// physical input device (`device`).
+pub(crate) fn resolve_style_with_device(
+    style: ToastStyle,
+    prompts_env: Option<&str>,
+    device: victory_core::pad::ActiveDevice,
+) -> ResolvedStyle {
     match style {
         ToastStyle::Xbox => ResolvedStyle::Xbox,
         ToastStyle::Ps5 => ResolvedStyle::Ps5,
         ToastStyle::Steam => ResolvedStyle::Steam,
-        ToastStyle::Auto => {
-            let is_ps = prompts_env.is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "ps" | "ps4" | "ps5" | "playstation" | "dualsense" | "dualshock"
-                )
-            });
-            if is_ps {
+        ToastStyle::Auto => match prompts_env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("ps" | "ps4" | "ps5" | "playstation" | "dualsense" | "dualshock") => {
                 ResolvedStyle::Ps5
-            } else {
-                ResolvedStyle::Xbox
             }
-        }
+            Some("keyboard" | "kbm" | "steam") => ResolvedStyle::Steam,
+            Some("xbox") => ResolvedStyle::Xbox,
+            _ => match device {
+                victory_core::pad::ActiveDevice::PlayStation => ResolvedStyle::Ps5,
+                victory_core::pad::ActiveDevice::KeyboardMouse => ResolvedStyle::Steam,
+                victory_core::pad::ActiveDevice::Xbox => ResolvedStyle::Xbox,
+            },
+        },
     }
+}
+
+/// Resolves `style` against `VICTORY_PROMPTS` (`prompts_env`), using the live
+/// active input device when prompts are dynamic (`auto` / unset).
+pub(crate) fn resolve_style(style: ToastStyle, prompts_env: Option<&str>) -> ResolvedStyle {
+    resolve_style_with_device(style, prompts_env, victory_core::pad::active_device())
 }
 
 /// Concrete style currently active for new achievement notifications.
@@ -1619,9 +1629,58 @@ mod tests {
         assert_eq!(ToastStyle::parse("steam"), Some(ToastStyle::Steam));
         assert_eq!(ToastStyle::parse("unknown"), None);
 
-        assert_eq!(resolve_style(ToastStyle::Auto, None), ResolvedStyle::Xbox);
-        assert_eq!(resolve_style(ToastStyle::Auto, Some("xbox")), ResolvedStyle::Xbox);
-        assert_eq!(resolve_style(ToastStyle::Auto, Some("playstation")), ResolvedStyle::Ps5);
+        assert_eq!(
+            resolve_style_with_device(ToastStyle::Auto, None, victory_core::pad::ActiveDevice::Xbox),
+            ResolvedStyle::Xbox
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                None,
+                victory_core::pad::ActiveDevice::PlayStation
+            ),
+            ResolvedStyle::Ps5
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                None,
+                victory_core::pad::ActiveDevice::KeyboardMouse
+            ),
+            ResolvedStyle::Steam
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                Some("auto"),
+                victory_core::pad::ActiveDevice::PlayStation
+            ),
+            ResolvedStyle::Ps5
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                Some("xbox"),
+                victory_core::pad::ActiveDevice::PlayStation
+            ),
+            ResolvedStyle::Xbox
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                Some("playstation"),
+                victory_core::pad::ActiveDevice::Xbox
+            ),
+            ResolvedStyle::Ps5
+        );
+        assert_eq!(
+            resolve_style_with_device(
+                ToastStyle::Auto,
+                Some("keyboard"),
+                victory_core::pad::ActiveDevice::Xbox
+            ),
+            ResolvedStyle::Steam
+        );
         assert_eq!(resolve_style(ToastStyle::Xbox, Some("playstation")), ResolvedStyle::Xbox);
         assert_eq!(resolve_style(ToastStyle::Ps5, Some("xbox")), ResolvedStyle::Ps5);
         assert_eq!(resolve_style(ToastStyle::Steam, Some("playstation")), ResolvedStyle::Steam);

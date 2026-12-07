@@ -217,8 +217,9 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("max", "Max"),
 ];
 /// Saved keys and display labels for the in-game button prompt icons (`VICTORY_PROMPTS`).
-pub(super) const PROMPT_STYLES: [(&str, &str); 3] = [
-    ("", "Xbox (Default)"),
+pub(super) const PROMPT_STYLES: [(&str, &str); 4] = [
+    ("auto", "Auto (Dynamic)"),
+    ("", "Xbox"),
     ("playstation", "PlayStation"),
     ("keyboard", "Keyboard"),
 ];
@@ -940,11 +941,14 @@ mod tests {
         assert_eq!(diag_env["VICTORY_MEM_BREAKDOWN"], "1");
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
-        // Button prompts set VICTORY_PROMPTS=playstation|keyboard (unset for Xbox default).
-        assert!(!s.contains_key("VICTORY_PROMPTS"));
-        let ps = Choices { prompts: 1, ..Choices::default() }.settings(false);
+        // Button prompts default to Auto (Dynamic) -> VICTORY_PROMPTS=auto,
+        // or pinned to Xbox (unset), PlayStation, or Keyboard.
+        assert_eq!(s["VICTORY_PROMPTS"], "auto");
+        let xb = Choices { prompts: 1, ..Choices::default() }.settings(false);
+        assert!(!xb.contains_key("VICTORY_PROMPTS"));
+        let ps = Choices { prompts: 2, ..Choices::default() }.settings(false);
         assert_eq!(ps["VICTORY_PROMPTS"], "playstation");
-        let kb = Choices { prompts: 2, ..Choices::default() }.settings(false);
+        let kb = Choices { prompts: 3, ..Choices::default() }.settings(false);
         assert_eq!(kb["VICTORY_PROMPTS"], "keyboard");
         // Series S mode keeps the PC upscaler and frame generation, at the console's own output size.
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);

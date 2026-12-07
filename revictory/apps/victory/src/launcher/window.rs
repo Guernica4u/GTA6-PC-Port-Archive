@@ -372,7 +372,7 @@ const WIDGETS: [Widget; 62] = [
     // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
     button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
     game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
-    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Replaces the game's Xbox controller button icons with PlayStation symbols or keyboard key caps (VICTORY_PROMPTS)."),
+    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
     game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 266, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 312, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
     game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date."),
@@ -1654,7 +1654,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
         What::SkipIntro => "Skips the 4K startup splash movie while leaving all in-game cutscenes untouched.",
         What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
-        What::Prompts => "In-game HUD button glyphs (Xbox default, PlayStation, or Keyboard).",
+        What::Prompts => "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard).",
         What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
         What::Prepare => "Automatically translates stale shaders and warms used pipelines on launch.",
         What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
@@ -1872,9 +1872,10 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Prompts => {
             let (val, col) = match s.choices.prompts {
-                1 => ("VICTORY_PROMPTS=playstation", GOOD),
-                2 => ("VICTORY_PROMPTS=keyboard", GOOD),
-                _ => ("Xbox stock icons (default)", DIM),
+                0 => ("VICTORY_PROMPTS=auto (live swap)", GOOD),
+                2 => ("VICTORY_PROMPTS=playstation", GOOD),
+                3 => ("VICTORY_PROMPTS=keyboard", GOOD),
+                _ => ("Xbox stock icons", DIM),
             };
             ("ICONS", val.into(), col)
         }

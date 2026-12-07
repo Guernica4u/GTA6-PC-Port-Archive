@@ -5,7 +5,7 @@
 //! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
 //! does not interpret scripts, fonts, bitmaps or placement matrices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Tag codes of the SWF tag stream.
@@ -118,6 +118,24 @@ impl<P: Copy> Contour<P> {
 pub struct ShapeBody {
     id: u16,
     bytes: Vec<u8>,
+}
+
+impl ShapeBody {
+    /// The shape character ID this body defines.
+    #[must_use]
+    pub const fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// A copy of this shape body assigned to a new character ID `id`.
+    #[must_use]
+    pub fn with_id(&self, id: u16) -> Self {
+        let mut bytes = self.bytes.clone();
+        if bytes.len() >= 2 {
+            bytes[0..2].copy_from_slice(&id.to_le_bytes());
+        }
+        Self { id, bytes }
+    }
 }
 
 /// What one placement tag does at its depth.
@@ -394,6 +412,119 @@ impl<'a> Movie<'a> {
                 }
                 None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
             }
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+
+    /// Collects all character IDs defined or referenced at top level (shapes,
+    /// sprites, and `SymbolClass` entries) so callers can allocate unused IDs.
+    #[must_use]
+    pub fn used_ids(&self) -> HashSet<u16> {
+        let mut ids: HashSet<u16> = self.shape_counts.keys().copied().collect();
+        for body in self.bodies(DEFINE_SPRITE) {
+            if let Some(id) = u16_at(body, 0) {
+                ids.insert(id);
+            }
+        }
+        if let Some(classes) = self.classes() {
+            for (id, _) in classes {
+                ids.insert(id);
+            }
+        }
+        // Scan other Define* tags whose first two bytes are a character ID.
+        for tag in &self.tags {
+            if matches!(tag.code, 2 | 6 | 10 | 11 | 20 | 21 | 22 | 35 | 36 | 37 | 46 | 48 | 75 | 83 | 84)
+                && let Some(id) = self.bytes.get(tag.body.clone()).and_then(|b| u16_at(b, 0))
+            {
+                ids.insert(id);
+            }
+        }
+        ids
+    }
+
+    /// Builds a copy of the movie that:
+    /// 1. Inserts `extra_shapes` (`DefineShape3`) right before the first
+    ///    `DefineSprite` (keeping all original shapes intact for frame 0).
+    /// 2. Extends each `DefineSprite` named in `sprite_frames` from its
+    ///    original frame 0 to `1 + extra_frames.len()` frames, appending
+    ///    `PlaceObject2` replace records (preserving frame 0's placement
+    ///    matrices and color transforms) and a `ShowFrame` per extra frame.
+    #[must_use]
+    pub fn multi_frame(
+        &self,
+        extra_shapes: &[ShapeBody],
+        sprite_frames: &HashMap<u16, Vec<Vec<(Depth, u16)>>>,
+    ) -> Option<Vec<u8>> {
+        let used = self.used_ids();
+        let mut extra_ids = HashSet::with_capacity(extra_shapes.len());
+        for body in extra_shapes {
+            if body.id == 0 || used.contains(&body.id) || !extra_ids.insert(body.id) {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(self.bytes.len() + extra_shapes.len() * 64);
+        out.extend(self.bytes.get(..self.first)?);
+        let mut emitted_shapes = false;
+        let emit_shapes = |out: &mut Vec<u8>| -> Option<()> {
+            for body in extra_shapes {
+                out.extend(((DEFINE_SHAPE_3 << 6) | LONG_TAG).to_le_bytes());
+                out.extend(u32::try_from(body.bytes.len()).ok()?.to_le_bytes());
+                out.extend(&body.bytes);
+            }
+            Some(())
+        };
+
+        for tag in &self.tags {
+            if !emitted_shapes && matches!(tag.code, DEFINE_SPRITE | END) {
+                emit_shapes(&mut out)?;
+                emitted_shapes = true;
+            }
+            if tag.code == DEFINE_SPRITE
+                && let Some(body) = self.bytes.get(tag.body.clone())
+                && let Some(sprite_id) = u16_at(body, 0)
+                && let Some(extra_frames) = sprite_frames.get(&sprite_id)
+                && !extra_frames.is_empty()
+            {
+                let inner = tags(body, 4..body.len())?;
+                let orig_frames = u16_at(body, 2)?;
+                let new_frames = orig_frames.checked_add(u16::try_from(extra_frames.len()).ok()?)?;
+                let mut new_body = Vec::with_capacity(body.len() + extra_frames.len() * 24);
+                new_body.extend(sprite_id.to_le_bytes());
+                new_body.extend(new_frames.to_le_bytes());
+                // Copy all original frame 0 tags up to (excluding) the trailing End tag.
+                let mut saw_show = false;
+                for itag in &inner {
+                    if itag.code == END {
+                        break;
+                    }
+                    if itag.code == SHOW_FRAME {
+                        saw_show = true;
+                    }
+                    new_body.extend(body.get(itag.start..itag.body.end)?);
+                }
+                if !saw_show {
+                    new_body.extend((SHOW_FRAME << 6).to_le_bytes());
+                }
+                for frame in extra_frames {
+                    for &(depth, char_id) in frame {
+                        // Short PlaceObject2 (length 5): flags=Move|HasCharacter (0x03), depth, character_id.
+                        new_body.extend(((PLACE_OBJECT_2 << 6) | 5).to_le_bytes());
+                        new_body.push(PLACE_MOVES | PLACE_NAMES_CHARACTER);
+                        new_body.extend(depth.0.to_le_bytes());
+                        new_body.extend(char_id.to_le_bytes());
+                    }
+                    new_body.extend((SHOW_FRAME << 6).to_le_bytes());
+                }
+                new_body.extend(END.to_le_bytes());
+
+                out.extend(((DEFINE_SPRITE << 6) | LONG_TAG).to_le_bytes());
+                out.extend(u32::try_from(new_body.len()).ok()?.to_le_bytes());
+                out.extend(&new_body);
+                continue;
+            }
+            out.extend(self.bytes.get(tag.start..tag.body.end)?);
         }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
@@ -1031,5 +1162,48 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    #[test]
+    fn multi_frame_appends_shapes_and_replacement_frames_cleanly() {
+        let orig_shape = shape(1, [0xFF; 4], &[lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 0)])]).unwrap();
+        let mut sprite_body = Vec::new();
+        sprite_body.extend(10u16.to_le_bytes()); // sprite id
+        sprite_body.extend(1u16.to_le_bytes()); // frame count = 1
+        // PlaceObject2: flags=HasCharacter (2), depth=1, char=1
+        sprite_body.extend(((PLACE_OBJECT_2 << 6) | 5).to_le_bytes());
+        sprite_body.extend([super::PLACE_NAMES_CHARACTER, 1, 0, 1, 0]);
+        sprite_body.extend((SHOW_FRAME << 6).to_le_bytes());
+        sprite_body.extend(END.to_le_bytes());
+
+        let mut raw = Vec::new();
+        raw.extend(b"GFX\x0b\0\0\0\0");
+        raw.extend([0u8, 0, 1, 1, 0]); // empty rect (1 byte) + rate (2) + frames (2)
+        raw.extend(long_tag(DEFINE_SHAPE_3, &orig_shape.bytes));
+        raw.extend(long_tag(DEFINE_SPRITE, &sprite_body));
+        raw.extend(END.to_le_bytes());
+        let total_len = (raw.len() as u32).to_le_bytes();
+        raw[4..8].copy_from_slice(&total_len);
+
+        let movie = Movie::parse(&raw).expect("parse base movie");
+        let ps_shape = orig_shape.with_id(2);
+        let kb_shape = orig_shape.with_id(3);
+        let frames = HashMap::from([(10u16, vec![vec![(Depth(1), 2)], vec![(Depth(1), 3)]])]);
+        let built = movie.multi_frame(&[ps_shape, kb_shape], &frames).expect("build 3-frame movie");
+
+        let parsed = Movie::parse(&built).expect("reparse 3-frame movie");
+        assert_eq!(parsed.shape_counts().get(&1), Some(&1));
+        assert_eq!(parsed.shape_counts().get(&2), Some(&1));
+        assert_eq!(parsed.shape_counts().get(&3), Some(&1));
+        let sprites = parsed.sprites().expect("parse sprites");
+        assert_eq!(sprites.len(), 1);
+        assert_eq!(
+            sprites[0].placements,
+            vec![
+                Placement { frame: 0, depth: Depth(1), change: Change::Place(1) },
+                Placement { frame: 1, depth: Depth(1), change: Change::Replace(2) },
+                Placement { frame: 2, depth: Depth(1), change: Change::Replace(3) },
+            ]
+        );
     }
 }

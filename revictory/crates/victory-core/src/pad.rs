@@ -4,6 +4,88 @@
 //! the player names the key from it, so both agree. It knows nothing of
 //! readings or devices.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::Instant;
+
+/// The physical input device the player most recently used, driving automatic
+/// mid-game button prompt swapping (`VICTORY_PROMPTS=auto`) and automatic
+/// achievement popup styling (`VICTORY_ACHIEVEMENT_STYLE=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActiveDevice {
+    /// Xbox / XInput / generic gamepad (frame 0 of the multi-style icon movie).
+    Xbox = 0,
+    /// Sony DualSense / DualShock 4 (frame 1 of the multi-style icon movie).
+    PlayStation = 1,
+    /// Keyboard & mouse (frame 2 of the multi-style icon movie).
+    KeyboardMouse = 2,
+}
+
+impl ActiveDevice {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PlayStation,
+            2 => Self::KeyboardMouse,
+            _ => Self::Xbox,
+        }
+    }
+}
+
+/// Minimum interval (ms) between automatic device switches so simultaneous
+/// stick bump + mouse micro-movement cannot flicker prompts back and forth.
+const SWITCH_DEBOUNCE_MS: u64 = 180;
+
+static ACTIVE_DEVICE: AtomicU8 = AtomicU8::new(ActiveDevice::Xbox as u8);
+static LAST_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    // Offset by 1 so 0 remains the "never switched yet" sentinel.
+    u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1)
+}
+
+/// Returns the most recently used physical input device.
+#[must_use]
+pub fn active_device() -> ActiveDevice {
+    ActiveDevice::from_u8(ACTIVE_DEVICE.load(Ordering::Relaxed))
+}
+
+/// Sets the active input device immediately (without debounce, e.g. at boot).
+pub fn set_active_device(device: ActiveDevice) {
+    ACTIVE_DEVICE.store(device as u8, Ordering::Relaxed);
+    LAST_SWITCH_MS.store(0, Ordering::Relaxed);
+}
+
+/// Records real activity from `device`, switching [`active_device`] once the
+/// debounce window has elapsed. Returns `true` when the active device changed.
+pub fn note_input_device(device: ActiveDevice) -> bool {
+    if ACTIVE_DEVICE.load(Ordering::Relaxed) == device as u8 {
+        return false;
+    }
+    note_input_device_at(device, monotonic_ms())
+}
+
+fn note_input_device_at(device: ActiveDevice, now_ms: u64) -> bool {
+    let cur = ACTIVE_DEVICE.load(Ordering::Relaxed);
+    if cur == device as u8 {
+        return false;
+    }
+    let last = LAST_SWITCH_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < SWITCH_DEBOUNCE_MS {
+        return false;
+    }
+    if LAST_SWITCH_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    ACTIVE_DEVICE.store(device as u8, Ordering::Release);
+    true
+}
+
 /// The Windows virtual key of Backspace.
 pub const VK_BACK: u8 = 0x08;
 /// The Windows virtual key of Tab.
@@ -178,5 +260,28 @@ mod tests {
         keys.dedup();
 
         assert_eq!(keys.len(), 24);
+    }
+
+    #[test]
+    fn active_device_switches_with_debounce() {
+        use super::{ActiveDevice, SWITCH_DEBOUNCE_MS, active_device, note_input_device_at, set_active_device};
+
+        set_active_device(ActiveDevice::Xbox);
+        assert_eq!(active_device(), ActiveDevice::Xbox);
+
+        // First real switch succeeds immediately (sentinel 0).
+        assert!(note_input_device_at(ActiveDevice::KeyboardMouse, 1000));
+        assert_eq!(active_device(), ActiveDevice::KeyboardMouse);
+
+        // Immediate opposite bump within debounce window is ignored.
+        assert!(!note_input_device_at(ActiveDevice::PlayStation, 1050));
+        assert_eq!(active_device(), ActiveDevice::KeyboardMouse);
+
+        // Once the debounce window passes, switching succeeds.
+        assert!(note_input_device_at(ActiveDevice::PlayStation, 1000 + SWITCH_DEBOUNCE_MS));
+        assert_eq!(active_device(), ActiveDevice::PlayStation);
+
+        // Re-noting the same device is a no-op.
+        assert!(!note_input_device_at(ActiveDevice::PlayStation, 2000));
     }
 }

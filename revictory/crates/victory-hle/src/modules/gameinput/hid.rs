@@ -521,6 +521,8 @@ mod host {
         path: Vec<u16>,
         state: Mutex<Option<PadState>>,
         connected: AtomicBool,
+        /// Whether this HID pad is a Sony PlayStation controller (DualShock 4 / DualSense).
+        is_sony: bool,
         /// Sony pads: the handle output reports go through (reads block
         /// the other), whether on Bluetooth, the output report's length,
         /// and the last motor speeds sent + Bluetooth sequence counter.
@@ -536,9 +538,9 @@ mod host {
     }
 
     impl Pads {
-        /// The connected pads' ids and states, oldest first; starts looking
-        /// for pads on first use.
-        pub fn connected(&self) -> Vec<(u64, PadState)> {
+        /// The connected pads' ids, states, and whether each is a Sony pad,
+        /// oldest first; starts looking for pads on first use.
+        pub fn connected_with_kind(&self) -> Vec<(u64, PadState, bool)> {
             if !hid_pads_on() {
                 return Vec::new();
             }
@@ -554,7 +556,17 @@ mod host {
             let pads = super::super::lock(&self.pads);
             pads.iter()
                 .filter(|p| p.connected.load(Ordering::Relaxed))
-                .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?)))
+                .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?, p.is_sony)))
+                .collect()
+        }
+
+        /// The connected pads' ids and states, oldest first; starts looking
+        /// for pads on first use.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn connected(&self) -> Vec<(u64, PadState)> {
+            self.connected_with_kind()
+                .into_iter()
+                .map(|(id, pad, _)| (id, pad))
                 .collect()
         }
 
@@ -750,11 +762,13 @@ mod host {
             },
             "HID pad connected"
         );
+        let is_sony = matches!(reader, Reader::Sony(_, _));
         let pad = Pad {
             id,
             path: path.to_vec(),
             state: Mutex::new(None),
             connected: AtomicBool::new(true),
+            is_sony,
             output,
             rumble: Mutex::new((0, 0, 0)),
         };

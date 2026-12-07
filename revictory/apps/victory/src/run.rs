@@ -389,15 +389,21 @@ pub fn run(
         // both show and use these.
         victory_core::bindings::install(victory_core::bindings::load());
         let style = match std::env::var("VICTORY_PROMPTS") {
+            Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
             Ok(style) if style.eq_ignore_ascii_case("keyboard") => Some(Style::KeyCaps),
             _ => None,
         };
+        // Seed the initial active input device before the title starts; live
+        // input activity in `gameinput` updates this dynamically mid-game.
+        if victory_core::bindings::enabled() && style == Some(Style::Auto) {
+            victory_core::pad::set_active_device(victory_core::pad::ActiveDevice::KeyboardMouse);
+        }
         // The hook reads addresses that are fixed in this title build only.
         const SUPPORTED: &str =
             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
-            if style == Style::KeyCaps && victory_core::bindings::enabled() {
+            if matches!(style, Style::KeyCaps | Style::Auto) && victory_core::bindings::enabled() {
                 // The keys the player bound each control to, so the prompts
                 // show the keyboard, mouse and pad they actually use.
                 crate::prompts::use_bound_keys(victory_core::bindings::snapshot().prompt_keys());
@@ -406,6 +412,8 @@ pub fn run(
                 let offsets = HookOffsets {
                     movie_address_builder: PointerOffset(0x62f_3388),
                     string_assign: CodeOffset(0xeb_ba60),
+                    sprite_advance_frame: PointerOffset(0x663_72c8),
+                    sprite_goto_frame: CodeOffset(0xb5_7320),
                 };
                 // SAFETY: the title image matches these offsets and has not run.
                 match unsafe { crate::prompts::hook::install(&image, offsets, style) } {
