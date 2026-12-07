@@ -3409,6 +3409,7 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
 /// The layout of a title geometry as a refit must keep it (what DXR 1.1
 /// requires of an update, in the title's own terms): its addresses left out
 /// but for the index buffer (the topology) and whether it has a transform.
+#[cfg(test)]
 fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     match *g {
         OwnedGeometry::Triangles {
@@ -3432,9 +3433,74 @@ fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
     }
 }
 
-/// Build the same normalized keys as the original full-build path.
-fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
-    geometries.iter().map(title_geometry).collect()
+/// Exactly the fields of the normalized title geometry, with no mutable addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TitleGeometryKey {
+    address_or_count: u64,
+    flags: u32,
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    kind: u32,
+}
+
+impl TitleGeometryKey {
+    fn new(g: &OwnedGeometry) -> Self {
+        match *g {
+            OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                index_count, vertex_count, index_buffer, .. } => Self {
+                address_or_count: index_buffer, flags, index_format, vertex_format,
+                index_count, vertex_count, kind: 1 + u32::from(transform3x4 != 0),
+            },
+            OwnedGeometry::Aabbs { flags, count, .. } => Self {
+                address_or_count: count, flags, kind: 3, ..Self::default()
+            },
+            OwnedGeometry::Null => Self::default(),
+        }
+    }
+
+    fn matches(&self, g: &OwnedGeometry) -> bool {
+        match *g {
+            OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                index_count, vertex_count, index_buffer, .. } =>
+                self.kind == 1 + u32::from(transform3x4 != 0)
+                    && self.address_or_count == index_buffer
+                    && self.flags == flags && self.index_format == index_format
+                    && self.vertex_format == vertex_format && self.index_count == index_count
+                    && self.vertex_count == vertex_count,
+            OwnedGeometry::Aabbs { flags, count, .. } =>
+                self.kind == 3 && self.address_or_count == count && self.flags == flags,
+            OwnedGeometry::Null => self.kind == 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TitleLayout {
+    Empty,
+    Single(TitleGeometryKey),
+    Many(Vec<TitleGeometryKey>),
+}
+
+impl TitleLayout {
+    fn matches(&self, geometries: &[OwnedGeometry]) -> bool {
+        match self {
+            Self::Empty => geometries.is_empty(),
+            Self::Single(key) => geometries.len() == 1 && key.matches(&geometries[0]),
+            Self::Many(keys) => keys.len() == geometries.len()
+                && keys.iter().zip(geometries).all(|(key, geometry)| key.matches(geometry)),
+        }
+    }
+}
+
+/// Keep exact normalized keys; one geometry requires no separate allocation.
+fn title_layout(geometries: &[OwnedGeometry]) -> TitleLayout {
+    match geometries {
+        [] => TitleLayout::Empty,
+        [geometry] => TitleLayout::Single(TitleGeometryKey::new(geometry)),
+        _ => TitleLayout::Many(geometries.iter().map(TitleGeometryKey::new).collect()),
+    }
 }
 
 struct PreparedBlas {
@@ -4139,8 +4205,7 @@ fn tap_take(
 fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-        && made.layout.as_slice().len() == geometries.len()
-        && made.layout.as_slice().iter().zip(geometries).all(|(key, geometry)| *key == title_geometry(geometry))
+        && made.layout.matches(geometries)
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -4172,7 +4237,7 @@ struct TapEntry {
 #[derive(Clone, PartialEq)]
 struct TapMade {
     base_flags: i32,
-    layout: Vec<OwnedGeometry>,
+    layout: TitleLayout,
 }
 
 // ---------------------------------------------------------------------------
@@ -7049,7 +7114,7 @@ impl HwRtManager {
                         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
                         // SAFETY: valid inputs and out pointer (addresses are not read).
                         unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-                        let made = TapMade { base_flags, layout: Vec::new() };
+                        let made = TapMade { base_flags, layout: TitleLayout::Empty };
                         dest = self.take(
                             req.dest_va,
                             AsKind::Tlas,
@@ -11438,8 +11503,132 @@ mod tests {
     }
 
     #[test]
+    fn compact_title_layout_matches_normalized_geometry() {
+        assert_eq!(std::mem::size_of::<TitleGeometryKey>(), 32);
+        assert!(std::mem::size_of::<TitleGeometryKey>() < std::mem::size_of::<OwnedGeometry>());
+        let mut seed = 0x51984b2a_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut make = || {
+            match next() % 3 {
+                0 => OwnedGeometry::Null,
+                1 => OwnedGeometry::Triangles {
+                    flags: next() as u32, transform3x4: next(), index_format: next() as u32,
+                    vertex_format: next() as u32, index_count: next() as u32, vertex_count: next() as u32,
+                    index_buffer: next(), vertex_buffer: next(), vertex_stride: next(),
+                },
+                _ => OwnedGeometry::Aabbs { flags: next() as u32, count: next(), start_address: next(), stride: next() },
+            }
+        };
+        for fixture in 0..20000usize {
+            let a = make();
+            let mut b = if fixture % 2 == 0 { a.clone() } else { make() };
+            match &mut b {
+                OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                    index_count, vertex_count, index_buffer, vertex_buffer, vertex_stride } =>
+                    match fixture % 11 {
+                        0 => *flags ^= u32::MAX,
+                        1 => *transform3x4 = 0,
+                        2 => *transform3x4 = u64::MAX,
+                        3 => *index_format ^= u32::MAX,
+                        4 => *vertex_format ^= u32::MAX,
+                        5 => *index_count ^= u32::MAX,
+                        6 => *vertex_count ^= u32::MAX,
+                        7 => *index_buffer ^= u64::MAX,
+                        8 => *vertex_buffer ^= u64::MAX,
+                        9 => *vertex_stride ^= u64::MAX,
+                        _ => (),
+                    },
+                OwnedGeometry::Aabbs { flags, count, start_address, stride } =>
+                    match fixture % 5 {
+                        0 => *flags ^= u32::MAX,
+                        1 => *count ^= u64::MAX,
+                        2 => *start_address ^= u64::MAX,
+                        3 => *stride ^= u64::MAX,
+                        _ => (),
+                    },
+                OwnedGeometry::Null => (),
+            }
+            let expected = title_geometry(&a) == title_geometry(&b);
+            assert_eq!(TitleGeometryKey::new(&a) == TitleGeometryKey::new(&b), expected);
+            assert_eq!(TitleGeometryKey::new(&a).matches(&b), expected);
+            assert_eq!(title_layout(std::slice::from_ref(&a)).matches(std::slice::from_ref(&b)), expected);
+            let original = [a.clone(), OwnedGeometry::Null, a];
+            let changed = [b.clone(), OwnedGeometry::Null, b];
+            let layout = title_layout(&original);
+            assert_eq!(layout.matches(&changed), expected);
+            assert_eq!(layout == title_layout(&changed), expected);
+            assert!(!layout.matches(&changed[..2]));
+        }
+        assert!(title_layout(&[]).matches(&[]));
+        assert!(!title_layout(&[]).matches(&[OwnedGeometry::Null]));
+        assert!(matches!(title_layout(&[OwnedGeometry::Null]), TitleLayout::Single(_)));
+    }
+
+    #[test]
+    #[ignore = "paired compact layout build and refit benchmark"]
+    fn compact_title_layout_paired_bench() {
+        use std::{hint::black_box, time::Instant};
+        for n in [1usize, 8, 64, 256] {
+            for mixed in [false, true] {
+                let input: Vec<_> = (0..n).map(|i| {
+                    if mixed && i % 3 == 1 {
+                        OwnedGeometry::Aabbs { flags: 1, count: 8, start_address: 0x2000, stride: 24 }
+                    } else if mixed && i % 3 == 2 {
+                        OwnedGeometry::Null
+                    } else {
+                        OwnedGeometry::Triangles {
+                            flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                            index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                            vertex_buffer: 0x3000, vertex_stride: 16,
+                        }
+                    }
+                }).collect();
+                let old: Vec<_> = input.iter().map(title_geometry).collect();
+                let new = title_layout(&input);
+                assert!(new.matches(&input));
+                for scenario in 0..4 {
+                    let mut changed = input.clone();
+                    if scenario == 2 { changed[0] = OwnedGeometry::Null; }
+                    if scenario == 3 { changed[n-1] = OwnedGeometry::Aabbs { flags: 0, count: 0, start_address: 0, stride: 0 }; }
+                    let expected = old.len() == changed.len()
+                        && old.iter().zip(&changed).all(|(key,g)| *key == title_geometry(g));
+                    assert_eq!(new.matches(&changed), expected);
+                    let run = |compact: bool| {
+                        let start = Instant::now();
+                        for _ in 0..8192 {
+                            if scenario == 0 {
+                                if compact { black_box(title_layout(black_box(&input))); }
+                                else { black_box(black_box(&input).iter().map(title_geometry).collect::<Vec<_>>()); }
+                            } else if compact {
+                                assert_eq!(black_box(&new).matches(black_box(&changed)), expected);
+                            } else {
+                                let gs = black_box(&changed);
+                                let layout = black_box(&old);
+                                assert_eq!(layout.len() == gs.len() && layout.iter().zip(gs)
+                                    .all(|(key,g)| *key == title_geometry(g)), expected);
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    };
+                    run(false); run(true);
+                    for block in 0..24 {
+                        for compact in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                            println!("compact_title_layout,{n}_{mixed}_{scenario},{block},{compact},{}",run(compact));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_update_after_the_swap_is_not_a_refit() {
-        let made = TapMade { base_flags: UPDATABLE, layout: Vec::new() };
+        let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::Empty };
         let refit_flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
         assert!(refits(&made, refit_flags, &[]));
         let demoted = TapMade { base_flags: blas_base_flags(made.base_flags, false), ..made.clone() };
