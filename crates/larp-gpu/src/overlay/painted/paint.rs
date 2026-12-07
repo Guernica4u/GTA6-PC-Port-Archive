@@ -406,6 +406,9 @@ fn fit_size(c: &super::canvas::Canvas, t: &str, weight: i32, room: f32, max: f32
 /// capitals are as tall and they stand on one line).
 const ROW: f32 = 17.0;
 
+/// The size of the frame generation badge's letters (FG off, FG ×2).
+const BADGE: f32 = 16.0;
+
 pub(super) fn paint_overlay(
     s: &Snapshot,
     e: &super::medium::Extra,
@@ -520,7 +523,7 @@ pub(super) fn paint_overlay(
                 } else {
                     (format!("FG \u{00d7}{times}"), O_CYAN, O_CYAN)
                 };
-                let bw = c.measure(14.0 * kt, 700, tr("panel.fg_off")) / kx + 10.0;
+                let bw = c.measure(BADGE * kt, 700, tr("panel.fg_off")) / kx + 14.0;
                 let bx = r - 2.5 - bw;
                 let (shown, usual) = if times == 0 {
                     (format!("{:.1}", s.fps), "88.8")
@@ -551,21 +554,24 @@ pub(super) fn paint_overlay(
                 );
                 let baseline = y(22.0 + 0.46 * size + 0.7).round();
                 let cap_top = (baseline - y(0.7 * size * UNIT)).round();
+                // The badge's box is as tall as its letters need, on the rate's middle line.
+                let box_h = (BADGE * 1.45 * kt).round();
+                let box_mid = (cap_top + baseline) / 2.0;
                 c.round_outline(
                     x(bx),
-                    cap_top,
+                    (box_mid - box_h / 2.0).round(),
                     x(bw),
-                    baseline - cap_top,
+                    box_h,
                     (3.0 * kt).max(3.0),
                     line,
                     tint,
                 );
-                let mid = (cap_top + baseline) / 2.0 - y(0.109 * 13.0);
+                let mid = box_mid - y(0.109 * BADGE);
                 tt(
                     &mut c,
                     bx + bw / 2.0,
                     mid,
-                    13.0,
+                    BADGE,
                     700,
                     tint,
                     Align::Center,
