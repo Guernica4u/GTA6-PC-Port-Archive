@@ -6821,7 +6821,7 @@ impl State {
         };
         let mode = based
             .and(p.stages.first())
-            .map(|stage| crate::indirect::dispatch_mode(&stage.shader.hash, larp_core::NATIVE_OUTPUT.get().copied()));
+            .map(|stage| crate::indirect::dispatch_mode(&stage.shader.hash, crate::output_mode::selected(), crate::console::current()));
         let parts = match (based, mode) {
             (Some(base), Some(crate::indirect::Dispatch::Split(parts))) => {
                 let Some(signature) = host_signature(DISPATCH, crate::indirect::PART_BYTES as u32) else {
