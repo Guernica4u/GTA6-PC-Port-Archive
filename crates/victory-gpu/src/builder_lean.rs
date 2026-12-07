@@ -202,17 +202,29 @@ fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
 }
 
+// Runs partition requests in order. Count each skipped request once,
+// rather than searching every run and issuing an atomic per request.
+fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
+    let mut counts = [0; 4];
+    for run in runs {
+        if run.keep {
+            counts[0] += run.len as u64;
+        } else {
+            for r in &requests[run.start..run.start + run.len] {
+                counts[if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }] += 1;
+            }
+        }
+    }
+    counts
+}
+
 /// The build requests of one tapped call, in the title's order: the runs
 /// to give the title's export, kept or between [`skipping`]'s marks.
 pub fn plan(requests: &[Request]) -> Vec<Run> {
     let (runs, lost) = with(|l| l.plan(requests));
-    let kept: usize = runs.iter().filter(|r| r.keep).map(|r| r.len).sum();
-    count(0, kept as u64);
-    for (i, r) in requests.iter().enumerate() {
-        if runs.iter().any(|run| run.keep && (run.start..run.start + run.len).contains(&i)) {
-            continue;
-        }
-        count(if r.is_tlas { 3 } else if r.is_update { 2 } else { 1 }, 1);
+    let counts = plan_counts(requests, &runs);
+    for (i, n) in counts.into_iter().enumerate() {
+        if n != 0 { count(i, n); }
     }
     if runs.len() > 1 {
         count(9, 1);
@@ -325,6 +337,57 @@ mod tests {
 
     fn tlas(dest: u64, asks: bool) -> Request {
         Request { dest, source: dest, is_tlas: true, is_update: false, asks }
+    }
+
+    #[test]
+    fn lean_plan_counts_match_original() {
+        for n in [0,1,16,257,4096] {
+            let requests:Vec<_>=(0..n).map(|i| match i%4 {
+                0=>blas(256+i as u64*256,true),
+                1=>tlas(256+i as u64*256,false),
+                2=>update(256+i as u64*256,0,false),
+                _=>blas(256+i as u64*256,false),
+            }).collect();
+            let (runs,_)=Lean::default().plan(&requests);
+            let mut expected=[0u64;4];
+            for (i,r) in requests.iter().enumerate() {
+                let k=if runs.iter().any(|run|run.keep&&(run.start..run.start+run.len).contains(&i)) {0}
+                    else if r.is_tlas {3} else if r.is_update {2} else {1};
+                expected[k]+=1;
+            }
+            assert_eq!(plan_counts(&requests,&runs),expected);
+        }
+    }
+
+    #[test]
+    #[ignore="paired lean plan benchmark"]
+    fn lean_plan_accounting_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("single",1),("uniform",128),("alternating",128),("long_alternating",2048)] {
+            let requests:Vec<_>=(0..n).map(|i|blas(256+i as u64*256,scenario=="uniform"||i%2==0)).collect();
+            let (runs,_)=Lean::default().plan(&requests);
+            let original=||{
+                let mut counts=[0u64;4];
+                for (i,r) in requests.iter().enumerate() {
+                    let k=if runs.iter().any(|run|run.keep&&(run.start..run.start+run.len).contains(&i)) {0}
+                        else if r.is_tlas {3} else if r.is_update {2} else {1};
+                    counts[k]+=1;
+                }
+                counts
+            };
+            assert_eq!(original(),plan_counts(&requests,&runs));
+            let iterations=if n>1024 {32} else {4096};
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..iterations {
+                        if new {black_box(plan_counts(black_box(&requests),black_box(&runs)));}
+                        else {black_box(original());}
+                    }
+                    println!("lean_plan_counts,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
     }
 
     #[test]
