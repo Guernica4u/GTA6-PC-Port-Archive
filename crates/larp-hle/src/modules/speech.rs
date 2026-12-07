@@ -385,8 +385,9 @@ static VTABLE: Methods<22> = Methods([
 #[cfg(windows)]
 mod backend {
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Media::Audio::WAVEFORMATEX;
@@ -408,22 +409,47 @@ mod backend {
 
     /// `SPDFID_WaveFormatEx` (`{C31ADBAE-527F-4FF5-A230-F62BB61FF70C}`).
     const SPDFID_WAVE_FORMAT_EX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
-    /// Maximum wait on the COM worker thread before returning a silent fallback
-    /// so a stalled SAPI or third-party voice engine can never wedge the title.
+    /// Maximum steady-state wait on the COM worker thread before returning a
+    /// silent fallback so a stalled SAPI or third-party voice engine can never
+    /// wedge the title.
     const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
+    /// Cold-start wait budget for the first worker call (`CoCreateInstance`
+    /// plus first voice engine initialization/speak on slower systems).
+    const COLD_START_TIMEOUT: Duration = Duration::from_secs(6);
     const WORKER_QUEUE_CAPACITY: usize = 32;
 
     pub(super) enum Request {
-        Enumerate(mpsc::Sender<Vec<InstalledVoice>>),
+        Enumerate {
+            reply: mpsc::Sender<Vec<InstalledVoice>>,
+            deadline: Instant,
+        },
         Synthesize {
             text: String,
             is_ssml: bool,
             voice_id: Option<String>,
             reply: mpsc::Sender<Option<Vec<u8>>>,
+            deadline: Instant,
         },
     }
 
     static WORKER: OnceLock<Option<SyncSender<Request>>> = OnceLock::new();
+    static ENUM_WARMED: AtomicBool = AtomicBool::new(false);
+    static SPEAK_WARMED: AtomicBool = AtomicBool::new(false);
+
+    fn timeout_for(warmed: &AtomicBool) -> Duration {
+        if warmed.swap(true, Ordering::AcqRel) {
+            WORKER_TIMEOUT
+        } else {
+            COLD_START_TIMEOUT
+        }
+    }
+
+    pub(super) fn normalize_voice_request(requested: Option<&str>) -> Option<String> {
+        requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
 
     fn worker() -> Option<&'static SyncSender<Request>> {
         WORKER
@@ -448,7 +474,11 @@ mod backend {
         timeout: Duration,
     ) -> Vec<InstalledVoice> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        match tx.try_send(Request::Enumerate(reply_tx)) {
+        let deadline = Instant::now() + timeout;
+        match tx.try_send(Request::Enumerate {
+            reply: reply_tx,
+            deadline,
+        }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 tracing::warn!("speech: worker queue saturated; skipping voice enumeration");
@@ -477,11 +507,13 @@ mod backend {
         timeout: Duration,
     ) -> Option<Vec<u8>> {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
         match tx.try_send(Request::Synthesize {
             text: text.to_owned(),
             is_ssml,
             voice_id: voice_id.map(str::to_owned),
             reply: reply_tx,
+            deadline,
         }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -507,21 +539,21 @@ mod backend {
         let Some(tx) = worker() else {
             return Vec::new();
         };
-        enumerate_voices_via(tx, WORKER_TIMEOUT)
+        enumerate_voices_via(tx, timeout_for(&ENUM_WARMED))
     }
 
     pub(super) fn synthesize(text: &str, is_ssml: bool, voice_id: Option<&str>) -> Option<Vec<u8>> {
         let tx = worker()?;
-        synthesize_via(tx, text, is_ssml, voice_id, WORKER_TIMEOUT)
+        synthesize_via(tx, text, is_ssml, voice_id, timeout_for(&SPEAK_WARMED))
     }
 
-    fn worker_loop(rx: mpsc::Receiver<Request>) {
+    pub(super) fn worker_loop(rx: mpsc::Receiver<Request>) {
         // SAFETY: initializes COM MTA once for this dedicated worker thread.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             tracing::warn!(error = %e, "speech: COM init failed; narration stays silent");
             for req in rx {
                 match req {
-                    Request::Enumerate(reply) => {
+                    Request::Enumerate { reply, .. } => {
                         let _ = reply.send(Vec::new());
                     }
                     Request::Synthesize { reply, .. } => {
@@ -540,9 +572,17 @@ mod backend {
                 None
             }
         };
+        // A freshly created `ISpVoice` starts on the default voice (`None`).
+        // Cache the last applied selection so repeated utterances with the same
+        // voice avoid re-enumerating SAPI tokens on every call.
+        let mut applied_voice: Option<String> = None;
         for req in rx {
             match req {
-                Request::Enumerate(reply) => {
+                Request::Enumerate { reply, deadline } => {
+                    if Instant::now() >= deadline {
+                        let _ = reply.send(Vec::new());
+                        continue;
+                    }
                     // SAFETY: COM is initialized on this thread.
                     let voices = unsafe { list_sapi_voices() };
                     let _ = reply.send(voices);
@@ -552,10 +592,22 @@ mod backend {
                     is_ssml,
                     voice_id,
                     reply,
+                    deadline,
                 } => {
+                    if Instant::now() >= deadline {
+                        tracing::debug!("speech: skipping expired queued utterance");
+                        let _ = reply.send(None);
+                        continue;
+                    }
                     let pcm = voice.as_ref().and_then(|v| {
+                        let requested = normalize_voice_request(voice_id.as_deref());
+                        if applied_voice != requested {
+                            // SAFETY: COM is initialized on this thread.
+                            unsafe { select_voice(v, requested.as_deref()) };
+                            applied_voice = requested;
+                        }
                         // SAFETY: COM is initialized on this thread.
-                        unsafe { synthesize_sapi(v, &text, is_ssml, voice_id.as_deref()) }
+                        unsafe { synthesize_sapi(v, &text, is_ssml) }
                     });
                     let _ = reply.send(pcm);
                 }
@@ -764,13 +816,7 @@ mod backend {
         Some(pcm)
     }
 
-    unsafe fn synthesize_sapi(
-        voice: &ISpVoice,
-        text: &str,
-        is_ssml: bool,
-        voice_id: Option<&str>,
-    ) -> Option<Vec<u8>> {
-        unsafe { select_voice(voice, voice_id) };
+    unsafe fn synthesize_sapi(voice: &ISpVoice, text: &str, is_ssml: bool) -> Option<Vec<u8>> {
         let flags = if is_ssml {
             (SPF_IS_XML.0 | SPF_PARSE_SSML.0) as u32
         } else {
@@ -945,7 +991,10 @@ mod tests {
         let (full_tx, _full_rx) = mpsc::sync_channel::<backend::Request>(1);
         let (dummy_tx, _dummy_rx) = mpsc::channel();
         full_tx
-            .try_send(backend::Request::Enumerate(dummy_tx))
+            .try_send(backend::Request::Enumerate {
+                reply: dummy_tx,
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
             .unwrap();
 
         let start = Instant::now();
@@ -970,6 +1019,53 @@ mod tests {
             t0.elapsed() < Duration::from_secs(1),
             "stalled worker exceeded bounded timeout: {:?}",
             t0.elapsed()
+        );
+
+        // 3. Expired queued requests must be dropped by `worker_loop` without synthesizing.
+        let (exp_tx, exp_rx) = mpsc::sync_channel::<backend::Request>(4);
+        let handle = std::thread::spawn(move || backend::worker_loop(exp_rx));
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        exp_tx
+            .try_send(backend::Request::Synthesize {
+                text: "Stale utterance".to_owned(),
+                is_ssml: false,
+                voice_id: None,
+                reply: reply_tx,
+                deadline: past,
+            })
+            .unwrap();
+        assert_eq!(
+            reply_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            None,
+            "expired synthesis request must be skipped"
+        );
+        let (enum_tx, enum_rx) = mpsc::channel();
+        exp_tx
+            .try_send(backend::Request::Enumerate {
+                reply: enum_tx,
+                deadline: past,
+            })
+            .unwrap();
+        assert!(
+            enum_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_empty(),
+            "expired enumerate request must be skipped"
+        );
+        drop(exp_tx);
+        handle.join().unwrap();
+
+        // 4. Voice-request normalization aligns empty/whitespace strings with default `None`.
+        assert_eq!(backend::normalize_voice_request(None), None);
+        assert_eq!(backend::normalize_voice_request(Some("")), None);
+        assert_eq!(backend::normalize_voice_request(Some("   ")), None);
+        assert_eq!(
+            backend::normalize_voice_request(Some("  Zira  ")),
+            Some("Zira".to_owned())
         );
     }
 
