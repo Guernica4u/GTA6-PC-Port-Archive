@@ -151,6 +151,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    pub(crate) constant_span: Option<(u8,u32,usize)>,
     pub(crate) host: victory_shader::emit::HostShader,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
@@ -246,7 +247,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let constant_span=crate::draw::constant_payload_span(host.user_data.iter().map(|u|(u.root,u.slot,u.dword,u.index as usize)));
     Ok(Translated {
+        constant_span,
         host,
         threads,
         used,
@@ -563,7 +566,9 @@ pub(crate) fn host_pipeline_for_native_raw<'a>(this: This) -> Option<&'a host::H
             .filter(|u| u.root != RootType::Table || !specialized(u.slot)).collect();
         let tables = crate::draw::TablePlan::new(&remaining, &native.root_indexed_views)
             .with_native_sources(&baseline.used, native.user_data.iter().map(|u| (u.root,u.slot,u.dword)), &native.root_indexed_views)?;
+        let constant_span=crate::draw::constant_payload_span(native.user_data.iter().map(|u|(u.root,u.slot,u.dword,u.index as usize)));
         let translated = Translated {
+            constant_span,
             host: native, threads: baseline.threads, used: baseline.used.clone(), tables,
             stores: baseline.stores, stores_by_address: baseline.stores_by_address,
         };
@@ -1239,4 +1244,30 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn prc_fixture_constant_shader(span: bool) -> Arc<Shader> {
+    use victory_shader::{RootType, emit::{HostShader, UserData}};
+    let user_data = (0..4).map(|index| UserData {
+        index, slot: 2, root: RootType::Constants,
+        dword: if span { index } else { index * 2 },
+    }).collect();
+    Arc::new(Shader {
+        stage: "compute", hash: "prc-constant-fixture".into(), container: Vec::new(),
+        material_fields: None, ambient: None, probe: None, bake: false,
+        translated: OnceLock::from(Some(Translated {
+            constant_span: span.then_some((2,0,4)),
+            host: HostShader {
+                stage: victory_shader::native::HwStage::Cs, dxil: Vec::new(),
+                user_data, samplers: Vec::new(), static_samplers: Vec::new(),
+                root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            threads: Some([1,1,1]), used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, stores_by_address: false,
+        })),
+        native_raw: OnceLock::new(),
+    })
 }
