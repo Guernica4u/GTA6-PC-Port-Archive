@@ -2122,6 +2122,32 @@ pub(super) fn host_rdna() -> u32 {
     }
 }
 
+
+thread_local! {
+    static QUAD_COVERAGE_FORM: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Compile a separately identified single-sample coverage form. The caller
+/// must prove stage linkage and absence of incompatible side effects.
+pub fn with_quad_coverage<R>(f: impl FnOnce() -> R) -> R {
+    with_coverage_form(1,f)
+}
+
+/// Pixel-frequency output coverage; unlike discard, preserves individual
+/// samples. Admission is deliberately narrower than the single-sample form.
+pub fn with_multisample_quad_coverage<R>(f:impl FnOnce()->R)->R {
+    with_coverage_form(2,f)
+}
+
+fn with_coverage_form<R>(form:u8,f:impl FnOnce()->R)->R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) { QUAD_COVERAGE_FORM.set(self.0); }
+    }
+    let _restore=Restore(QUAD_COVERAGE_FORM.replace(form));
+    f()
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -3378,6 +3404,69 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    fn quad_coverage(&mut self) -> Result<V, Why> {
+        // First independently qualify shaders already carrying the linked
+        // position. No guessed signature row, UAV side effects, or forced
+        // early depth writes in this form.
+        if self.x.native.used.iter().any(|u| u.kind == ResourceType::Uav) {
+            return Err("quad coverage with a UAV");
+        }
+        if !self.s.inputs.iter().any(|e| e.kind == 3 && e.row.is_some()
+            && e.col == 0 && e.cols >= 2) {
+            return Err("quad coverage requires linked pixel position");
+        }
+        let multisample=QUAD_COVERAGE_FORM.get()==2;
+        if multisample {
+            // Do not change sample-dependent shader invocations, centroid
+            // interpolation, existing coverage exports or forced early depth.
+            if self.s.flags & flags::EARLY_DEPTH_STENCIL != 0
+                || self.s.outputs.iter().any(|e|matches!(e.kind,14|17..=20))
+                || self.s.inputs.iter().any(|e|e.kind==12 || matches!(e.interp,3|5|6|7))
+                || !self.x.io.interps.is_empty()
+                || self.x.io.inputs.iter().any(|(_,input)| matches!(input,Input::SampleCoverage|Input::Barycentric{..}))
+                || self.exports.values().any(|e|e.target==Target::Depth && e.values[2].is_some()) {
+                return Err("multisample coverage with sample-dependent shader behavior");
+            }
+            self.s.outputs.push(SigElement {
+                name:"SV_Coverage".into(), index:0,kind:14,comp:5,interp:0,
+                row:None,col:0,cols:1,usage:1,half:false,
+            });
+        }
+        self.s.flags &= !flags::EARLY_DEPTH_STENCIL;
+        let c = self.s.entry;
+        let one = self.s.m.i32(1);
+        let mut parity = [one; 2];
+        for (i, bit) in parity.iter_mut().enumerate() {
+            let Val::I32(bits) = self.input(Input::Position(i as u8)) else {
+                return Err("quad coverage position");
+            };
+            let f = self.s.m.cast(c, Cast::Bitcast, bits, self.s.t.f32);
+            let xy = self.s.m.cast(c, Cast::FpToUi, f, self.s.t.i32);
+            *bit = self.s.m.bin(c, Bin::And, xy, one);
+        }
+        if multisample {
+            let low=self.host_word(RootType::Other(super::shader::USER_PIXEL_SAMPLES),0,0);
+            let high=self.host_word(RootType::Other(super::shader::USER_PIXEL_SAMPLES),0,1);
+            let zero=self.s.m.i32(0);
+            let upper=self.s.m.cmp(c,pred::NE,parity[1],zero);
+            let word=self.s.m.select(c,upper,high,low);
+            let four=self.s.m.i32(4);
+            let shift=self.s.m.bin(c,Bin::Shl,parity[0],four);
+            let bits=self.s.m.bin(c,Bin::LShr,word,shift);
+            let mask=self.s.m.i32(0xffff);
+            return Ok(self.s.m.bin(c,Bin::And,bits,mask));
+        }
+        let y = self.s.m.bin(c, Bin::Shl, parity[1], one);
+        let lane = self.s.m.bin(c, Bin::Or, parity[0], y);
+        let mask = self.host_word(RootType::Other(super::shader::USER_PIXEL_MASK), 0, 0);
+        let bit = self.s.m.bin(c, Bin::LShr, mask, lane);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let zero = self.s.m.i32(0);
+        // Keep the new kill out of the shader body. Derivatives and
+        // existing guest EXEC changes must not see an artificial early kill.
+        Ok(self.s.m.cmp(c, pred::EQ, bit, zero))
+    }
+
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
@@ -3446,6 +3535,11 @@ impl<'a> Lower<'a> {
 
         self.cur = self.s.entry;
         self.inputs()?;
+        let coverage_kill = if self.s.pixel && QUAD_COVERAGE_FORM.get()!=0 {
+            Some(self.quad_coverage().map_err(|w| unsupported(0,w))?)
+        } else {
+            None
+        };
         if self.loop_probe {
             self.loop_probe_count(super::loop_probe::STARTED);
         }
@@ -3513,9 +3607,14 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
-            self.exit(b)?;
+            self.exit(b, coverage_kill)?;
         }
         self.fill_phis()?;
+        // Guest wave participation may differ with raster coverage. Do not
+        // admit those programs until their actual coverage contract is proven.
+        if coverage_kill.is_some() && self.s.flags & flags::WAVE_OPS != 0 {
+            return Err(unsupported(0, "quad coverage with wave operations").into());
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -18717,7 +18816,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn exit(&mut self, b: usize) -> Result<(), Stop> {
+    fn exit(&mut self, b: usize, coverage_kill: Option<V>) -> Result<(), Stop> {
         let offset = self.x.p.blocks[b]
             .insts
             .last()
@@ -18864,6 +18963,16 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
+        if matches!(&term, Term::Ret) && let Some(kill) = coverage_kill {
+            if QUAD_COVERAGE_FORM.get()==2 {
+                let id=self.s.m.i32((self.s.outputs.len()-1) as u32);
+                let row=self.s.m.i32(0);
+                let col=self.s.m.i8(0);
+                self.s.op(self.cur,"storeOutput.i32",Attr::NoUnwind,self.s.t.void,5,&[id,row,col,kill]);
+            } else {
+                self.s.op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            }
+        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
