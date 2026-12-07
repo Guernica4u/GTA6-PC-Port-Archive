@@ -238,6 +238,29 @@ mod card_tests {
             let card=shadow.card.as_ref().unwrap();
             assert_eq!(&*card.dirty.lock().unwrap(),&[(lo,hi)]);
             card.dirty.lock().unwrap().clear();
+            // Exercise the new successful bulk route and a failed pull
+            // that has already overwritten the whole destination.
+            for succeeds in [true, false] {
+                held.fill(0xcd);
+                let mut calls = 0;
+                assert_eq!(shadow.take_first(start+lo,start+hi,|dst,src,n| {
+                    calls += 1;
+                    if succeeds {
+                        crate::host::copy_mapped(dst,src,n,false);
+                    } else {
+                        dst.write_bytes(0xee,n);
+                    }
+                    succeeds
+                }),hi-lo);
+                assert_eq!(calls,1);
+                for (i,&byte) in held.iter().enumerate() {
+                    let expected=if i<lo||i>=hi {0xcd}
+                        else if i<PAGE {0x21} else if i<2*PAGE {0} else {0x43};
+                    assert_eq!(byte,expected,"bulk {succeeds} byte {i:#x}");
+                }
+                assert_eq!(&*card.dirty.lock().unwrap(),&[(lo,hi)]);
+                card.dirty.lock().unwrap().clear();
+            }
             // The known path must still compare the old bytes and publish
             // only changed DWORDs, not overwrite the entire GPU copy.
             src.add(32).write_bytes(0x99,4);
@@ -1409,7 +1432,8 @@ impl Shadow {
         to - from
     }
 
-    fn take(&self, from: usize, to: usize, known: bool) -> usize {
+    #[cfg(test)]
+    fn prc_baseline_direct_take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1465,6 +1489,86 @@ impl Shadow {
             }
         });
         to - from
+    }
+
+    fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if !self.changes_only.load(Ordering::Relaxed) {
+            return self.copy(from, to);
+        }
+        if !known {
+            return self.take_first(from, to, crate::host::try_copy_card_span);
+        }
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: inside the mapping of the copy's CPU side, which
+                // nothing else reads or writes there (the card copies from
+                // it): no shader's range holds it, and the parts of a
+                // refresh lie apart.
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                let runs = dword_runs(at, held, title, 0);
+                for &(a, len) in &runs {
+                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                }
+                self.card_changed_runs(
+                    runs.iter()
+                        .map(|&(a, len)| (at - start + a, at - start + a + len)),
+                );
+                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                if runs.is_empty() {
+                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                }
+                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                at += n;
+            }
+        });
+        to - from
+    }
+
+    /// All bytes of an unknown run must be uploaded. For a card-backed
+    /// span, use the existing batched pull instead of waiting per page.
+    /// No freshness is published until take_all returns under copied's lock.
+    fn take_first(&self, from: usize, to: usize,
+        mut bulk: impl FnMut(*mut u8, *const u8, usize) -> bool) -> usize {
+        let n = to - from;
+        let start = self.start as usize;
+        if n > PAGE && from >= start && to <= (self.start + self.len) as usize {
+            // SAFETY: this is the independent CPU mapping of the exact
+            // unknown run; parallel refresh parts do not overlap.
+            let dst = unsafe { self.data.add(from - start) };
+            if bulk(dst, from as *const u8, n) {
+                self.card_changed(from - start, to - start);
+                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+                // Keep the existing logical dirty-page count, not the
+                // number of physical readback submissions.
+                SEND[3].fetch_add(((to - 1) / PAGE - from / PAGE + 1) as u64, Ordering::Relaxed);
+                return n;
+            }
+        }
+        // A failed bulk pull can have written a prefix. Retry EVERY byte
+        // with the original mapped-read/zero and dirty-publication rules.
+        let mut at = from;
+        while at < to {
+            let n = (PAGE - at % PAGE).min(to - at);
+            self.copy(at, at + n);
+            SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[3].fetch_add(1, Ordering::Relaxed);
+            at += n;
+        }
+        n
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -2194,4 +2298,94 @@ fn prc_direct_shadow_fill_paired() {
         std::mem::forget(held);
         std::mem::forget(src);
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "release paired CPU fallback and simulated bulk timings"]
+fn prc_card_span_paired() {
+    for size in [4096usize,128usize<<10,1usize<<20,8usize<<20] {
+        let src:Vec<u8>=(0..size).map(|i|(i%251) as u8).collect();
+        let start=src.as_ptr() as usize;
+        let mut held=vec![0xcdu8;size];
+        let shadow=Shadow::unbacked(start as u64,held.as_mut_ptr(),size as u64);
+        shadow.keep_stores();
+        assert!(!crate::um::resident(start,size),"fixture must be non-card-backed");
+        for pair in 0..8 {
+            let mut timings=[0u128;3];
+            for mode in [pair%3,(pair+1)%3,(pair+2)%3] {
+                shadow.card.as_ref().unwrap().dirty.lock().unwrap().clear();
+                held.fill(0xcd);
+                let begun=std::time::Instant::now();
+                let got=match mode {
+                    0=>shadow.prc_baseline_direct_take(start,start+size,false),
+                    1=>shadow.take(start,start+size,false),
+                    _=>shadow.take_first(start,start+size,|dst,src,n|{
+                        crate::host::copy_mapped(dst,src,n,false);
+                        true
+                    }),
+                };
+                timings[mode]=begun.elapsed().as_nanos();
+                assert_eq!(got,size);
+                assert_eq!(held,src);
+                assert_eq!(&*shadow.card.as_ref().unwrap().dirty.lock().unwrap(),&[(0,size)]);
+                std::hint::black_box(&held);
+            }
+            println!("PRC_CARD_SPAN bytes={size} pair={pair} baseline_ns={} fallback_ns={} simulated_bulk_ns={}",timings[0],timings[1],timings[2]);
+        }
+        std::mem::forget(held);
+        std::mem::forget(src);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires card-backed title memory and working GPU pulls"]
+fn prc_card_shadow_span_actual_activation() {
+    const BYTES:usize = 4*PAGE;
+    let strict=std::env::var_os("VICTORY_PRC_REQUIRE_CARD").is_some();
+    let Some(at)=crate::um::own(BYTES,true) else {
+        assert!(!strict,"card-backed title memory unavailable");
+        println!("PRC_CARD_SPAN_ACTIVATION SKIP unavailable card memory");
+        return;
+    };
+    if !crate::um::resident(at,BYTES) || !crate::safecopy::on() {
+        assert!(!strict,"card-backed title memory or safecopy unavailable");
+        println!("PRC_CARD_SPAN_ACTIVATION SKIP unavailable admission");
+        return;
+    }
+    let pattern:Vec<u8>=(0..BYTES).map(|i|(i.wrapping_mul(31)+i/4099) as u8).collect();
+    unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at as *mut u8,BYTES);}
+    let mut warm=vec![0u8;crate::pull::LEAST];
+    if !crate::pull::read(at,warm.as_mut_ptr(),warm.len()) {
+        assert!(!strict,"real card pull unavailable");
+        println!("PRC_CARD_SPAN_ACTIVATION SKIP pull unavailable");
+        return;
+    }
+    assert_eq!(warm,pattern[..warm.len()]);
+    let mut held=vec![0xcdu8;BYTES];
+    let shadow=Shadow::unbacked(at as u64,held.as_mut_ptr(),BYTES as u64);
+    shadow.keep_stores();
+    let mut samples=[0u128;2];
+    for pair in 0..8 {
+        for mode in [pair%2,1-pair%2] {
+            held.fill(0xcd);
+            shadow.card.as_ref().unwrap().dirty.lock().unwrap().clear();
+            let hits=crate::host::PRC_CARD_SPAN_SUCCESS.load(Ordering::Relaxed);
+            let bytes=crate::pull::PULLED[0].load(Ordering::Relaxed);
+            let began=std::time::Instant::now();
+            let got=if mode==0 {shadow.prc_baseline_direct_take(at,at+BYTES,false)}
+                else {shadow.take(at,at+BYTES,false)};
+            samples[mode]=began.elapsed().as_nanos();
+            assert_eq!(got,BYTES);
+            assert_eq!(held,pattern);
+            assert_eq!(&*shadow.card.as_ref().unwrap().dirty.lock().unwrap(),&[(0,BYTES)]);
+            let delta=crate::host::PRC_CARD_SPAN_SUCCESS.load(Ordering::Relaxed)-hits;
+            assert_eq!(delta,mode as u64,"production bulk admission");
+            assert_eq!(crate::pull::PULLED[0].load(Ordering::Relaxed)-bytes,BYTES as u64,
+                "every byte must be read by the actual card path");
+        }
+        println!("PRC_CARD_SPAN_ACTIVATION PASS pair={pair} baseline_ns={} candidate_ns={}",samples[0],samples[1]);
+    }
+    std::mem::forget(held);
 }
