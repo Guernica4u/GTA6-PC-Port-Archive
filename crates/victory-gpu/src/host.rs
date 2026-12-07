@@ -4818,7 +4818,6 @@ impl Host {
         let legacy=dr20_fence_oracle::legacy_timing();
         #[cfg(not(test))]
         let legacy=false;
-        let mut already_completed = None;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
@@ -4833,19 +4832,6 @@ impl Host {
             let injected=dr20_fence_oracle::inject();
             #[cfg(not(test))]
             let injected=false;
-            // A completed submission needs no kernel event registration or
-            // wait. Reuse this exact fence proof for retirement below.
-            if !legacy && !injected {
-                let observed = self.fence.GetCompletedValue();
-                if valid_completion(observed, *submitted) {
-                    already_completed = Some(observed);
-                }
-            }
-            if already_completed.is_some() {
-                #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp);
-                stood(sent_at);
-            } else {
             let waited = if injected {
                 Err(windows::core::Error::empty())
             } else {
@@ -4867,11 +4853,9 @@ impl Host {
                 }
                 Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
             }
-            }
         }
-        // The event only wakes the CPU; the fence is the ownership proof.
-        // Reuse an already-proven completion or query after waiting.
-        let completed=already_completed.unwrap_or_else(||unsafe{self.fence.GetCompletedValue()});
+        // Query completion exactly once on the normal event path.
+        let completed=unsafe{self.fence.GetCompletedValue()};
         let completed=if !legacy && !valid_completion(completed,*submitted) {
             self.recover_sync_completion(completed,*submitted,runs)
         } else {completed};
