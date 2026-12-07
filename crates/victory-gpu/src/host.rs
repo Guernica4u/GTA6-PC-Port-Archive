@@ -3580,6 +3580,20 @@ fn relay_take<const LEGACY:bool>(line:&mut Line, completed:u64)->Result<Vec<Late
 
 fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<usize,u64>{
     debug_assert!(items.is_empty());
+    // A single flight has neither a following write nor a blocked suffix.
+    // Avoid a drain iterator and a second pass over its one element.
+    if line.line.len() == 1
+        && let Some(Late::Run(flight)) = line.line.front()
+    {
+        if flight.fence > completed {
+            return Err(flight.fence);
+        }
+        line.settling = true;
+        line.in_hand.clear();
+        items.reserve_exact(1);
+        items.push(line.line.pop_front().expect("single flight"));
+        return Ok(1);
+    }
     // Scan the actual queue once, stopping at the first incomplete flight.
     // No intermediate fence vector or full traversal of blocked work.
     let blocked=line.line.iter().enumerate().find_map(|(i,l)|match l {
